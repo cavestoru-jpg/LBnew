@@ -1,0 +1,3844 @@
+/*
+ * This file is part of LiquidBounce (https://github.com/CCBlueX/LiquidBounce)
+ *
+ * Copyright (c) 2015 - 2026 CCBlueX
+ *
+ * LiquidBounce is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * LiquidBounce is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with LiquidBounce. If not, see <https://www.gnu.org/licenses/>.
+ */
+package net.ccbluex.liquidbounce.features.module.modules.render
+
+import com.google.common.base.Suppliers
+import com.mojang.blaze3d.platform.NativeImage
+import com.mojang.blaze3d.systems.RenderSystem
+import com.mojang.blaze3d.textures.FilterMode
+import com.mojang.blaze3d.vertex.VertexConsumer
+import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
+import net.ccbluex.liquidbounce.config.types.list.Tagged
+import net.ccbluex.liquidbounce.event.events.AttackEntityEvent
+import net.ccbluex.liquidbounce.event.events.ModuleToggleEvent
+import net.ccbluex.liquidbounce.event.events.MouseButtonEvent
+import net.ccbluex.liquidbounce.event.events.NotificationEvent
+import net.ccbluex.liquidbounce.event.events.OverlayRenderEvent
+import net.ccbluex.liquidbounce.event.handler
+import net.ccbluex.liquidbounce.features.misc.HideAppearance
+import net.ccbluex.liquidbounce.features.module.ClientModule
+import net.ccbluex.liquidbounce.features.module.ModuleCategories
+import net.ccbluex.liquidbounce.features.module.ModuleManager
+import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAimbot
+import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoClicker
+import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura
+import net.ccbluex.liquidbounce.render.engine.type.Color4b
+import net.ccbluex.liquidbounce.render.gui.ItemImageAtlas
+import net.ccbluex.liquidbounce.utils.aiming.RotationManager
+import net.ccbluex.liquidbounce.utils.entity.rotation
+import net.minecraft.client.gui.Gui
+import net.minecraft.client.gui.GuiGraphicsExtractor
+import net.minecraft.client.gui.render.TextureSetup
+import net.minecraft.client.player.AbstractClientPlayer
+import net.minecraft.client.renderer.RenderPipelines
+import net.minecraft.client.renderer.texture.DynamicTexture
+import net.minecraft.resources.Identifier
+import net.minecraft.world.effect.MobEffectInstance
+import net.minecraft.world.entity.EquipmentSlot
+import net.minecraft.world.entity.LivingEntity
+import net.minecraft.world.item.Item
+import net.minecraft.world.item.ItemStack
+import java.awt.Image
+import java.awt.image.BufferedImage
+import org.joml.Matrix3x2f
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
+import kotlin.math.ceil
+import kotlin.math.cos
+import kotlin.math.sin
+
+/**
+ * Hud2 module
+ *
+ * A native, self-rendered HUD: a watermark and a target HUD sharing one visual language —
+ * dark glass panels with real background blur, soft feathered shadows, antialiased rounded
+ * contours, a breathing lavender accent and the bundled Inter typeface rendered through the
+ * module's own glyph-atlas renderer ([WatermarkFont]).
+ *
+ * All 2D rendering is fully self-contained: panel geometry (contour-tessellated rounded
+ * rectangles with AA feathering), textured quads and text are built as own GUI render states
+ * ([WatermarkGuiElement]) on top of the vanilla GUI render pipeline, without using the
+ * client's shared render utilities. The region-limited background blur is provided by
+ * [WatermarkGlass].
+ */
+object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
+
+    private const val CORNER_SEGMENTS = 10
+    private const val SHADOW_RINGS = 5
+    private const val SHADOW_SPREAD = 5f
+    private const val APPEAR_MS = 350f
+
+    // --- Shared style ------------------------------------------------------------------------
+
+    private val fontSize by float("FontSize", 12f, 6f..20f)
+    private val radius by float("Radius", 4.5f, 0f..12f)
+
+    private val backgroundTop by color("BackgroundTop", Color4b(18, 20, 28, 150))
+    private val backgroundBottom by color("BackgroundBottom", Color4b(10, 11, 16, 175))
+    private val accentFrom by color("AccentFrom", Color4b(216, 221, 244, 255))
+    private val accentTo by color("AccentTo", Color4b(134, 144, 214, 255))
+    private val gradientSpeed by float("GradientSpeed", 0.4f, 0f..5f)
+    private val infoColor by color("InfoColor", Color4b(152, 158, 182, 255))
+
+    private val language by enumChoice("Language", HudLanguage.ENGLISH)
+
+    private val blur by boolean("Blur", true)
+    private val blurStrength by int("BlurStrength", 7, 1..10)
+    private val shadowOpacity by float("ShadowOpacity", 0.35f, 0f..1f)
+
+    @Suppress("unused")
+    enum class HudLanguage(override val tag: String) : Tagged {
+        ENGLISH("English"),
+        RUSSIAN("Russian"),
+    }
+
+    /** Localized labels for the HUD's own strings (effect names follow the game language). */
+    private val ru: Boolean get() = language == HudLanguage.RUSSIAN
+    private val txtFps: String get() = if (ru) "фпс" else "fps"
+    private val txtMs: String get() = if (ru) "мс" else "ms"
+    private val txtHp: String get() = if (ru) "хп" else "hp"
+    private val txtMeters: String get() = if (ru) "м" else "m"
+    private val txtNoEffects: String get() = if (ru) "Нет эффектов" else "No effects"
+    private val txtInfinite: String get() = if (ru) "беск." else "inf"
+    private val txtEnabled: String get() = if (ru) "включён" else "enabled"
+    private val txtDisabled: String get() = if (ru) "выключен" else "disabled"
+    private val txtNotifications: String get() = if (ru) "Уведомления" else "Notifications"
+    private val txtDragMe: String get() = if (ru) "перетащи меня" else "drag me"
+    private val txtLmb: String get() = if (ru) "ЛКМ" else "LMB"
+    private val txtRmb: String get() = if (ru) "ПКМ" else "RMB"
+    private val txtBps: String get() = if (ru) "БВС" else "BPS"
+
+    init {
+        tree(Watermark)
+        tree(TargetHud)
+        tree(EffectsHud)
+        tree(NotificationsHud)
+        tree(ArrayListHud)
+        tree(KeystrokesHud)
+        tree(InfoHud)
+        tree(ScoreboardHud)
+        tree(ArmorHud)
+        tree(HotbarHud)
+        tree(CountersHud)
+    }
+
+    /** Used by the Gui mixins: vanilla hotbar pieces are hidden while ours render. */
+    @JvmStatic
+    fun shouldHideVanillaHearts(): Boolean = running && HotbarHud.enabled && HotbarHud.heartsShown
+
+    @JvmStatic
+    fun shouldHideVanillaHotbar(): Boolean = running && HotbarHud.enabled
+
+    @JvmStatic
+    fun shouldHideVanillaFood(): Boolean = running && HotbarHud.enabled && HotbarHud.foodShown
+
+    @JvmStatic
+    fun shouldHideVanillaAir(): Boolean = running && HotbarHud.enabled && HotbarHud.airShown
+
+    @JvmStatic
+    fun shouldHideVanillaXp(): Boolean = running && HotbarHud.enabled && HotbarHud.xpShown
+
+    @JvmStatic
+    fun shouldHideVanillaItemName(): Boolean = running && HotbarHud.enabled && HotbarHud.itemNameShown
+
+    /** Used by the Gui mixin: the vanilla sidebar is hidden while our scoreboard renders. */
+    @JvmStatic
+    fun shouldHideVanillaSidebar(): Boolean = running && ScoreboardHud.enabled
+
+    /** Used by the Gui mixin: the vanilla corner effect icons are hidden while our list renders. */
+    @JvmStatic
+    fun shouldHideVanillaEffects(): Boolean = running && EffectsHud.enabled
+
+    @Suppress("unused")
+    enum class Corner(
+        override val tag: String,
+        val isRight: Boolean,
+        val isBottom: Boolean,
+    ) : Tagged {
+        TOP_LEFT("TopLeft", isRight = false, isBottom = false),
+        TOP_RIGHT("TopRight", isRight = true, isBottom = false),
+        BOTTOM_LEFT("BottomLeft", isRight = false, isBottom = true),
+        BOTTOM_RIGHT("BottomRight", isRight = true, isBottom = true),
+    }
+
+    private var enabledAt = 0L
+
+    override fun onEnabled() {
+        enabledAt = System.currentTimeMillis()
+        super.onEnabled()
+    }
+
+    // --- Shared helpers ------------------------------------------------------------------------
+
+    private fun timeSeconds(): Float = (System.nanoTime() / 1_000_000_000.0 % 3600.0).toFloat()
+
+    /** Physical pixels per local unit for an element rendered at [elementScale]. */
+    private fun density(elementScale: Float): Float = elementScale * mc.window.guiScale.toFloat()
+
+    /** Slow breathing gradient between the two accent tones. */
+    private fun accentAt(fraction: Float, alphaF: Float): Int {
+        val wave = sin((fraction * 0.35f - timeSeconds() * gradientSpeed * 0.35f) * (Math.PI * 2.0).toFloat())
+        return scaleAlpha(lerpArgb(accentFrom.argb, accentTo.argb, 0.5f + 0.5f * wave), alphaF)
+    }
+
+    private fun easeOutBack(t: Float): Float {
+        val c1 = 1.70158f
+        val c3 = c1 + 1f
+        val u = t - 1f
+        return 1f + c3 * u * u * u + c1 * u * u
+    }
+
+    /** Appear progress 0..1 since [sinceMs] (0 = treat as fully appeared). */
+    private fun appearProgress(sinceMs: Long): Float =
+        if (sinceMs == 0L) 1f else ((System.currentTimeMillis() - sinceMs) / APPEAR_MS).coerceIn(0f, 1f)
+
+    private fun fadeAlpha(progress: Float): Float = 1f - (1f - progress) * (1f - progress) * (1f - progress)
+
+    // Vanilla allows blurBeforeThisStratum() only once per frame; both panels share one marker
+    private var blurMarkedEvent: OverlayRenderEvent? = null
+
+    /** Requests the region blur for this frame; all panels share one capture. */
+    private fun requestGlass(ctx: GuiGraphicsExtractor, event: OverlayRenderEvent): TextureSetup? {
+        if (!blur) {
+            return null
+        }
+        if (blurMarkedEvent !== event) {
+            ctx.guiRenderState.blurBeforeThisStratum()
+            blurMarkedEvent = event
+        }
+        return WatermarkGlass.request(blurStrength)
+    }
+
+    // --- Dragging (while any screen, e.g. the inventory, is open) --------------------------------
+
+    private enum class DragTarget {
+        WATERMARK, TARGET_HUD, EFFECTS, NOTIFICATIONS, ARRAY_LIST, KEYSTROKES, INFO, SCOREBOARD, ARMOR, HOTBAR, COUNTERS
+    }
+
+    /** Edit-mode frame: while a screen is open every draggable element shows its accent border. */
+    private fun submitEditOverlay(ctx: GuiGraphicsExtractor, bounds: PanelBounds, target: DragTarget) {
+        if (mc.screen == null || bounds.width <= 0f) {
+            return
+        }
+        val active = dragging === target
+        val pad = 1.5f
+        val x0 = bounds.x - pad
+        val y0 = bounds.y - pad
+        val x1 = bounds.x + bounds.width + pad
+        val y1 = bounds.y + bounds.height + pad
+        val ring = scaleAlpha(accentAt(0.25f, 1f), if (active) 0.95f else 0.45f)
+        val fillTint = scaleAlpha(accentAt(0.25f, 1f), if (active) 0.10f else 0.04f)
+
+        ctx.guiRenderState.addGuiElement(
+            WatermarkGuiElement(
+                RenderPipelines.GUI,
+                TextureSetup.noTexture(),
+                Matrix3x2f(ctx.pose()),
+                ctx.scissorStack.peek(),
+                ctx.watermarkBounds(x0 - 1f, y0 - 1f, x1 + 1f, y1 + 1f),
+            ) { pose ->
+                val outer = buildContour(x0, y0, x1, y1, 3f, 0f)
+                val inner = buildContour(x0, y0, x1, y1, 3f, -1f)
+                emitFill(outer, (x0 + x1) * 0.5f, (y0 + y1) * 0.5f) { vx, vy ->
+                    addVertexWith2DPose(pose, vx, vy).setColor(fillTint)
+                }
+                emitRing(
+                    inner, outer,
+                    { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(ring) },
+                    { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(ring) },
+                )
+            }
+        )
+    }
+
+    private var dragging: DragTarget? = null
+    private var grabDX = 0f
+    private var grabDY = 0f
+
+    private fun mouseGuiX(): Float = (mc.mouseHandler.xpos() / mc.window.guiScale).toFloat()
+    private fun mouseGuiY(): Float = (mc.mouseHandler.ypos() / mc.window.guiScale).toFloat()
+
+    /** Last rendered panel bounds (gui units) for hit testing: x, y, w, h + freshness time. */
+    internal class PanelBounds {
+        var x = 0f
+        var y = 0f
+        var width = 0f
+        var height = 0f
+        var time = 0L
+
+        fun set(x: Float, y: Float, width: Float, height: Float) {
+            this.x = x
+            this.y = y
+            this.width = width
+            this.height = height
+            this.time = System.currentTimeMillis()
+        }
+
+        fun contains(mx: Float, my: Float): Boolean =
+            System.currentTimeMillis() - time < 500 &&
+                mx >= x && mx <= x + width && my >= y && my <= y + height
+    }
+
+    @Suppress("unused")
+    private val mouseButtonHandler = handler<MouseButtonEvent> { event ->
+        if (event.button != 0) {
+            return@handler
+        }
+        if (event.action == 0) {
+            dragging = null
+            return@handler
+        }
+        if (event.action != 1 || mc.screen == null) {
+            return@handler
+        }
+
+        val mx = mouseGuiX()
+        val my = mouseGuiY()
+        val hit = when {
+            TargetHud.enabled && TargetHud.bounds.contains(mx, my) -> DragTarget.TARGET_HUD
+            EffectsHud.enabled && EffectsHud.bounds.contains(mx, my) -> DragTarget.EFFECTS
+            NotificationsHud.enabled && NotificationsHud.bounds.contains(mx, my) -> DragTarget.NOTIFICATIONS
+            ArrayListHud.enabled && ArrayListHud.bounds.contains(mx, my) -> DragTarget.ARRAY_LIST
+            KeystrokesHud.enabled && KeystrokesHud.bounds.contains(mx, my) -> DragTarget.KEYSTROKES
+            InfoHud.enabled && InfoHud.bounds.contains(mx, my) -> DragTarget.INFO
+            ScoreboardHud.enabled && ScoreboardHud.bounds.contains(mx, my) -> DragTarget.SCOREBOARD
+            ArmorHud.enabled && ArmorHud.bounds.contains(mx, my) -> DragTarget.ARMOR
+            CountersHud.enabled && CountersHud.bounds.contains(mx, my) -> DragTarget.COUNTERS
+            HotbarHud.enabled && HotbarHud.bounds.contains(mx, my) -> DragTarget.HOTBAR
+            Watermark.enabled && Watermark.bounds.contains(mx, my) -> DragTarget.WATERMARK
+            else -> null
+        }
+        if (hit != null) {
+            val bounds = when (hit) {
+                DragTarget.TARGET_HUD -> TargetHud.bounds
+                DragTarget.EFFECTS -> EffectsHud.bounds
+                DragTarget.NOTIFICATIONS -> NotificationsHud.bounds
+                DragTarget.ARRAY_LIST -> ArrayListHud.bounds
+                DragTarget.KEYSTROKES -> KeystrokesHud.bounds
+                DragTarget.INFO -> InfoHud.bounds
+                DragTarget.SCOREBOARD -> ScoreboardHud.bounds
+                DragTarget.ARMOR -> ArmorHud.bounds
+                DragTarget.HOTBAR -> HotbarHud.bounds
+                DragTarget.COUNTERS -> CountersHud.bounds
+                DragTarget.WATERMARK -> Watermark.bounds
+            }
+            grabDX = mx - bounds.x
+            grabDY = my - bounds.y
+            dragging = hit
+        }
+    }
+
+    // =============================================================================================
+    // Watermark element
+    // =============================================================================================
+
+    private object Watermark : ToggleableValueGroup(this, "Watermark", true) {
+
+        private const val TITLE = "LiquidBounce"
+
+        private const val PAD_X = 7f
+        private const val PAD_Y = 4.5f
+        private const val GAP = 4.5f
+        private const val SECTION_SPACE = 5f
+        private const val SEPARATOR_WIDTH = 0.8f
+
+        private val TIME_FORMAT = DateTimeFormatter.ofPattern("HH:mm")
+
+        private val corner by enumChoice("Corner", Corner.TOP_LEFT)
+        private var offsetX by float("OffsetX", 6f, 0f..1000f)
+        private var offsetY by float("OffsetY", 6f, 0f..1000f)
+        private val scale by float("Scale", 1f, 0.5f..3f)
+
+        val bounds = PanelBounds()
+        private val logoGlow by boolean("LogoGlow", true)
+        private val showFps by boolean("ShowFPS", true)
+        private val showPing by boolean("ShowPing", true)
+        private val showTime by boolean("ShowTime", true)
+
+        @Suppress("unused", "detekt:LongMethod")
+        private val renderHandler = handler<OverlayRenderEvent> { event ->
+            if (HideAppearance.isHidingNow) {
+                return@handler
+            }
+
+            val ctx = event.context
+            val px = fontSize
+            val infoPx = px * 0.85f
+            val density = density(scale)
+
+            // Layout in local (unscaled) units
+            val textHeight = WatermarkFont.BRAND.lineHeight(px, density)
+            val logoSize = textHeight
+            val brandWidth = WatermarkFont.BRAND.width(TITLE, px, density)
+            val sections = buildSections()
+            val sectionWidths = sections.map { WatermarkFont.TEXT.width(it, infoPx, density) }
+
+            var width = PAD_X + logoSize + GAP + brandWidth + PAD_X
+            for (sectionWidth in sectionWidths) {
+                width += SECTION_SPACE + SEPARATOR_WIDTH + SECTION_SPACE + sectionWidth
+            }
+            val height = textHeight + PAD_Y * 2f
+
+            // Entrance animation: fade in + spring-slide from the anchored edge
+            val appear = appearProgress(enabledAt)
+            val alphaF = fadeAlpha(appear)
+            val slide = (1f - easeOutBack(appear)) * 18f
+
+            // Dragging with the mouse while a screen (e.g. the inventory) is open
+            val screenWidth = mc.window.guiScaledWidth.toFloat()
+            val screenHeight = mc.window.guiScaledHeight.toFloat()
+            if (dragging == DragTarget.WATERMARK && mc.screen != null) {
+                val newX = mouseGuiX() - grabDX
+                val newY = mouseGuiY() - grabDY
+                offsetX = (if (corner.isRight) screenWidth - newX - width * scale else newX).coerceIn(0f, 1000f)
+                offsetY = (if (corner.isBottom) screenHeight - newY - height * scale else newY).coerceIn(0f, 1000f)
+            }
+
+            // Anchor to the selected screen corner
+            var x = if (corner.isRight) screenWidth - offsetX - width * scale else offsetX
+            val y = if (corner.isBottom) screenHeight - offsetY - height * scale else offsetY
+            x += if (corner.isRight) slide else -slide
+
+            bounds.set(x, y, width * scale, height * scale)
+
+            val glassSetup = requestGlass(ctx, event)
+
+            ctx.pose().pushMatrix()
+            ctx.pose().translate(x, y)
+            ctx.pose().scale(scale, scale)
+
+            // Glow behind the droplet, softly pulsing
+            val glowPulse = 0.8f + 0.2f * sin(timeSeconds() * 2.2f)
+            val glowColor = if (logoGlow) {
+                scaleAlpha(accentAt(0.2f, alphaF), 0.30f * glowPulse)
+            } else {
+                0
+            }
+
+            // Section separator positions
+            val separators = ArrayList<Float>(sections.size)
+            var separatorX = PAD_X + logoSize + GAP + brandWidth
+            for (sectionWidth in sectionWidths) {
+                separatorX += SECTION_SPACE
+                separators += separatorX
+                separatorX += SEPARATOR_WIDTH + SECTION_SPACE + sectionWidth
+            }
+
+            drawGlassPanel(
+                ctx, width, height, alphaF, density, glassSetup,
+                glowCenterX = PAD_X + logoSize * 0.5f,
+                glowCenterY = height * 0.5f,
+                glowRadius = logoSize * 1.05f * glowPulse,
+                glowColor = glowColor,
+                separators = separators,
+            )
+
+            submitLogo(ctx, PAD_X, (height - logoSize) * 0.5f, logoSize, alphaF)
+
+            // Brand title with the breathing gradient
+            val baseline = PAD_Y + WatermarkFont.BRAND.ascent(px, density)
+            WatermarkFont.BRAND.submit(ctx, TITLE, PAD_X + logoSize + GAP, PAD_Y, px, density) {
+                accentAt(it, alphaF)
+            }
+
+            // Info sections, baseline-aligned with the title
+            var sectionX = PAD_X + logoSize + GAP + brandWidth
+            val infoArgb = scaleAlpha(infoColor.argb, alphaF)
+            val infoTop = baseline - WatermarkFont.TEXT.ascent(infoPx, density)
+            for ((index, section) in sections.withIndex()) {
+                sectionX += SECTION_SPACE + SEPARATOR_WIDTH + SECTION_SPACE
+                WatermarkFont.TEXT.submit(ctx, section, sectionX, infoTop, infoPx, density) { infoArgb }
+                sectionX += sectionWidths[index]
+            }
+
+            ctx.pose().popMatrix()
+        }
+
+        private fun buildSections(): List<String> = buildList {
+            if (showFps) {
+                add("${mc.fps} $txtFps")
+            }
+            if (showPing) {
+                val ping = mc.connection?.getPlayerInfo(player.uuid)?.latency ?: 0
+                add("$ping $txtMs")
+            }
+            if (showTime) {
+                add(TIME_FORMAT.format(LocalTime.now()))
+            }
+        }
+    }
+
+    // =============================================================================================
+    // TargetHud element
+    // =============================================================================================
+
+    private object TargetHud : ToggleableValueGroup(this, "TargetHud", true) {
+
+        private const val PAD_X = 7f
+        private const val PAD_Y = 6f
+        private const val GAP = 6f
+        private const val BAR_HEIGHT = 7f
+
+        private var offsetX by float("OffsetX", 60f, -2000f..2000f)
+        private var offsetY by float("OffsetY", 20f, -2000f..2000f)
+        private val scale by float("Scale", 1f, 0.5f..3f)
+        private val itemScale by float("ItemScale", 1f, 0.5f..3f)
+
+        val bounds = PanelBounds()
+
+        // Own combat target tracking: whoever the player (or KillAura) is fighting right now
+        private const val TARGET_TIMEOUT_MS = 4000L
+        private const val TARGET_MAX_DISTANCE = 64f
+        private var lastAttacked: LivingEntity? = null
+        private var lastAttackAt = 0L
+
+        @Suppress("unused")
+        private val attackHandler = handler<AttackEntityEvent> { event ->
+            val entity = event.entity
+            if (entity is LivingEntity && entity !== mc.player) {
+                lastAttacked = entity
+                lastAttackAt = System.currentTimeMillis()
+                // Our hit landed on this entity — fire the head shake + red flash
+                hitEntityKey = entity.name.string
+                damagedAt = lastAttackAt
+            }
+        }
+
+        /** Snapshot of the rendered target — real or fake (preview). */
+        private class TargetInfo(
+            val name: String,
+            val health: Float,
+            val maxHealth: Float,
+            val distance: Float,
+            val skin: Identifier?,
+            val armor: List<ItemStack>,
+            val mainHand: ItemStack,
+            val offHand: ItemStack,
+        ) {
+            val pct: Float get() = (health / maxHealth.coerceAtLeast(1f)).coerceIn(0f, 1f)
+            val items: List<ItemStack> get() = armor + listOf(mainHand, offHand)
+        }
+
+        // Smoothly animated displayed health (+ a slower "damage ghost" trail) + appear state
+        private var displayedPct = 1f
+        private var ghostPct = 1f
+        private var lastFrameNs = 0L
+        private var currentKey = ""
+        private var shownSince = 0L
+
+        // Hit reaction (head shake + red flash) — triggered only by OUR attacks on the target
+        private const val DAMAGE_FX_MS = 700f
+        private var hitEntityKey = ""
+        private var damagedAt = 0L
+
+        @Suppress("unused", "detekt:LongMethod")
+        private val renderHandler = handler<OverlayRenderEvent> { event ->
+            if (HideAppearance.isHidingNow) {
+                return@handler
+            }
+
+            // Only real targets; while a screen is open the player's own (real) data is shown,
+            // so the panel can still be dragged around from the inventory
+            val info = currentTarget()
+                ?: (if (mc.screen != null) selfInfo() else null)
+                ?: run {
+                    currentKey = ""
+                    shownSince = 0L
+                    return@handler
+                }
+
+            // Per-target state: reset the bar + replay the appear animation on target change
+            if (info.name != currentKey) {
+                currentKey = info.name
+                displayedPct = info.pct
+                ghostPct = info.pct
+                shownSince = System.currentTimeMillis()
+            }
+
+            // Hit reaction: only when OUR attack landed on the displayed target
+            val damageT = if (damagedAt == 0L || hitEntityKey != info.name) {
+                1f
+            } else {
+                (System.currentTimeMillis() - damagedAt) / DAMAGE_FX_MS
+            }
+            val damageAmp = if (damageT < 1f) (1f - damageT) * (1f - damageT) else 0f
+            val shakeX = sin(timeSeconds() * 50f) * 1.6f * damageAmp
+            val shakeY = cos(timeSeconds() * 43f) * 1.1f * damageAmp
+            val flashStrength = 0.5f * damageAmp
+
+            // Health bar interpolation (frame-time based); the ghost trail lags behind on damage
+            // and snaps up on healing — a classic fighting-game delayed bar.
+            val nowNs = System.nanoTime()
+            val dt = if (lastFrameNs == 0L) 0f else ((nowNs - lastFrameNs) / 1_000_000_000.0).toFloat()
+            lastFrameNs = nowNs
+            displayedPct += (info.pct - displayedPct) * (dt * 10f).coerceIn(0f, 1f)
+            ghostPct = if (displayedPct > ghostPct) {
+                displayedPct
+            } else {
+                ghostPct + (displayedPct - ghostPct) * (dt * 2.5f).coerceIn(0f, 1f)
+            }
+
+            val ctx = event.context
+            val px = fontSize
+            val smallPx = px * 0.85f
+            val density = density(scale)
+
+            // Layout
+            val nameHeight = WatermarkFont.BRAND.lineHeight(px, density)
+            val smallHeight = WatermarkFont.TEXT.lineHeight(smallPx, density)
+            val nameWidth = WatermarkFont.BRAND.width(info.name, px, density)
+            val hpStr = "${ceil(info.health).toInt()} $txtHp"
+            val distStr = "%.1f $txtMeters".format(info.distance)
+            val hpWidth = WatermarkFont.TEXT.width(hpStr, smallPx, density)
+            val distWidth = WatermarkFont.TEXT.width(distStr, smallPx, density)
+
+            val items = info.items
+            val cellGap = 3f
+            // Icon size in exact device pixels (any fraction allowed): at whole multiples of 16
+            // the vanilla sprite path is used; otherwise icons are supersampled from the 64 px
+            // item atlas with a high-quality CPU downscale. Cells wrap the icon either way.
+            val guiScaleF = mc.window.guiScale.toFloat().coerceAtLeast(1f)
+            val deviceItemSize = Math.round(itemScale * guiScaleF * 16f).coerceAtLeast(8)
+            val iconGui = deviceItemSize / guiScaleF
+            val iconLocal = iconGui / scale
+            val cellSize = iconLocal + 1.5f
+            val cellsWidth = items.size * cellSize + (items.size - 1) * cellGap
+
+            val contentWidth = maxOf(nameWidth, hpWidth + 8f + distWidth, 86f)
+            val topBlockHeight = nameHeight + 4f + BAR_HEIGHT + 4f + smallHeight
+            val headSize = topBlockHeight
+            val innerWidth = headSize + GAP + contentWidth
+            val width = PAD_X * 2f + innerWidth
+            // Main panel holds only the content; bare cells attach right under it
+            val height = PAD_Y * 2f + topBlockHeight
+            val rowY = height + 2f
+
+            val appear = appearProgress(shownSince)
+            val alphaF = fadeAlpha(appear)
+            val pop = 0.96f + 0.04f * easeOutBack(appear)
+
+            // Dragging with the mouse while a screen (e.g. the inventory) is open
+            val screenWidth = mc.window.guiScaledWidth.toFloat()
+            val screenHeight = mc.window.guiScaledHeight.toFloat()
+            if (dragging == DragTarget.TARGET_HUD && mc.screen != null) {
+                offsetX = (mouseGuiX() - grabDX - screenWidth * 0.5f).coerceIn(-2000f, 2000f)
+                offsetY = (mouseGuiY() - grabDY - screenHeight * 0.5f).coerceIn(-2000f, 2000f)
+            }
+
+            // Position relative to the screen center
+            val x = screenWidth * 0.5f + offsetX
+            val y = screenHeight * 0.5f + offsetY
+
+            val es = scale * pop
+            bounds.set(x, y, maxOf(width, cellsWidth) * es, (rowY + cellSize) * es)
+
+            val glassSetup = requestGlass(ctx, event)
+
+            ctx.pose().pushMatrix()
+            ctx.pose().translate(x, y)
+            ctx.pose().scale(scale * pop, scale * pop)
+
+            drawGlassPanel(ctx, width, height, alphaF, density, glassSetup)
+
+            // Head from the player skin (or a placeholder), shaking + flashing red on our hits
+            val headX = PAD_X + shakeX
+            val headY = PAD_Y + shakeY
+            submitHead(ctx, info.skin, headX, headY, headSize, density, alphaF, flashStrength)
+
+            val contentX = PAD_X + headSize + GAP
+            var contentY = PAD_Y
+
+            // Name
+            WatermarkFont.BRAND.submit(ctx, info.name, contentX, contentY, px, density) {
+                scaleAlpha(-1, alphaF)
+            }
+            contentY += nameHeight + 4f
+
+            // Health bar: dark track + damage ghost + accent fill with gloss, shimmer and cap glow
+            submitHealthBar(ctx, contentX, contentY, contentWidth, BAR_HEIGHT, displayedPct, ghostPct, density, alphaF)
+            contentY += BAR_HEIGHT + 4f
+
+            // HP (health-tinted) on the left, distance on the right
+            val healthColor = scaleAlpha(
+                lerpArgb(0xFFE06060.toInt(), 0xFF7FCB8F.toInt(), info.pct),
+                alphaF,
+            )
+            WatermarkFont.TEXT.submit(ctx, hpStr, contentX, contentY, smallPx, density) { healthColor }
+            val distColor = scaleAlpha(infoColor.argb, alphaF)
+            WatermarkFont.TEXT.submit(
+                ctx, distStr,
+                contentX + contentWidth - distWidth, contentY, smallPx, density,
+            ) { distColor }
+
+            // Bare equipment cells attached right under the panel
+            submitItemCells(ctx, items, 0f, rowY, cellSize, cellGap, density, alphaF)
+
+            ctx.pose().popMatrix()
+
+            // Items on top: native sprites at whole factors, supersampled icons otherwise
+            submitItems(
+                ctx, items,
+                rowGuiX = x,
+                rowGuiY = y + rowY * es,
+                cellSize = cellSize,
+                cellGap = cellGap,
+                elementScale = es,
+                deviceItemSize = deviceItemSize,
+                alphaF = alphaF,
+            )
+        }
+
+        private fun currentTarget(): TargetInfo? {
+            val self = mc.player ?: return null
+
+            // Combat modules with a locked target take priority (KillAura → Aimbot → AutoClicker
+            // with an entity-only objective); otherwise whoever the player hit recently
+            val moduleTarget = when {
+                ModuleKillAura.running -> ModuleKillAura.targetTracker.target
+                else -> null
+            } ?: when {
+                ModuleAimbot.running -> ModuleAimbot.targetTracker.target
+                else -> null
+            } ?: ModuleAutoClicker.AttackButton.crosshairObjectiveEntity()?.takeIf { it !== self }
+
+            val tracked = lastAttacked?.takeIf {
+                System.currentTimeMillis() - lastAttackAt <= TARGET_TIMEOUT_MS &&
+                    it.isAlive && !it.isRemoved && self.distanceTo(it) <= TARGET_MAX_DISTANCE
+            }
+            val target = moduleTarget ?: tracked ?: return null
+            return TargetInfo(
+                name = target.name.string,
+                health = target.health,
+                maxHealth = target.maxHealth,
+                distance = self.distanceTo(target),
+                skin = (target as? AbstractClientPlayer)?.skin?.body?.texturePath(),
+                armor = listOf(EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET)
+                    .map { target.getItemBySlot(it) },
+                mainHand = target.getItemBySlot(EquipmentSlot.MAINHAND),
+                offHand = target.getItemBySlot(EquipmentSlot.OFFHAND),
+            )
+        }
+
+        /** The player's own, real data — used as the drag stand-in while a screen is open. */
+        private fun selfInfo(): TargetInfo? {
+            val self = mc.player ?: return null
+            return TargetInfo(
+                name = self.name.string,
+                health = self.health,
+                maxHealth = self.maxHealth,
+                distance = 0f,
+                skin = self.skin?.body?.texturePath(),
+                armor = listOf(EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET)
+                    .map { self.getItemBySlot(it) },
+                mainHand = self.getItemBySlot(EquipmentSlot.MAINHAND),
+                offHand = self.getItemBySlot(EquipmentSlot.OFFHAND),
+            )
+        }
+
+        /**
+         * The target's face + hat from their skin as AA rounded contour fills; placeholder
+         * otherwise. [flash] (0..1) overlays a red tint — the hit feedback.
+         */
+        @Suppress("LongParameterList")
+        private fun submitHead(
+            ctx: GuiGraphicsExtractor,
+            skin: Identifier?,
+            x: Float,
+            y: Float,
+            size: Float,
+            density: Float,
+            alphaF: Float,
+            flash: Float = 0f,
+        ) {
+            val r = 3f.coerceAtMost(size * 0.5f)
+            val feather = (1f / density.coerceAtLeast(0.01f)).coerceIn(0.2f, 1.5f)
+            val contour = buildContour(x, y, x + size, y + size, r, 0f)
+            val contourFeather = buildContour(x, y, x + size, y + size, r, feather)
+            val centerX = x + size * 0.5f
+            val centerY = y + size * 0.5f
+            val tint = scaleAlpha(-1, alphaF)
+
+            if (skin == null) {
+                val placeholder = scaleAlpha(0xFF373A44.toInt(), alphaF)
+                ctx.guiRenderState.addGuiElement(
+                    WatermarkGuiElement(
+                        RenderPipelines.GUI,
+                        TextureSetup.noTexture(),
+                        Matrix3x2f(ctx.pose()),
+                        ctx.scissorStack.peek(),
+                        ctx.watermarkBounds(x, y, x + size, y + size),
+                    ) { pose ->
+                        emitFill(contour, centerX, centerY) { vx, vy ->
+                            addVertexWith2DPose(pose, vx, vy).setColor(placeholder)
+                        }
+                        emitRing(
+                            contour, contourFeather,
+                            { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(placeholder) },
+                            { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(placeholder and 0xFFFFFF) },
+                        )
+                    }
+                )
+                return
+            }
+
+            val texture = mc.textureManager.getTexture(skin)
+            val setup = TextureSetup.singleTexture(
+                texture.textureView,
+                RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST),
+            )
+
+            // Face = skin px 8..16, hat overlay = 40..48 (of 64) — both mapped over the same square
+            val uFace = { vx: Float -> 0.125f + (vx - x) / size * 0.125f }
+            val vFace = { vy: Float -> 0.125f + (vy - y) / size * 0.125f }
+            val uHat = { vx: Float -> 0.625f + (vx - x) / size * 0.125f }
+
+            ctx.guiRenderState.addGuiElement(
+                WatermarkGuiElement(
+                    RenderPipelines.GUI_TEXTURED,
+                    setup,
+                    Matrix3x2f(ctx.pose()),
+                    ctx.scissorStack.peek(),
+                    ctx.watermarkBounds(x, y, x + size, y + size),
+                ) { pose ->
+                    emitFill(contour, centerX, centerY) { vx, vy ->
+                        addVertexWith2DPose(pose, vx, vy).setUv(uFace(vx), vFace(vy)).setColor(tint)
+                    }
+                    emitFill(contour, centerX, centerY) { vx, vy ->
+                        addVertexWith2DPose(pose, vx, vy).setUv(uHat(vx), vFace(vy)).setColor(tint)
+                    }
+                    emitRing(
+                        contour, contourFeather,
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setUv(uFace(vx), vFace(vy)).setColor(tint) },
+                        { vx, vy ->
+                            addVertexWith2DPose(pose, vx, vy).setUv(uFace(vx), vFace(vy)).setColor(tint and 0xFFFFFF)
+                        },
+                    )
+                }
+            )
+
+            // Red hit flash over the head
+            if (flash > 0.01f) {
+                val flashColor = scaleAlpha(0xFFE0443C.toInt(), flash * alphaF)
+                ctx.guiRenderState.addGuiElement(
+                    WatermarkGuiElement(
+                        RenderPipelines.GUI,
+                        TextureSetup.noTexture(),
+                        Matrix3x2f(ctx.pose()),
+                        ctx.scissorStack.peek(),
+                        ctx.watermarkBounds(x, y, x + size, y + size),
+                    ) { pose ->
+                        emitFill(contour, centerX, centerY) { vx, vy ->
+                            addVertexWith2DPose(pose, vx, vy).setColor(flashColor)
+                        }
+                        emitRing(
+                            contour, contourFeather,
+                            { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(flashColor) },
+                            { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(flashColor and 0xFFFFFF) },
+                        )
+                    }
+                )
+            }
+        }
+
+        /**
+         * Items drawn over the cells at an exact device-pixel size, origin snapped to the grid.
+         * Whole multiples of the native 16 px go through the vanilla sprite path (perfect, with
+         * glint); fractional sizes are supersampled from the 64 px [ItemImageAtlas] bake with a
+         * high-quality CPU downscale, drawn 1:1 from an own strip texture.
+         */
+        @Suppress("LongParameterList")
+        private fun submitItems(
+            ctx: GuiGraphicsExtractor,
+            items: List<ItemStack>,
+            rowGuiX: Float,
+            rowGuiY: Float,
+            cellSize: Float,
+            cellGap: Float,
+            elementScale: Float,
+            deviceItemSize: Int,
+            alphaF: Float,
+        ) {
+            val guiScale = mc.window.guiScale.toFloat()
+            if (guiScale <= 0f) {
+                return
+            }
+            val itemSizeGui = deviceItemSize / guiScale
+
+            // Supersampled strip for fractional sizes (falls back to vanilla when unavailable)
+            val stripSetup = if (deviceItemSize % 16 != 0) {
+                SuperSampledIcons.setupFor(items, deviceItemSize)
+            } else {
+                null
+            }
+
+            if (stripSetup != null) {
+                val slots = items.size.coerceAtLeast(1)
+                val tint = scaleAlpha(-1, alphaF)
+                val rowWidthGui = (items.size * (cellSize + cellGap)) * elementScale
+
+                ctx.guiRenderState.addGuiElement(
+                    WatermarkGuiElement(
+                        RenderPipelines.GUI_TEXTURED,
+                        stripSetup,
+                        Matrix3x2f(ctx.pose()),
+                        ctx.scissorStack.peek(),
+                        ctx.watermarkBounds(rowGuiX, rowGuiY, rowGuiX + rowWidthGui, rowGuiY + cellSize * elementScale),
+                    ) { pose ->
+                        for ((index, stack) in items.withIndex()) {
+                            if (stack.isEmpty) {
+                                continue
+                            }
+                            val cellGuiX = rowGuiX + index * (cellSize + cellGap) * elementScale
+                            val inset = (cellSize * elementScale - itemSizeGui) * 0.5f
+                            val gx = Math.round((cellGuiX + inset) * guiScale) / guiScale
+                            val gy = Math.round((rowGuiY + inset) * guiScale) / guiScale
+                            val u0 = index.toFloat() / slots
+                            val u1 = (index + 1).toFloat() / slots
+
+                            addVertexWith2DPose(pose, gx, gy).setUv(u0, 0f).setColor(tint)
+                            addVertexWith2DPose(pose, gx, gy + itemSizeGui).setUv(u0, 1f).setColor(tint)
+                            addVertexWith2DPose(pose, gx + itemSizeGui, gy + itemSizeGui).setUv(u1, 1f).setColor(tint)
+                            addVertexWith2DPose(pose, gx + itemSizeGui, gy).setUv(u1, 0f).setColor(tint)
+                        }
+                    }
+                )
+                return
+            }
+
+            // Vanilla sprite path (whole factors, or when the atlas isn't ready yet)
+            val wholeFactor = (deviceItemSize / 16f).let { factor ->
+                if (deviceItemSize % 16 == 0) factor else Math.round(factor).coerceAtLeast(1).toFloat()
+            }
+            val itemGuiScale = wholeFactor / guiScale
+            val vanillaSizeGui = 16f * itemGuiScale
+            for ((index, stack) in items.withIndex()) {
+                if (stack.isEmpty) {
+                    continue
+                }
+                val cellGuiX = rowGuiX + index * (cellSize + cellGap) * elementScale
+                val inset = (cellSize * elementScale - vanillaSizeGui) * 0.5f
+                val gx = Math.round((cellGuiX + inset) * guiScale) / guiScale
+                val gy = Math.round((rowGuiY + inset) * guiScale) / guiScale
+
+                ctx.pose().pushMatrix()
+                ctx.pose().translate(gx, gy)
+                ctx.pose().scale(itemGuiScale, itemGuiScale)
+                ctx.item(stack, 0, 0)
+                ctx.pose().popMatrix()
+            }
+        }
+
+        /**
+         * Builds and caches a one-row strip texture with the row's items downscaled from the
+         * 64 px [ItemImageAtlas] bake to an exact device-pixel size with SCALE_SMOOTH
+         * (area averaging) — the best quality possible for fractional icon sizes.
+         */
+        private object SuperSampledIcons {
+            private var keyItems: List<Item?> = emptyList()
+            private var keySize = 0
+            private var texture: DynamicTexture? = null
+            private var setup: TextureSetup? = null
+
+            fun setupFor(items: List<ItemStack>, deviceSize: Int): TextureSetup? {
+                if (!ItemImageAtlas.isAtlasAvailable) {
+                    return null
+                }
+                val ids = items.map { if (it.isEmpty) null else it.item }
+                setup?.let {
+                    if (ids == keyItems && deviceSize == keySize) {
+                        return it
+                    }
+                }
+
+                return try {
+                    rebuild(items, ids, deviceSize)
+                } catch (e: Throwable) {
+                    logger.error("Hud2: failed to build supersampled item strip", e)
+                    null
+                }
+            }
+
+            private fun rebuild(items: List<ItemStack>, ids: List<Item?>, deviceSize: Int): TextureSetup {
+                val slots = items.size.coerceAtLeast(1)
+                val strip = BufferedImage(deviceSize * slots, deviceSize, BufferedImage.TYPE_INT_ARGB)
+                val graphics = strip.createGraphics()
+                try {
+                    for ((index, stack) in items.withIndex()) {
+                        if (stack.isEmpty) {
+                            continue
+                        }
+                        val source = ItemImageAtlas.getItemImage(stack.item) ?: continue
+                        val scaled = source.getScaledInstance(deviceSize, deviceSize, Image.SCALE_SMOOTH)
+                        graphics.drawImage(scaled, index * deviceSize, 0, null)
+                    }
+                } finally {
+                    graphics.dispose()
+                }
+
+                val nativeImage = NativeImage(NativeImage.Format.RGBA, strip.width, strip.height, false)
+                for (py in 0 until strip.height) {
+                    for (px in 0 until strip.width) {
+                        nativeImage.setPixel(px, py, strip.getRGB(px, py))
+                    }
+                }
+                texture?.close()
+                val newTexture = DynamicTexture(Suppliers.ofInstance("Hud2 item strip ${deviceSize}px"), nativeImage)
+                texture = newTexture
+                keyItems = ids
+                keySize = deviceSize
+                return TextureSetup.singleTexture(
+                    newTexture.textureView,
+                    RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR),
+                ).also { setup = it }
+            }
+        }
+
+        /**
+         * A row of neat item cells: dark inset rounded squares with AA feathering.
+         */
+        @Suppress("LongParameterList")
+        private fun submitItemCells(
+            ctx: GuiGraphicsExtractor,
+            items: List<ItemStack>,
+            x: Float,
+            y: Float,
+            cellSize: Float,
+            cellGap: Float,
+            density: Float,
+            alphaF: Float,
+        ) {
+            if (items.isEmpty()) {
+                return
+            }
+            val feather = (1f / density.coerceAtLeast(0.01f)).coerceIn(0.2f, 1.5f)
+            val cellR = 2f
+            val cellTop = scaleAlpha(0xFF000000.toInt(), 0.40f * alphaF)
+            val cellBottom = scaleAlpha(0xFF000000.toInt(), 0.26f * alphaF)
+            val rowWidth = items.size * cellSize + (items.size - 1) * cellGap
+
+            // All cells in one element
+            ctx.guiRenderState.addGuiElement(
+                WatermarkGuiElement(
+                    RenderPipelines.GUI,
+                    TextureSetup.noTexture(),
+                    Matrix3x2f(ctx.pose()),
+                    ctx.scissorStack.peek(),
+                    ctx.watermarkBounds(x - 1f, y - 1f, x + rowWidth + 1f, y + cellSize + 1f),
+                ) { pose ->
+                    val cellAt = { vy: Float ->
+                        lerpArgb(cellTop, cellBottom, ((vy - y) / cellSize).coerceIn(0f, 1f))
+                    }
+                    for (index in items.indices) {
+                        val cx = x + index * (cellSize + cellGap)
+                        val contour = buildContour(cx, y, cx + cellSize, y + cellSize, cellR, 0f)
+                        val contourFeather = buildContour(cx, y, cx + cellSize, y + cellSize, cellR, feather)
+                        emitFill(contour, cx + cellSize * 0.5f, y + cellSize * 0.5f) { vx, vy ->
+                            addVertexWith2DPose(pose, vx, vy).setColor(cellAt(vy))
+                        }
+                        emitRing(
+                            contour, contourFeather,
+                            { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(cellAt(vy)) },
+                            { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(cellAt(vy) and 0xFFFFFF) },
+                        )
+                    }
+                }
+            )
+
+        }
+
+        /**
+         * Health bar: dark inset track, a lagging warm "damage ghost" trail, the accent-gradient
+         * fill with a glossy top highlight, a travelling shimmer band and a soft glow at the
+         * leading edge. Everything contour-tessellated with AA feathering.
+         */
+        @Suppress("LongParameterList", "detekt:LongMethod")
+        private fun submitHealthBar(
+            ctx: GuiGraphicsExtractor,
+            x: Float,
+            y: Float,
+            width: Float,
+            height: Float,
+            pct: Float,
+            ghost: Float,
+            density: Float,
+            alphaF: Float,
+        ) {
+            val r = 2.2f // rectangular bar with gently softened corners
+            val feather = (1f / density.coerceAtLeast(0.01f)).coerceIn(0.2f, 1.5f)
+            val fillWidth = (width * pct).coerceIn(0f, width)
+            val ghostWidth = (width * ghost).coerceIn(0f, width)
+
+            ctx.guiRenderState.addGuiElement(
+                WatermarkGuiElement(
+                    RenderPipelines.GUI,
+                    TextureSetup.noTexture(),
+                    Matrix3x2f(ctx.pose()),
+                    ctx.scissorStack.peek(),
+                    ctx.watermarkBounds(x - height, y - height, x + width + height, y + height * 2f),
+                ) { pose ->
+                    // Inset track: slightly darker at the top for depth
+                    val trackTop = scaleAlpha(0xFF000000.toInt(), 0.48f * alphaF)
+                    val trackBottom = scaleAlpha(0xFF000000.toInt(), 0.30f * alphaF)
+                    val trackAt = { vy: Float -> lerpArgb(trackTop, trackBottom, ((vy - y) / height).coerceIn(0f, 1f)) }
+                    val track = buildContour(x, y, x + width, y + height, r, 0f)
+                    val trackFeather = buildContour(x, y, x + width, y + height, r, feather)
+                    emitFill(track, x + width * 0.5f, y + height * 0.5f) { vx, vy ->
+                        addVertexWith2DPose(pose, vx, vy).setColor(trackAt(vy))
+                    }
+                    emitRing(
+                        track, trackFeather,
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(trackAt(vy)) },
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(trackAt(vy) and 0xFFFFFF) },
+                    )
+                    barDressing(pose, x, y, x + width, y + height, r, alphaF)
+
+                    // Damage ghost: warm red trail that the fill "eats" after a hit
+                    if (ghostWidth > fillWidth + 0.5f) {
+                        val ghostR = r.coerceAtMost(ghostWidth * 0.5f)
+                        val ghostColor = scaleAlpha(0xFFE0635F.toInt(), 0.55f * alphaF)
+                        val ghostContour = buildContour(x, y, x + ghostWidth, y + height, ghostR, 0f)
+                        emitFill(ghostContour, x + ghostWidth * 0.5f, y + height * 0.5f) { vx, vy ->
+                            addVertexWith2DPose(pose, vx, vy).setColor(ghostColor)
+                        }
+                    }
+
+                    // Accent fill
+                    if (fillWidth > 0.5f) {
+                        val fillR = r.coerceAtMost(fillWidth * 0.5f)
+                        val fill = buildContour(x, y, x + fillWidth, y + height, fillR, 0f)
+                        val fillFeather = buildContour(x, y, x + fillWidth, y + height, fillR, feather * 0.7f)
+                        val colorOf = { vx: Float -> accentAt(((vx - x) / width).coerceIn(0f, 1f), alphaF) }
+                        emitFill(fill, x + fillWidth * 0.5f, y + height * 0.5f) { vx, vy ->
+                            addVertexWith2DPose(pose, vx, vy).setColor(colorOf(vx))
+                        }
+                        emitRing(
+                            fill, fillFeather,
+                            { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(colorOf(vx)) },
+                            { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(colorOf(vx) and 0xFFFFFF) },
+                        )
+
+                        // Glossy top highlight on the fill
+                        val glossLeft = x + fillR * 0.7f
+                        val glossRight = (x + fillWidth - fillR * 0.7f)
+                        if (glossRight > glossLeft) {
+                            val glossTop = scaleAlpha(0xFFFFFFFF.toInt(), 0.13f * alphaF)
+                            val glossBottom = scaleAlpha(0xFFFFFFFF.toInt(), 0.015f * alphaF)
+                            addVertexWith2DPose(pose, glossLeft, y + height * 0.12f).setColor(glossTop)
+                            addVertexWith2DPose(pose, glossLeft, y + height * 0.50f).setColor(glossBottom)
+                            addVertexWith2DPose(pose, glossRight, y + height * 0.50f).setColor(glossBottom)
+                            addVertexWith2DPose(pose, glossRight, y + height * 0.12f).setColor(glossTop)
+                        }
+
+                        // Travelling shimmer band across the fill
+                        val band = height * 2.4f
+                        val cycle = width + band * 2f
+                        val bandCenter = x - band + (timeSeconds() * width * 0.45f) % cycle
+                        val shimmerPeak = scaleAlpha(0xFFFFFFFF.toInt(), 0.16f * alphaF)
+                        val shimmerEdge = shimmerPeak and 0xFFFFFF
+                        val clamp = { vx: Float -> vx.coerceIn(x, x + fillWidth) }
+                        val s0 = clamp(bandCenter - band)
+                        val s1 = clamp(bandCenter)
+                        val s2 = clamp(bandCenter + band)
+                        if (s1 > s0) {
+                            addVertexWith2DPose(pose, s0, y).setColor(shimmerEdge)
+                            addVertexWith2DPose(pose, s0, y + height).setColor(shimmerEdge)
+                            addVertexWith2DPose(pose, s1, y + height).setColor(shimmerPeak)
+                            addVertexWith2DPose(pose, s1, y).setColor(shimmerPeak)
+                        }
+                        if (s2 > s1) {
+                            addVertexWith2DPose(pose, s1, y).setColor(shimmerPeak)
+                            addVertexWith2DPose(pose, s1, y + height).setColor(shimmerPeak)
+                            addVertexWith2DPose(pose, s2, y + height).setColor(shimmerEdge)
+                            addVertexWith2DPose(pose, s2, y).setColor(shimmerEdge)
+                        }
+
+                        // Soft glow at the leading edge of the fill
+                        if (fillWidth > height && fillWidth < width - 0.5f) {
+                            val capColor = scaleAlpha(accentAt(pct, alphaF), 0.45f)
+                            radialGlow(pose, x + fillWidth, y + height * 0.5f, height * 1.1f, capColor)
+                        }
+                    }
+                }
+            )
+        }
+    }
+
+    // =============================================================================================
+    // Effects element
+    // =============================================================================================
+
+    private object EffectsHud : ToggleableValueGroup(this, "Effects", true) {
+
+        private const val PAD_X = 6f
+        private const val PAD_Y = 5.5f
+        private const val ROW_GAP = 3f
+        private const val ROW_PAD_X = 4.5f
+        private const val ROW_PAD_Y = 2.5f
+        private const val ROW_RADIUS = 2.5f
+        private const val APPEAR_ROW_MS = 220f
+        private const val SIZE_SMOOTH_SPEED = 12f
+        private val ROMAN = arrayOf("", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X")
+
+        private val corner by enumChoice("Corner", Corner.TOP_RIGHT)
+        private var offsetX by float("OffsetX", 6f, 0f..1000f)
+        private var offsetY by float("OffsetY", 6f, 0f..1000f)
+        private val scale by float("Scale", 1f, 0.5f..3f)
+        private val drainFill by boolean("DrainFill", true)
+
+        val bounds = PanelBounds()
+
+        // Highest seen duration per effect — reference for the draining row fill
+        private val maxDurations = HashMap<String, Int>()
+
+        // Per-row appear animation starts + smooth panel sizing (hawen-style)
+        private val appearStart = HashMap<String, Long>()
+        private var smoothWidth = -1f
+        private var smoothHeight = -1f
+        private var lastSizeNs = 0L
+        private var shownSince = 0L
+        private var wasVisible = false
+
+        private class Row(
+            val key: String,
+            val sprite: Identifier?,
+            val title: String,
+            val time: String,
+            /** Remaining fraction 0..1, sub-tick smooth. */
+            val fraction: Float,
+            val expiring: Boolean,
+            /** Row appear progress 0..1 (easeOutCubic). */
+            val appear: Float,
+        )
+
+        @Suppress("unused", "detekt:LongMethod", "detekt:CognitiveComplexMethod")
+        private val renderHandler = handler<OverlayRenderEvent> { event ->
+            if (HideAppearance.isHidingNow) {
+                return@handler
+            }
+
+            val ctx = event.context
+            val effects = player.activeEffects.filter { it.showIcon() }
+
+            // Visible with real effects; while a screen is open an empty placeholder row is
+            // shown so the panel can be dragged around
+            if (effects.isEmpty() && mc.screen == null) {
+                wasVisible = false
+                maxDurations.clear()
+                appearStart.clear()
+                return@handler
+            }
+            if (!wasVisible) {
+                shownSince = System.currentTimeMillis()
+                wasVisible = true
+            }
+
+            val rowPx = fontSize * 0.92f
+            val density = density(scale)
+            val rows = buildRows(effects, event.tickDelta)
+
+            // Layout
+            val textHeight = WatermarkFont.TEXT.lineHeight(rowPx, density)
+            val iconSize = Math.round(textHeight + 2f)
+            val textBlockHeight = maxOf(textHeight, iconSize.toFloat())
+            val rowHeight = textBlockHeight + ROW_PAD_Y * 2f
+
+            var innerWidth = 76f
+            val titleWidths = FloatArray(rows.size)
+            val timeWidths = FloatArray(rows.size)
+            for ((index, row) in rows.withIndex()) {
+                titleWidths[index] = WatermarkFont.TEXT.width(row.title, rowPx, density)
+                timeWidths[index] = WatermarkFont.TEXT.width(row.time, rowPx, density)
+                // Layout reserves the time column by a digits-stable sample ("1:23" → "0:00"),
+                // so the ticking timer doesn't make the panel breathe in width
+                val timeSample = String(CharArray(row.time.length) { i -> if (row.time[i].isDigit()) '0' else row.time[i] })
+                val timeLayoutWidth = WatermarkFont.TEXT.width(timeSample, rowPx, density)
+                innerWidth = maxOf(
+                    innerWidth,
+                    ROW_PAD_X + iconSize + 4f + titleWidths[index] + 12f + timeLayoutWidth + ROW_PAD_X,
+                )
+            }
+            // Quantize the target to half-pixel steps to kill micro-noise
+            innerWidth = Math.round(innerWidth * 2f) / 2f
+
+            // Rows contribute height by their appear progress — the panel grows smoothly
+            var rowsHeight = 0f
+            for (row in rows) {
+                rowsHeight += (rowHeight + ROW_GAP) * row.appear
+            }
+            rowsHeight = (rowsHeight - ROW_GAP).coerceAtLeast(rowHeight)
+
+            // FPS-independent smoothing of the panel size (hawen-style exp approach)
+            val targetWidth = PAD_X * 2f + innerWidth
+            val targetHeight = PAD_Y * 2f + rowsHeight
+            val nowNs = System.nanoTime()
+            val dt = if (lastSizeNs == 0L) {
+                1f / 60f
+            } else {
+                ((nowNs - lastSizeNs) / 1_000_000_000.0).toFloat().coerceIn(0f, 0.1f)
+            }
+            lastSizeNs = nowNs
+            if (smoothWidth < 0f) {
+                smoothWidth = targetWidth
+                smoothHeight = targetHeight
+            }
+            val smoothing = 1f - kotlin.math.exp(-SIZE_SMOOTH_SPEED * dt)
+            smoothWidth += (targetWidth - smoothWidth) * smoothing
+            smoothHeight += (targetHeight - smoothHeight) * smoothing
+            // Settle fully once close — no endless asymptotic creep
+            if (kotlin.math.abs(targetWidth - smoothWidth) < 0.1f) {
+                smoothWidth = targetWidth
+            }
+            if (kotlin.math.abs(targetHeight - smoothHeight) < 0.1f) {
+                smoothHeight = targetHeight
+            }
+            val width = smoothWidth
+            val height = smoothHeight
+
+            // Entrance animation
+            val appear = appearProgress(shownSince)
+            val alphaF = fadeAlpha(appear)
+            val slide = (1f - easeOutBack(appear)) * 18f
+
+            // Dragging with the mouse while a screen is open
+            val screenWidth = mc.window.guiScaledWidth.toFloat()
+            val screenHeight = mc.window.guiScaledHeight.toFloat()
+            if (dragging == DragTarget.EFFECTS && mc.screen != null) {
+                val newX = mouseGuiX() - grabDX
+                val newY = mouseGuiY() - grabDY
+                offsetX = (if (corner.isRight) screenWidth - newX - width * scale else newX).coerceIn(0f, 1000f)
+                offsetY = (if (corner.isBottom) screenHeight - newY - height * scale else newY).coerceIn(0f, 1000f)
+            }
+
+            // Anchor to the selected screen corner
+            var x = if (corner.isRight) screenWidth - offsetX - width * scale else offsetX
+            val y = if (corner.isBottom) screenHeight - offsetY - height * scale else offsetY
+            x += if (corner.isRight) slide else -slide
+
+            bounds.set(x, y, width * scale, height * scale)
+
+            ctx.pose().pushMatrix()
+            ctx.pose().translate(x, y)
+            ctx.pose().scale(scale, scale)
+
+            // No shared panel behind the rows — each row is its own little backing
+
+            // Expiring rows pulse with a slow sine wave (hawen-style blink)
+            val wave = 0.45f + 0.55f * (0.5f + 0.5f * sin(timeSeconds() * 4.5f))
+
+            var rowY = PAD_Y
+            for ((index, row) in rows.withIndex()) {
+                val rowAlpha = alphaF * row.appear
+                if (rowAlpha <= 0.02f) {
+                    rowY += (rowHeight + ROW_GAP) * row.appear
+                    continue
+                }
+                val pulse = if (row.expiring) wave else 1f
+
+                // The row grows vertically together with its slot — appearing rows can never
+                // overlap their neighbours (which previously doubled the fill for an instant)
+                ctx.pose().pushMatrix()
+                ctx.pose().translate(0f, rowY)
+                ctx.pose().scale(1f, row.appear)
+
+                // Draining fill: the row background empties together with the remaining time
+                submitRowFill(
+                    ctx, PAD_X, 0f, innerWidth, rowHeight, density,
+                    row.fraction, rowAlpha, pulse, row.expiring,
+                )
+
+                val contentY = ROW_PAD_Y
+                if (row.sprite != null) {
+                    val iconY = contentY + (textBlockHeight - iconSize) * 0.5f
+                    ctx.blitSprite(
+                        RenderPipelines.GUI_TEXTURED, row.sprite,
+                        Math.round(PAD_X + ROW_PAD_X), Math.round(iconY), iconSize, iconSize,
+                    )
+                }
+
+                val textX = PAD_X + ROW_PAD_X + iconSize + 4f
+                val textY = contentY + (textBlockHeight - textHeight) * 0.5f
+                val titleArgb = scaleAlpha(-1, rowAlpha)
+                WatermarkFont.TEXT.submit(ctx, row.title, textX, textY, rowPx, density) { titleArgb }
+                if (row.time.isNotEmpty()) {
+                    val timeArgb = if (row.expiring) {
+                        scaleAlpha(0xFFE0635F.toInt(), rowAlpha * pulse.coerceAtLeast(0.4f))
+                    } else {
+                        scaleAlpha(infoColor.argb, rowAlpha)
+                    }
+                    WatermarkFont.TEXT.submit(
+                        ctx, row.time,
+                        PAD_X + innerWidth - ROW_PAD_X - timeWidths[index], textY, rowPx, density,
+                    ) { timeArgb }
+                }
+
+                ctx.pose().popMatrix()
+
+                rowY += (rowHeight + ROW_GAP) * row.appear
+            }
+
+            ctx.pose().popMatrix()
+        }
+
+        private fun buildRows(effects: List<MobEffectInstance>, tickDelta: Float): List<Row> {
+            val now = System.currentTimeMillis()
+            if (effects.isEmpty()) {
+                return listOf(Row("none", null, txtNoEffects, "", 0f, expiring = false, appear = 1f))
+            }
+
+            val sorted = effects.sortedWith(
+                compareByDescending<MobEffectInstance> { it.isInfiniteDuration }
+                    .thenByDescending { it.duration }
+            )
+            val activeKeys = HashSet<String>(sorted.size)
+            val rows = sorted.map { instance ->
+                val sprite = Gui.getMobEffectSprite(instance.effect)
+                val key = sprite.toString()
+                activeKeys += key
+
+                val maxDuration = maxDurations.merge(key, instance.duration, ::maxOf) ?: instance.duration
+                // Sub-tick smooth remaining fraction — the fill drains silkily, not in tick steps
+                val fraction = if (instance.isInfiniteDuration) {
+                    1f
+                } else {
+                    ((instance.duration - tickDelta) / maxDuration.coerceAtLeast(1)).coerceIn(0f, 1f)
+                }
+
+                val amplifier = instance.amplifier
+                val level = when {
+                    amplifier in 1..9 -> " ${ROMAN[amplifier]}"
+                    amplifier > 9 -> " ${amplifier + 1}"
+                    else -> ""
+                }
+                val title = instance.effect.value().displayName.string + level
+                val time = if (instance.isInfiniteDuration) {
+                    txtInfinite
+                } else {
+                    val seconds = instance.duration / 20
+                    "%d:%02d".format(seconds / 60, seconds % 60)
+                }
+
+                val appearAt = appearStart.getOrPut(key) { now }
+                val appearT = ((now - appearAt) / APPEAR_ROW_MS).coerceIn(0f, 1f)
+                val rowAppear = 1f - (1f - appearT) * (1f - appearT) * (1f - appearT) // easeOutCubic
+
+                Row(
+                    key, sprite, title, time, fraction,
+                    expiring = !instance.isInfiniteDuration && instance.duration < 120,
+                    appear = rowAppear,
+                )
+            }
+            maxDurations.keys.retainAll(activeKeys)
+            appearStart.keys.retainAll(activeKeys)
+            return rows
+        }
+
+        /**
+         * The standalone row backing with the draining fill: a dark rounded base per row, and
+         * over it an accent (or pulsing warm, when expiring) fill that empties from right to
+         * left together with the remaining duration. Contour-tessellated with AA feathering.
+         */
+        @Suppress("LongParameterList")
+        private fun submitRowFill(
+            ctx: GuiGraphicsExtractor,
+            x: Float,
+            y: Float,
+            width: Float,
+            height: Float,
+            density: Float,
+            fraction: Float,
+            rowAlpha: Float,
+            pulse: Float,
+            expiring: Boolean,
+        ) {
+            val feather = (1f / density.coerceAtLeast(0.01f)).coerceIn(0.2f, 1.5f)
+            val baseTop = scaleAlpha(backgroundTop.argb, rowAlpha)
+            val baseBottom = scaleAlpha(backgroundBottom.argb, rowAlpha)
+
+            ctx.guiRenderState.addGuiElement(
+                WatermarkGuiElement(
+                    RenderPipelines.GUI,
+                    TextureSetup.noTexture(),
+                    Matrix3x2f(ctx.pose()),
+                    ctx.scissorStack.peek(),
+                    ctx.watermarkBounds(x - 1f, y - 1f, x + width + 1f, y + height + 1f),
+                ) { pose ->
+                    // Per-row backing (panel-tinted, with AA feather)
+                    val baseAt = { vy: Float -> lerpArgb(baseTop, baseBottom, ((vy - y) / height).coerceIn(0f, 1f)) }
+                    val base = buildContour(x, y, x + width, y + height, ROW_RADIUS, 0f)
+                    val baseFeather = buildContour(x, y, x + width, y + height, ROW_RADIUS, feather)
+                    emitFill(base, x + width * 0.5f, y + height * 0.5f) { vx, vy ->
+                        addVertexWith2DPose(pose, vx, vy).setColor(baseAt(vy))
+                    }
+                    emitRing(
+                        base, baseFeather,
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(baseAt(vy)) },
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(baseAt(vy) and 0xFFFFFF) },
+                    )
+
+                    // Draining fill
+                    if (drainFill) {
+                        val fillWidth = width * fraction
+                        if (fillWidth > 1f) {
+                            val fillAlpha = (if (expiring) 0.34f * pulse else 0.24f) * rowAlpha
+                            val fillR = ROW_RADIUS.coerceAtMost(fillWidth * 0.5f)
+                            val fill = buildContour(x, y, x + fillWidth, y + height, fillR, 0f)
+                            val fillFeather = buildContour(x, y, x + fillWidth, y + height, fillR, feather * 0.7f)
+                            val colorOf = { vx: Float ->
+                                if (expiring) {
+                                    scaleAlpha(0xFFE0635F.toInt(), fillAlpha)
+                                } else {
+                                    scaleAlpha(accentAt(((vx - x) / width).coerceIn(0f, 1f), 1f), fillAlpha)
+                                }
+                            }
+                            emitFill(fill, x + fillWidth * 0.5f, y + height * 0.5f) { vx, vy ->
+                                addVertexWith2DPose(pose, vx, vy).setColor(colorOf(vx))
+                            }
+                            emitRing(
+                                fill, fillFeather,
+                                { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(colorOf(vx)) },
+                                { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(colorOf(vx) and 0xFFFFFF) },
+                            )
+
+                            // Bright leading edge of the drain
+                            if (fillWidth < width - 1f) {
+                                val edgeColor = if (expiring) {
+                                    scaleAlpha(0xFFE0635F.toInt(), 0.8f * pulse * rowAlpha)
+                                } else {
+                                    scaleAlpha(accentAt(fraction, 1f), 0.7f * rowAlpha)
+                                }
+                                addVertexWith2DPose(pose, x + fillWidth - 0.7f, y + 0.5f).setColor(edgeColor)
+                                addVertexWith2DPose(pose, x + fillWidth - 0.7f, y + height - 0.5f).setColor(edgeColor)
+                                addVertexWith2DPose(pose, x + fillWidth, y + height - 0.5f).setColor(edgeColor)
+                                addVertexWith2DPose(pose, x + fillWidth, y + 0.5f).setColor(edgeColor)
+                            }
+                        }
+                    }
+                }
+            )
+        }
+    }
+
+    // =============================================================================================
+    // Notifications element
+    // =============================================================================================
+
+    private object NotificationsHud : ToggleableValueGroup(this, "Notifications", true) {
+
+        private const val PAD_X = 8f
+        private const val PAD_Y = 5f
+        private const val STACK_GAP = 4f
+        private const val STRIPE_WIDTH = 2.5f
+        private const val IN_MS = 250f
+        private const val OUT_MS = 200f
+
+        private val corner by enumChoice("Corner", Corner.BOTTOM_RIGHT)
+        private var offsetX by float("OffsetX", 6f, 0f..1000f)
+        private var offsetY by float("OffsetY", 40f, 0f..1000f)
+        private val scale by float("Scale", 1f, 0.5f..3f)
+        private val lifetime by float("Lifetime", 2.5f, 1f..10f, "s")
+        private val stackDirection by enumChoice("StackDirection", StackDirection.UP)
+        private val maxStack by int("MaxStack", 6, 1..10)
+        private val moduleToggles by boolean("ModuleToggles", true)
+
+        @Suppress("unused")
+        enum class StackDirection(override val tag: String) : Tagged {
+            UP("Up"),
+            DOWN("Down"),
+        }
+
+        val bounds = PanelBounds()
+
+        private class Toast(
+            val title: String,
+            val message: String,
+            val color: Int,
+            val createdAt: Long,
+            var expireAt: Long,
+        )
+
+        private val toasts = ArrayDeque<Toast>()
+
+        private fun severityColor(severity: NotificationEvent.Severity): Int = when (severity) {
+            NotificationEvent.Severity.INFO -> accentTo.argb
+            NotificationEvent.Severity.SUCCESS -> 0xFF7FCB8F.toInt()
+            NotificationEvent.Severity.ERROR -> 0xFFE0635F.toInt()
+            NotificationEvent.Severity.ENABLED -> 0xFF7FCB8F.toInt()
+            NotificationEvent.Severity.DISABLED -> 0xFF9AA0B4.toInt()
+        }
+
+        private fun push(title: String, message: String, color: Int) {
+            val now = System.currentTimeMillis()
+            toasts.addLast(Toast(title, message, color, now, now + (lifetime * 1000f).toLong()))
+            // Force-expire the oldest when over the stack cap
+            while (toasts.count { it.expireAt > now } > maxStack) {
+                toasts.firstOrNull { it.expireAt > now }?.expireAt = now
+            }
+        }
+
+        @Suppress("unused")
+        private val notificationHandler = handler<NotificationEvent> { event ->
+            // Module toggle notifications ("Enabled — Name") are skipped: the ModuleToggleEvent
+            // toast below shows them in the preferred "Name enabled/disabled" format instead
+            if (event.severity == NotificationEvent.Severity.ENABLED ||
+                event.severity == NotificationEvent.Severity.DISABLED
+            ) {
+                return@handler
+            }
+            push(event.title, event.message, severityColor(event.severity))
+        }
+
+        @Suppress("unused")
+        private val toggleHandler = handler<ModuleToggleEvent> { event ->
+            if (!moduleToggles || event.hidden) {
+                return@handler
+            }
+            push(
+                event.moduleName,
+                if (event.enabled) txtEnabled else txtDisabled,
+                if (event.enabled) 0xFF7FCB8F.toInt() else 0xFF9AA0B4.toInt(),
+            )
+        }
+
+        @Suppress("unused", "detekt:LongMethod", "detekt:CognitiveComplexMethod")
+        private val renderHandler = handler<OverlayRenderEvent> { event ->
+            if (HideAppearance.isHidingNow) {
+                return@handler
+            }
+
+            val now = System.currentTimeMillis()
+            toasts.removeIf { now > it.expireAt + OUT_MS.toLong() }
+
+            // While a screen is open an inert sample toast is shown, so the stack can be dragged
+            val rendered: List<Toast> = if (toasts.isEmpty()) {
+                if (mc.screen == null) {
+                    return@handler
+                }
+                listOf(Toast(txtNotifications, txtDragMe, accentTo.argb, now - IN_MS.toLong(), Long.MAX_VALUE))
+            } else {
+                toasts
+            }
+
+            val ctx = event.context
+            val px = fontSize * 0.92f
+            val density = density(scale)
+            val textHeight = WatermarkFont.BRAND.lineHeight(px, density)
+            val toastHeight = textHeight + PAD_Y * 2f
+
+            // Per-toast lifecycle + sizes
+            val screenWidth = mc.window.guiScaledWidth.toFloat()
+            val screenHeight = mc.window.guiScaledHeight.toFloat()
+            var maxWidth = 60f
+            val widths = FloatArray(rendered.size)
+            val lifecycles = FloatArray(rendered.size) // 0..1 visibility
+            val pops = FloatArray(rendered.size)
+            var stackHeight = 0f
+            for ((index, toast) in rendered.withIndex()) {
+                val inT = ((now - toast.createdAt) / IN_MS).coerceIn(0f, 1f)
+                val outT = if (toast.expireAt == Long.MAX_VALUE) {
+                    0f
+                } else {
+                    ((now - toast.expireAt) / OUT_MS).coerceIn(0f, 1f)
+                }
+                lifecycles[index] = fadeAlpha(inT) * (1f - outT)
+                pops[index] = easeOutBack(inT) * (1f - 0.1f * outT)
+
+                val titleWidth = WatermarkFont.BRAND.width(toast.title, px, density)
+                val messageWidth = WatermarkFont.TEXT.width(toast.message, px * 0.92f, density)
+                widths[index] = PAD_X + STRIPE_WIDTH + 6f + titleWidth +
+                    (if (toast.message.isNotEmpty()) 6f + messageWidth else 0f) + PAD_X
+                maxWidth = maxOf(maxWidth, widths[index])
+                stackHeight += (toastHeight + STACK_GAP) * lifecycles[index]
+            }
+            stackHeight = (stackHeight - STACK_GAP).coerceAtLeast(toastHeight)
+
+            // Dragging with the mouse while a screen is open. The offset tracks the FIXED edge
+            // of the stack — the one toasts emanate from (bottom for UP, top for DOWN).
+            if (dragging == DragTarget.NOTIFICATIONS && mc.screen != null) {
+                val newX = mouseGuiX() - grabDX
+                val newY = mouseGuiY() - grabDY
+                val newEdgeY = if (stackDirection == StackDirection.UP) newY + stackHeight * scale else newY
+                offsetX = (if (corner.isRight) screenWidth - newX - maxWidth * scale else newX).coerceIn(0f, 1000f)
+                offsetY = (if (corner.isBottom) screenHeight - newEdgeY else newEdgeY).coerceIn(0f, 1000f)
+            }
+
+            // Stack anchor: the fixed edge stays put, the region extends in the stack direction
+            val anchorX = if (corner.isRight) screenWidth - offsetX - maxWidth * scale else offsetX
+            val anchorEdgeY = if (corner.isBottom) screenHeight - offsetY else offsetY
+            val anchorY = if (stackDirection == StackDirection.UP) {
+                anchorEdgeY - stackHeight * scale
+            } else {
+                anchorEdgeY
+            }
+            bounds.set(anchorX, anchorY, maxWidth * scale, stackHeight * scale)
+
+            val glassSetup = requestGlass(ctx, event)
+
+            // Newest toast sits at the stack's anchored end; the rest are pushed away
+            // in the configured direction (UP = stack grows upward, DOWN = downward)
+            var stackOffset = 0f
+            val ordered = rendered.asReversed()
+            for (toast in ordered) {
+                val index = rendered.indexOf(toast)
+                val life = lifecycles[index]
+                if (life <= 0.02f) {
+                    continue
+                }
+                val pop = pops[index]
+                val width = widths[index]
+
+                // Slide in from the anchored side + scale pop around the toast center
+                val slide = (1f - easeOutBack(((now - toast.createdAt) / IN_MS).coerceIn(0f, 1f))) * 24f
+                val toastGuiY = if (stackDirection == StackDirection.UP) {
+                    anchorY + stackHeight * scale - stackOffset - toastHeight * scale * life
+                } else {
+                    anchorY + stackOffset
+                }
+                var toastGuiX = if (corner.isRight) {
+                    anchorX + (maxWidth - width) * scale + slide * scale
+                } else {
+                    anchorX - slide * scale
+                }
+
+                ctx.pose().pushMatrix()
+                ctx.pose().translate(toastGuiX, toastGuiY)
+                ctx.pose().scale(scale, scale)
+                // Pop around the toast center
+                ctx.pose().translate(width * 0.5f, toastHeight * 0.5f)
+                ctx.pose().scale(pop, pop)
+                ctx.pose().translate(-width * 0.5f, -toastHeight * 0.5f)
+
+                drawGlassPanel(ctx, width, toastHeight, life, density, glassSetup)
+
+                // Severity stripe at the left edge
+                submitStripe(ctx, PAD_X * 0.5f, PAD_Y * 0.8f, toastHeight - PAD_Y * 1.6f, toast.color, life, density)
+
+                // Title (bold, white) + message (dimmed)
+                val textX = PAD_X + STRIPE_WIDTH + 6f - PAD_X * 0.5f + PAD_X * 0.5f
+                val titleArgb = scaleAlpha(-1, life)
+                WatermarkFont.BRAND.submit(ctx, toast.title, textX, PAD_Y, px, density) { titleArgb }
+                if (toast.message.isNotEmpty()) {
+                    val titleWidth = WatermarkFont.BRAND.width(toast.title, px, density)
+                    val msgArgb = scaleAlpha(infoColor.argb, life)
+                    val msgPx = px * 0.92f
+                    val msgY = PAD_Y + WatermarkFont.BRAND.ascent(px, density) -
+                        WatermarkFont.TEXT.ascent(msgPx, density)
+                    WatermarkFont.TEXT.submit(ctx, toast.message, textX + titleWidth + 6f, msgY, msgPx, density) {
+                        msgArgb
+                    }
+                }
+
+                // Remaining-lifetime drain line along the bottom
+                if (toast.expireAt != Long.MAX_VALUE) {
+                    val total = (toast.expireAt - toast.createdAt).coerceAtLeast(1)
+                    val remaining = ((toast.expireAt - now).toFloat() / total).coerceIn(0f, 1f)
+                    submitLifeLine(ctx, width, toastHeight, remaining, toast.color, life)
+                }
+
+                ctx.pose().popMatrix()
+
+                stackOffset += (toastHeight + STACK_GAP) * scale * life
+            }
+        }
+
+        /** Rounded severity stripe at the toast's left edge. */
+        @Suppress("LongParameterList")
+        private fun submitStripe(
+            ctx: GuiGraphicsExtractor,
+            x: Float,
+            y: Float,
+            height: Float,
+            color: Int,
+            alphaF: Float,
+            density: Float,
+        ) {
+            val feather = (1f / density.coerceAtLeast(0.01f)).coerceIn(0.2f, 1.5f)
+            val argb = scaleAlpha(color, alphaF)
+            val contour = buildContour(x, y, x + STRIPE_WIDTH, y + height, STRIPE_WIDTH * 0.5f, 0f)
+            val contourFeather = buildContour(x, y, x + STRIPE_WIDTH, y + height, STRIPE_WIDTH * 0.5f, feather * 0.7f)
+
+            ctx.guiRenderState.addGuiElement(
+                WatermarkGuiElement(
+                    RenderPipelines.GUI,
+                    TextureSetup.noTexture(),
+                    Matrix3x2f(ctx.pose()),
+                    ctx.scissorStack.peek(),
+                    ctx.watermarkBounds(x - 1f, y - 1f, x + STRIPE_WIDTH + 1f, y + height + 1f),
+                ) { pose ->
+                    emitFill(contour, x + STRIPE_WIDTH * 0.5f, y + height * 0.5f) { vx, vy ->
+                        addVertexWith2DPose(pose, vx, vy).setColor(argb)
+                    }
+                    emitRing(
+                        contour, contourFeather,
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(argb) },
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(argb and 0xFFFFFF) },
+                    )
+                }
+            )
+        }
+
+        /** Thin severity-colored line along the toast bottom, draining with the lifetime. */
+        @Suppress("LongParameterList")
+        private fun submitLifeLine(
+            ctx: GuiGraphicsExtractor,
+            width: Float,
+            height: Float,
+            remaining: Float,
+            color: Int,
+            alphaF: Float,
+        ) {
+            val lineWidth = (width - radius * 2f) * remaining
+            if (lineWidth < 1f) {
+                return
+            }
+            val x0 = radius
+            val y0 = height - 1.4f
+            val argb = scaleAlpha(color, 0.65f * alphaF)
+
+            ctx.guiRenderState.addGuiElement(
+                WatermarkGuiElement(
+                    RenderPipelines.GUI,
+                    TextureSetup.noTexture(),
+                    Matrix3x2f(ctx.pose()),
+                    ctx.scissorStack.peek(),
+                    ctx.watermarkBounds(x0, y0, x0 + lineWidth, y0 + 0.8f),
+                ) { pose ->
+                    addVertexWith2DPose(pose, x0, y0).setColor(argb)
+                    addVertexWith2DPose(pose, x0, y0 + 0.8f).setColor(argb)
+                    addVertexWith2DPose(pose, x0 + lineWidth, y0 + 0.8f).setColor(argb)
+                    addVertexWith2DPose(pose, x0 + lineWidth, y0).setColor(argb)
+                }
+            )
+        }
+    }
+
+    // =============================================================================================
+    // ArrayList element
+    // =============================================================================================
+
+    private object ArrayListHud : ToggleableValueGroup(this, "ArrayList", true) {
+
+        private const val ROW_PAD_X = 4.5f
+        private const val ROW_PAD_Y = 2f
+        private const val ROW_GAP = 1.5f
+        private const val ROW_RADIUS = 2f
+        private const val STRIPE_WIDTH = 2f
+        private const val IN_MS = 220f
+        private const val OUT_MS = 180f
+        private const val GLIDE_SPEED = 14f
+
+        private val corner by enumChoice("Corner", Corner.TOP_RIGHT)
+        private var offsetX by float("OffsetX", 2f, 0f..1000f)
+        private var offsetY by float("OffsetY", 80f, 0f..1000f)
+        private val scale by float("Scale", 1f, 0.5f..3f)
+        private val showTags by boolean("Tags", true)
+        private val rowBackground by boolean("Background", true)
+        private val accentStripe by boolean("AccentStripe", true)
+
+        val bounds = PanelBounds()
+
+        /** Per-module lifecycle + smooth vertical glide position. */
+        private class Entry(val name: String) {
+            var tag: String? = null
+            var appearAt = System.currentTimeMillis()
+            var removeAt = 0L
+            var smoothY = Float.NaN
+        }
+
+        private val entries = LinkedHashMap<String, Entry>()
+        private var lastFrameNs = 0L
+
+        private class Measured(
+            val entry: Entry,
+            val tagText: String?,
+            val nameWidth: Float,
+            val tagWidth: Float,
+            val stripe: Boolean,
+        ) {
+            val rowWidth: Float
+                get() = ROW_PAD_X + nameWidth +
+                    (if (tagWidth > 0f) 4f + tagWidth else 0f) + ROW_PAD_X +
+                    (if (stripe) STRIPE_WIDTH + 2f else 0f)
+        }
+
+        @Suppress("unused", "detekt:LongMethod", "detekt:CognitiveComplexMethod")
+        private val renderHandler = handler<OverlayRenderEvent> { event ->
+            if (HideAppearance.isHidingNow) {
+                return@handler
+            }
+
+            val ctx = event.context
+            val now = System.currentTimeMillis()
+
+            // Sync entries with the currently enabled modules
+            val active = HashSet<String>()
+            for (module in ModuleManager) {
+                if (!module.enabled || module.hidden) {
+                    continue
+                }
+                active += module.name
+                val entry = entries.getOrPut(module.name) { Entry(module.name) }
+                if (entry.removeAt != 0L) {
+                    entry.removeAt = 0L
+                    entry.appearAt = now
+                }
+                entry.tag = module.tag
+            }
+            for (entry in entries.values) {
+                if (entry.name !in active && entry.removeAt == 0L) {
+                    entry.removeAt = now
+                }
+            }
+            entries.values.removeIf { it.removeAt != 0L && now > it.removeAt + OUT_MS.toLong() }
+            if (entries.isEmpty()) {
+                return@handler
+            }
+
+            val px = fontSize * 0.92f
+            val tagPx = px * 0.85f
+            val density = density(scale)
+            val textHeight = WatermarkFont.BRAND.lineHeight(px, density)
+            val rowHeight = textHeight + ROW_PAD_Y * 2f
+
+            // Measure + sort by row width (classic descending stagger)
+            val measured = entries.values.map { entry ->
+                val tag = entry.tag.takeIf { showTags && !it.isNullOrEmpty() }
+                Measured(
+                    entry,
+                    tag,
+                    WatermarkFont.BRAND.width(entry.name, px, density),
+                    if (tag != null) WatermarkFont.TEXT.width(tag, tagPx, density) else 0f,
+                    accentStripe,
+                )
+            }.sortedByDescending { it.rowWidth }
+
+            // Lifecycle factors + total size
+            val dt = if (lastFrameNs == 0L) {
+                1f / 60f
+            } else {
+                ((System.nanoTime() - lastFrameNs) / 1_000_000_000.0).toFloat().coerceIn(0f, 0.1f)
+            }
+            lastFrameNs = System.nanoTime()
+
+            var maxWidth = 0f
+            var totalHeight = 0f
+            val lives = FloatArray(measured.size)
+            for ((index, row) in measured.withIndex()) {
+                val inT = ((now - row.entry.appearAt) / IN_MS).coerceIn(0f, 1f)
+                val outT = if (row.entry.removeAt == 0L) {
+                    0f
+                } else {
+                    ((now - row.entry.removeAt) / OUT_MS).coerceIn(0f, 1f)
+                }
+                lives[index] = fadeAlpha(inT) * (1f - outT)
+                maxWidth = maxOf(maxWidth, row.rowWidth)
+                totalHeight += (rowHeight + ROW_GAP) * lives[index]
+            }
+            totalHeight = (totalHeight - ROW_GAP).coerceAtLeast(rowHeight)
+
+            // Dragging with the mouse while a screen is open
+            val screenWidth = mc.window.guiScaledWidth.toFloat()
+            val screenHeight = mc.window.guiScaledHeight.toFloat()
+            if (dragging == DragTarget.ARRAY_LIST && mc.screen != null) {
+                val newX = mouseGuiX() - grabDX
+                val newY = mouseGuiY() - grabDY
+                offsetX = (if (corner.isRight) screenWidth - newX - maxWidth * scale else newX).coerceIn(0f, 1000f)
+                offsetY = (if (corner.isBottom) screenHeight - newY - totalHeight * scale else newY)
+                    .coerceIn(0f, 1000f)
+            }
+
+            val anchorX = if (corner.isRight) screenWidth - offsetX - maxWidth * scale else offsetX
+            val anchorY = if (corner.isBottom) screenHeight - offsetY - totalHeight * scale else offsetY
+            bounds.set(anchorX, anchorY, maxWidth * scale, totalHeight * scale)
+
+            // Rows, gliding smoothly to their sorted positions
+            val glide = 1f - kotlin.math.exp(-GLIDE_SPEED * dt)
+            var targetY = 0f
+            for ((index, row) in measured.withIndex()) {
+                val life = lives[index]
+                if (life <= 0.02f) {
+                    targetY += (rowHeight + ROW_GAP) * life
+                    continue
+                }
+                val entry = row.entry
+
+                if (entry.smoothY.isNaN()) {
+                    entry.smoothY = targetY
+                } else {
+                    entry.smoothY += (targetY - entry.smoothY) * glide
+                    if (kotlin.math.abs(targetY - entry.smoothY) < 0.05f) {
+                        entry.smoothY = targetY
+                    }
+                }
+
+                // Slide in/out toward the anchored side
+                val inT = ((now - entry.appearAt) / IN_MS).coerceIn(0f, 1f)
+                val slide = (1f - easeOutBack(inT)) * 16f + (1f - life) * 12f
+
+                val rowGuiY = anchorY + entry.smoothY * scale
+                val rowGuiX = if (corner.isRight) {
+                    anchorX + (maxWidth - row.rowWidth) * scale + slide * scale
+                } else {
+                    anchorX - slide * scale
+                }
+
+                ctx.pose().pushMatrix()
+                ctx.pose().translate(rowGuiX, rowGuiY)
+                ctx.pose().scale(scale, scale)
+
+                // Continuous gradient flowing down the list
+                val phase = index * 0.12f
+                drawRow(ctx, row.rowWidth, rowHeight, textHeight, px, tagPx, density, life, phase, row)
+
+                ctx.pose().popMatrix()
+
+                targetY += (rowHeight + ROW_GAP) * life
+            }
+        }
+
+        @Suppress("LongParameterList")
+        private fun drawRow(
+            ctx: GuiGraphicsExtractor,
+            width: Float,
+            height: Float,
+            textHeight: Float,
+            px: Float,
+            tagPx: Float,
+            density: Float,
+            life: Float,
+            phase: Float,
+            measured: Measured,
+        ) {
+            val feather = (1f / density.coerceAtLeast(0.01f)).coerceIn(0.2f, 1.5f)
+
+            // Row background
+            if (rowBackground) {
+                val bgColor = scaleAlpha(backgroundBottom.argb, 0.75f * life)
+                val contour = buildContour(0f, 0f, width, height, ROW_RADIUS, 0f)
+                val contourFeather = buildContour(0f, 0f, width, height, ROW_RADIUS, feather)
+                ctx.guiRenderState.addGuiElement(
+                    WatermarkGuiElement(
+                        RenderPipelines.GUI,
+                        TextureSetup.noTexture(),
+                        Matrix3x2f(ctx.pose()),
+                        ctx.scissorStack.peek(),
+                        ctx.watermarkBounds(-1f, -1f, width + 1f, height + 1f),
+                    ) { pose ->
+                        emitFill(contour, width * 0.5f, height * 0.5f) { vx, vy ->
+                            addVertexWith2DPose(pose, vx, vy).setColor(bgColor)
+                        }
+                        emitRing(
+                            contour, contourFeather,
+                            { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(bgColor) },
+                            { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(bgColor and 0xFFFFFF) },
+                        )
+
+                        // Accent stripe on the outer edge
+                        if (accentStripe) {
+                            val stripeX0 = if (corner.isRight) width - STRIPE_WIDTH else 0f
+                            val top = accentAt(phase, life)
+                            val bottom = accentAt(phase + 0.05f, life)
+                            addVertexWith2DPose(pose, stripeX0, 0f).setColor(top)
+                            addVertexWith2DPose(pose, stripeX0, height).setColor(bottom)
+                            addVertexWith2DPose(pose, stripeX0 + STRIPE_WIDTH, height).setColor(bottom)
+                            addVertexWith2DPose(pose, stripeX0 + STRIPE_WIDTH, 0f).setColor(top)
+                        }
+                    }
+                )
+            }
+
+            // Name with the flowing accent gradient + dimmed tag
+            val textX = ROW_PAD_X + if (accentStripe && !corner.isRight) STRIPE_WIDTH + 2f else 0f
+            val textY = ROW_PAD_Y + (height - ROW_PAD_Y * 2f - textHeight) * 0.5f
+            WatermarkFont.BRAND.submit(ctx, measured.entry.name, textX, textY, px, density) {
+                accentAt(phase + it * 0.1f, life)
+            }
+            val tag = measured.tagText
+            if (tag != null) {
+                val tagArgb = scaleAlpha(infoColor.argb, life)
+                val tagY = textY + WatermarkFont.BRAND.ascent(px, density) - WatermarkFont.TEXT.ascent(tagPx, density)
+                WatermarkFont.TEXT.submit(ctx, tag, textX + measured.nameWidth + 4f, tagY, tagPx, density) {
+                    tagArgb
+                }
+            }
+        }
+    }
+
+    // =============================================================================================
+    // Info element (coordinates / speed / direction / biome)
+    // =============================================================================================
+
+    private object InfoHud : ToggleableValueGroup(this, "Info", true) {
+
+        private const val PAD_X = 7f
+        private const val PAD_Y = 4.5f
+        private const val SECTION_SPACE = 5f
+        private const val SEPARATOR_WIDTH = 0.8f
+        private const val SIZE_SMOOTH_SPEED = 12f
+
+        private val corner by enumChoice("Corner", Corner.BOTTOM_LEFT)
+        private var offsetX by float("OffsetX", 6f, 0f..1000f)
+        private var offsetY by float("OffsetY", 6f, 0f..1000f)
+        private val scale by float("Scale", 1f, 0.5f..3f)
+        private val showCoords by boolean("ShowCoords", true)
+        private val showBps by boolean("ShowBPS", true)
+        private val showDirection by boolean("ShowDirection", true)
+        private val showBiome by boolean("ShowBiome", true)
+
+        val bounds = PanelBounds()
+
+        // Smoothed horizontal speed (blocks per second)
+        private var lastX = 0.0
+        private var lastZ = 0.0
+        private var lastBpsNs = 0L
+        private var smoothBps = 0f
+
+        private var smoothWidth = -1f
+        private var lastSizeNs = 0L
+
+        @Suppress("unused", "detekt:LongMethod")
+        private val renderHandler = handler<OverlayRenderEvent> { event ->
+            if (HideAppearance.isHidingNow) {
+                return@handler
+            }
+
+            val ctx = event.context
+            val px = fontSize * 0.92f
+            val density = density(scale)
+
+            // Speed: horizontal blocks/sec with exponential smoothing
+            val nowNs = System.nanoTime()
+            val bpsDt = if (lastBpsNs == 0L) 0f else ((nowNs - lastBpsNs) / 1_000_000_000.0).toFloat()
+            if (bpsDt > 0f) {
+                val dx = player.x - lastX
+                val dz = player.z - lastZ
+                val instant = (kotlin.math.sqrt(dx * dx + dz * dz) / bpsDt).toFloat()
+                smoothBps += (instant.coerceAtMost(80f) - smoothBps) * (1f - kotlin.math.exp(-8f * bpsDt))
+            }
+            lastX = player.x
+            lastZ = player.z
+            lastBpsNs = nowNs
+
+            // Rows: label (dimmed) + value (white)
+            val rows = ArrayList<Pair<String, String>>(4)
+            if (showCoords) {
+                rows += "XYZ" to "${player.blockX} ${player.blockY} ${player.blockZ}"
+            }
+            if (showBps) {
+                rows += txtBps to "%.1f".format(smoothBps)
+            }
+            if (showDirection) {
+                // Server-side rotation when a module (e.g. KillAura) is rotating, otherwise the real one
+                val rotation = RotationManager.currentRotation ?: player.rotation
+                rows += "Y/P" to "%.1f / %.1f".format(
+                    net.minecraft.util.Mth.wrapDegrees(rotation.yaw),
+                    rotation.pitch,
+                )
+            }
+            if (showBiome) {
+                val biomeKey = world.getBiome(player.blockPosition()).unwrapKey().orElse(null)
+                if (biomeKey != null) {
+                    val biomeName = net.minecraft.network.chat.Component
+                        .translatable(biomeKey.identifier().toLanguageKey("biome")).string
+                    rows += "" to biomeName
+                }
+            }
+            if (rows.isEmpty()) {
+                return@handler
+            }
+
+            // Single-line layout: [label value] | [label value] | … (digit-stable widths)
+            val textHeight = WatermarkFont.TEXT.lineHeight(px, density)
+            val labelWidths = FloatArray(rows.size)
+            val segmentWidths = FloatArray(rows.size)
+            var innerWidth = 0f
+            for ((index, row) in rows.withIndex()) {
+                labelWidths[index] = if (row.first.isEmpty()) {
+                    0f
+                } else {
+                    WatermarkFont.TEXT.width(row.first, px, density) + 4f
+                }
+                val sample = String(CharArray(row.second.length) { i ->
+                    if (row.second[i].isDigit()) '0' else row.second[i]
+                })
+                segmentWidths[index] = labelWidths[index] + WatermarkFont.TEXT.width(sample, px, density)
+                innerWidth += segmentWidths[index]
+                if (index > 0) {
+                    innerWidth += SECTION_SPACE * 2f + SEPARATOR_WIDTH
+                }
+            }
+            innerWidth = Math.round(innerWidth.coerceAtLeast(40f) * 2f) / 2f
+
+            val targetWidth = PAD_X * 2f + innerWidth
+            val height = PAD_Y * 2f + textHeight
+
+            // Smooth width (e.g. when the biome name changes)
+            val sizeDt = if (lastSizeNs == 0L) {
+                1f / 60f
+            } else {
+                ((nowNs - lastSizeNs) / 1_000_000_000.0).toFloat().coerceIn(0f, 0.1f)
+            }
+            lastSizeNs = nowNs
+            if (smoothWidth < 0f) {
+                smoothWidth = targetWidth
+            }
+            smoothWidth += (targetWidth - smoothWidth) * (1f - kotlin.math.exp(-SIZE_SMOOTH_SPEED * sizeDt))
+            if (kotlin.math.abs(targetWidth - smoothWidth) < 0.1f) {
+                smoothWidth = targetWidth
+            }
+            val width = smoothWidth
+
+            // Dragging with the mouse while a screen is open
+            val screenWidth = mc.window.guiScaledWidth.toFloat()
+            val screenHeight = mc.window.guiScaledHeight.toFloat()
+            if (dragging == DragTarget.INFO && mc.screen != null) {
+                val newX = mouseGuiX() - grabDX
+                val newY = mouseGuiY() - grabDY
+                offsetX = (if (corner.isRight) screenWidth - newX - width * scale else newX).coerceIn(0f, 1000f)
+                offsetY = (if (corner.isBottom) screenHeight - newY - height * scale else newY).coerceIn(0f, 1000f)
+            }
+
+            val x = if (corner.isRight) screenWidth - offsetX - width * scale else offsetX
+            val y = if (corner.isBottom) screenHeight - offsetY - height * scale else offsetY
+            bounds.set(x, y, width * scale, height * scale)
+
+            val glassSetup = requestGlass(ctx, event)
+
+            ctx.pose().pushMatrix()
+            ctx.pose().translate(x, y)
+            ctx.pose().scale(scale, scale)
+
+            // Separator positions between segments
+            val separators = ArrayList<Float>(rows.size)
+            var segmentX = PAD_X
+            for ((index, _) in rows.withIndex()) {
+                if (index > 0) {
+                    segmentX += SECTION_SPACE
+                    separators += segmentX
+                    segmentX += SEPARATOR_WIDTH + SECTION_SPACE
+                }
+                segmentX += segmentWidths[index]
+            }
+
+            drawGlassPanel(ctx, width, height, 1f, density, glassSetup, separators = separators)
+
+            val labelArgb = scaleAlpha(infoColor.argb, 1f)
+            val textY = PAD_Y
+            var drawX = PAD_X
+            for ((index, row) in rows.withIndex()) {
+                if (index > 0) {
+                    drawX += SECTION_SPACE + SEPARATOR_WIDTH + SECTION_SPACE
+                }
+                if (row.first.isNotEmpty()) {
+                    WatermarkFont.TEXT.submit(ctx, row.first, drawX, textY, px, density) { labelArgb }
+                }
+                WatermarkFont.TEXT.submit(ctx, row.second, drawX + labelWidths[index], textY, px, density) { -1 }
+                drawX += segmentWidths[index]
+            }
+
+            ctx.pose().popMatrix()
+        }
+    }
+
+    // =============================================================================================
+    // Hotbar element (cells + sliding selection + pixel hearts/food/xp/air)
+    // =============================================================================================
+
+    private object HotbarHud : ToggleableValueGroup(this, "Hotbar", true) {
+
+        private const val CELL = 20f
+        private const val CELL_GAP = 2f
+        private const val SLOT_COUNT = 9
+        private const val ROW_WIDTH = CELL * SLOT_COUNT + CELL_GAP * (SLOT_COUNT - 1)
+        private const val OFFHAND_GAP = 6f
+        private const val XP_HEIGHT = 4.5f
+        private const val XP_Y = -8.5f
+        private const val STATS_Y = -19f
+        private const val HEART_STEP = 8f
+        private const val POP_MS = 250f
+        private const val DIE_MS = 420f
+
+        private var offsetX by float("OffsetX", 0f, -2000f..2000f)
+        private var offsetY by float("OffsetY", 4f, 0f..1000f)
+        private val scale by float("Scale", 1f, 0.5f..3f)
+        private val showHearts by boolean("Hearts", true)
+        private val showFood by boolean("Food", true)
+        private val showXp by boolean("Experience", true)
+        private val showAir by boolean("Air", true)
+        private val showItemName by boolean("ItemName", true)
+
+        val bounds = PanelBounds()
+        val heartsShown: Boolean get() = showHearts
+        val foodShown: Boolean get() = showFood
+        val xpShown: Boolean get() = showXp
+        val airShown: Boolean get() = showAir
+        val itemNameShown: Boolean get() = showItemName
+
+        // Selected item name (vanilla timing, our font, plain white)
+        private const val NAME_VISIBLE_MS = 2000f
+        private const val NAME_FADE_MS = 500f
+        private var nameKey = ""
+        private var nameShownAt = 0L
+
+        // --- Hearts (vanilla sprites, our animations) --------------------------------------------
+
+        private class Palette(val top: Int, val bottom: Int)
+
+        private val PALETTE_FOOD = Palette(0xFFE8A33C.toInt(), 0xFFB05A1E.toInt())
+        private val PALETTE_AIR = Palette(0xFF8FD8F2.toInt(), 0xFF3E8FD9.toInt())
+        private val PALETTE_EMPTY = Palette(0x8C18090B.toInt(), 0xA60C0506.toInt())
+
+        private const val HEART_SIZE = 9
+        private val sprContainer = Identifier.withDefaultNamespace("hud/heart/container")
+
+        /** Vanilla heart sprite: "hud/heart/full", "…/poisoned_half", "…/absorbing_full", … */
+        private fun heartSprite(prefix: String, half: Boolean): Identifier {
+            val value = if (half) "half" else "full"
+            val path = if (prefix.isEmpty()) value else "${prefix}_$value"
+            return Identifier.withDefaultNamespace("hud/heart/$path")
+        }
+
+        private class DyingHeart(val index: Int, val sprite: Identifier, val at: Long)
+
+        private var prevHp = -1
+        private val popStarts = HashMap<Int, Long>()
+        private val dying = ArrayList<DyingHeart>()
+        private var smoothSel = Float.NaN
+        private var lastFrameNs = 0L
+
+        /** Tiny segmented bar (food / air): 10 pixel-styled segments, right-to-left fill. */
+        @Suppress("LongParameterList")
+        private fun VertexConsumer.segmentBar(
+            pose: Matrix3x2f,
+            x: Float,
+            y: Float,
+            value: Int,
+            max: Int,
+            palette: Palette,
+            rightAligned: Boolean,
+        ) {
+            val segments = 10
+            val segWidth = 6f
+            val segHeight = 5f
+            val segGap = 1.3f
+            for (segment in 0 until segments) {
+                val segValue = (value * segments * 2 / max.coerceAtLeast(1)) - segment * 2
+                val sx = if (rightAligned) {
+                    x - (segment + 1) * segWidth - segment * segGap
+                } else {
+                    x + segment * (segWidth + segGap)
+                }
+                // Track
+                val track = lerpArgb(PALETTE_EMPTY.top, PALETTE_EMPTY.bottom, 0.5f)
+                addVertexWith2DPose(pose, sx, y).setColor(track)
+                addVertexWith2DPose(pose, sx, y + segHeight).setColor(track)
+                addVertexWith2DPose(pose, sx + segWidth, y + segHeight).setColor(track)
+                addVertexWith2DPose(pose, sx + segWidth, y).setColor(track)
+                // Fill (half segments supported)
+                if (segValue >= 1) {
+                    val fillWidth = if (segValue >= 2) segWidth else segWidth * 0.5f
+                    val fx = if (rightAligned) sx + segWidth - fillWidth else sx
+                    addVertexWith2DPose(pose, fx, y).setColor(palette.top)
+                    addVertexWith2DPose(pose, fx, y + segHeight).setColor(palette.bottom)
+                    addVertexWith2DPose(pose, fx + fillWidth, y + segHeight).setColor(palette.bottom)
+                    addVertexWith2DPose(pose, fx + fillWidth, y).setColor(palette.top)
+                }
+            }
+        }
+
+        // --- Frame -------------------------------------------------------------------------------
+
+        @Suppress("unused", "detekt:LongMethod", "detekt:CognitiveComplexMethod")
+        private val renderHandler = handler<OverlayRenderEvent> { event ->
+            if (HideAppearance.isHidingNow) {
+                return@handler
+            }
+
+            val ctx = event.context
+            val now = System.currentTimeMillis()
+            val survival = mc.gameMode?.canHurtPlayer() != false
+            val offhand = player.getItemBySlot(EquipmentSlot.OFFHAND)
+            val hasOffhand = !offhand.isEmpty
+
+            // Geometry of the whole assembly (local units; cells row at y 0..CELL)
+            val leftLocal = if (hasOffhand) -(CELL + OFFHAND_GAP) else 0f
+            val topLocal = if (survival) STATS_Y - 12f else -2f
+            val width = ROW_WIDTH - leftLocal
+            val height = CELL - topLocal
+
+            // Centered at the bottom of the screen; offsets are draggable deviations
+            val screenWidth = mc.window.guiScaledWidth.toFloat()
+            val screenHeight = mc.window.guiScaledHeight.toFloat()
+            if (dragging == DragTarget.HOTBAR && mc.screen != null) {
+                val newX = mouseGuiX() - grabDX
+                val newY = mouseGuiY() - grabDY
+                offsetX = ((newX - leftLocal * scale) - (screenWidth - ROW_WIDTH * scale) * 0.5f)
+                    .coerceIn(-2000f, 2000f) / scale
+                offsetY = (screenHeight - (newY - topLocal * scale) - CELL * scale).coerceIn(0f, 1000f)
+            }
+
+            val x = (screenWidth - ROW_WIDTH * scale) * 0.5f + offsetX * scale
+            val y = screenHeight - offsetY - CELL * scale
+            bounds.set(x + leftLocal * scale, y + topLocal * scale, width * scale, height * scale)
+
+            val glassSetup = requestGlass(ctx, event)
+            val density = density(scale)
+            val feather = (1f / density.coerceAtLeast(0.01f)).coerceIn(0.2f, 1.2f)
+
+            ctx.pose().pushMatrix()
+            ctx.pose().translate(x, y)
+            ctx.pose().scale(scale, scale)
+
+            // Slot cells (+ offhand) as glass panels
+            for (slot in 0 until SLOT_COUNT) {
+                ctx.pose().pushMatrix()
+                ctx.pose().translate(slot * (CELL + CELL_GAP), 0f)
+                drawGlassPanel(ctx, CELL, CELL, 1f, density, glassSetup)
+                ctx.pose().popMatrix()
+            }
+            if (hasOffhand) {
+                ctx.pose().pushMatrix()
+                ctx.pose().translate(leftLocal, 0f)
+                drawGlassPanel(ctx, CELL, CELL, 1f, density, glassSetup)
+                ctx.pose().popMatrix()
+            }
+
+            // Selection: an accent ring gliding between the cells
+            val nowNs = System.nanoTime()
+            val dt = if (lastFrameNs == 0L) {
+                1f / 60f
+            } else {
+                ((nowNs - lastFrameNs) / 1_000_000_000.0).toFloat().coerceIn(0f, 0.1f)
+            }
+            lastFrameNs = nowNs
+            val targetSel = player.inventory.selectedSlot.toFloat()
+            if (smoothSel.isNaN()) {
+                smoothSel = targetSel
+            }
+            smoothSel += (targetSel - smoothSel) * (1f - kotlin.math.exp(-18f * dt))
+            if (kotlin.math.abs(targetSel - smoothSel) < 0.002f) {
+                smoothSel = targetSel
+            }
+            val selX = smoothSel * (CELL + CELL_GAP)
+            ctx.guiRenderState.addGuiElement(
+                WatermarkGuiElement(
+                    RenderPipelines.GUI,
+                    TextureSetup.noTexture(),
+                    Matrix3x2f(ctx.pose()),
+                    ctx.scissorStack.peek(),
+                    ctx.watermarkBounds(selX - 2f, -2f, selX + CELL + 2f, CELL + 2f),
+                ) { pose ->
+                    val outer = buildContour(selX, 0f, selX + CELL, CELL, radius.coerceAtMost(CELL * 0.5f), 0f)
+                    val inner = buildContour(selX, 0f, selX + CELL, CELL, radius.coerceAtMost(CELL * 0.5f), -1.4f)
+                    val outerFeather = buildContour(selX, 0f, selX + CELL, CELL, radius.coerceAtMost(CELL * 0.5f), feather)
+                    val colorOf = { vx: Float -> accentAt(((vx - selX) / CELL) * 0.3f, 1f) }
+                    emitRing(
+                        inner, outer,
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(colorOf(vx)) },
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(colorOf(vx)) },
+                    )
+                    emitRing(
+                        outer, outerFeather,
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(colorOf(vx)) },
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(colorOf(vx) and 0xFFFFFF) },
+                    )
+                }
+            )
+
+            // XP bar + level
+            if (showXp && survival) {
+                ctx.guiRenderState.addGuiElement(
+                    WatermarkGuiElement(
+                        RenderPipelines.GUI,
+                        TextureSetup.noTexture(),
+                        Matrix3x2f(ctx.pose()),
+                        ctx.scissorStack.peek(),
+                        ctx.watermarkBounds(0f, XP_Y - 1f, ROW_WIDTH, XP_Y + XP_HEIGHT + 1f),
+                    ) { pose ->
+                        // Clearly a rectangle — only the corners are gently rounded
+                        val xpRadius = 1.3f
+                        val track = scaleAlpha(0xFF000000.toInt(), 0.45f)
+                        val trackContour = buildContour(0f, XP_Y, ROW_WIDTH, XP_Y + XP_HEIGHT, xpRadius, 0f)
+                        val trackFeather = buildContour(0f, XP_Y, ROW_WIDTH, XP_Y + XP_HEIGHT, xpRadius, feather * 0.7f)
+                        emitFill(trackContour, ROW_WIDTH * 0.5f, XP_Y + XP_HEIGHT * 0.5f) { vx, vy ->
+                            addVertexWith2DPose(pose, vx, vy).setColor(track)
+                        }
+                        emitRing(
+                            trackContour, trackFeather,
+                            { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(track) },
+                            { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(track and 0xFFFFFF) },
+                        )
+
+                        barDressing(pose, 0f, XP_Y, ROW_WIDTH, XP_Y + XP_HEIGHT, xpRadius, 1f)
+
+                        val fillWidth = ROW_WIDTH * player.experienceProgress.coerceIn(0f, 1f)
+                        if (fillWidth > 1f) {
+                            // Deep, saturated greens — the light pastel pair read as washed out
+                            val xpTop = 0xFF7ED32F.toInt()
+                            val xpBottom = 0xFF3F8C1A.toInt()
+                            val fillAt = { vy: Float ->
+                                lerpArgb(xpTop, xpBottom, ((vy - XP_Y) / XP_HEIGHT).coerceIn(0f, 1f))
+                            }
+                            val fillR = xpRadius.coerceAtMost(fillWidth * 0.5f)
+                            val fillContour = buildContour(0f, XP_Y, fillWidth, XP_Y + XP_HEIGHT, fillR, 0f)
+                            emitFill(fillContour, fillWidth * 0.5f, XP_Y + XP_HEIGHT * 0.5f) { vx, vy ->
+                                addVertexWith2DPose(pose, vx, vy).setColor(fillAt(vy))
+                            }
+                            fillSheen(pose, 0f, XP_Y, fillWidth, fillR, 1f)
+                        }
+                    }
+                )
+
+                if (player.experienceLevel > 0) {
+                    val levelText = player.experienceLevel.toString()
+                    val levelPx = fontSize * 0.78f
+                    val levelWidth = WatermarkFont.BRAND.width(levelText, levelPx, density)
+                    val levelColor = 0xFF9FE060.toInt()
+                    WatermarkFont.BRAND.submit(
+                        ctx, levelText,
+                        (ROW_WIDTH - levelWidth) * 0.5f,
+                        STATS_Y - 1.5f,
+                        levelPx, density,
+                    ) { levelColor }
+                }
+            }
+
+            // Hearts / food / air row
+            if (survival) {
+                val hp = ceil(player.health).toInt().coerceAtLeast(0)
+                val maxHp = ceil(maxOf(player.maxHealth, hp.toFloat())).toInt().coerceAtLeast(2)
+                val absorb = ceil(player.absorptionAmount).toInt().coerceAtLeast(0)
+
+                // Vanilla status sprite variant
+                val prefix = when {
+                    player.hasEffect(net.minecraft.world.effect.MobEffects.POISON) -> "poisoned"
+                    player.hasEffect(net.minecraft.world.effect.MobEffects.WITHER) -> "withered"
+                    player.isFullyFrozen -> "frozen"
+                    else -> ""
+                }
+
+                if (showHearts) {
+                    if (prevHp >= 0 && hp != prevHp) {
+                        val oldHearts = (prevHp + 1) / 2
+                        val newHearts = (hp + 1) / 2
+                        if (hp < prevHp) {
+                            for (index in newHearts until oldHearts) {
+                                val wasHalf = index == oldHearts - 1 && prevHp % 2 == 1
+                                dying += DyingHeart(index, heartSprite(prefix, wasHalf), now)
+                            }
+                        } else {
+                            for (index in oldHearts until newHearts) {
+                                popStarts[index] = now
+                            }
+                        }
+                    }
+                    prevHp = hp
+                    dying.removeIf { now - it.at > DIE_MS }
+
+                    val healthHearts = (maxHp + 1) / 2
+                    val absorbHearts = (absorb + 1) / 2
+                    val totalHearts = healthHearts + absorbHearts
+                    val lowHp = hp in 1..6
+                    val time = timeSeconds()
+                    val shakeX = if (lowHp) sin(time * 47f) * 0.7f else 0f
+                    val shakeY = if (lowHp) cos(time * 41f) * 0.7f else 0f
+
+                    // Vanilla heart sprites in our layout, with our animations
+                    for (index in 0 until totalHearts) {
+                        val column = index % 10
+                        val row = index / 10
+                        val heartX = column * HEART_STEP + shakeX
+                        val heartY = STATS_Y - row * 10f + shakeY
+
+                        var heartScale = 1f
+                        popStarts[index]?.let { startedAt ->
+                            val t = ((now - startedAt) / POP_MS).coerceIn(0f, 1f)
+                            heartScale *= 0.4f + 0.6f * easeOutBack(t)
+                            if (t >= 1f) {
+                                popStarts.remove(index)
+                            }
+                        }
+                        if (lowHp && index < healthHearts) {
+                            heartScale *= 1f + 0.09f * sin(time * 9f + index * 0.9f)
+                        }
+
+                        ctx.pose().pushMatrix()
+                        ctx.pose().translate(heartX + HEART_SIZE * 0.5f, heartY + HEART_SIZE * 0.5f)
+                        ctx.pose().scale(heartScale, heartScale)
+                        ctx.pose().translate(-HEART_SIZE * 0.5f, -HEART_SIZE * 0.5f)
+
+                        ctx.blitSprite(RenderPipelines.GUI_TEXTURED, sprContainer, 0, 0, HEART_SIZE, HEART_SIZE)
+                        if (index < healthHearts) {
+                            val heartHp = hp - index * 2
+                            if (heartHp >= 1) {
+                                ctx.blitSprite(
+                                    RenderPipelines.GUI_TEXTURED,
+                                    heartSprite(prefix, half = heartHp == 1),
+                                    0, 0, HEART_SIZE, HEART_SIZE,
+                                )
+                            }
+                        } else {
+                            val absorbHp = absorb - (index - healthHearts) * 2
+                            if (absorbHp >= 1) {
+                                ctx.blitSprite(
+                                    RenderPipelines.GUI_TEXTURED,
+                                    heartSprite("absorbing", half = absorbHp == 1),
+                                    0, 0, HEART_SIZE, HEART_SIZE,
+                                )
+                            }
+                        }
+
+                        ctx.pose().popMatrix()
+                    }
+
+                    // Dying hearts: fly up, grow and fade out at their old slots
+                    for (heart in dying) {
+                        val t = ((now - heart.at) / DIE_MS).coerceIn(0f, 1f)
+                        val column = heart.index % 10
+                        val row = heart.index / 10
+                        val rise = 9f * t * t + 2f * t
+                        val grow = 1f + 0.35f * t
+                        val alpha = ((1f - t) * 255f).toInt().coerceIn(0, 255)
+
+                        ctx.pose().pushMatrix()
+                        ctx.pose().translate(
+                            column * HEART_STEP + HEART_SIZE * 0.5f,
+                            STATS_Y - row * 10f + HEART_SIZE * 0.5f - rise,
+                        )
+                        ctx.pose().scale(grow, grow)
+                        ctx.pose().translate(-HEART_SIZE * 0.5f, -HEART_SIZE * 0.5f)
+                        ctx.blitSprite(
+                            RenderPipelines.GUI_TEXTURED, heart.sprite,
+                            0, 0, HEART_SIZE, HEART_SIZE,
+                            (alpha shl 24) or 0xFFFFFF,
+                        )
+                        ctx.pose().popMatrix()
+                    }
+                }
+
+                // Food: vanilla sprites in our layout, right-aligned, draining right→left
+                if (showFood) {
+                    val foodLevel = player.foodData.foodLevel
+                    val hunger = player.hasEffect(net.minecraft.world.effect.MobEffects.HUNGER)
+                    val suffix = if (hunger) "_hunger" else ""
+                    for (icon in 0 until 10) {
+                        val iconX = ROW_WIDTH - (icon + 1) * HEART_STEP - 1f
+                        ctx.pose().pushMatrix()
+                        ctx.pose().translate(iconX, STATS_Y)
+                        // Vanilla layering: the empty container (with its dark outline) is always
+                        // drawn first, the full/half drumstick goes on top of it
+                        ctx.blitSprite(
+                            RenderPipelines.GUI_TEXTURED,
+                            Identifier.withDefaultNamespace("hud/food_empty$suffix"),
+                            0, 0, HEART_SIZE, HEART_SIZE,
+                        )
+                        val value = when {
+                            foodLevel > icon * 2 + 1 -> "hud/food_full$suffix"
+                            foodLevel == icon * 2 + 1 -> "hud/food_half$suffix"
+                            else -> null
+                        }
+                        if (value != null) {
+                            ctx.blitSprite(
+                                RenderPipelines.GUI_TEXTURED,
+                                Identifier.withDefaultNamespace(value),
+                                0, 0, HEART_SIZE, HEART_SIZE,
+                            )
+                        }
+                        ctx.pose().popMatrix()
+                    }
+                }
+
+                // Air: our segmented bar above the food row, only when relevant
+                if (showAir && (player.isUnderWater || player.airSupply < player.maxAirSupply)) {
+                    ctx.guiRenderState.addGuiElement(
+                        WatermarkGuiElement(
+                            RenderPipelines.GUI,
+                            TextureSetup.noTexture(),
+                            Matrix3x2f(ctx.pose()),
+                            ctx.scissorStack.peek(),
+                            ctx.watermarkBounds(-2f, STATS_Y - 14f, ROW_WIDTH + 2f, STATS_Y + 2f),
+                        ) { pose ->
+                            segmentBar(
+                                pose, ROW_WIDTH, STATS_Y - 7f,
+                                player.airSupply.coerceAtLeast(0), player.maxAirSupply, PALETTE_AIR,
+                                rightAligned = true,
+                            )
+                        }
+                    )
+                }
+            }
+
+            // Selected item name: vanilla behavior (show on change, then fade), our font, white
+            if (showItemName) {
+                val selected = player.inventory.getSelectedItem()
+                if (selected.isEmpty) {
+                    nameKey = ""
+                } else {
+                    val key = "${player.inventory.selectedSlot}|${selected.hoverName.string}"
+                    if (key != nameKey) {
+                        nameKey = key
+                        nameShownAt = now
+                    }
+                    val elapsed = (now - nameShownAt).toFloat()
+                    if (elapsed < NAME_VISIBLE_MS) {
+                        val nameAlpha = ((NAME_VISIBLE_MS - elapsed) / NAME_FADE_MS).coerceIn(0f, 1f)
+                        if (nameAlpha > 0.02f) {
+                            val name = selected.hoverName.string
+                            val namePx = fontSize * 0.92f
+                            val nameWidth = WatermarkFont.TEXT.width(name, namePx, density)
+                            val nameColor = scaleAlpha(-1, nameAlpha)
+                            WatermarkFont.TEXT.submit(
+                                ctx, name,
+                                (ROW_WIDTH - nameWidth) * 0.5f,
+                                (if (survival) STATS_Y else -2f) - 14f,
+                                namePx, density,
+                            ) { nameColor }
+                        }
+                    }
+                }
+            }
+
+            ctx.pose().popMatrix()
+
+            // Items at a whole device-pixel factor, snapped to the grid (crisp at any scale)
+            val guiScaleF = mc.window.guiScale.toFloat().coerceAtLeast(1f)
+            val itemFactor = Math.round(scale * guiScaleF).coerceAtLeast(1)
+            val itemGuiScale = itemFactor / guiScaleF
+            val itemSizeGui = 16f * itemGuiScale
+            for (slot in -1 until SLOT_COUNT) {
+                val stack = if (slot == -1) {
+                    if (!hasOffhand) continue
+                    offhand
+                } else {
+                    player.inventory.getItem(slot)
+                }
+                if (stack.isEmpty) {
+                    continue
+                }
+                val cellLocalX = if (slot == -1) leftLocal else slot * (CELL + CELL_GAP)
+                val inset = (CELL * scale - itemSizeGui) * 0.5f
+                val gx = Math.round((x + cellLocalX * scale + inset) * guiScaleF) / guiScaleF
+                val gy = Math.round((y + inset) * guiScaleF) / guiScaleF
+
+                ctx.pose().pushMatrix()
+                ctx.pose().translate(gx, gy)
+                ctx.pose().scale(itemGuiScale, itemGuiScale)
+                ctx.item(stack, 0, 0)
+                ctx.itemDecorations(mc.font, stack, 0, 0)
+                ctx.pose().popMatrix()
+            }
+        }
+    }
+
+    // =============================================================================================
+    // Armor element (equipment cells with durability bars)
+    // =============================================================================================
+
+    private object ArmorHud : ToggleableValueGroup(this, "Armor", true) {
+
+        private const val CELL_GAP = 3f
+        private const val BAR_HEIGHT = 1.6f
+        private const val BAR_GAP = 1.5f
+
+        private val corner by enumChoice("Corner", Corner.BOTTOM_RIGHT)
+        private var offsetX by float("OffsetX", 6f, 0f..1000f)
+        private var offsetY by float("OffsetY", 40f, 0f..1000f)
+        private val scale by float("Scale", 1f, 0.5f..3f)
+        private val itemScale by float("ItemScale", 1f, 0.5f..3f)
+        private val durabilityBars by boolean("DurabilityBars", true)
+
+        val bounds = PanelBounds()
+
+        @Suppress("unused", "detekt:LongMethod")
+        private val renderHandler = handler<OverlayRenderEvent> { event ->
+            if (HideAppearance.isHidingNow) {
+                return@handler
+            }
+
+            val ctx = event.context
+            val armor = listOf(EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET)
+                .map { player.getItemBySlot(it) }
+            if (armor.all { it.isEmpty } && mc.screen == null) {
+                return@handler
+            }
+
+            val density = density(scale)
+
+            // Icons render at a whole device-pixel factor; cells wrap the icon (crisp pixel art)
+            val guiScaleF = mc.window.guiScale.toFloat().coerceAtLeast(1f)
+            val iconFactor = Math.round(itemScale * guiScaleF).coerceAtLeast(1)
+            val iconGuiScale = iconFactor / guiScaleF
+            val iconLocal = 16f * iconGuiScale / scale
+            val cellSize = iconLocal + 1.5f
+
+            val width = armor.size * cellSize + (armor.size - 1) * CELL_GAP
+            val height = cellSize + if (durabilityBars) BAR_GAP + BAR_HEIGHT else 0f
+
+            // Dragging with the mouse while a screen is open
+            val screenWidth = mc.window.guiScaledWidth.toFloat()
+            val screenHeight = mc.window.guiScaledHeight.toFloat()
+            if (dragging == DragTarget.ARMOR && mc.screen != null) {
+                val newX = mouseGuiX() - grabDX
+                val newY = mouseGuiY() - grabDY
+                offsetX = (if (corner.isRight) screenWidth - newX - width * scale else newX).coerceIn(0f, 1000f)
+                offsetY = (if (corner.isBottom) screenHeight - newY - height * scale else newY).coerceIn(0f, 1000f)
+            }
+
+            val x = if (corner.isRight) screenWidth - offsetX - width * scale else offsetX
+            val y = if (corner.isBottom) screenHeight - offsetY - height * scale else offsetY
+            bounds.set(x, y, width * scale, height * scale)
+
+            ctx.pose().pushMatrix()
+            ctx.pose().translate(x, y)
+            ctx.pose().scale(scale, scale)
+
+            // Cells + durability bars, all in one element
+            val feather = (1f / density.coerceAtLeast(0.01f)).coerceIn(0.2f, 1.5f)
+            val cellTop = scaleAlpha(backgroundTop.argb, 1f)
+            val cellBottom = scaleAlpha(backgroundBottom.argb, 1f)
+            ctx.guiRenderState.addGuiElement(
+                WatermarkGuiElement(
+                    RenderPipelines.GUI,
+                    TextureSetup.noTexture(),
+                    Matrix3x2f(ctx.pose()),
+                    ctx.scissorStack.peek(),
+                    ctx.watermarkBounds(-1f, -1f, width + 1f, height + 1f),
+                ) { pose ->
+                    for ((index, stack) in armor.withIndex()) {
+                        val cellX = index * (cellSize + CELL_GAP)
+                        val cellAt = { vy: Float ->
+                            lerpArgb(cellTop, cellBottom, (vy / cellSize).coerceIn(0f, 1f))
+                        }
+                        val contour = buildContour(cellX, 0f, cellX + cellSize, cellSize, 2f, 0f)
+                        val contourFeather = buildContour(cellX, 0f, cellX + cellSize, cellSize, 2f, feather)
+                        emitFill(contour, cellX + cellSize * 0.5f, cellSize * 0.5f) { vx, vy ->
+                            addVertexWith2DPose(pose, vx, vy).setColor(cellAt(vy))
+                        }
+                        emitRing(
+                            contour, contourFeather,
+                            { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(cellAt(vy)) },
+                            { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(cellAt(vy) and 0xFFFFFF) },
+                        )
+
+                        // Durability bar: green→red by remaining durability
+                        if (durabilityBars && !stack.isEmpty && stack.isDamageableItem) {
+                            val fraction =
+                                1f - stack.damageValue.toFloat() / stack.maxDamage.coerceAtLeast(1)
+                            val barY = cellSize + BAR_GAP
+                            val trackColor = scaleAlpha(0xFF000000.toInt(), 0.35f)
+                            addVertexWith2DPose(pose, cellX, barY).setColor(trackColor)
+                            addVertexWith2DPose(pose, cellX, barY + BAR_HEIGHT).setColor(trackColor)
+                            addVertexWith2DPose(pose, cellX + cellSize, barY + BAR_HEIGHT).setColor(trackColor)
+                            addVertexWith2DPose(pose, cellX + cellSize, barY).setColor(trackColor)
+
+                            val fillWidth = cellSize * fraction.coerceIn(0f, 1f)
+                            if (fillWidth > 0.3f) {
+                                val fillColor = lerpArgb(0xFFE0635F.toInt(), 0xFF7FCB8F.toInt(), fraction)
+                                addVertexWith2DPose(pose, cellX, barY).setColor(fillColor)
+                                addVertexWith2DPose(pose, cellX, barY + BAR_HEIGHT).setColor(fillColor)
+                                addVertexWith2DPose(pose, cellX + fillWidth, barY + BAR_HEIGHT).setColor(fillColor)
+                                addVertexWith2DPose(pose, cellX + fillWidth, barY).setColor(fillColor)
+                            }
+                        }
+                    }
+                }
+            )
+
+            ctx.pose().popMatrix()
+
+            // Items at the whole device-pixel factor, origins snapped to the grid
+            val itemSizeGui = 16f * iconGuiScale
+            for ((index, stack) in armor.withIndex()) {
+                if (stack.isEmpty) {
+                    continue
+                }
+                val cellGuiX = x + index * (cellSize + CELL_GAP) * scale
+                val inset = (cellSize * scale - itemSizeGui) * 0.5f
+                val gx = Math.round((cellGuiX + inset) * guiScaleF) / guiScaleF
+                val gy = Math.round((y + inset) * guiScaleF) / guiScaleF
+
+                ctx.pose().pushMatrix()
+                ctx.pose().translate(gx, gy)
+                ctx.pose().scale(iconGuiScale, iconGuiScale)
+                ctx.item(stack, 0, 0)
+                ctx.pose().popMatrix()
+            }
+        }
+    }
+
+    // =============================================================================================
+    // Counters element (PvP item counters: totems / gapples / pearls / arrows)
+    // =============================================================================================
+
+    private object CountersHud : ToggleableValueGroup(this, "Counters", true) {
+
+        private const val CELL_GAP = 3f
+
+        private val corner by enumChoice("Corner", Corner.BOTTOM_RIGHT)
+        private var offsetX by float("OffsetX", 6f, 0f..1000f)
+        private var offsetY by float("OffsetY", 80f, 0f..1000f)
+        private val scale by float("Scale", 1f, 0.5f..3f)
+        private val itemScale by float("ItemScale", 1f, 0.5f..3f)
+
+        val bounds = PanelBounds()
+
+        private val TRACKED = listOf(
+            net.minecraft.world.item.Items.TOTEM_OF_UNDYING,
+            net.minecraft.world.item.Items.ENCHANTED_GOLDEN_APPLE,
+            net.minecraft.world.item.Items.GOLDEN_APPLE,
+            net.minecraft.world.item.Items.ENDER_PEARL,
+            net.minecraft.world.item.Items.ARROW,
+        )
+
+        @Suppress("unused", "detekt:LongMethod")
+        private val renderHandler = handler<OverlayRenderEvent> { event ->
+            if (HideAppearance.isHidingNow) {
+                return@handler
+            }
+
+            val ctx = event.context
+
+            // Count tracked items across the whole inventory (incl. offhand)
+            val counts = IntArray(TRACKED.size)
+            val inventory = player.inventory
+            for (slot in 0 until inventory.containerSize) {
+                val stack = inventory.getItem(slot)
+                if (stack.isEmpty) {
+                    continue
+                }
+                val index = TRACKED.indexOf(stack.item)
+                if (index >= 0) {
+                    counts[index] += stack.count
+                }
+            }
+
+            // Visible entries; while a screen is open all cells show, so the panel is draggable
+            val editing = mc.screen != null
+            val visible = TRACKED.indices.filter { editing || counts[it] > 0 }
+            if (visible.isEmpty()) {
+                return@handler
+            }
+
+            val density = density(scale)
+            val guiScaleF = mc.window.guiScale.toFloat().coerceAtLeast(1f)
+            val iconFactor = Math.round(itemScale * guiScaleF).coerceAtLeast(1)
+            val iconGuiScale = iconFactor / guiScaleF
+            val iconLocal = 16f * iconGuiScale / scale
+            val cellSize = iconLocal + 1.5f
+
+            val width = visible.size * cellSize + (visible.size - 1) * CELL_GAP
+            val height = cellSize
+
+            // Dragging with the mouse while a screen is open
+            val screenWidth = mc.window.guiScaledWidth.toFloat()
+            val screenHeight = mc.window.guiScaledHeight.toFloat()
+            if (dragging == DragTarget.COUNTERS && mc.screen != null) {
+                val newX = mouseGuiX() - grabDX
+                val newY = mouseGuiY() - grabDY
+                offsetX = (if (corner.isRight) screenWidth - newX - width * scale else newX).coerceIn(0f, 1000f)
+                offsetY = (if (corner.isBottom) screenHeight - newY - height * scale else newY).coerceIn(0f, 1000f)
+            }
+
+            val x = if (corner.isRight) screenWidth - offsetX - width * scale else offsetX
+            val y = if (corner.isBottom) screenHeight - offsetY - height * scale else offsetY
+            bounds.set(x, y, width * scale, height * scale)
+
+            ctx.pose().pushMatrix()
+            ctx.pose().translate(x, y)
+            ctx.pose().scale(scale, scale)
+
+            // Cells in one element
+            val feather = (1f / density.coerceAtLeast(0.01f)).coerceIn(0.2f, 1.5f)
+            val cellTop = scaleAlpha(backgroundTop.argb, 1f)
+            val cellBottom = scaleAlpha(backgroundBottom.argb, 1f)
+            ctx.guiRenderState.addGuiElement(
+                WatermarkGuiElement(
+                    RenderPipelines.GUI,
+                    TextureSetup.noTexture(),
+                    Matrix3x2f(ctx.pose()),
+                    ctx.scissorStack.peek(),
+                    ctx.watermarkBounds(-1f, -1f, width + 1f, height + 1f),
+                ) { pose ->
+                    for (position in visible.indices) {
+                        val cellX = position * (cellSize + CELL_GAP)
+                        val cellAt = { vy: Float ->
+                            lerpArgb(cellTop, cellBottom, (vy / cellSize).coerceIn(0f, 1f))
+                        }
+                        val contour = buildContour(cellX, 0f, cellX + cellSize, cellSize, 2f, 0f)
+                        val contourFeather = buildContour(cellX, 0f, cellX + cellSize, cellSize, 2f, feather)
+                        emitFill(contour, cellX + cellSize * 0.5f, cellSize * 0.5f) { vx, vy ->
+                            addVertexWith2DPose(pose, vx, vy).setColor(cellAt(vy))
+                        }
+                        emitRing(
+                            contour, contourFeather,
+                            { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(cellAt(vy)) },
+                            { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(cellAt(vy) and 0xFFFFFF) },
+                        )
+                    }
+                }
+            )
+
+            // Counts (our font, bottom-right inside each cell)
+            val countPx = fontSize * 0.68f
+            for ((position, trackedIndex) in visible.withIndex()) {
+                val count = counts[trackedIndex]
+                if (count <= 0) {
+                    continue
+                }
+                val text = count.toString()
+                val textWidth = WatermarkFont.TEXT.width(text, countPx, density)
+                val textHeight = WatermarkFont.TEXT.lineHeight(countPx, density)
+                WatermarkFont.TEXT.submit(
+                    ctx, text,
+                    position * (cellSize + CELL_GAP) + cellSize - textWidth - 1f,
+                    cellSize - textHeight - 0.3f,
+                    countPx, density,
+                ) { -1 }
+            }
+
+            ctx.pose().popMatrix()
+
+            // Icons at a whole device-pixel factor, snapped to the grid
+            val itemSizeGui = 16f * iconGuiScale
+            for ((position, trackedIndex) in visible.withIndex()) {
+                val cellGuiX = x + position * (cellSize + CELL_GAP) * scale
+                val inset = (cellSize * scale - itemSizeGui) * 0.5f
+                val gx = Math.round((cellGuiX + inset) * guiScaleF) / guiScaleF
+                val gy = Math.round((y + inset) * guiScaleF) / guiScaleF
+
+                ctx.pose().pushMatrix()
+                ctx.pose().translate(gx, gy)
+                ctx.pose().scale(iconGuiScale, iconGuiScale)
+                ctx.item(TRACKED[trackedIndex].defaultInstance, 0, 0)
+                ctx.pose().popMatrix()
+            }
+
+            submitEditOverlay(ctx, bounds, DragTarget.COUNTERS)
+        }
+    }
+
+    // =============================================================================================
+    // Scoreboard element (restyled server sidebar)
+    // =============================================================================================
+
+    private object ScoreboardHud : ToggleableValueGroup(this, "Scoreboard", true) {
+
+        private const val PAD_X = 7f
+        private const val PAD_Y = 5f
+        private const val ROW_GAP = 2.5f
+        private const val TITLE_GAP = 4f
+        private const val MAX_ROWS = 15
+        private const val SIZE_SMOOTH_SPEED = 12f
+
+        private val corner by enumChoice("Corner", Corner.TOP_RIGHT)
+        private var offsetX by float("OffsetX", 6f, 0f..1000f)
+        private var offsetY by float("OffsetY", 120f, 0f..1000f)
+        private val scale by float("Scale", 1f, 0.5f..3f)
+        private val showScores by boolean("ShowScores", false)
+
+        val bounds = PanelBounds()
+
+        private var smoothWidth = -1f
+        private var lastSizeNs = 0L
+
+        /** A styled text run: vanilla color codes from the server are preserved. */
+        private class Run(val text: String, val argb: Int)
+
+        private fun flatten(component: net.minecraft.network.chat.Component): List<Run> {
+            val runs = ArrayList<Run>(4)
+            component.visit(
+                { style, text ->
+                    if (text.isNotEmpty()) {
+                        val rgb = style.color?.value ?: 0xFFFFFF
+                        runs += Run(text, 0xFF000000.toInt() or rgb)
+                    }
+                    java.util.Optional.empty<Unit>()
+                },
+                net.minecraft.network.chat.Style.EMPTY,
+            )
+            return parseLegacy(runs)
+        }
+
+        /**
+         * Splits legacy "§x" color codes that servers embed as literal text into colored runs
+         * (otherwise '§' renders as a fallback '?' followed by the code character).
+         */
+        private fun parseLegacy(runs: List<Run>): List<Run> {
+            if (runs.none { '§' in it.text }) {
+                return runs
+            }
+            val out = ArrayList<Run>(runs.size + 4)
+            for (run in runs) {
+                var color = run.argb
+                val text = run.text
+                val builder = StringBuilder(text.length)
+                var i = 0
+                while (i < text.length) {
+                    val char = text[i]
+                    if (char == '§' && i + 1 < text.length) {
+                        if (builder.isNotEmpty()) {
+                            out += Run(builder.toString(), color)
+                            builder.setLength(0)
+                        }
+                        val formatting = net.minecraft.ChatFormatting.getByCode(text[i + 1])
+                        color = when {
+                            formatting == null -> color
+                            formatting == net.minecraft.ChatFormatting.RESET -> run.argb
+                            formatting.isColor -> 0xFF000000.toInt() or (formatting.color ?: 0xFFFFFF)
+                            else -> color // bold/italic/etc — keep the color, drop the code
+                        }
+                        i += 2
+                    } else {
+                        builder.append(char)
+                        i++
+                    }
+                }
+                if (builder.isNotEmpty()) {
+                    out += Run(builder.toString(), color)
+                }
+            }
+            return out
+        }
+
+        /**
+         * Run width: our Inter when every glyph is covered, otherwise the vanilla font (which
+         * resolves server resource-pack/custom font glyphs).
+         */
+        private fun runWidth(run: Run, px: Float, density: Float): Float =
+            if (WatermarkFont.TEXT.canRender(run.text, px, density)) {
+                WatermarkFont.TEXT.width(run.text, px, density)
+            } else {
+                mc.font.width(run.text) * (px / 9f)
+            }
+
+        /** Draws a run with Inter, or with the vanilla font when glyphs aren't covered. */
+        @Suppress("LongParameterList")
+        private fun drawRun(
+            ctx: GuiGraphicsExtractor,
+            run: Run,
+            x: Float,
+            y: Float,
+            px: Float,
+            density: Float,
+            bold: Boolean,
+        ): Float {
+            val face = if (bold) WatermarkFont.BRAND else WatermarkFont.TEXT
+            if (face.canRender(run.text, px, density)) {
+                val color = run.argb
+                face.submit(ctx, run.text, x, y, px, density) { color }
+                return face.width(run.text, px, density)
+            }
+
+            // Vanilla fallback: handles custom server fonts and exotic glyphs
+            val factor = px / 9f
+            ctx.pose().pushMatrix()
+            ctx.pose().translate(x, y)
+            ctx.pose().scale(factor, factor)
+            ctx.text(mc.font, run.text, 0, 0, run.argb)
+            ctx.pose().popMatrix()
+            return mc.font.width(run.text) * factor
+        }
+
+        @Suppress("unused", "detekt:LongMethod", "detekt:CognitiveComplexMethod")
+        private val renderHandler = handler<OverlayRenderEvent> { event ->
+            if (HideAppearance.isHidingNow) {
+                return@handler
+            }
+
+            val ctx = event.context
+            val scoreboard = world.scoreboard
+            val objective = scoreboard.getDisplayObjective(net.minecraft.world.scores.DisplaySlot.SIDEBAR)
+                ?: return@handler
+
+            // Same data the vanilla sidebar shows: visible entries, score-descending, capped
+            val entries = scoreboard.listPlayerScores(objective)
+                .filter { !it.isHidden }
+                .sortedWith(compareByDescending<net.minecraft.world.scores.PlayerScoreEntry> { it.value() }
+                    .thenBy { it.owner() })
+                .take(MAX_ROWS)
+
+            val titleRuns = flatten(objective.displayName)
+            val rowRuns = entries.map { entry ->
+                val team = scoreboard.getPlayersTeam(entry.owner())
+                val name = net.minecraft.world.scores.PlayerTeam.formatNameForTeam(
+                    team,
+                    entry.display() ?: entry.ownerName(),
+                )
+                flatten(name) to entry.value()
+            }
+
+            val px = fontSize * 0.92f
+            val density = density(scale)
+            val textHeight = WatermarkFont.TEXT.lineHeight(px, density)
+
+            // Layout (smooth width; scores measured with digit-stable samples)
+            fun runsWidth(runs: List<Run>): Float {
+                var total = 0f
+                for (run in runs) {
+                    total += runWidth(run, px, density)
+                }
+                return total
+            }
+
+            var innerWidth = maxOf(60f, runsWidth(titleRuns))
+            val scoreWidths = FloatArray(rowRuns.size)
+            for ((index, row) in rowRuns.withIndex()) {
+                var rowWidth = runsWidth(row.first)
+                if (showScores) {
+                    val sample = String(CharArray(row.second.toString().length) { '0' })
+                    scoreWidths[index] = WatermarkFont.TEXT.width(sample, px, density)
+                    rowWidth += 10f + scoreWidths[index]
+                }
+                innerWidth = maxOf(innerWidth, rowWidth)
+            }
+            innerWidth = Math.round(innerWidth * 2f) / 2f
+
+            val targetWidth = PAD_X * 2f + innerWidth
+            val height = PAD_Y * 2f + textHeight + TITLE_GAP +
+                rowRuns.size * (textHeight + ROW_GAP) - ROW_GAP
+
+            val nowNs = System.nanoTime()
+            val dt = if (lastSizeNs == 0L) {
+                1f / 60f
+            } else {
+                ((nowNs - lastSizeNs) / 1_000_000_000.0).toFloat().coerceIn(0f, 0.1f)
+            }
+            lastSizeNs = nowNs
+            if (smoothWidth < 0f) {
+                smoothWidth = targetWidth
+            }
+            smoothWidth += (targetWidth - smoothWidth) * (1f - kotlin.math.exp(-SIZE_SMOOTH_SPEED * dt))
+            if (kotlin.math.abs(targetWidth - smoothWidth) < 0.1f) {
+                smoothWidth = targetWidth
+            }
+            val width = smoothWidth
+
+            // Dragging with the mouse while a screen is open
+            val screenWidth = mc.window.guiScaledWidth.toFloat()
+            val screenHeight = mc.window.guiScaledHeight.toFloat()
+            if (dragging == DragTarget.SCOREBOARD && mc.screen != null) {
+                val newX = mouseGuiX() - grabDX
+                val newY = mouseGuiY() - grabDY
+                offsetX = (if (corner.isRight) screenWidth - newX - width * scale else newX).coerceIn(0f, 1000f)
+                offsetY = (if (corner.isBottom) screenHeight - newY - height * scale else newY).coerceIn(0f, 1000f)
+            }
+
+            val x = if (corner.isRight) screenWidth - offsetX - width * scale else offsetX
+            val y = if (corner.isBottom) screenHeight - offsetY - height * scale else offsetY
+            bounds.set(x, y, width * scale, height * scale)
+
+            val glassSetup = requestGlass(ctx, event)
+
+            ctx.pose().pushMatrix()
+            ctx.pose().translate(x, y)
+            ctx.pose().scale(scale, scale)
+
+            drawGlassPanel(ctx, width, height, 1f, density, glassSetup)
+
+            // Title, centered, in the bold face (server colors preserved)
+            val titleWidth = runsWidth(titleRuns)
+            var titleX = (width - titleWidth) * 0.5f
+            for (run in titleRuns) {
+                titleX += drawRun(ctx, run, titleX, PAD_Y, px, density, bold = true)
+            }
+
+            // Rows
+            var rowY = PAD_Y + textHeight + TITLE_GAP
+            for ((index, row) in rowRuns.withIndex()) {
+                var runX = PAD_X
+                for (run in row.first) {
+                    runX += drawRun(ctx, run, runX, rowY, px, density, bold = false)
+                }
+                if (showScores) {
+                    val scoreText = row.second.toString()
+                    val scoreColor = scaleAlpha(accentTo.argb, 0.9f)
+                    WatermarkFont.TEXT.submit(
+                        ctx, scoreText,
+                        width - PAD_X - WatermarkFont.TEXT.width(scoreText, px, density), rowY, px, density,
+                    ) { scoreColor }
+                }
+                rowY += textHeight + ROW_GAP
+            }
+
+            ctx.pose().popMatrix()
+        }
+    }
+
+    // =============================================================================================
+    // Keystrokes element
+    // =============================================================================================
+
+    private object KeystrokesHud : ToggleableValueGroup(this, "Keystrokes", true) {
+
+        private const val KEY_SIZE = 17f
+        private const val GAP = 2f
+        private const val SPACE_HEIGHT = 8f
+        private const val MOUSE_HEIGHT = 13f
+
+        private val corner by enumChoice("Corner", Corner.TOP_RIGHT)
+        private var offsetX by float("OffsetX", 8f, 0f..1000f)
+        private var offsetY by float("OffsetY", 150f, 0f..1000f)
+        private val scale by float("Scale", 1f, 0.5f..3f)
+        private val showSpace by boolean("ShowSpace", true)
+        private val showMouse by boolean("ShowMouse", true)
+        private val showCps by boolean("ShowCPS", true)
+
+        val bounds = PanelBounds()
+
+        // Smooth press highlight per cell + click times for CPS
+        private val pressFactors = HashMap<String, Float>()
+        private val leftClicks = ArrayDeque<Long>()
+        private val rightClicks = ArrayDeque<Long>()
+        private var lastFrameNs = 0L
+
+        private class Cell(
+            val id: String,
+            val label: String,
+            val pressed: Boolean,
+            val x: Float,
+            val y: Float,
+            val width: Float,
+            val height: Float,
+            val cps: Int = -1,
+        )
+
+        @Suppress("unused")
+        private val clickHandler = handler<MouseButtonEvent> { event ->
+            if (event.action == 1 && mc.screen == null) {
+                when (event.button) {
+                    0 -> leftClicks.addLast(System.currentTimeMillis())
+                    1 -> rightClicks.addLast(System.currentTimeMillis())
+                }
+            }
+        }
+
+        /** Always-English key label from the key identifier ("key.keyboard.w" → "W"). */
+        private fun keyLabel(mapping: net.minecraft.client.KeyMapping): String {
+            val id = mapping.saveString()
+                .removePrefix("key.keyboard.")
+                .removePrefix("key.mouse.")
+            return id.substringAfterLast('.').uppercase().take(3)
+        }
+
+        private fun cpsOf(clicks: ArrayDeque<Long>, now: Long): Int {
+            while (clicks.isNotEmpty() && now - clicks.first() > 1000L) {
+                clicks.removeFirst()
+            }
+            return clicks.size
+        }
+
+        @Suppress("unused", "detekt:LongMethod")
+        private val renderHandler = handler<OverlayRenderEvent> { event ->
+            if (HideAppearance.isHidingNow) {
+                return@handler
+            }
+
+            val ctx = event.context
+            val now = System.currentTimeMillis()
+            val density = density(scale)
+            val options = mc.options
+
+            // Layout: [W] / [A][S][D] / [space] / [LMB][RMB]
+            val width = KEY_SIZE * 3f + GAP * 2f
+            val cells = ArrayList<Cell>(7)
+            var layoutY = 0f
+            cells += Cell("W", keyLabel(options.keyUp), options.keyUp.isDown, KEY_SIZE + GAP, layoutY, KEY_SIZE, KEY_SIZE)
+            layoutY += KEY_SIZE + GAP
+            cells += Cell("A", keyLabel(options.keyLeft), options.keyLeft.isDown, 0f, layoutY, KEY_SIZE, KEY_SIZE)
+            cells += Cell("S", keyLabel(options.keyDown), options.keyDown.isDown, KEY_SIZE + GAP, layoutY, KEY_SIZE, KEY_SIZE)
+            cells += Cell("D", keyLabel(options.keyRight), options.keyRight.isDown, (KEY_SIZE + GAP) * 2f, layoutY, KEY_SIZE, KEY_SIZE)
+            layoutY += KEY_SIZE + GAP
+            if (showSpace) {
+                cells += Cell("Space", "—", options.keyJump.isDown, 0f, layoutY, width, SPACE_HEIGHT)
+                layoutY += SPACE_HEIGHT + GAP
+            }
+            if (showMouse) {
+                val mouseWidth = (width - GAP) * 0.5f
+                val lcps = cpsOf(leftClicks, now)
+                val rcps = cpsOf(rightClicks, now)
+                cells += Cell("LMB", txtLmb, options.keyAttack.isDown, 0f, layoutY, mouseWidth, MOUSE_HEIGHT, lcps)
+                cells += Cell("RMB", txtRmb, options.keyUse.isDown, mouseWidth + GAP, layoutY, mouseWidth, MOUSE_HEIGHT, rcps)
+                layoutY += MOUSE_HEIGHT + GAP
+            }
+            val height = layoutY - GAP
+
+            // Smooth press factors (fast in, slower out)
+            val nowNs = System.nanoTime()
+            val dt = if (lastFrameNs == 0L) {
+                1f / 60f
+            } else {
+                ((nowNs - lastFrameNs) / 1_000_000_000.0).toFloat().coerceIn(0f, 0.1f)
+            }
+            lastFrameNs = nowNs
+            for (cell in cells) {
+                val current = pressFactors.getOrDefault(cell.id, 0f)
+                val target = if (cell.pressed) 1f else 0f
+                val speed = if (cell.pressed) 28f else 12f
+                val next = current + (target - current) * (1f - kotlin.math.exp(-speed * dt))
+                pressFactors[cell.id] = if (kotlin.math.abs(next - target) < 0.01f) target else next
+            }
+
+            // Dragging with the mouse while a screen is open
+            val screenWidth = mc.window.guiScaledWidth.toFloat()
+            val screenHeight = mc.window.guiScaledHeight.toFloat()
+            if (dragging == DragTarget.KEYSTROKES && mc.screen != null) {
+                val newX = mouseGuiX() - grabDX
+                val newY = mouseGuiY() - grabDY
+                offsetX = (if (corner.isRight) screenWidth - newX - width * scale else newX).coerceIn(0f, 1000f)
+                offsetY = (if (corner.isBottom) screenHeight - newY - height * scale else newY).coerceIn(0f, 1000f)
+            }
+
+            val x = if (corner.isRight) screenWidth - offsetX - width * scale else offsetX
+            val y = if (corner.isBottom) screenHeight - offsetY - height * scale else offsetY
+            bounds.set(x, y, width * scale, height * scale)
+
+            val glassSetup = requestGlass(ctx, event)
+            val labelPx = fontSize * 0.72f
+
+            for (cell in cells) {
+                val press = pressFactors.getOrDefault(cell.id, 0f)
+
+                ctx.pose().pushMatrix()
+                ctx.pose().translate(x + cell.x * scale, y + cell.y * scale)
+                ctx.pose().scale(scale, scale)
+
+                drawGlassPanel(ctx, cell.width, cell.height, 1f, density, glassSetup)
+
+                // Press highlight: accent ink filling the key
+                if (press > 0.01f) {
+                    submitPressOverlay(ctx, cell.width, cell.height, density, press)
+                }
+
+                // Label (+ CPS on the mouse buttons), centered
+                val label = if (showCps && cell.cps >= 0 && cell.cps > 0) "${cell.label} ${cell.cps}" else cell.label
+                val labelWidth = WatermarkFont.BRAND.width(label, labelPx, density)
+                val labelHeight = WatermarkFont.BRAND.lineHeight(labelPx, density)
+                if (cell.id != "Space") {
+                    val labelArgb = lerpArgb(scaleAlpha(-1, 0.85f), -1, press)
+                    WatermarkFont.BRAND.submit(
+                        ctx, label,
+                        (cell.width - labelWidth) * 0.5f,
+                        (cell.height - labelHeight) * 0.5f,
+                        labelPx, density,
+                    ) { labelArgb }
+                } else {
+                    // The space bar shows a small centered dash instead of text
+                    val dashWidth = cell.width * 0.25f
+                    val dashColor = lerpArgb(scaleAlpha(-1, 0.55f), -1, press)
+                    ctx.guiRenderState.addGuiElement(
+                        WatermarkGuiElement(
+                            RenderPipelines.GUI,
+                            TextureSetup.noTexture(),
+                            Matrix3x2f(ctx.pose()),
+                            ctx.scissorStack.peek(),
+                            ctx.watermarkBounds(0f, 0f, cell.width, cell.height),
+                        ) { pose ->
+                            val dashX = (cell.width - dashWidth) * 0.5f
+                            val dashY = cell.height * 0.5f - 0.6f
+                            addVertexWith2DPose(pose, dashX, dashY).setColor(dashColor)
+                            addVertexWith2DPose(pose, dashX, dashY + 1.2f).setColor(dashColor)
+                            addVertexWith2DPose(pose, dashX + dashWidth, dashY + 1.2f).setColor(dashColor)
+                            addVertexWith2DPose(pose, dashX + dashWidth, dashY).setColor(dashColor)
+                        }
+                    )
+                }
+
+                ctx.pose().popMatrix()
+            }
+        }
+
+        /** Accent overlay filling the key while pressed, fading out smoothly on release. */
+        private fun submitPressOverlay(
+            ctx: GuiGraphicsExtractor,
+            width: Float,
+            height: Float,
+            density: Float,
+            press: Float,
+        ) {
+            val feather = (1f / density.coerceAtLeast(0.01f)).coerceIn(0.2f, 1.5f)
+            val r = radius.coerceIn(0f, minOf(width, height) * 0.5f)
+            val argb = scaleAlpha(accentAt(0.3f, 1f), 0.38f * press)
+            val contour = buildContour(0f, 0f, width, height, r, 0f)
+            val contourFeather = buildContour(0f, 0f, width, height, r, feather)
+
+            ctx.guiRenderState.addGuiElement(
+                WatermarkGuiElement(
+                    RenderPipelines.GUI,
+                    TextureSetup.noTexture(),
+                    Matrix3x2f(ctx.pose()),
+                    ctx.scissorStack.peek(),
+                    ctx.watermarkBounds(-1f, -1f, width + 1f, height + 1f),
+                ) { pose ->
+                    emitFill(contour, width * 0.5f, height * 0.5f) { vx, vy ->
+                        addVertexWith2DPose(pose, vx, vy).setColor(argb)
+                    }
+                    emitRing(
+                        contour, contourFeather,
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(argb) },
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(argb and 0xFFFFFF) },
+                    )
+                }
+            )
+        }
+    }
+
+    // =============================================================================================
+    // Shared glass panel renderer (own render states on the vanilla GUI pipeline)
+    // =============================================================================================
+
+    /**
+     * Submits a glass panel at local (0,0)–(width,height): optional blurred-background fill,
+     * concentric feathered drop shadow, vertical-gradient body, AA edge feather, optional
+     * logo glow and section separators.
+     */
+    @Suppress("LongParameterList", "detekt:LongMethod")
+    private fun drawGlassPanel(
+        ctx: GuiGraphicsExtractor,
+        width: Float,
+        height: Float,
+        alphaF: Float,
+        density: Float,
+        glassSetup: TextureSetup?,
+        glowCenterX: Float = 0f,
+        glowCenterY: Float = 0f,
+        glowRadius: Float = 0f,
+        glowColor: Int = 0,
+        separators: List<Float> = emptyList(),
+    ) {
+        val r = radius.coerceIn(0f, minOf(width, height) * 0.5f)
+
+        // One device pixel in local units — used for the antialiasing feather
+        val feather = (1f / density.coerceAtLeast(0.01f)).coerceIn(0.2f, 1.5f)
+
+        // With glass under it, the body tint can be lighter
+        val bodyAlpha = (if (glassSetup != null) 0.7f else 1f) * alphaF
+        val top = scaleAlpha(backgroundTop.argb, bodyAlpha)
+        val bottom = scaleAlpha(backgroundBottom.argb, bodyAlpha)
+        val bodyColorAt = { yy: Float -> lerpArgb(top, bottom, (yy / height).coerceIn(0f, 1f)) }
+        val shadowMargin = SHADOW_SPREAD + 2f
+
+        // Smooth contour rings of the panel shape, shared by all layers
+        val edge = buildContour(0f, 0f, width, height, r, 0f)
+        val edgeFeather = buildContour(0f, 0f, width, height, r, feather)
+
+        // Glass: blurred background sampled only inside the rounded panel
+        if (glassSetup != null) {
+            val poseSnapshot = Matrix3x2f(ctx.pose())
+            val guiScale = mc.window.guiScale.toFloat()
+            val texWidth = WatermarkGlass.textureWidth.toFloat()
+            val texHeight = WatermarkGlass.textureHeight.toFloat()
+            if (texWidth > 0f && texHeight > 0f) {
+                // Local → device-pixel → UV (the render target texture is y-flipped)
+                val uAt = { lx: Float -> (poseSnapshot.m00 * lx + poseSnapshot.m20) * guiScale / texWidth }
+                val vAt = { ly: Float -> 1f - (poseSnapshot.m11 * ly + poseSnapshot.m21) * guiScale / texHeight }
+                val tint = scaleAlpha(-1, alphaF)
+
+                ctx.guiRenderState.addGuiElement(
+                    WatermarkGuiElement(
+                        RenderPipelines.GUI_TEXTURED,
+                        glassSetup,
+                        poseSnapshot,
+                        ctx.scissorStack.peek(),
+                        ctx.watermarkBounds(0f, 0f, width, height),
+                    ) { pose ->
+                        emitFill(edge, width * 0.5f, height * 0.5f) { vx, vy ->
+                            addVertexWith2DPose(pose, vx, vy).setUv(uAt(vx), vAt(vy)).setColor(tint)
+                        }
+                    }
+                )
+            }
+        }
+
+        ctx.guiRenderState.addGuiElement(
+            WatermarkGuiElement(
+                RenderPipelines.GUI,
+                TextureSetup.noTexture(),
+                Matrix3x2f(ctx.pose()),
+                ctx.scissorStack.peek(),
+                ctx.watermarkBounds(-shadowMargin, -shadowMargin, width + shadowMargin, height + shadowMargin),
+            ) { pose ->
+                // Soft drop shadow: concentric feathered rings with quadratic falloff.
+                // Starts just outside the AA feather so it never thickens the edge itself.
+                if (shadowOpacity > 0f) {
+                    val shadowAlphaAt = { d: Float ->
+                        val falloff = 1f - (d / SHADOW_SPREAD).coerceIn(0f, 1f)
+                        shadowOpacity * 0.45f * falloff * falloff * alphaF
+                    }
+                    var innerRing = buildContour(0f, 0f, width, height, r, feather)
+                    var innerD = 0f
+                    for (ring in 1..SHADOW_RINGS) {
+                        val outerD = SHADOW_SPREAD * ring / SHADOW_RINGS
+                        val outerRing = buildContour(0f, 0f, width, height, r, feather + outerD)
+                        val innerColor = scaleAlpha(0xFF000000.toInt(), shadowAlphaAt(innerD))
+                        val outerColor = scaleAlpha(0xFF000000.toInt(), shadowAlphaAt(outerD))
+                        emitRing(
+                            innerRing, outerRing,
+                            { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(innerColor) },
+                            { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(outerColor) },
+                        )
+                        innerRing = outerRing
+                        innerD = outerD
+                    }
+                }
+
+                // Body tint with vertical gradient (over the glass, if any)
+                emitFill(edge, width * 0.5f, height * 0.5f) { vx, vy ->
+                    addVertexWith2DPose(pose, vx, vy).setColor(bodyColorAt(vy))
+                }
+
+                // Antialiasing feather: one device pixel fading to transparent outside the edge
+                emitRing(
+                    edge, edgeFeather,
+                    { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(bodyColorAt(vy)) },
+                    { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(bodyColorAt(vy) and 0xFFFFFF) },
+                )
+
+                // Soft radial glow behind the droplet
+                if (glowColor != 0) {
+                    radialGlow(pose, glowCenterX, glowCenterY, glowRadius, glowColor)
+                }
+
+                // Section separators
+                if (separators.isNotEmpty()) {
+                    val separatorColor = scaleAlpha(0xFFFFFFFF.toInt(), 0.16f * alphaF)
+                    val separatorTop = height * 0.28f
+                    val separatorBottom = height * 0.72f
+                    val separatorWidth = 0.8f
+                    for (separatorX in separators) {
+                        addVertexWith2DPose(pose, separatorX, separatorTop).setColor(separatorColor)
+                        addVertexWith2DPose(pose, separatorX, separatorBottom).setColor(separatorColor)
+                        addVertexWith2DPose(pose, separatorX + separatorWidth, separatorBottom)
+                            .setColor(separatorColor)
+                        addVertexWith2DPose(pose, separatorX + separatorWidth, separatorTop).setColor(separatorColor)
+                    }
+                }
+            }
+        )
+    }
+
+    // --- Contour geometry ------------------------------------------------------------------------
+
+    /**
+     * Builds the rounded-rect contour as a closed point loop (x/y interleaved): four corner
+     * arcs sampled with [CORNER_SEGMENTS] steps each, walked with decreasing angles so that
+     * fans and rings built from it match the GUI quad winding. [offset] expands (positive)
+     * or insets (negative) the whole contour; [dy] shifts it vertically.
+     */
+    @Suppress("LongParameterList")
+    private fun buildContour(
+        x0: Float,
+        y0: Float,
+        x1: Float,
+        y1: Float,
+        r: Float,
+        offset: Float,
+        dy: Float = 0f,
+    ): FloatArray {
+        val rr = (r + offset).coerceAtLeast(0.01f)
+        val corners = floatArrayOf(
+            x0 + r, y0 + r, 270f, 180f, // top-left
+            x0 + r, y1 - r, 180f, 90f, // bottom-left
+            x1 - r, y1 - r, 90f, 0f, // bottom-right
+            x1 - r, y0 + r, 360f, 270f, // top-right
+        )
+
+        val points = FloatArray((CORNER_SEGMENTS + 1) * 4 * 2)
+        var index = 0
+        for (corner in 0 until 4) {
+            val cx = corners[corner * 4]
+            val cy = corners[corner * 4 + 1] + dy
+            val from = corners[corner * 4 + 2]
+            val step = (corners[corner * 4 + 3] - from) / CORNER_SEGMENTS
+            for (i in 0..CORNER_SEGMENTS) {
+                val angle = Math.toRadians((from + step * i).toDouble())
+                points[index++] = cx + rr * cos(angle).toFloat()
+                points[index++] = cy + rr * sin(angle).toFloat()
+            }
+        }
+        return points
+    }
+
+    /** Fan fill of a closed contour from its center; [vertexAt] writes one full vertex. */
+    private inline fun emitFill(
+        points: FloatArray,
+        centerX: Float,
+        centerY: Float,
+        crossinline vertexAt: (Float, Float) -> Unit,
+    ) {
+        val count = points.size / 2
+        for (i in 0 until count) {
+            val j = (i + 1) % count
+            vertexAt(centerX, centerY)
+            vertexAt(points[i * 2], points[i * 2 + 1])
+            vertexAt(points[j * 2], points[j * 2 + 1])
+            vertexAt(points[j * 2], points[j * 2 + 1])
+        }
+    }
+
+    /** Quad strip between two matching contours (inner→outer), e.g. feathers and shadow rings. */
+    private inline fun emitRing(
+        inner: FloatArray,
+        outer: FloatArray,
+        crossinline vertexInner: (Float, Float) -> Unit,
+        crossinline vertexOuter: (Float, Float) -> Unit,
+    ) {
+        val count = inner.size / 2
+        for (i in 0 until count) {
+            val j = (i + 1) % count
+            vertexInner(inner[i * 2], inner[i * 2 + 1])
+            vertexOuter(outer[i * 2], outer[i * 2 + 1])
+            vertexOuter(outer[j * 2], outer[j * 2 + 1])
+            vertexInner(inner[j * 2], inner[j * 2 + 1])
+        }
+    }
+
+    /**
+     * "Expensive" bar dressing: a dark hairline ring along the track edge plus an inner
+     * top shadow — the track reads as inset glass instead of a flat rectangle.
+     */
+    @Suppress("LongParameterList")
+    private fun VertexConsumer.barDressing(
+        pose: Matrix3x2f,
+        x0: Float,
+        y0: Float,
+        x1: Float,
+        y1: Float,
+        r: Float,
+        alphaF: Float,
+    ) {
+        // Hairline ring
+        val ring = scaleAlpha(0xFF000000.toInt(), 0.50f * alphaF)
+        emitRing(
+            buildContour(x0, y0, x1, y1, r, -0.6f),
+            buildContour(x0, y0, x1, y1, r, 0f),
+            { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(ring) },
+            { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(ring) },
+        )
+
+        // Inner top shadow, fading downwards
+        val shadowTop = scaleAlpha(0xFF000000.toInt(), 0.30f * alphaF)
+        val shadowBottom = shadowTop and 0xFFFFFF
+        val inset = r * 0.7f
+        addVertexWith2DPose(pose, x0 + inset, y0 + 0.5f).setColor(shadowTop)
+        addVertexWith2DPose(pose, x0 + inset, y0 + 1.6f).setColor(shadowBottom)
+        addVertexWith2DPose(pose, x1 - inset, y0 + 1.6f).setColor(shadowBottom)
+        addVertexWith2DPose(pose, x1 - inset, y0 + 0.5f).setColor(shadowTop)
+    }
+
+    /** Bright sheen line along the top of a bar fill — gives the fill a glassy volume. */
+    @Suppress("LongParameterList")
+    private fun VertexConsumer.fillSheen(
+        pose: Matrix3x2f,
+        x0: Float,
+        y0: Float,
+        x1: Float,
+        r: Float,
+        alphaF: Float,
+    ) {
+        if (x1 - x0 < 2f) {
+            return
+        }
+        val inset = r * 0.7f
+        val sheenTop = scaleAlpha(0xFFFFFFFF.toInt(), 0.16f * alphaF)
+        val sheenBottom = scaleAlpha(0xFFFFFFFF.toInt(), 0.02f * alphaF)
+        addVertexWith2DPose(pose, x0 + inset, y0 + 0.5f).setColor(sheenTop)
+        addVertexWith2DPose(pose, x0 + inset, y0 + 1.4f).setColor(sheenBottom)
+        addVertexWith2DPose(pose, x1 - inset, y0 + 1.4f).setColor(sheenBottom)
+        addVertexWith2DPose(pose, x1 - inset, y0 + 0.5f).setColor(sheenTop)
+    }
+
+    /** Soft radial glow: a circle fan fading from [argb] at the center to transparent at the rim. */
+    private fun VertexConsumer.radialGlow(
+        pose: Matrix3x2f,
+        cx: Float,
+        cy: Float,
+        radius: Float,
+        argb: Int,
+    ) {
+        if (radius <= 0f) {
+            return
+        }
+        val segments = 24
+        val edge = argb and 0xFFFFFF // alpha 0, same hue
+        val step = -360f / segments // decreasing angle keeps the GUI quad winding
+        for (i in 0 until segments) {
+            val a = Math.toRadians((step * i).toDouble())
+            val b = Math.toRadians((step * (i + 1)).toDouble())
+            val ax = cx + radius * cos(a).toFloat()
+            val ay = cy + radius * sin(a).toFloat()
+            val bx = cx + radius * cos(b).toFloat()
+            val by = cy + radius * sin(b).toFloat()
+
+            addVertexWith2DPose(pose, cx, cy).setColor(argb)
+            addVertexWith2DPose(pose, ax, ay).setColor(edge)
+            addVertexWith2DPose(pose, bx, by).setColor(edge)
+            addVertexWith2DPose(pose, bx, by).setColor(edge)
+        }
+    }
+
+    // --- Logo --------------------------------------------------------------------------------
+
+    private const val LOGO_RESOURCE = "resources/liquidbounce/icon_64x64.png"
+
+    /** The droplet logo as a single textured quad. */
+    private fun submitLogo(ctx: GuiGraphicsExtractor, x: Float, y: Float, size: Float, alphaF: Float) {
+        val texture = logoTexture() ?: return
+        val tint = scaleAlpha(-1, alphaF)
+
+        ctx.guiRenderState.addGuiElement(
+            WatermarkGuiElement(
+                RenderPipelines.GUI_TEXTURED,
+                texture,
+                Matrix3x2f(ctx.pose()),
+                ctx.scissorStack.peek(),
+                ctx.watermarkBounds(x, y, x + size, y + size),
+            ) { pose ->
+                addVertexWith2DPose(pose, x, y).setUv(0f, 0f).setColor(tint)
+                addVertexWith2DPose(pose, x, y + size).setUv(0f, 1f).setColor(tint)
+                addVertexWith2DPose(pose, x + size, y + size).setUv(1f, 1f).setColor(tint)
+                addVertexWith2DPose(pose, x + size, y).setUv(1f, 0f).setColor(tint)
+            }
+        )
+    }
+
+    private var logoSetup: TextureSetup? = null
+    private var logoFailed = false
+
+    /** Loads the packaged droplet icon once (lazily, on the render thread) into a GPU texture. */
+    private fun logoTexture(): TextureSetup? {
+        logoSetup?.let { return it }
+        if (logoFailed) {
+            return null
+        }
+
+        return try {
+            val stream = javaClass.classLoader.getResourceAsStream(LOGO_RESOURCE)
+                ?: error("missing classpath resource $LOGO_RESOURCE")
+            val image = stream.use(NativeImage::read)
+            val texture = DynamicTexture(Suppliers.ofInstance("WatermarkLogo"), image)
+            TextureSetup.singleTexture(
+                texture.textureView,
+                RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR),
+            ).also { logoSetup = it }
+        } catch (e: Throwable) {
+            logoFailed = true
+            logger.error("Failed to load watermark logo texture", e)
+            null
+        }
+    }
+}

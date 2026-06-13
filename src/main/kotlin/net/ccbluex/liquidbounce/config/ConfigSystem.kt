@@ -27,6 +27,7 @@ import net.ccbluex.liquidbounce.config.gson.util.parseTree
 import net.ccbluex.liquidbounce.config.types.Config
 import net.ccbluex.liquidbounce.config.types.Value
 import net.ccbluex.liquidbounce.config.types.group.ModeValueGroup
+import net.ccbluex.liquidbounce.config.types.group.MutableGroupListValueGroup
 import net.ccbluex.liquidbounce.config.types.group.ValueGroup
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura
 import net.ccbluex.liquidbounce.utils.client.clientLogger
@@ -289,6 +290,16 @@ object ConfigSystem {
      * Deserialize a value from a json object
      */
     fun deserializeValue(value: Value<*>, jsonObject: JsonObject) {
+        // Mutable group lists rebuild their entries to match the JSON (positional)
+        if (value is MutableGroupListValueGroup<*>) {
+            runCatching {
+                value.deserializePositional(jsonObject)
+            }.onFailure {
+                logger.error("Unable to deserialize group list ${value.name}", it)
+            }
+            return
+        }
+
         // In the case of a config, we need to go deeper and deserialize the config itself
         if (value is ValueGroup) {
             runCatching {

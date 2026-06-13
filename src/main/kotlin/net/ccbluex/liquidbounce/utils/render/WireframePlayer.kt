@@ -76,17 +76,26 @@ class WireframePlayer {
 
     fun render(event: WorldRenderEvent, color: Color4b, outlineColor: Color4b) {
         renderEnvironmentForWorld(event.matrixStack) {
-            withPositionRelativeToCamera(pos) {
-                poseStack.withPush {
-                    val bodyYaw = -Mth.wrapDegrees(yRot)
-                    poseStack.mulPose(quaternion.identity().rotationY(bodyYaw.toRadians()))
-                    poseStack.scale(MODEL_SCALE, MODEL_SCALE, MODEL_SCALE)
+            renderModel(color, outlineColor)
+        }
+    }
 
-                    when (pose) {
-                        Pose.CROUCHING -> renderCrouching(color, outlineColor)
-                        Pose.SWIMMING -> renderSwimming(color, outlineColor)
-                        else -> renderStanding(color, outlineColor)
-                    }
+    /**
+     * Draws the posed, filled player model into the current [WorldRenderEnvironment].
+     * Exposed so callers can render the silhouette into a custom render target
+     * (e.g. a bloom/glow ESP) rather than the main framebuffer.
+     */
+    fun WorldRenderEnvironment.renderModel(color: Color4b, outlineColor: Color4b) {
+        withPositionRelativeToCamera(pos) {
+            poseStack.withPush {
+                val bodyYaw = -Mth.wrapDegrees(yRot)
+                poseStack.mulPose(quaternion.identity().rotationY(bodyYaw.toRadians()))
+                poseStack.scale(MODEL_SCALE, MODEL_SCALE, MODEL_SCALE)
+
+                when (pose) {
+                    Pose.CROUCHING -> renderCrouching(color, outlineColor)
+                    Pose.SWIMMING -> renderSwimming(color, outlineColor)
+                    else -> renderStanding(color, outlineColor)
                 }
             }
         }

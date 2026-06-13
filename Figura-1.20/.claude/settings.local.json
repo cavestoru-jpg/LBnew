@@ -1,9 +1,0 @@
-{
-  "permissions": {
-    "allow": [
-      "Skill(update-config)",
-      "WebSearch",
-      "WebFetch(domain:github.com)"
-    ]
-  }
-}

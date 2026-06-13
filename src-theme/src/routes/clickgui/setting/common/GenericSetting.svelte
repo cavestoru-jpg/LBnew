@@ -20,6 +20,9 @@
     import MutableListSetting from "../list/MutableListSetting.svelte";
     import ItemListSetting from "../list/ItemListSetting.svelte";
     import RegistryListSetting from "../list/RegistryListSetting.svelte";
+    import ItemChooseSetting from "../ItemChooseSetting.svelte";
+    import ItemsChooseSetting from "../ItemsChooseSetting.svelte";
+    import GroupListSetting from "../GroupListSetting.svelte";
     import CurveSetting from "../CurveSetting.svelte";
 
     export let setting: ModuleSetting;
@@ -60,6 +63,12 @@
         <ItemListSetting {path} bind:setting={setting} on:change/>
     {:else if setting.valueType === "REGISTRY_LIST" }
         <RegistryListSetting {path} bind:setting={setting} on:change/>
+    {:else if setting.valueType === "ITEM_CHOOSE" }
+        <ItemChooseSetting {path} bind:setting={setting} on:change/>
+    {:else if setting.valueType === "ITEMS_CHOOSE" }
+        <ItemsChooseSetting {path} bind:setting={setting} on:change/>
+    {:else if setting.valueType === "GROUP_LIST" }
+        <GroupListSetting {path} bind:setting={setting} on:change/>
     {:else if setting.valueType === "BIND"}
         <BindSetting bind:setting={setting} on:change/>
     {:else if setting.valueType === "VECTOR3_I" }

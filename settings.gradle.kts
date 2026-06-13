@@ -18,7 +18,27 @@
  */
 
 pluginManagement {
+    resolutionStrategy {
+        eachPlugin {
+            if (requested.id.id == "net.fabricmc.fabric-loom") {
+                useModule("net.fabricmc:fabric-loom:${requested.version}")
+            }
+        }
+    }
+
     repositories {
+        exclusiveContent {
+            forRepository {
+                maven {
+                    name = "FabricMC"
+                    url = uri("https://maven.fabricmc.net/")
+                }
+            }
+            filter {
+                includeModule("fabric-loom", "fabric-loom.gradle.plugin")
+                includeGroupByRegex("net.fabricmc.*")
+            }
+        }
         maven {
             name = "Fabric"
             url = uri("https://maven.fabricmc.net/")

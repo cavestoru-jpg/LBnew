@@ -45,6 +45,8 @@ import net.ccbluex.liquidbounce.features.command.commands.client.marketplace.Com
 import net.ccbluex.liquidbounce.features.command.commands.deeplearn.CommandModels
 import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandCenter
 import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandCoordinates
+import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandGoto
+import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandStop
 import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandPing
 import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandRemoteView
 import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandSay
@@ -165,7 +167,9 @@ object CommandManager : Collection<Command> by commandSet {
             CommandAimLearn,
             CommandTranslate,
             CommandAutoTranslate,
-            CommandMarketplace
+            CommandMarketplace,
+            CommandGoto,
+            CommandStop
         )
 
         commands.forEach {

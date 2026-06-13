@@ -75,6 +75,8 @@
     "minecraft.gui.MixinGui",
     "minecraft.gui.MixinGuiAccessor",
     "minecraft.gui.MixinGuiGraphicsExtractor",
+    "minecraft.gui.MixinContextualBarRenderer",
+    "minecraft.gui.MixinExperienceBarRenderer",
     "minecraft.gui.MixinGuiRenderer",
     "minecraft.gui.MixinGuiRenderState",
     "minecraft.gui.MixinGuiRenderStateLayer",

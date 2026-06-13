@@ -34,6 +34,7 @@ import net.ccbluex.liquidbounce.event.sequenceHandler
 import net.ccbluex.liquidbounce.event.tickUntil
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAimbot
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoClicker
+import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoCrystal
 import net.ccbluex.liquidbounce.features.module.modules.world.automobheal.AutoMobHeal
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoLeave
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoRod
@@ -60,6 +61,8 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.velocity.ModuleVe
 import net.ccbluex.liquidbounce.features.module.modules.exploit.ModuleAbortBreaking
 import net.ccbluex.liquidbounce.features.module.modules.exploit.ModuleAntiHunger
 import net.ccbluex.liquidbounce.features.module.modules.exploit.ModuleAntiReducedDebugInfo
+import net.ccbluex.liquidbounce.features.module.modules.exploit.ModuleBedrockClip
+import net.ccbluex.liquidbounce.features.module.modules.exploit.ModuleBedrockTp
 import net.ccbluex.liquidbounce.features.module.modules.exploit.ModuleClickTp
 import net.ccbluex.liquidbounce.features.module.modules.exploit.ModuleClip
 import net.ccbluex.liquidbounce.features.module.modules.exploit.ModuleDamage
@@ -98,6 +101,7 @@ import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleAutoConfig
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleAutoPearl
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleBetterTab
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleBookBot
+import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleCrystalOptimizer
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleEasyPearl
 import net.ccbluex.liquidbounce.features.bots.ModuleBotManager
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleElytraSwap
@@ -125,13 +129,17 @@ import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleAntiLevit
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleAvoidHazards
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleBlockBounce
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleBlockWalk
+import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleElytraMotion
+import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleGrimGlide
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleElytraRecast
+import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleBowBoost
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleEntityControl
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleFreeze
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleNoClip
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleNoJumpDelay
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleNoPose
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleNoPush
+import net.ccbluex.liquidbounce.features.module.modules.movement.pathfinder.ModulePathFinder
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleParkour
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleSafeWalk
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleSneak
@@ -173,6 +181,8 @@ import net.ccbluex.liquidbounce.features.module.modules.player.ModuleNoRotateSet
 import net.ccbluex.liquidbounce.features.module.modules.player.ModuleNoSlotSet
 import net.ccbluex.liquidbounce.features.module.modules.player.ModulePotionSpoof
 import net.ccbluex.liquidbounce.features.module.modules.player.ModuleReach
+import net.ccbluex.liquidbounce.features.module.modules.player.ModuleAutoGap
+import net.ccbluex.liquidbounce.features.module.modules.player.ModuleItemBind
 import net.ccbluex.liquidbounce.features.module.modules.player.ModuleReplenish
 import net.ccbluex.liquidbounce.features.module.modules.player.ModuleSmartEat
 import net.ccbluex.liquidbounce.features.module.modules.player.antivoid.ModuleAntiVoid
@@ -194,9 +204,6 @@ import net.ccbluex.liquidbounce.features.module.modules.render.ModuleBlockOutlin
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleBreadcrumbs
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleChams
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleClickGui
-import net.ccbluex.liquidbounce.features.module.modules.render.ModuleCometTest
-import net.ccbluex.liquidbounce.features.module.modules.render.ModuleCometVectorText
-import net.ccbluex.liquidbounce.features.module.modules.render.ModuleCometSdfText
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleCombineMobs
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleCrystalView
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleCustomAmbience
@@ -204,10 +211,10 @@ import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDamageParti
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleFreeCam
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleFreeLook
-import net.ccbluex.liquidbounce.features.module.modules.render.ModuleHawenRenderTest
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleFullBright
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleHoleESP
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud
+import net.ccbluex.liquidbounce.features.module.modules.render.ModuleHudTheme
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleItemChams
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleItemESP
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleItemTags
@@ -233,6 +240,7 @@ import net.ccbluex.liquidbounce.features.module.modules.render.ModuleStorageESP
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleTNTTimer
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleTracers
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleTrueSight
+import net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud2
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleVoidESP
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleXRay
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleZoom
@@ -240,7 +248,7 @@ import net.ccbluex.liquidbounce.features.module.modules.render.cameraclip.Module
 import net.ccbluex.liquidbounce.features.module.modules.render.crosshair.ModuleCrosshair
 import net.ccbluex.liquidbounce.features.module.modules.render.esp.ModuleESP
 import net.ccbluex.liquidbounce.features.module.modules.render.hats.ModuleHats
-import net.ccbluex.liquidbounce.features.module.modules.render.hawenesp.ModuleHawenESP
+import net.ccbluex.liquidbounce.features.module.modules.render.shaderesp.ModuleShaderEsp
 import net.ccbluex.liquidbounce.features.module.modules.render.hitfx.ModuleHitFX
 import net.ccbluex.liquidbounce.features.module.modules.render.murdermystery.ModuleMurderMystery
 import net.ccbluex.liquidbounce.features.module.modules.render.nametags.ModuleNametags
@@ -264,6 +272,7 @@ import net.ccbluex.liquidbounce.features.module.modules.world.ModuleSurround
 import net.ccbluex.liquidbounce.features.module.modules.world.ModuleTimer
 import net.ccbluex.liquidbounce.features.module.modules.world.autobuild.ModuleAutoBuild
 import net.ccbluex.liquidbounce.features.module.modules.world.autofarm.ModuleAutoFarm
+import net.ccbluex.liquidbounce.features.module.modules.world.applefarm.ModuleAutoAppleFarm
 import net.ccbluex.liquidbounce.features.module.modules.world.fucker.ModuleFucker
 import net.ccbluex.liquidbounce.features.module.modules.world.nuker.ModuleNuker
 import net.ccbluex.liquidbounce.features.module.modules.world.packetmine.ModulePacketMine
@@ -467,6 +476,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleAutoArmor,
             ModuleAutoBow,
             ModuleAutoClicker,
+            ModuleAutoCrystal,
             AutoMobHeal,
             ModuleAutoLeave,
             ModuleAutoBuff,
@@ -492,6 +502,8 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleAbortBreaking,
             ModuleAntiReducedDebugInfo,
             ModuleAntiHunger,
+            ModuleBedrockClip,
+            ModuleBedrockTp,
             ModuleClip,
             ModuleExtendedFirework,
             ModuleResetVL,
@@ -556,6 +568,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleDebugRecorder,
             ModuleAntiCheatDetect,
             ModuleEasyPearl,
+            ModuleCrystalOptimizer,
             ModuleBotManager,
 
             // Movement
@@ -567,6 +580,8 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleBlockBounce,
             ModuleBlockWalk,
             ModuleElytraRecast,
+            ModuleElytraMotion,
+            ModuleGrimGlide,
             ModuleElytraFly,
             ModuleFly,
             ModuleFreeze,
@@ -574,6 +589,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleInventoryMove,
             ModuleLiquidWalk,
             ModuleLongJump,
+            ModuleBowBoost,
             ModuleNoClip,
             ModuleNoJumpDelay,
             ModuleNoPose,
@@ -595,6 +611,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleSpider,
             ModuleTargetStrafe,
             ModuleAnchor,
+            ModulePathFinder,
 
             // Player
             ModuleAntiVoid,
@@ -622,6 +639,8 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleReach,
             ModuleAutoQueue,
             ModuleSmartEat,
+            ModuleAutoGap,
+            ModuleItemBind,
             ModuleReplenish,
             ModulePotionSpoof,
 
@@ -634,13 +653,10 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleBreadcrumbs,
             ModuleCameraClip,
             ModuleClickGui,
-            ModuleCometTest,
-            ModuleCometVectorText,
-            ModuleCometSdfText,
             ModuleDamageParticles,
             ModuleParticles,
             ModuleESP,
-            ModuleHawenESP,
+            ModuleShaderEsp,
             ModuleLogoffSpot,
             ModuleFreeCam,
             ModuleSmoothCamera,
@@ -648,6 +664,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleFullBright,
             ModuleHoleESP,
             ModuleHud,
+            ModuleHudTheme,
             ModuleHats,
             ModuleItemESP,
             ModuleItemTags,
@@ -674,11 +691,11 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleSilentHotbar,
             ModuleStorageESP,
             ModuleTNTTimer,
-            ModuleHawenRenderTest,
             ModuleTracers,
             ModuleTrajectories,
             ModuleTrueSight,
             ModuleVoidESP,
+            ModuleHud2,
             ModuleXRay,
             ModuleDebug,
             ModuleZoom,
@@ -693,6 +710,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleAutoBuild,
             ModuleAutoDisable,
             ModuleAutoFarm,
+            ModuleAutoAppleFarm,
             ModuleAutoTool,
             ModuleCrystalAura,
             ModuleFastBreak,

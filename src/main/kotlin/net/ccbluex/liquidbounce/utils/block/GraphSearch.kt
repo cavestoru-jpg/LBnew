@@ -108,6 +108,93 @@ fun <T> aStarShortestPath(
     return null
 }
 
+@JvmRecord
+data class BestEffortPath<T>(
+    val nodes: List<T>,
+    val totalCost: Double,
+    val reachedGoal: Boolean,
+)
+
+/**
+ * A* that never gives up empty-handed: if the goal isn't reached within [maxIterations]/[maxCost],
+ * it returns the path to the explored node with the lowest heuristic (closest to the goal).
+ *
+ * This enables unbounded-distance navigation via segment-by-segment replanning: walk toward the
+ * best-so-far node, then re-plan from the new position. [BestEffortPath.reachedGoal] tells the
+ * caller whether this is a final path or an intermediate segment.
+ *
+ * Returns null only if there is genuinely nowhere to go (start has no usable neighbors).
+ */
+fun <T> aStarBestEffort(
+    start: T,
+    isGoal: Predicate<T>,
+    neighbors: (T) -> Iterable<WeightedEdge<T>>,
+    heuristic: ToDoubleFunction<T>,
+    maxIterations: Int = Int.MAX_VALUE,
+    maxCost: Double = Double.POSITIVE_INFINITY,
+): BestEffortPath<T>? {
+    require(maxIterations > 0) { "maxIterations must be positive." }
+
+    val gScores = Object2DoubleOpenHashMap<T>().apply {
+        defaultReturnValue(Double.POSITIVE_INFINITY)
+        put(start, 0.0)
+    }
+    val previous = Object2ObjectOpenHashMap<T, T>()
+
+    val queue = PriorityQueue(Comparator.comparingDouble(ToDoubleFunction(QueueEntry<T>::fScore)))
+    queue.add(QueueEntry(start, 0.0, heuristic.applyAsDouble(start)))
+
+    var bestNode = start
+    var bestHeuristic = heuristic.applyAsDouble(start)
+
+    var iterations = 0
+    while (queue.isNotEmpty()) {
+        iterations++
+        if (iterations > maxIterations) {
+            break
+        }
+
+        val current = queue.poll()
+        val bestCurrentG = gScores.getDouble(current.node)
+        if (current.gScore > bestCurrentG || current.gScore > maxCost) {
+            continue
+        }
+
+        if (isGoal.test(current.node)) {
+            return BestEffortPath(reconstructPath(start, current.node, previous), current.gScore, true)
+        }
+
+        val h = current.fScore - current.gScore
+        if (h < bestHeuristic) {
+            bestHeuristic = h
+            bestNode = current.node
+        }
+
+        for (edge in neighbors(current.node)) {
+            require(edge.cost >= 0.0) { "Path search edge costs must be non-negative." }
+
+            val candidateG = current.gScore + edge.cost
+            if (candidateG > maxCost) {
+                continue
+            }
+
+            val knownG = gScores.getDouble(edge.node)
+            if (candidateG >= knownG) {
+                continue
+            }
+
+            gScores.put(edge.node, candidateG)
+            previous.put(edge.node, current.node)
+
+            val fScore = candidateG + heuristic.applyAsDouble(edge.node)
+            queue.add(QueueEntry(edge.node, candidateG, fScore))
+        }
+    }
+
+    if (bestNode == start) return null
+    return BestEffortPath(reconstructPath(start, bestNode, previous), gScores.getDouble(bestNode), false)
+}
+
 private fun <T> reconstructPath(
     start: T,
     goal: T,

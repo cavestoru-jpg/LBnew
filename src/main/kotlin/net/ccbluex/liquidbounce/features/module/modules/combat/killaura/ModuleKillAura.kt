@@ -20,7 +20,7 @@ package net.ccbluex.liquidbounce.features.module.modules.combat.killaura
 
 import com.google.gson.JsonObject
 import net.ccbluex.liquidbounce.config.types.list.Tagged
-import net.ccbluex.liquidbounce.event.events.AttackEntityEvent
+
 import net.ccbluex.liquidbounce.event.events.RotationUpdateEvent
 import net.ccbluex.liquidbounce.event.events.SprintEvent
 import net.ccbluex.liquidbounce.event.events.WorldRenderEvent
@@ -30,6 +30,7 @@ import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoWeapon
 import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.ModuleCriticals.CriticalsSelectionMode
+import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoCrystal
 import net.ccbluex.liquidbounce.features.module.modules.combat.elytratarget.ModuleElytraTarget
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.KillAuraRotationsValueGroup.KillAuraRotationTiming.ON_TICK
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.KillAuraRotationsValueGroup.KillAuraRotationTiming.SNAP
@@ -67,10 +68,11 @@ import net.ccbluex.liquidbounce.utils.entity.rotation
 import net.ccbluex.liquidbounce.utils.entity.squaredBoxedDistanceTo
 import net.ccbluex.liquidbounce.utils.inventory.InventoryManager.isInventoryOpen
 import net.ccbluex.liquidbounce.utils.inventory.isInContainerScreen
-import net.ccbluex.liquidbounce.utils.kotlin.EventPriorityConvention.CRITICAL_MODIFICATION
+
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
+import net.ccbluex.liquidbounce.utils.math.pointAtProportion
 import net.ccbluex.liquidbounce.utils.math.sq
-import net.ccbluex.liquidbounce.utils.network.sendStopSprinting
+
 import net.ccbluex.liquidbounce.utils.raytracing.findEntityInCrosshair
 import net.ccbluex.liquidbounce.utils.raytracing.isLookingAtEntity
 import net.ccbluex.liquidbounce.utils.render.TargetRenderer
@@ -78,6 +80,8 @@ import net.minecraft.client.gui.screens.inventory.ContainerScreen
 import net.minecraft.world.entity.Entity
 import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.item.ItemStack
+import net.minecraft.world.phys.AABB
+import net.minecraft.world.phys.Vec3
 
 /**
  * KillAura module
@@ -220,26 +224,35 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
             targetTracker.target = crosshairTarget
         }
 
+        prepareSprintForCrit()
         attackTarget(crosshairTarget, rotation)
     }
 
+    // True while sprint should be suppressed for an upcoming crit.
+    // Active whenever we're in the air with a live target in any non-Ignore crit mode,
+    // unless we're in the post-attack recovery window that lets the player sprint briefly
+    // between hits. Sprint is stopped via the SprintEvent handler (vanilla movement-tick
+    // path) — no explicit STOP_SPRINTING packet is sent directly before the attack.
     val shouldBlockSprinting
         get() = !ModuleElytraTarget.running
-            && criticalsSelectionMode.shouldStopSprinting(clicker, targetTracker.target)
+            && criticalsSelectionMode != CriticalsSelectionMode.IGNORE
+            && !player.onGround()
+            && targetTracker.target != null
             && !isInSprintRecoveryWindow
 
-    /**
-     * Ticks after a crit-release during which we deliberately *allow* the player to start
-     * sprinting again, even if the criticals-selector would still want us to block it. Without
-     * this gap, the moment `STOP_SPRINTING` lands the next tick re-triggers `shouldBlockSprinting`
-     * via the still-pending attack queue → the client gets stuck in a "never sprinting" loop
-     * between two clicks. The default range is 0..0 (recover immediately), matching prior
-     * behaviour; users who want anti-pattern variance can widen it.
-     */
+    // After each crit attack, allow the player to sprint for this many ticks before
+    // blocking sprint again. Keeps the sprint pattern natural between hits.
     private val sprintRecoverTicks by intRange("SprintRecoverTicks", 0..0, 0..20, "ticks")
     private var sprintBlockUntilTick: Int = Int.MIN_VALUE
     private val isInSprintRecoveryWindow: Boolean
         get() = (mc.player?.tickCount ?: Int.MAX_VALUE) < sprintBlockUntilTick
+
+    // Fanned aim anchor (Human/Stochastic smoothers), held as box-relative proportions so it
+    // tracks the moving target between re-rolls instead of teleporting to a fresh random spot
+    // every tick. Per-tick re-rolling kept path-based smoothers from ever converging on the
+    // hitbox (the "rotation goes strange / never locks on" bug). Re-rolled on a short window.
+    private var heldFanProp: Vec3? = null
+    private var fanTicksLeft = 0
 
     @Suppress("unused")
     private val sprintHandler = handler<SprintEvent> { event ->
@@ -250,41 +263,18 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
     }
 
     /**
-     * If we're in `Always`/`Smart` Criticals mode and the player is still sprinting at the
-     * moment of attack (e.g. the [sprintHandler] hadn't yet blocked the next tick's sprint, or
-     * a server-side `START_SPRINTING` packet was already in-flight), emit `STOP_SPRINTING`
-     * before the attack packet so the hit registers as a crit instead of getting silently
-     * downgraded to a knockback-only swing. Mirrors `ModuleCriticals.WhenSprinting.ON_ATTACK`
-     * but is self-contained inside KillAura so users don't need the Criticals module enabled.
-     */
-    @Suppress("unused")
-    private val critSprintReleaseHandler = handler<AttackEntityEvent>(
-        priority = CRITICAL_MODIFICATION
-    ) {
-        releaseSprintForCritIfNeeded()
-    }
-
-    /**
-     * Pre-tick safety: if KillAura wants a crit this tick (`shouldBlockSprinting` true) but the
-     * player is still sprinting, send STOP_SPRINTING + flip local flags so the *very next*
-     * `canAttackNow → wouldDoCriticalHit` check passes. Without this, `Always`-mode KillAura
-     * refuses to click while sprinting, even though our sprint handler will block sprint a tick
-     * later — so we'd lose every click that lined up with a sprint frame.
+     * Clears the local sprint flag so [sendIsSprintingIfNeeded] in the movement tick
+     * (which fires AFTER our game handler) sends STOP_SPRINTING naturally through the
+     * movement path. The attack fires on the NEXT tick, so the server sees
+     * [STOP_SPRINTING from movement] → [attack] in the correct order — a crit.
      *
-     * After firing, arms a recovery window of [sprintRecoverTicks] ticks during which we will
-     * NOT re-block sprint, so the player can naturally resume sprinting before the next attack
-     * resets the cycle. With `0..0` (default) recovery is immediate.
+     * No explicit STOP_SPRINTING packet is sent from our code, so BadPacketsF cannot
+     * trigger. [player.isSprinting] = false is set without going through the network.
      */
-    private fun releaseSprintForCritIfNeeded() {
+    private fun prepareSprintForCrit() {
         if (!shouldBlockSprinting) return
-        if (!player.wasSprinting && !player.isSprinting) return
-        network.sendStopSprinting()
-        player.wasSprinting = false
+        if (!player.isSprinting) return
         player.isSprinting = false
-        val recover = sprintRecoverTicks.random()
-        if (recover > 0) {
-            sprintBlockUntilTick = player.tickCount + recover
-        }
     }
 
     @Suppress("CognitiveComplexMethod", "CyclomaticComplexMethod")
@@ -333,13 +323,6 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
 
         val mainHandStack = player.mainHandItem
 
-        // Look-ahead crit-sprint release: clear sprint *now* so the upcoming
-        // canAttackNow → wouldDoCriticalHit check returns true this tick (Always
-        // mode otherwise refuses the click while we're still server-side sprinting).
-        if (clicker.isClickTick && !KillAuraAutoBlock.isPrioritizingBlocking) {
-            releaseSprintForCritIfNeeded()
-        }
-
         // Attack enemy, according to the attack scheduler
         if (clicker.isClickTick && canAttackNow(target, mainHandStack) &&
             !KillAuraAutoBlock.isPrioritizingBlocking) {
@@ -351,6 +334,11 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
 
                 // Attack enemy
                 attackEntity(target, SwingMode.DO_NOT_HIDE, keepSprint && !shouldBlockSprinting)
+                // After a crit attack, open a window where sprint is allowed again.
+                if (criticalsSelectionMode != CriticalsSelectionMode.IGNORE) {
+                    val recover = sprintRecoverTicks.random()
+                    if (recover > 0) sprintBlockUntilTick = player.tickCount + recover
+                }
                 range.update()
                 KillAuraNotifyWhenFail.failedHitsIncrement = 0
                 KillAuraAutoBlock.hasBlockedSinceAttack = false
@@ -391,14 +379,16 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
         } else if (KillAuraFightBot.enabled) {
             KillAuraFightBot.updateTarget()
 
-            RotationManager.setRotationTarget(
-                rotations.toRotationTarget(
-                    KillAuraFightBot.getMovementRotation(),
-                    considerInventory = !ignoreOpenInventory
-                ),
-                priority = Priority.IMPORTANT_FOR_USAGE_2,
-                provider = ModuleKillAura
-            )
+            if (!ModuleAutoCrystal.isRotating) {
+                RotationManager.setRotationTarget(
+                    rotations.toRotationTarget(
+                        KillAuraFightBot.getMovementRotation(),
+                        considerInventory = !ignoreOpenInventory
+                    ),
+                    priority = Priority.IMPORTANT_FOR_USAGE_2,
+                    provider = ModuleKillAura
+                )
+            }
         } else {
             targetTracker.reset()
         }
@@ -437,15 +427,18 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
             }
         }
 
-        RotationManager.setRotationTarget(
-            rotations.toRotationTarget(
-                rotation,
-                entity,
-                considerInventory = !ignoreOpenInventory
-            ),
-            priority = Priority.IMPORTANT_FOR_USAGE_2,
-            provider = this@ModuleKillAura
-        )
+        // Yield rotation control to AutoCrystal while it is actively aiming (higher priority)
+        if (!ModuleAutoCrystal.isRotating) {
+            RotationManager.setRotationTarget(
+                rotations.toRotationTarget(
+                    rotation,
+                    entity,
+                    considerInventory = !ignoreOpenInventory
+                ),
+                priority = Priority.IMPORTANT_FOR_USAGE_2,
+                provider = this@ModuleKillAura
+            )
+        }
         return true
     }
 
@@ -464,37 +457,72 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
         debugGeometry("Box") { ModuleDebug.DebuggedBox(point.box, Color4b.ORANGE.with(a = 90)) }
         debugGeometry("Point") { ModuleDebug.DebuggedPoint(point.pos, Color4b.WHITE, size = 0.1) }
 
-        // Stochastic AngleSmooth gets a fanning aim-point picker: many random spots on the
-        // hitbox, then a random pick from the few closest to the current rotation. That keeps
-        // misses low (we always pick visible, in-range, near-current spots) while giving the
-        // strong rotation humanizer a *different* anchor point on every click.
-        if (rotations.isStochasticActive) {
+        // Strong humanizers (Human, Stochastic) get a fanning aim-point picker: many random spots
+        // on the hitbox, then a random pick from the few closest to the current rotation. The
+        // chosen anchor is HELD (as box-relative proportions, so it tracks the moving target) for a
+        // short window rather than re-rolled every tick — a per-tick re-roll gives the smoother a
+        // new target each tick, so a path-based smoother (Human) never converges and the crosshair
+        // wanders without locking on. Re-rolling on a window gives a fresh anchor every few ticks
+        // while staying stable enough to actually aim.
+        if (rotations.prefersFannedAimPoint) {
             val currentRotation = RotationManager.currentRotation ?: player.rotation
-            val fanned = raytraceFanning(
-                eyes = eyes,
-                box = point.box,
-                currentRotation = currentRotation,
-                range = range.toDouble(),
-                wallsRange = wallsRange.toDouble(),
-            )
 
-            if (fanned != null) {
-                return fanned
-            }
-
-            if (rotations.aimThroughWalls) {
-                val fannedThroughWalls = raytraceFanning(
+            if (heldFanProp == null || fanTicksLeft <= 0) {
+                val fanned = raytraceFanning(
                     eyes = eyes,
                     box = point.box,
                     currentRotation = currentRotation,
                     range = range.toDouble(),
-                    wallsRange = range.toDouble(),
-                )
-                if (fannedThroughWalls != null) {
-                    return fannedThroughWalls
+                    wallsRange = wallsRange.toDouble(),
+                ) ?: if (rotations.aimThroughWalls) {
+                    raytraceFanning(
+                        eyes = eyes,
+                        box = point.box,
+                        currentRotation = currentRotation,
+                        range = range.toDouble(),
+                        wallsRange = range.toDouble(),
+                    )
+                } else {
+                    null
+                }
+
+                if (fanned != null) {
+                    heldFanProp = boxProportionOf(fanned.vec, point.box)
+                    fanTicksLeft = (5..9).random()
                 }
             }
-            // Fall through to the deterministic raytraceBox path if no random sample landed.
+            fanTicksLeft--
+
+            val prop = heldFanProp
+            if (prop != null) {
+                // Aim at the stable held spot via the normal box raytrace (handles range/visibility
+                // and box clamping). If it's no longer reachable, drop it so we re-roll next tick.
+                val spot = point.box.pointAtProportion(prop.x, prop.y, prop.z)
+                val pref = LeastDifferencePreference.leastDifferenceToLastPoint(eyes, spot)
+                val fannedRotation = raytraceBox(
+                    eyes = eyes,
+                    box = point.box,
+                    range = range.toDouble(),
+                    wallsRange = wallsRange.toDouble(),
+                    rotationPreference = pref,
+                ) ?: if (rotations.aimThroughWalls) {
+                    raytraceBox(
+                        eyes = eyes,
+                        box = point.box,
+                        range = range.toDouble(),
+                        wallsRange = range.toDouble(),
+                        rotationPreference = pref,
+                    )
+                } else {
+                    null
+                }
+
+                if (fannedRotation != null) {
+                    return fannedRotation
+                }
+                heldFanProp = null
+            }
+            // Fall through to the deterministic raytraceBox path if fanning produced nothing usable.
         }
 
         val rotationPreference = LeastDifferencePreference.leastDifferenceToLastPoint(eyes, point.pos)
@@ -523,6 +551,13 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
             rotation
         }
     }
+
+    /** Converts a world point on [box] to its clamped [0,1] proportion along each axis. */
+    private fun boxProportionOf(v: Vec3, box: AABB): Vec3 = Vec3(
+        if (box.xsize > 0) ((v.x - box.minX) / box.xsize).coerceIn(0.0, 1.0) else 0.5,
+        if (box.ysize > 0) ((v.y - box.minY) / box.ysize).coerceIn(0.0, 1.0) else 0.5,
+        if (box.zsize > 0) ((v.z - box.minZ) / box.zsize).coerceIn(0.0, 1.0) else 0.5,
+    )
 
     /**
      * Check if we can attack the target at the current moment

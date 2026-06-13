@@ -158,6 +158,32 @@ object ClientRenderPipelines {
             withVertexFormat(ClientVertexFormats.GUI_ROUNDED_RECT, VertexFormat.Mode.QUADS)
         }
 
+        /**
+         * MSDF text: samples a multi-channel signed-distance-field atlas (Sampler0) and
+         * recovers crisp, resolution-independent glyph edges via [median] + screen-space
+         * derivatives. Used by the native HUD font (not LB's downscaled bitmap font).
+         */
+        private val MsdfText = newPipeline("gui/msdf_text") {
+            withSnippet(RenderPipelines.GUI_SNIPPET)
+            withVertexShader(ClientShaders.Vertex.MsdfText)
+            withFragmentShader(ClientShaders.Fragment.MsdfText)
+            withSampler("Sampler0")
+            withVertexFormat(DefaultVertexFormat.POSITION_TEX_COLOR, VertexFormat.Mode.QUADS)
+        }
+
+        /**
+         * Rounded textured quad: samples a texture (Sampler0) and applies the rounded-rect SDF mask, so an
+         * image gets rounded corners. Reuses the rounded-rect vertex shader/format (UV0=local, Size, radius
+         * in Parameters). Used for the rounded TargetHUD head.
+         */
+        private val RoundedTex = newPipeline("gui/rounded_tex") {
+            withSnippet(RenderPipelines.GUI_SNIPPET)
+            withVertexShader(ClientShaders.Vertex.GuiRoundedRect)
+            withFragmentShader(ClientShaders.Fragment.RoundedTex)
+            withSampler("Sampler0")
+            withVertexFormat(ClientVertexFormats.GUI_ROUNDED_RECT, VertexFormat.Mode.QUADS)
+        }
+
         private val HawenRoundedRect = newPipeline("gui/hawen_rounded_rect") {
             withSnippet(RenderPipelines.GUI_SNIPPET)
             withVertexShader(ClientShaders.Vertex.HawenRoundedRect)
@@ -200,6 +226,12 @@ object ClientRenderPipelines {
 
         @JvmStatic
         fun roundedRect() = RoundedRect
+
+        @JvmStatic
+        fun msdfText() = MsdfText
+
+        @JvmStatic
+        fun roundedTex() = RoundedTex
 
         @JvmStatic
         fun hawenRoundedRect() = HawenRoundedRect
@@ -250,6 +282,25 @@ object ClientRenderPipelines {
     val Triangles = newPipeline("triangles") {
         posColorSnippet(VertexFormat.Mode.TRIANGLES)
         forWorldRender()
+    }
+
+    /**
+     * Depth state for the glow particles: normal LEQUAL depth test so walls and entity models
+     * occlude them (they are NOT visible through geometry), with depth write off so overlapping
+     * additive glows still blend together correctly.
+     */
+    private val GLOW_DEPTH = DepthStencilState(CompareOp.LESS_THAN_OR_EQUAL, false)
+
+    /**
+     * Additive-blended ([SRC_ALPHA, ONE]) untextured triangles for self-glowing geometry
+     * (e.g. the target-ESP crystals) so the whole surface emits light uniformly. Depth-tested
+     * so it is occluded by walls / the target model.
+     */
+    val GlowTriangles = newPipeline("glow_triangles") {
+        posColorSnippet(VertexFormat.Mode.TRIANGLES)
+        withCull(false)
+        withColorTargetState(ColorTargetState(BlendFunction.LIGHTNING))
+        withDepthStencilState(GLOW_DEPTH)
     }
 
     private val TriangleStrip = newPipeline("triangle_strip") {
@@ -323,6 +374,19 @@ object ClientRenderPipelines {
         withSnippet(RenderPipelines.GUI_TEXTURED_SNIPPET)
         withVertexFormat(DefaultVertexFormat.POSITION_TEX_COLOR, VertexFormat.Mode.QUADS)
         forWorldRender()
+    }
+
+    /**
+     * Additive-blended textured quads (`SRC_ALPHA, ONE`) for soft glow particles.
+     * Used by the wyvern-style target ESP appearances so overlapping glow sprites
+     * brighten instead of stacking into opaque squares.
+     */
+    val GlowTexQuads = newPipeline("glow_tex_quads") {
+        withSnippet(RenderPipelines.GUI_TEXTURED_SNIPPET)
+        withVertexFormat(DefaultVertexFormat.POSITION_TEX_COLOR, VertexFormat.Mode.QUADS)
+        withCull(false)
+        withColorTargetState(ColorTargetState(BlendFunction.LIGHTNING))
+        withDepthStencilState(GLOW_DEPTH)
     }
 
     private fun RenderPipeline.Builder.roundedRectSnippet() {
@@ -414,6 +478,20 @@ object ClientRenderPipelines {
         withUniformBuffer(ClientUniformDefine.HAWEN_COMPOSITE)
         // Premultiplied additive — composite outputs `vec4(rgb, 0)` for the halo
         // (additive: dst = src + bg) and `vec4(rgb*a, a)` for the chams overlay.
+        withColorTargetState(ColorTargetState(BlendFunction.TRANSLUCENT_PREMULTIPLIED_ALPHA))
+        withDepthStencilState(optional())
+    }
+
+    /**
+     * ShaderEsp composite: blurred glow (`texture0`) + sharp silhouette (`texture1`).
+     * Enables inner/outer glow masking, an outline ring, and crisp chams.
+     */
+    val ShaderEspComposite = newPipeline("shader_esp_composite") {
+        screenQuadSnippet()
+        withFragmentShader(ClientShaders.Fragment.ShaderEspComposite)
+        withSampler("texture0")
+        withSampler("texture1")
+        withUniformBuffer(ClientUniformDefine.SHADER_ESP_COMPOSITE)
         withColorTargetState(ColorTargetState(BlendFunction.TRANSLUCENT_PREMULTIPLIED_ALPHA))
         withDepthStencilState(optional())
     }

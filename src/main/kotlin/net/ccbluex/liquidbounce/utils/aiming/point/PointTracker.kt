@@ -39,7 +39,9 @@ import net.ccbluex.liquidbounce.utils.aiming.point.features.PointProcessorSticky
 import net.ccbluex.liquidbounce.utils.aiming.utils.projectPointsOnBox
 import net.ccbluex.liquidbounce.utils.entity.PositionExtrapolation
 import net.ccbluex.liquidbounce.utils.entity.getBoundingBoxAt
+import net.ccbluex.liquidbounce.utils.client.mc
 import net.ccbluex.liquidbounce.utils.math.getNearestPoint
+import net.ccbluex.liquidbounce.utils.math.pointAtProportion
 import net.minecraft.world.entity.Entity
 import net.minecraft.world.phys.AABB
 import net.minecraft.world.phys.Vec3
@@ -189,7 +191,29 @@ class PointTracker(val parent: EventListener) : ValueGroup("AimPoint"), EventLis
         }
     }
 
+    private var heldSampleProp: Vec3? = null
+    private var heldSampleUntilTick = Int.MIN_VALUE
+
+    /**
+     * Random aim point that is HELD for a short tick window instead of re-rolled on every call.
+     * Re-sampling each tick made the resolved point jump across the whole hitbox every tick, so
+     * the rotation engine chased a target that never settled — the crosshair "goes strange / never
+     * locks on". This was only masked when [PointProcessorRandomJump] (which holds its own point)
+     * ran on top; turning RandomJump off exposed it. The sample is stored as box-relative
+     * proportions so it keeps tracking the moving target between re-rolls.
+     */
     private fun sampleInBox(box: AABB, biased: Boolean): Vec3 {
+        val now = mc.player?.tickCount ?: 0
+        var prop = heldSampleProp
+        if (prop == null || now >= heldSampleUntilTick) {
+            prop = sampleProportions(biased)
+            heldSampleProp = prop
+            heldSampleUntilTick = now + (SAMPLE_HOLD_MIN..SAMPLE_HOLD_MAX).random()
+        }
+        return box.pointAtProportion(prop.x, prop.y, prop.z)
+    }
+
+    private fun sampleProportions(biased: Boolean): Vec3 {
         val rng = ThreadLocalRandom.current()
         val biasN = centeredRandomBias
         val margin = fullRandomEdgeMargin.toDouble()
@@ -201,11 +225,7 @@ class PointTracker(val parent: EventListener) : ValueGroup("AimPoint"), EventLis
             }
             return margin + rng.nextDouble() * (1.0 - 2.0 * margin)
         }
-        return Vec3(
-            box.minX + frac() * (box.maxX - box.minX),
-            box.minY + frac() * (box.maxY - box.minY),
-            box.minZ + frac() * (box.maxZ - box.minZ),
-        )
+        return Vec3(frac(), frac(), frac())
     }
 
     private fun AABB.getPseudoClosest(eyes: Vec3) = getNearestPoint(eyes)
@@ -236,6 +256,11 @@ class PointTracker(val parent: EventListener) : ValueGroup("AimPoint"), EventLis
         OPTIMAL("Optimal"),
         CENTERED_RANDOM("CenteredRandom"),
         FULL_RANDOM("FullRandom"),
+    }
+
+    private companion object {
+        const val SAMPLE_HOLD_MIN = 5
+        const val SAMPLE_HOLD_MAX = 9
     }
 
 }

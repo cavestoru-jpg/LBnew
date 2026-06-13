@@ -28,6 +28,7 @@ import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.systems.RenderPass;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.VertexFormat;
+import net.ccbluex.liquidbounce.features.module.modules.render.WatermarkGlass;
 import net.ccbluex.liquidbounce.render.engine.BlurEffectRenderer;
 import net.ccbluex.liquidbounce.render.gui.GuiCircleLutAtlas;
 import net.minecraft.client.Minecraft;
@@ -99,6 +100,22 @@ public abstract class MixinGuiRenderer {
     private void afterRenderBlurOverlay(GpuBufferSlice fogBuffer, CallbackInfo ci) {
         GuiCircleLutAtlas.INSTANCE.resetForNextDraw();
         BlurEffectRenderer.INSTANCE.blitBlurOverlay();
+    }
+
+    @Inject(
+        method = "draw",
+        at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/GameRenderer;processBlurEffect()V")
+    )
+    private void watermarkBeforeBlur(GpuBufferSlice fogBuffer, CallbackInfo ci) {
+        WatermarkGlass.beforeBlur();
+    }
+
+    @Inject(
+        method = "draw",
+        at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/GameRenderer;processBlurEffect()V", shift = At.Shift.AFTER)
+    )
+    private void watermarkAfterBlur(GpuBufferSlice fogBuffer, CallbackInfo ci) {
+        WatermarkGlass.afterBlur();
     }
 
 }

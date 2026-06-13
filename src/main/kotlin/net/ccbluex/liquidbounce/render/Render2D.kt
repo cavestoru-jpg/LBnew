@@ -253,6 +253,97 @@ inline fun GuiGraphicsExtractor.drawQuadXYWH(
     outlineColor: Color4b? = Color4b.TRANSPARENT,
 ) = drawQuad(x, y, x + w, y + h, fillColor, outlineColor)
 
+private const val ROUNDED_RECT_MAX_ENCODED = 32767
+
+private fun encodeRoundedRect(value: Float): Int =
+    Math.round(value.coerceIn(0.0f, ROUNDED_RECT_MAX_ENCODED.toFloat()))
+
+/**
+ * Rounded rectangle with a per-corner color gradient, reusing the SDF rounded-rect pipeline/shader
+ * (so corners stay crisp and antialiased). Corner colors are ARGB ints in TL, BL, BR, TR order —
+ * animate them per frame (see [net.ccbluex.liquidbounce.render.hud.HudEffects]) for a flowing fill.
+ *
+ * @see RoundedRectGuiElementRenderState (single-color path this mirrors)
+ */
+fun GuiGraphicsExtractor.drawGradientRoundedRect(
+    x0: Float,
+    y0: Float,
+    x1: Float,
+    y1: Float,
+    radius: Float,
+    colorTL: Int,
+    colorBL: Int,
+    colorBR: Int,
+    colorTR: Int,
+) {
+    val width = x1 - x0
+    val height = y1 - y0
+    if (width <= 0.0f || height <= 0.0f) {
+        return
+    }
+
+    val ew = encodeRoundedRect(width)
+    val eh = encodeRoundedRect(height)
+    val er = encodeRoundedRect(minOf(radius, minOf(width, height) * 0.5f))
+
+    drawCustomElement(
+        pipeline = ClientRenderPipelines.GUI.roundedRect(),
+        bounds = getBoundsXYWH(x0, y0, width, height),
+    ) { pose ->
+        addVertexWith2DPose(pose, x0, y0).setUv(0.0f, 0.0f).setColor(colorTL).setUv1(ew, eh).setUv2(er, 0).setLineWidth(0.0f)
+        addVertexWith2DPose(pose, x0, y1).setUv(0.0f, 1.0f).setColor(colorBL).setUv1(ew, eh).setUv2(er, 0).setLineWidth(0.0f)
+        addVertexWith2DPose(pose, x1, y1).setUv(1.0f, 1.0f).setColor(colorBR).setUv1(ew, eh).setUv2(er, 0).setLineWidth(0.0f)
+        addVertexWith2DPose(pose, x1, y0).setUv(1.0f, 0.0f).setColor(colorTR).setUv1(ew, eh).setUv2(er, 0).setLineWidth(0.0f)
+    }
+}
+
+/**
+ * Rounded rectangle filled by a horizontal sweep: the rect is tessellated into [columns] vertical
+ * strips and [colorAt] is sampled at each strip boundary (fraction `0..1` along the width). Because the
+ * color pattern can be a function of *both* position and time, this renders gradients that visibly
+ * *travel along* the rectangle (a 4-corner gradient can only cycle in place). Still the SDF rounded-rect
+ * shader, so corners stay crisp.
+ */
+fun GuiGraphicsExtractor.drawSweepRoundedRect(
+    x0: Float,
+    y0: Float,
+    x1: Float,
+    y1: Float,
+    radius: Float,
+    columns: Int = 24,
+    colorAt: (fraction: Float) -> Int,
+) {
+    val width = x1 - x0
+    val height = y1 - y0
+    if (width <= 0.0f || height <= 0.0f) {
+        return
+    }
+
+    val cols = columns.coerceAtLeast(1)
+    val ew = encodeRoundedRect(width)
+    val eh = encodeRoundedRect(height)
+    val er = encodeRoundedRect(minOf(radius, minOf(width, height) * 0.5f))
+
+    drawCustomElement(
+        pipeline = ClientRenderPipelines.GUI.roundedRect(),
+        bounds = getBoundsXYWH(x0, y0, width, height),
+    ) { pose ->
+        for (i in 0 until cols) {
+            val f0 = i.toFloat() / cols
+            val f1 = (i + 1).toFloat() / cols
+            val xa = x0 + width * f0
+            val xb = x0 + width * f1
+            val cl = colorAt(f0)
+            val cr = colorAt(f1)
+
+            addVertexWith2DPose(pose, xa, y0).setUv(f0, 0.0f).setColor(cl).setUv1(ew, eh).setUv2(er, 0).setLineWidth(0.0f)
+            addVertexWith2DPose(pose, xa, y1).setUv(f0, 1.0f).setColor(cl).setUv1(ew, eh).setUv2(er, 0).setLineWidth(0.0f)
+            addVertexWith2DPose(pose, xb, y1).setUv(f1, 1.0f).setColor(cr).setUv1(ew, eh).setUv2(er, 0).setLineWidth(0.0f)
+            addVertexWith2DPose(pose, xb, y0).setUv(f1, 0.0f).setColor(cr).setUv1(ew, eh).setUv2(er, 0).setLineWidth(0.0f)
+        }
+    }
+}
+
 /**
  * Float version of [GuiGraphicsExtractor.drawHorizontalLine]
  */

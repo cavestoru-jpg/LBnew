@@ -34,8 +34,12 @@ import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.log2
 import kotlin.math.max
+import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * Procedural humanized rotation smoother.
@@ -65,17 +69,33 @@ class HumanAngleSmooth(
     parent: ModeValueGroup<*>,
 ) : AngleSmooth("Human", parent, listOf("Humanized", "Procedural")) {
 
-    private val pathPoints by intRange("PathPoints", 4..5, 3..7, "ctrl")
+    override val prefersFannedAimPoint: Boolean get() = true
+
+    private val pathPoints by intRange("PathPoints", 8..12, 3..16, "ctrl")
     private val pathCurvature by floatRange("PathCurvature", 0.30f..0.60f, 0.0f..2.0f)
     private val controlNoise by floatRange("ControlNoise", 0.05f..0.15f, 0.0f..1.0f)
     private val pathDuration by intRange("PathDuration", 4..8, 1..40, "ticks")
+
+    /**
+     * Fitts's-law shaping of the path duration. Real aim time grows ~logarithmically with the
+     * angular distance to the target (MT = a + b·log2(D/W + 1)): [pathDuration] is the baseline
+     * `a`, [fittsSlope] is `b`, and [fittsWidth] is the assumed target angular size `W`. This
+     * replaces the distance-independent flat window (and the linear distance/speed estimate) with
+     * the human log curve, which is far harder to regress than a straight line.
+     *
+     * HITRATE-NEUTRAL: only changes how many ticks the journey takes; the path still ends exactly
+     * on target, duration is floored to the physical minimum so the cap can always reach, and
+     * clicks stay raycast-gated.
+     */
+    private val fittsWidth by float("FittsTargetSize", 6f, 1f..45f, "°")
+    private val fittsSlope by float("FittsSlope", 1.4f, 0f..4f)
 
     /**
      * Per-tick gaussian noise on the t-step (in units of `1/duration`). 0 = original linear-t
      * advance; higher values let the curve velocity gust within a single path, killing the
      * "fixed easing curve" signature without affecting where the path ends.
      */
-    private val pathSpeedNoise by floatRange("PathSpeedNoise", 0.0f..0.0f, 0.0f..1.0f)
+    private val pathSpeedNoise by floatRange("PathSpeedNoise", 0.15f..0.35f, 0.0f..1.0f)
 
     private val microJitterYaw by floatRange("MicroJitterYaw", 0.05f..0.25f, 0.0f..2.0f, "°")
     private val microJitterPitch by floatRange("MicroJitterPitch", 0.05f..0.20f, 0.0f..2.0f, "°")
@@ -93,7 +113,31 @@ class HumanAngleSmooth(
      * 1 = fully coupled (the noise pair rotates together by a random angle each sample,
      * mimicking wrist-twist where both axes co-move). Intermediate values blend the two.
      */
-    private val jitterCoupling by float("JitterCoupling", 0f, 0f..1f)
+    private val jitterCoupling by float("JitterCoupling", 0.6f, 0f..1f)
+
+    /**
+     * Colors the micro-jitter spectrum: 0 = white gaussian (flat PSD — a behaviour-classifier
+     * "this is RNG" signature), 1 = pink (1/f) noise from a Voss-McCartney generator, which is
+     * the spectral fingerprint of real physiological hand tremor. Intermediate values blend.
+     *
+     * HITRATE-NEUTRAL: only the *spectrum* of the jitter changes; amplitude stays
+     * [microJitterYaw]/[microJitterPitch] (normalized to unit variance), and the attack is still
+     * raycast-gated, so this never moves the crosshair off the hitbox at click time. Defaults to
+     * fully pink because it's free human-realism.
+     */
+    private val jitterPink by float("JitterPink", 1f, 0f..1f)
+
+    /**
+     * Signal-dependent noise (Harris & Wolpert 1998): in biological motor control, noise
+     * variance scales with the magnitude of the control signal — fast sweeps are noisier, a
+     * settling hand is steady. 0 = constant-amplitude jitter (a bot tell), 1 = jitter fully
+     * proportional to instantaneous path speed.
+     *
+     * HITRATE-POSITIVE: at the settle/decel tail the speed → 0, so jitter shrinks exactly when
+     * the crosshair is on the hitbox and about to click — cleaner shots than constant jitter,
+     * while reproducing the speed↔noise correlation an ML classifier expects from a real hand.
+     */
+    private val signalDependentNoise by float("SignalNoise", 0.5f, 0f..1f)
 
     /**
      * Low-frequency sine-wave wobble layered on top of [microJitterYaw]/[microJitterPitch].
@@ -101,7 +145,7 @@ class HumanAngleSmooth(
      * the oscillation never repeats. 0..0 amplitude disables it. Frequency is in radians per
      * tick — `0.05..0.15` corresponds to roughly 0.16..0.48 Hz (a ~6-12 s drift cycle).
      */
-    private val tremorAmplitude by floatRange("TremorAmplitude", 0.0f..0.0f, 0.0f..1.0f, "°")
+    private val tremorAmplitude by floatRange("TremorAmplitude", 0.05f..0.15f, 0.0f..1.0f, "°")
     private val tremorFrequency by floatRange("TremorFrequency", 0.05f..0.15f, 0.01f..1.0f, "rad/t")
 
     /**
@@ -132,6 +176,18 @@ class HumanAngleSmooth(
     private val closeBoostFactor by float("CloseBoost", 1.5f, 1.0f..5.0f, "×")
 
     private val easing by easing("Easing", Easing.QUAD_IN_OUT)
+
+    /**
+     * Right-skews the velocity profile: 0 = symmetric easing (peak speed at t=0.5 — a tell, no
+     * real flick peaks dead-center), positive = peak speed earlier with a long deceleration tail
+     * (the empirical human aim profile — fast ballistic launch, slow homing), negative = peak late.
+     *
+     * Warps the eased value with an endpoint-preserving power curve (0→0, 1→1), so the path still
+     * ends EXACTLY on target — HITRATE-NEUTRAL. Positive skew actually reaches the hitbox
+     * neighbourhood *earlier* (you're ahead of schedule mid-path), the tail is just the final
+     * sub-hitbox homing, so if anything it clicks sooner.
+     */
+    private val velocitySkew by float("VelocitySkew", 0.4f, -1f..1f)
     private val regenerateThreshold by float("RegenerateThreshold", 8f, 0.0f..90f, "°")
 
     /**
@@ -166,9 +222,15 @@ class HumanAngleSmooth(
      */
     private var pathT = 0f
 
+    /** Eased value from the previous tick, for the signal-dependent-noise speed proxy. */
+    private var prevEased = 0f
+
     private var heldJitterYaw = 0f
     private var heldJitterPitch = 0f
     private var ticksUntilNextJitter = 0
+
+    private val pinkYaw = PinkNoise(PINK_ROWS)
+    private val pinkPitch = PinkNoise(PINK_ROWS)
 
     private var tremorPhaseYaw = 0.0
     private var tremorPhasePitch = 0.0
@@ -252,19 +314,32 @@ class HumanAngleSmooth(
 
     override fun calculateTicks(currentRotation: Rotation, targetRotation: Rotation): Int {
         val delta = currentRotation.rotationDeltaTo(targetRotation)
-        val maxYaw = maxYawSpeed.start.coerceAtLeast(MIN_SPEED)
-        val maxPitch = maxPitchSpeed.start.coerceAtLeast(MIN_SPEED)
-        val ticksYaw = ceil(abs(delta.deltaYaw) / maxYaw).toInt()
-        val ticksPitch = ceil(abs(delta.deltaPitch) / maxPitch).toInt()
-        val reactionTicks = if (reactionDelay.last > 0 &&
-            currentRotation.angleTo(targetRotation) >= reactionThreshold
-        ) {
+        val distance = currentRotation.angleTo(targetRotation)
+        // Fitts (log) duration on top of the baseline window, floored by the physical minimum so
+        // we never under-allocate vs. the speed cap. Over-estimates with pathDuration.last to stay
+        // in-time; the actual per-path variance is drawn in regeneratePath.
+        val base = max(physicalMinTicks(delta), pathDuration.last + fittsExtraTicks(distance))
+        val reactionTicks = if (reactionDelay.last > 0 && distance >= reactionThreshold) {
             reactionDelay.last
         } else {
             0
         }
-        return (max(max(ticksYaw, ticksPitch), pathDuration.last) + reactionTicks).coerceAtLeast(1)
+        return (base + reactionTicks).coerceAtLeast(1)
     }
+
+    /** Minimum ticks the [maxYawSpeed]/[maxPitchSpeed] cap needs to physically cover [delta]. */
+    private fun physicalMinTicks(delta: RotationDelta): Int {
+        val ticksYaw = ceil(abs(delta.deltaYaw) / maxYawSpeed.start.coerceAtLeast(MIN_SPEED)).toInt()
+        val ticksPitch = ceil(abs(delta.deltaPitch) / maxPitchSpeed.start.coerceAtLeast(MIN_SPEED)).toInt()
+        return max(ticksYaw, ticksPitch)
+    }
+
+    /**
+     * The `b·log2(D/W + 1)` term of Fitts's law in ticks — extra duration added on top of the
+     * [pathDuration] baseline so movement time grows logarithmically with angular distance.
+     */
+    private fun fittsExtraTicks(distance: Float): Int =
+        (fittsSlope * log2(distance / fittsWidth + 1f)).roundToInt().coerceAtLeast(0)
 
     private fun sampleIdealRotation(path: BezierPath, start: Rotation): Rotation {
         // Monotonic t advance with optional gaussian noise on the per-tick step. Without noise
@@ -280,20 +355,37 @@ class HumanAngleSmooth(
         }
         pathT = (pathT + actualStep).coerceIn(0f, 1f)
 
-        val eased = easing.transform(pathT)
+        val eased = applyVelocitySkew(easing.transform(pathT))
         val (yawOffset, pitchOffset) = path.sample(eased)
+
+        // Signal-dependent noise: activity ~ relative path velocity this tick (1.0 = uniform
+        // speed). Falls toward 0 at the settle/tails, shrinking jitter when precision matters.
+        val activity = (eased - prevEased) * path.durationTicks
+        prevEased = eased
+        val sdnScale = (1f + (activity - 1f) * signalDependentNoise).coerceAtLeast(SDN_FLOOR)
 
         ModuleDebug.debugParameter(this, "T", pathT)
         ModuleDebug.debugParameter(this, "T_eased", eased)
         ModuleDebug.debugParameter(this, "PathTick", pathTickCounter)
+        ModuleDebug.debugParameter(this, "SDNScale", sdnScale)
 
         advanceJitter()
         val (tY, tP) = sampleTremor()
 
         return Rotation(
-            start.yaw + yawOffset + heldJitterYaw + tY,
-            start.pitch + pitchOffset + heldJitterPitch + tP,
+            start.yaw + yawOffset + (heldJitterYaw + tY) * sdnScale,
+            start.pitch + pitchOffset + (heldJitterPitch + tP) * sdnScale,
         )
+    }
+
+    /**
+     * Endpoint-preserving warp that right-skews (or left-skews) the velocity profile.
+     * `skew > 0` raises the eased value (ahead of schedule → peak speed early, long homing tail).
+     */
+    private fun applyVelocitySkew(e: Float): Float {
+        if (velocitySkew == 0f) return e
+        val k = 2f.pow(velocitySkew * SKEW_STRENGTH)
+        return e.pow(1f / k)
     }
 
     private fun advanceJitter() {
@@ -304,6 +396,13 @@ class HumanAngleSmooth(
         val rng = ThreadLocalRandom.current()
         var gx = rng.nextGaussian().toFloat()
         var gy = rng.nextGaussian().toFloat()
+        // Color the spectrum toward 1/f (pink) — flat-white jitter is an ML "RNG" tell.
+        if (jitterPink > 0f) {
+            val px = pinkYaw.next(rng).toFloat()
+            val py = pinkPitch.next(rng).toFloat()
+            gx += (px - gx) * jitterPink
+            gy += (py - gy) * jitterPink
+        }
         if (jitterCoupling > 0f) {
             val theta = rng.nextDouble() * 2.0 * PI
             val c = cos(theta).toFloat()
@@ -367,7 +466,12 @@ class HumanAngleSmooth(
         val delta = currentRotation.rotationDeltaTo(targetRotation)
         val distance = hypot(delta.deltaYaw, delta.deltaPitch).coerceAtLeast(MIN_ARC_DISTANCE)
         val k = pathPoints.random().coerceAtLeast(MIN_CONTROLS)
-        val duration = pathDuration.random()
+        // Fitts duration: random baseline + logarithmic growth with distance, floored to the
+        // physical minimum so the speed cap can always reach within the window.
+        val duration = max(
+            pathDuration.random() + fittsExtraTicks(distance),
+            physicalMinTicks(delta)
+        ).coerceAtLeast(1)
         val macro = Random(System.nanoTime() xor targetRotation.hashCode().toLong())
 
         // Perpendicular unit vector in (yaw, pitch) space — direction of the arc bulge.
@@ -389,8 +493,12 @@ class HumanAngleSmooth(
             val wobble = 1f + macro.nextGaussian().toFloat() * CONTROL_WOBBLE
             val perpOffset = arcMagnitude * envelope * wobble
 
-            // Axis-aligned gaussian noise — independent jitter on top of the arc.
-            val noiseScale = distance * controlNoise.random()
+            // Axis-aligned gaussian noise — independent jitter on top of the arc. Bernstein
+            // weighting in de Casteljau attenuates each interior control's pull as the order
+            // grows (~1/√k), so without compensation more points just average the curve smoother.
+            // Scale the per-control noise by √(k / baseline) so adding points adds detail.
+            val noiseScale = distance * controlNoise.random() *
+                sqrt(k.toFloat() / NOISE_BASELINE_CONTROLS)
             val noiseYaw = macro.nextGaussian().toFloat() * noiseScale
             val noisePitch = macro.nextGaussian().toFloat() * noiseScale
 
@@ -405,6 +513,7 @@ class HumanAngleSmooth(
         pathStartRotation = currentRotation
         pathPlannedTarget = targetRotation
         pathT = 0f
+        prevEased = 0f
         // Reaction-dwell — humans don't react in 1 tick. Only triggers when the angle exceeds
         // the configured threshold (i.e., target switch / new opponent), not on small follows.
         val dwell = if (reactionDelay.last > 0 && currentRotation.angleTo(targetRotation) >= reactionThreshold) {
@@ -442,8 +551,35 @@ class HumanAngleSmooth(
         pathPlannedTarget = null
         pathTickCounter = 0
         pathT = 0f
+        prevEased = 0f
         // Deliberately keep jitter & tremor state warm so IdleDrift starts producing motion
         // on the very first tick at-target instead of needing a warmup.
+    }
+
+    /**
+     * Voss-McCartney pink-noise generator: sums `rows` white sources each refreshed at a
+     * geometrically halving rate (row i every 2^i ticks), giving a ~1/f power spectrum. Output is
+     * normalized to ~unit variance so it drops into the jitter pipeline with the same amplitude as
+     * the white gaussian it replaces.
+     */
+    private class PinkNoise(private val rows: Int) {
+        private val values = DoubleArray(rows)
+        private var counter = 0
+        private val norm = 1.0 / sqrt(rows.toDouble())
+
+        fun next(rng: ThreadLocalRandom): Double {
+            counter++
+            var sum = 0.0
+            for (i in 0 until rows) {
+                // Row i is refreshed only when the low i bits of the counter are zero,
+                // i.e. every 2^i ticks — low rows = high freq, high rows = slow drift.
+                if ((counter and ((1 shl i) - 1)) == 0) {
+                    values[i] = rng.nextGaussian()
+                }
+                sum += values[i]
+            }
+            return sum * norm
+        }
     }
 
     private companion object {
@@ -451,6 +587,10 @@ class HumanAngleSmooth(
         const val NEAR_TARGET_EPS = 0.5f
         const val MIN_ARC_DISTANCE = 0.001f
         const val MIN_CONTROLS = 3
+        const val NOISE_BASELINE_CONTROLS = 5f
+        const val PINK_ROWS = 4
+        const val SKEW_STRENGTH = 1.5f
+        const val SDN_FLOOR = 0.1f
         const val CONTROL_WOBBLE = 0.20f
         const val MIN_STEP_FACTOR = 0.1f
         const val MIN_UNDERSHOOT_FACTOR = 0.5f

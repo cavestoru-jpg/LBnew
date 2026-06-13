@@ -42,6 +42,15 @@ enum class ValueType(
     // Registry Types
     BLOCK(registryItemDeserializer(BuiltInRegistries.BLOCK)),
     ITEM(registryItemDeserializer(BuiltInRegistries.ITEM)),
+
+    /** Single-item chooser with a dedicated searchable picker UI in the theme. */
+    ITEM_CHOOSE(registryItemDeserializer(BuiltInRegistries.ITEM)),
+
+    /** Infinitely addable ordered item list with its own add/remove picker UI in the theme. */
+    ITEMS_CHOOSE,
+
+    /** Mutable list of value groups: entries can be added/removed at runtime from the theme. */
+    GROUP_LIST,
     ENCHANTMENT(registryItemDeserializer(Registries.ENCHANTMENT)),
     SOUND_EVENT(registryItemDeserializer(BuiltInRegistries.SOUND_EVENT)),
     MOB_EFFECT(registryItemDeserializer(BuiltInRegistries.MOB_EFFECT)),

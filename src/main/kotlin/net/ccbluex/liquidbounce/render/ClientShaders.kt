@@ -58,6 +58,9 @@ sealed class ClientShaders(val type: ShaderType) : ShaderSource {
         val GuiRoundedRect = "gui_rounded_rect"("shaders/gui/rounded_rect.vsh")
 
         @JvmField
+        val MsdfText = "msdf_text"("shaders/gui/msdf_text.vsh")
+
+        @JvmField
         val HawenRoundedRect = "hawen_rounded_rect"("shaders/hawen/rounded_rect.vsh")
 
         @JvmField
@@ -101,6 +104,12 @@ sealed class ClientShaders(val type: ShaderType) : ShaderSource {
         val GuiRoundedRect = "gui_rounded_rect"("shaders/gui/rounded_rect.fsh")
 
         @JvmField
+        val MsdfText = "msdf_text"("shaders/gui/msdf_text.fsh")
+
+        @JvmField
+        val RoundedTex = "rounded_tex"("shaders/gui/rounded_tex.fsh")
+
+        @JvmField
         val HawenRoundedRect = "hawen_rounded_rect"("shaders/hawen/rounded_rect.fsh")
 
         @JvmField
@@ -117,6 +126,9 @@ sealed class ClientShaders(val type: ShaderType) : ShaderSource {
 
         @JvmField
         val HawenKawaseUp = "hawen_kawase_up"("shaders/hawenesp/kawase_up.fsh")
+
+        @JvmField
+        val ShaderEspComposite = "shader_esp_composite"("shaders/shaderesp/composite.fsh")
 
     }
 

@@ -24,11 +24,19 @@ import net.ccbluex.liquidbounce.event.events.ComponentsUpdateEvent
 import net.ccbluex.liquidbounce.features.misc.HideAppearance
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud
 import net.ccbluex.liquidbounce.integration.theme.ThemeManager
+import net.ccbluex.liquidbounce.integration.theme.component.components.arraylist.ArrayListComponent
 import net.ccbluex.liquidbounce.integration.theme.component.components.minimap.MinimapHudComponent
+import net.ccbluex.liquidbounce.integration.theme.component.components.targethud.TargetHudComponent
+import net.ccbluex.liquidbounce.integration.theme.component.components.watermark.WatermarkHudComponent
 
 object HudComponentManager {
 
-    val nativeComponents = listOf(MinimapHudComponent)
+    val nativeComponents = listOf(
+        MinimapHudComponent,
+        WatermarkHudComponent,
+        ArrayListComponent,
+        TargetHudComponent,
+    )
 
     val components: List<HudComponent>
         get() = nativeComponents + (ThemeManager.theme?.components ?: emptyList())

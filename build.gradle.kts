@@ -119,11 +119,9 @@ dependencies {
     api(libs.exploitPreventer.api)
     runtimeOnly(libs.exploitPreventer)
 
-    // CometRenderer (HUD render) — built from local source via composite build (see settings.gradle.kts).
-    // CRM is built against official Mojang mappings (same as LB), so no loom remap is needed —
-    // mirror the mcef pattern: api on the classpath + include for jar-in-jar (mixins/fabric.mod.json).
-    api("com.ferra13671:crm:26.1-fabric-2.8")
-    include("com.ferra13671:crm:26.1-fabric-2.8")
+    // CometRenderer (HUD render) — temporarily disabled (artifact not available)
+    // api("com.ferra13671:crm:26.1-fabric-2.8")
+    // include("com.ferra13671:crm:26.1-fabric-2.8")
 
     // Minecraft Authlib
     jij(libs.mcAuthlib)

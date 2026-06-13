@@ -84,4 +84,16 @@ public abstract class MixinGuiRenderState {
         }
     };
 
+    /**
+     * Only one blur marker is allowed per frame. While Hud2's region-blur capture is pending
+     * (its marker was placed first, in the HUD stratum), a second call from a vanilla screen
+     * (e.g. the pause menu background) is swallowed instead of throwing.
+     */
+    @Inject(method = "blurBeforeThisStratum", at = @At("HEAD"), cancellable = true)
+    private void hud2$swallowSecondBlurMarker(CallbackInfo ci) {
+        if (net.ccbluex.liquidbounce.features.module.modules.render.WatermarkGlass.isCapturePending()) {
+            ci.cancel();
+        }
+    }
+
 }

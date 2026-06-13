@@ -42,6 +42,7 @@ import net.minecraft.client.KeyMapping
 import net.minecraft.core.registries.BuiltInRegistries
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket
 import net.minecraft.world.entity.Entity
+import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.item.BlockItem
 import net.minecraft.world.item.Items
 import net.minecraft.world.level.block.DoorBlock
@@ -92,6 +93,20 @@ object ModuleAutoClicker : ClientModule("AutoClicker", ModuleCategories.COMBAT, 
                 ObjectiveType.BLOCK -> crosshair is BlockHitResult
                 ObjectiveType.ANY -> true
             }
+        }
+
+        /**
+         * The living entity currently on the attack objective, but only when the objective is
+         * restricted to entities (Enemy/Entity modes). Used e.g. by the target HUD.
+         */
+        fun crosshairObjectiveEntity(): LivingEntity? {
+            if (!running || objectiveType != ObjectiveType.ENEMY && objectiveType != ObjectiveType.ENTITY) {
+                return null
+            }
+            if (objectiveType == ObjectiveType.ENEMY && !isOnObjective()) {
+                return null
+            }
+            return (mc.hitResult as? EntityHitResult)?.entity as? LivingEntity
         }
 
         fun isWeaponSelected(): Boolean = weapon.matchesAny(player.mainHandItem)

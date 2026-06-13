@@ -40,6 +40,9 @@ export type ModuleSetting =
     | FloatRangeSetting
     | IntSetting
     | IntRangeSetting
+    | ItemChooseSetting
+    | ItemsChooseSetting
+    | GroupListSetting
     | ChoiceSetting
     | ChooseSetting
     | MultiChooseSetting
@@ -106,6 +109,15 @@ export interface BindSetting extends Setting<InputBind> {
 }
 
 export interface TextSetting extends Setting<string> {
+}
+
+export interface ItemChooseSetting extends Setting<string> {
+}
+
+export interface ItemsChooseSetting extends Setting<string[]> {
+}
+
+export interface GroupListSetting extends Setting<ModuleSetting[]> {
 }
 
 export interface Vec2Setting extends Setting<Vec2> {

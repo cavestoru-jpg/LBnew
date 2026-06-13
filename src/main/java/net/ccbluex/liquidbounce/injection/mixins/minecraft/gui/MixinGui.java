@@ -84,6 +84,64 @@ public abstract class MixinGui {
         }
     }
 
+    /**
+     * Hide the vanilla scoreboard sidebar while Hud2's own scoreboard renders it instead.
+     */
+    @Inject(method = "extractScoreboardSidebar", at = @At("HEAD"), cancellable = true)
+    private void hud2$hideVanillaSidebar(GuiGraphicsExtractor context, DeltaTracker tickCounter, CallbackInfo ci) {
+        if (net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud2.shouldHideVanillaSidebar()) {
+            ci.cancel();
+        }
+    }
+
+    /**
+     * Hide the vanilla corner effect icons while Hud2's own effects list renders them instead.
+     */
+    @Inject(method = "extractEffects", at = @At("HEAD"), cancellable = true)
+    private void hud2$hideVanillaEffects(GuiGraphicsExtractor context, DeltaTracker tickCounter, CallbackInfo ci) {
+        if (net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud2.shouldHideVanillaEffects()) {
+            ci.cancel();
+        }
+    }
+
+    /**
+     * Hide the vanilla hotbar pieces while Hud2's own hotbar renders them instead.
+     */
+    @Inject(method = "extractPlayerHealth", at = @At("HEAD"), cancellable = true)
+    private void hud2$hideVanillaHearts(GuiGraphicsExtractor context, CallbackInfo ci) {
+        if (net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud2.shouldHideVanillaHearts()) {
+            ci.cancel();
+        }
+    }
+
+    @Inject(method = "extractItemHotbar", at = @At("HEAD"), cancellable = true)
+    private void hud2$hideVanillaHotbar(GuiGraphicsExtractor context, DeltaTracker tickCounter, CallbackInfo ci) {
+        if (net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud2.shouldHideVanillaHotbar()) {
+            ci.cancel();
+        }
+    }
+
+    @Inject(method = "extractFood", at = @At("HEAD"), cancellable = true)
+    private void hud2$hideVanillaFood(CallbackInfo ci) {
+        if (net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud2.shouldHideVanillaFood()) {
+            ci.cancel();
+        }
+    }
+
+    @Inject(method = "extractAirBubbles", at = @At("HEAD"), cancellable = true)
+    private void hud2$hideVanillaAir(CallbackInfo ci) {
+        if (net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud2.shouldHideVanillaAir()) {
+            ci.cancel();
+        }
+    }
+
+    @Inject(method = "extractSelectedItemName", at = @At("HEAD"), cancellable = true)
+    private void hud2$hideVanillaItemName(CallbackInfo ci) {
+        if (net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud2.shouldHideVanillaItemName()) {
+            ci.cancel();
+        }
+    }
+
     @Inject(method = "extractTextureOverlay", at = @At("HEAD"), cancellable = true)
     private void injectPumpkinBlur(GuiGraphicsExtractor context, Identifier texture, float opacity, CallbackInfo callback) {
         if (!ModuleAntiBlind.INSTANCE.getRunning()) {

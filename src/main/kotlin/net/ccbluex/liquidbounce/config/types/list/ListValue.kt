@@ -108,6 +108,21 @@ open class MutableListValue<T : MutableCollection<E>, E>(
     innerType
 )
 
+/**
+ * Infinitely addable **ordered** list of items: the theme renders it as a stack of picked
+ * items (icon + name + remove) with an "add" picker. Order is preserved (priority lists).
+ */
+class ItemsChooseValue(
+    name: String,
+    value: MutableList<net.minecraft.world.item.Item>,
+) : ListValue<MutableList<net.minecraft.world.item.Item>, net.minecraft.world.item.Item>(
+    name,
+    value,
+    ValueType.ITEMS_CHOOSE,
+    ValueType.ITEM,
+    net.minecraft.world.item.Item::class.java,
+)
+
 open class ItemListValue<T : MutableSet<E>, E>(
     name: String,
     value: T,

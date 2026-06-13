@@ -35,4 +35,14 @@ abstract class AngleSmooth(
         currentRotation: Rotation,
         targetRotation: Rotation
     ): Int
+
+    /**
+     * Whether this smoother wants a *fanned* (randomized) aim anchor instead of the single
+     * deterministic best point. Strong humanizers (Human, Stochastic) move the crosshair so
+     * convincingly that a fixed per-click anchor becomes their weakest tell — the click target
+     * is identical every time for the same geometry. Returning true makes KillAura pick a random
+     * spot from the few closest valid points each click, killing that determinism while keeping
+     * misses low (picks stay visible, in-range, near the current rotation).
+     */
+    open val prefersFannedAimPoint: Boolean get() = false
 }

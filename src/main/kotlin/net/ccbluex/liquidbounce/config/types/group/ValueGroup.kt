@@ -41,6 +41,7 @@ import net.ccbluex.liquidbounce.config.types.ValueType
 import net.ccbluex.liquidbounce.config.types.Vec3Value
 import net.ccbluex.liquidbounce.config.types.list.ChoiceListValue
 import net.ccbluex.liquidbounce.config.types.list.ItemListValue
+import net.ccbluex.liquidbounce.config.types.list.ItemsChooseValue
 import net.ccbluex.liquidbounce.config.types.list.ListValue
 import net.ccbluex.liquidbounce.config.types.list.MultiChoiceListValue
 import net.ccbluex.liquidbounce.config.types.list.MutableListValue
@@ -469,6 +470,15 @@ open class ValueGroup(
         registryList(name, default, ValueType.BLOCK)
 
     fun item(name: String, default: Item) = value(name, default, ValueType.ITEM)
+
+    /** Single-item chooser: rendered in the theme as a searchable picker with item icons. */
+    fun itemChoose(name: String, default: Item) = value(name, default, ValueType.ITEM_CHOOSE)
+
+    /** Infinitely addable ordered item list: add/remove picker rows in the theme. */
+    fun itemsChoose(name: String, default: MutableList<Item> = ArrayList()) =
+        ItemsChooseValue(name, default).apply {
+            this@ValueGroup.inner.add(this)
+        }
 
     fun <C : SequencedSet<Item>> items(name: String, default: C) =
         registryList(name, default, ValueType.ITEM)

@@ -1,3 +1,0 @@
-dependencies {
-    mappings loom.officialMojangMappings()
-}

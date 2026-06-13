@@ -31,6 +31,7 @@ import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.imp
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.HumanAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.InterpolationAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.LinearAngleSmooth
+import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.NaturalAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.SigmoidAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.StochasticAngleSmooth
 import net.ccbluex.liquidbounce.utils.client.RestrictedSingleUseAction
@@ -56,12 +57,20 @@ open class RotationsValueGroup(
             AccelerationAngleSmooth(it),
             HumanAngleSmooth(it),
             StochasticAngleSmooth(it),
+            NaturalAngleSmooth(it),
             if (combatSpecific) AiAngleSmooth(it, interpolationAngleSmooth ?: linearAngleSmooth) else null
         ).toTypedArray()
     }
 
     val isStochasticActive: Boolean
         get() = angleSmooth.activeMode is StochasticAngleSmooth
+
+    /**
+     * True when the active smoother wants a randomized (fanned) aim anchor rather than the single
+     * deterministic best point — currently Human and Stochastic. See [AngleSmooth.prefersFannedAimPoint].
+     */
+    val prefersFannedAimPoint: Boolean
+        get() = angleSmooth.activeMode.prefersFannedAimPoint
 
     private val shortStop = if (combatSpecific) tree(ShortStopRotationProcessor(owner)) else null
     private val fail = if (combatSpecific) tree(FailRotationProcessor(owner)) else null

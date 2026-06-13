@@ -36,7 +36,10 @@ import net.ccbluex.liquidbounce.integration.backend.browser.BrowserSettings
 import net.ccbluex.liquidbounce.integration.screen.CustomScreenType
 import net.ccbluex.liquidbounce.integration.screen.impl.CustomOverlay
 import net.ccbluex.liquidbounce.integration.theme.ThemeManager
+import net.ccbluex.liquidbounce.integration.theme.component.components.arraylist.ArrayListComponent
 import net.ccbluex.liquidbounce.integration.theme.component.components.minimap.MinimapHudComponent
+import net.ccbluex.liquidbounce.integration.theme.component.components.targethud.TargetHudComponent
+import net.ccbluex.liquidbounce.integration.theme.component.components.watermark.WatermarkHudComponent
 import net.ccbluex.liquidbounce.utils.client.chat
 import net.ccbluex.liquidbounce.utils.client.inGame
 import net.ccbluex.liquidbounce.utils.client.markAsError
@@ -88,6 +91,9 @@ object ModuleHud : ClientModule("HUD", ModuleCategories.RENDER, state = true, hi
 
     val components = tree(ValueGroup("AdditionalComponents")).apply {
         tree(MinimapHudComponent)
+        tree(WatermarkHudComponent)
+        tree(ArrayListComponent)
+        tree(TargetHudComponent)
     }
 
     /**

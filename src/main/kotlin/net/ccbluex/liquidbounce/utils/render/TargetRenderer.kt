@@ -18,6 +18,7 @@
  */
 package net.ccbluex.liquidbounce.utils.render
 
+import com.mojang.blaze3d.pipeline.RenderPipeline
 import com.mojang.blaze3d.vertex.PoseStack
 import com.mojang.math.Axis
 import net.ccbluex.fastutil.objectObjectMapOf
@@ -39,6 +40,7 @@ import net.ccbluex.liquidbounce.render.drawBox
 import net.ccbluex.liquidbounce.render.drawCircle
 import net.ccbluex.liquidbounce.render.drawCircleOutline
 import net.ccbluex.liquidbounce.render.drawCustomMesh
+import net.ccbluex.liquidbounce.render.drawCustomMeshTextured
 import net.ccbluex.liquidbounce.render.drawGradientCircle
 import net.ccbluex.liquidbounce.render.drawSquareTexture
 import net.ccbluex.liquidbounce.render.drawTexQuad
@@ -62,6 +64,7 @@ import net.ccbluex.liquidbounce.utils.render.WorldToScreen.calculateScreenPos
 import net.ccbluex.liquidbounce.utils.render.putVec4
 import net.ccbluex.liquidbounce.utils.render.writeStd140
 import net.minecraft.client.gui.GuiGraphicsExtractor
+import net.minecraft.client.renderer.texture.AbstractTexture
 import net.minecraft.network.chat.Style
 import net.minecraft.util.Mth
 import net.minecraft.world.entity.Entity
@@ -73,6 +76,7 @@ import org.joml.Vector2f
 import org.joml.Vector3f
 import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 
@@ -98,6 +102,14 @@ class TargetRenderer(
             TargetRenderAppearance.World.GlowingCircle(owner, it),
             TargetRenderAppearance.World.Ghost(it),
             TargetRenderAppearance.World.AuraRing(it),
+            TargetRenderAppearance.World.Marker(owner, it),
+            TargetRenderAppearance.World.Spirits(it),
+            TargetRenderAppearance.World.Spiral(it),
+            TargetRenderAppearance.World.Worm(it),
+            TargetRenderAppearance.World.ParticleCircle(it),
+            TargetRenderAppearance.World.GhostOrbits(it),
+            TargetRenderAppearance.World.Crystals(it),
+            TargetRenderAppearance.World.Fireflies(it),
             TargetRenderAppearance.Gui.Text(owner, it),
             TargetRenderAppearance.Gui.Arrow(it),
         )
@@ -479,7 +491,414 @@ private sealed class TargetRenderAppearance<Ctx : Any>(name: String) : Mode(name
             }
         }
 
+        /**
+         * Spinning glow marker hovering at the target's center.
+         * Ported from wyvern TargetESP "Маркер".
+         */
+        class Marker(owner: ToggleableValueGroup, override val parent: ModeValueGroup<*>) : World("Marker") {
+            private val color by color("Color", defaultColor)
+            private val size by float("Size", 1.0f, 0.1f..3f)
+            private val heightMode = modes(owner, "HeightMode") {
+                arrayOf(
+                    HeightMode.Feet(it),
+                    HeightMode.Top(it),
+                    HeightMode.Relative(it),
+                )
+            }
+
+            private var rotationAngle = 0f
+            private var rotationSpeed = 0f
+            private var reversing = false
+
+            override fun WorldRenderEnvironment.render(entity: Entity, partialTicks: Float) {
+                updateRotation()
+                val height = heightMode.activeMode.getHeight(entity, partialTicks)
+                val pos = entity.interpolateCurrentPosition(partialTicks).add(0.0, height, 0.0)
+
+                withPositionRelativeToCamera(pos) {
+                    poseStack.mulPose(camera.rotation())
+                    poseStack.mulPose(Axis.ZP.rotationDegrees(rotationAngle))
+                    drawCustomMeshTextured(markerTexture, ClientRenderPipelines.TexQuads) { pose ->
+                        val h = size / 2f
+                        addVertex(pose, -h, -h, 0f).setUv(0f, 1f).setColor(color.argb)
+                        addVertex(pose, h, -h, 0f).setUv(1f, 1f).setColor(color.argb)
+                        addVertex(pose, h, h, 0f).setUv(1f, 0f).setColor(color.argb)
+                        addVertex(pose, -h, h, 0f).setUv(0f, 0f).setColor(color.argb)
+                    }
+                }
+            }
+
+            private fun updateRotation() {
+                if (!reversing) {
+                    rotationSpeed += 0.01f
+                    if (rotationSpeed > 2.3f) {
+                        rotationSpeed = 2.3f
+                        reversing = true
+                    }
+                } else {
+                    rotationSpeed -= 0.01f
+                    if (rotationSpeed < -2.3f) {
+                        rotationSpeed = -2.3f
+                        reversing = false
+                    }
+                }
+                rotationAngle = (rotationAngle + rotationSpeed) % 360f
+            }
+        }
+
+        /**
+         * Layered swirl of glow particles around the target.
+         * Ported from wyvern TargetESP "Призраки 1".
+         */
+        class Spirits(override val parent: ModeValueGroup<*>) : World("Spirits") {
+            private val color by color("Color", defaultColor)
+            private val radius by float("Radius", 0.65f, 0.1f..3f)
+            private val particleSize by float("ParticleSize", 0.5f, 0.1f..2f)
+            private val particles by int("Particles", 14, 4..24)
+
+            override fun WorldRenderEnvironment.render(entity: Entity, partialTicks: Float) {
+                val pos = entity.interpolateCurrentPosition(partialTicks)
+                    .add(0.0, entity.bbHeight / 2.0, 0.0)
+
+                // Double precision: a Float of System.currentTimeMillis() only steps in ~65s
+                // chunks, which froze the animation.
+                val time = System.currentTimeMillis() / 2.0
+
+                withPositionRelativeToCamera(pos) {
+                    for (layer in 0..2) {
+                        for (i in 0 until particles) {
+                            val progress = i.toFloat() / (particles - 1)
+                            val pSize = (0.55f * (1f - progress) + 0.2f * progress) * particleSize
+                            val angle = 0.2 * (time - i * 7.0) / 15.0
+
+                            val sinA = -sin(angle) * radius
+                            val cosA = -cos(angle) * radius
+
+                            val px: Double
+                            val py: Double
+                            val pz: Double
+                            when (layer) {
+                                0 -> { px = sinA; py = cosA + i * 0.02; pz = -cosA }
+                                1 -> { px = -sinA; py = sinA - i * 0.02; pz = -cosA }
+                                else -> { px = -sinA; py = -sinA; pz = cosA }
+                            }
+
+                            poseStack.pushPose()
+                            poseStack.translate(px, py, pz)
+                            drawBillboardGlow(pSize, color.argb)
+                            poseStack.popPose()
+                        }
+                    }
+                }
+            }
+        }
+
+        /**
+         * Spiral funnel of glow particles.
+         * Ported from wyvern TargetESP "Призраки 2".
+         */
+        class Spiral(override val parent: ModeValueGroup<*>) : World("Spiral") {
+            private val color by color("Color", defaultColor)
+            private val radius by float("Radius", 0.5f, 0.1f..3f)
+            private val particleSize by float("ParticleSize", 1.0f, 0.1f..3f)
+            private val startTime = System.currentTimeMillis()
+
+            override fun WorldRenderEnvironment.render(entity: Entity, partialTicks: Float) {
+                val pos = entity.interpolateCurrentPosition(partialTicks)
+                    .add(0.0, entity.bbHeight / 2.0, 0.0)
+
+                val time = (System.currentTimeMillis() - startTime) / 1100f
+                val rotation = time * 360f
+
+                withPositionRelativeToCamera(pos) {
+                    for (layer in 0..3) {
+                        val layerOffset = (layer - 1) * 0.4f
+                        var i = 0f
+                        while (i < 130f) {
+                            val angle = rotation + i + layerOffset * 360f
+                            val radians = Math.toRadians(-angle.toDouble())
+                            val yOffset = sin(radians + 2.0) * layerOffset
+                            val glowSize = radius * (i / 140f) * particleSize
+
+                            poseStack.pushPose()
+                            poseStack.translate(
+                                cos(radians) * radius,
+                                yOffset,
+                                sin(radians) * radius
+                            )
+                            drawBillboardGlow(glowSize, color.argb)
+                            poseStack.popPose()
+                            i += 2f
+                        }
+                    }
+                }
+            }
+        }
+
+        /**
+         * Worm of glow orbs circling the target.
+         * Ported from wyvern TargetESP "Призраки 3".
+         */
+        class Worm(override val parent: ModeValueGroup<*>) : World("Worm") {
+            private val color by color("Color", defaultColor)
+            private val radius by float("Radius", 1.5f, 0.5f..4f)
+            private val particleSize by float("ParticleSize", 0.13f, 0.05f..0.5f)
+
+            override fun WorldRenderEnvironment.render(entity: Entity, partialTicks: Float) {
+                val pos = entity.interpolateCurrentPosition(partialTicks)
+                val width = entity.bbWidth * radius
+                val entityHeight = entity.bbHeight
+                val moving = ((mc.player?.tickCount ?: 0) + partialTicks) * 13f
+
+                withPositionRelativeToCamera(pos) {
+                    val step = 2
+                    var wormTick = 0
+                    var wormCd = 0
+                    var i = 0
+                    while (i < 360) {
+                        if (wormCd > 0) {
+                            wormCd -= step
+                            i += step
+                            continue
+                        }
+                        wormTick += step
+                        if (wormTick > 50) {
+                            wormCd = 100
+                            wormTick = 0
+                            i += step
+                            continue
+                        }
+                        val size = particleSize + 0.005f * wormTick
+                        val sin = sin(Math.toRadians((i + moving).toDouble())) * width
+                        val cos = cos(Math.toRadians((i + moving).toDouble())) * width
+                        val yAnim = sin(Math.toRadians((i / 2f + moving / 5f).toDouble()))
+
+                        poseStack.pushPose()
+                        poseStack.translate(
+                            sin,
+                            entityHeight / 1.5 + entityHeight / 3.0 * yAnim,
+                            cos
+                        )
+                        drawBillboardGlow(size, color.argb)
+                        poseStack.popPose()
+                        i += step
+                    }
+                }
+            }
+        }
+
+        /**
+         * Rotating ring of glow particles that bobs up and down the target.
+         * Ported/reworked from wyvern TargetESP "Круг".
+         */
+        class ParticleCircle(override val parent: ModeValueGroup<*>) : World("ParticleCircle") {
+            private val color by color("Color", defaultColor)
+            private val radius by float("Radius", 0.7f, 0.1f..3f)
+            private val particleSize by float("ParticleSize", 0.35f, 0.1f..2f)
+            private val particles by int("Particles", 24, 4..64)
+            private val spinSpeed by float("SpinSpeed", 1.0f, 0f..5f)
+
+            override fun WorldRenderEnvironment.render(entity: Entity, partialTicks: Float) {
+                val basePos = entity.interpolateCurrentPosition(partialTicks)
+                val height = entity.bbHeight
+                val period = 1500
+                val time = (System.currentTimeMillis() % period).toDouble()
+                val ascending = time > period / 2
+                var progress = (time / (period / 2.0)).toFloat()
+                if (ascending) progress -= 1f else progress = 1f - progress
+                progress = if (progress < 0.5f) {
+                    2f * progress * progress
+                } else {
+                    (1.0 - Math.pow((-2f * progress + 2f).toDouble(), 2.0) / 2.0).toFloat()
+                }
+
+                val yOff = height / 2f * (if (progress > 0.5f) 1f - progress else progress) *
+                    (if (ascending) -1 else 1)
+                val pos = basePos.add(0.0, (height * progress + yOff).toDouble(), 0.0)
+
+                val spin = System.currentTimeMillis() / 1000.0 * spinSpeed
+                val r = radius.toDouble()
+
+                withPositionRelativeToCamera(pos) {
+                    for (i in 0 until particles) {
+                        val angle = spin + i.toDouble() / particles * 2.0 * PI
+                        poseStack.pushPose()
+                        poseStack.translate(cos(angle) * r, 0.0, sin(angle) * r)
+                        drawBillboardGlow(particleSize, color.argb)
+                        poseStack.popPose()
+                    }
+                }
+            }
+        }
+
+        /**
+         * Glowing comet trails orbiting the target.
+         * Ported from wyvern TargetESP "Призрачные орбиты".
+         */
+        class GhostOrbits(override val parent: ModeValueGroup<*>) : World("GhostOrbits") {
+            private val color by color("Color", defaultColor)
+            private val radius by float("Radius", 0.4f, 0.1f..3f)
+            private val particleSize by float("ParticleSize", 1.0f, 0.2f..3f)
+            private val particleCount = 3
+            private val trailLength = 40
+
+            private val positions = arrayOfNulls<Vec3>(particleCount)
+            private val trails = Array(particleCount) { ArrayDeque<Vec3>() }
+            private var movingAngle = 0f
+            private var lastTime = 0L
+
+            override fun WorldRenderEnvironment.render(entity: Entity, partialTicks: Float) {
+                val center = entity.interpolateCurrentPosition(partialTicks)
+                    .add(0.0, entity.bbHeight / 2.0, 0.0)
+
+                val now = System.currentTimeMillis()
+                if (lastTime == 0L) lastTime = now
+                val dtMs = (now - lastTime).toFloat()
+                lastTime = now
+                val fpsFactor = 500f / max(mc.fps, 10)
+                movingAngle += 20f * dtMs / 16.667f * (15f / 55f)
+
+                for (i in 0 until particleCount) {
+                    val angleOffset = i * 360f / particleCount
+                    val currentAngle = movingAngle + angleOffset
+                    val radian = Math.toRadians(currentAngle.toDouble())
+                    val ox = sin(radian) * radius
+                    val oz = cos(radian) * radius
+                    val oy = 0.3 * sin(Math.toRadians((movingAngle / (i + 1f)).toDouble()))
+                    val targetGhostPos = center.add(ox, oy, oz)
+
+                    var p = positions[i]
+                    if (p == null || p.distanceTo(targetGhostPos) > 10) {
+                        p = targetGhostPos
+                    }
+                    val mul = 0.1f * fpsFactor
+                    val diff = targetGhostPos.subtract(p)
+                    p = p.add(diff.scale(mul.toDouble()))
+                    positions[i] = p
+
+                    val trail = trails[i]
+                    if (trail.isEmpty() || trail.first().distanceTo(p) > 0.01) {
+                        trail.addFirst(p)
+                        while (trail.size > trailLength) trail.removeLast()
+                    }
+
+                    trail.forEachIndexed { j, point ->
+                        val offset = 1f - j.toFloat() / trailLength
+                        val opacity = Math.pow(offset.toDouble(), 1.8).toFloat() * 0.7f
+                        val scale = max(0.28f * offset, 0.15f) * 0.8f * particleSize
+                        withPositionRelativeToCamera(point) {
+                            drawBillboardGlow(scale, color.alpha((opacity * 255).toInt().coerceIn(0, 255)).argb)
+                        }
+                    }
+                }
+            }
+        }
+
+        /**
+         * Ring of rotating crystals around the target.
+         * Ported from wyvern TargetESP "Кристаллы".
+         */
+        class Crystals(override val parent: ModeValueGroup<*>) : World("Crystals") {
+            private val color by color("Color", defaultColor)
+            private val radius by float("Radius", 1.5f, 0.5f..4f)
+            private val crystalSize by float("CrystalSize", 1.0f, 0.3f..3f)
+            private var moving = 0f
+
+            override fun WorldRenderEnvironment.render(entity: Entity, partialTicks: Float) {
+                val pos = entity.interpolateCurrentPosition(partialTicks)
+                moving += 1f
+
+                val entityHeight = entity.bbHeight
+                val width = entity.bbWidth * radius
+                val argb = color.argb
+                val cw = 0.085f * crystalSize
+                val ch = 0.22f * crystalSize
+
+                withPositionRelativeToCamera(pos) {
+                    var i = 0
+                    while (i < 360) {
+                        val angleDeg = i + moving * 0.3f
+                        val angleRad = Math.toRadians(angleDeg.toDouble())
+                        val sin = (sin(angleRad) * width).toFloat()
+                        val cos = (cos(angleRad) * width).toFloat()
+                        val heightPrc = (i / 20f * 0.6180339f) % 1f
+                        val crystalY = entityHeight * heightPrc
+
+                        poseStack.pushPose()
+                        poseStack.translate(sin.toDouble(), crystalY.toDouble(), cos.toDouble())
+                        val dir = Vector3f(-sin, 0f, -cos).normalize()
+                        poseStack.mulPose(Quaternionf().rotationTo(Vector3f(0f, 1f, 0f), dir))
+
+                        val ex = floatArrayOf(cw, 0f, -cw, 0f)
+                        val ez = floatArrayOf(0f, cw, 0f, -cw)
+
+                        // Additive geometry so the whole diamond glows uniformly
+                        drawCustomMesh(ClientRenderPipelines.GlowTriangles) { pose ->
+                            for (j in 0..3) {
+                                val next = (j + 1) % 4
+                                addVertex(pose, 0f, ch, 0f).setColor(argb)
+                                addVertex(pose, ex[j], 0f, ez[j]).setColor(argb)
+                                addVertex(pose, ex[next], 0f, ez[next]).setColor(argb)
+                            }
+                            for (j in 0..3) {
+                                val next = (j + 1) % 4
+                                addVertex(pose, 0f, -ch, 0f).setColor(argb)
+                                addVertex(pose, ex[next], 0f, ez[next]).setColor(argb)
+                                addVertex(pose, ex[j], 0f, ez[j]).setColor(argb)
+                            }
+                        }
+                        poseStack.popPose()
+
+                        // Soft halo covering the whole crystal (not a single central dot)
+                        poseStack.pushPose()
+                        poseStack.translate(sin.toDouble(), crystalY.toDouble(), cos.toDouble())
+                        drawBillboardGlow(ch * 2.2f, color.alpha(110).argb)
+                        poseStack.popPose()
+
+                        i += 19
+                    }
+                }
+            }
+        }
+
+        /**
+         * Swarm of glowing fireflies wandering around the target, each flickering on its own phase.
+         * Fully procedural (layered sines) — no persistent state.
+         */
+        class Fireflies(override val parent: ModeValueGroup<*>) : World("Fireflies") {
+            private val color by color("Color", Color4b(255, 220, 120, 255))
+            private val count by int("Count", 14, 2..48)
+            private val radius by float("Radius", 0.9f, 0.2f..3f)
+            private val particleSize by float("ParticleSize", 0.22f, 0.05f..0.8f)
+            private val speed by float("Speed", 1.0f, 0.1f..4f)
+
+            override fun WorldRenderEnvironment.render(entity: Entity, partialTicks: Float) {
+                val anchor = entity.interpolateCurrentPosition(partialTicks)
+                    .add(0.0, entity.bbHeight / 2.0, 0.0)
+                val t = System.currentTimeMillis() / 1000.0 * speed
+                val r = radius.toDouble()
+
+                withPositionRelativeToCamera(anchor) {
+                    for (i in 0 until count) {
+                        val ph = i * 2.39996323 // golden-angle phase spread
+                        val x = sin(t * 0.7 + ph) * r * cos(t * 0.31 + ph * 2.0)
+                        val y = sin(t * 0.53 + ph * 1.3) * r * 0.75
+                        val z = cos(t * 0.61 + ph * 1.7) * r * sin(t * 0.43 + ph)
+
+                        val flick = (0.35 + 0.65 * (0.5 + 0.5 * sin(t * 3.0 + ph * 5.0))).toFloat()
+                        val a = (color.a * flick).toInt().coerceIn(0, 255)
+
+                        poseStack.pushPose()
+                        poseStack.translate(x, y, z)
+                        drawBillboardGlow(particleSize * (0.7f + 0.5f * flick), color.alpha(a).argb)
+                        poseStack.popPose()
+                    }
+                }
+            }
+        }
+
     }
+
 
     sealed class Gui(name: String) : TargetRenderAppearance<GuiGraphicsExtractor>(name) {
 
@@ -608,6 +1027,43 @@ private object AuraRingOrbMesh {
 
 private val ghostModeTexture = LiquidBounce.resource("particles/glow.png")
     .readNativeImage().asTexture { "TargetRenderer Ghost" }
+
+private val wyvernGlowTexture = LiquidBounce.resource("particles/wyvern_glow.png")
+    .readNativeImage().asTexture { "TargetRenderer WyvernGlow" }
+
+private val markerTexture = LiquidBounce.resource("particles/marker.png")
+    .readNativeImage().asTexture { "TargetRenderer Marker" }
+
+/**
+ * Draws a camera-facing, centered sprite. With [ClientRenderPipelines.GlowTexQuads]
+ * (the default) blending is **additive** so overlapping glow particles brighten
+ * instead of stacking into opaque squares; pass [ClientRenderPipelines.TexQuads]
+ * for normal alpha-blended icons. [half] is the half-size of the quad.
+ */
+private fun WorldRenderEnvironment.drawSprite(
+    texture: AbstractTexture,
+    half: Float,
+    argb: Int,
+    pipeline: RenderPipeline = ClientRenderPipelines.GlowTexQuads,
+) {
+    poseStack.pushPose()
+    poseStack.mulPose(camera.rotation())
+    drawCustomMeshTextured(texture, pipeline) { pose ->
+        addVertex(pose, -half, -half, 0f).setUv(0f, 1f).setColor(argb)
+        addVertex(pose, half, -half, 0f).setUv(1f, 1f).setColor(argb)
+        addVertex(pose, half, half, 0f).setUv(1f, 0f).setColor(argb)
+        addVertex(pose, -half, half, 0f).setUv(0f, 0f).setColor(argb)
+    }
+    poseStack.popPose()
+}
+
+/**
+ * Additive glow billboard using the wyvern glow texture. [size] is the full edge length.
+ */
+private fun WorldRenderEnvironment.drawBillboardGlow(size: Float, argb: Int) {
+    drawSprite(wyvernGlowTexture, size / 2f, argb)
+}
+
 
 private sealed class HeightMode(name: String) : Mode(name) {
     abstract fun getHeight(entity: Entity, partialTicks: Float): Double
