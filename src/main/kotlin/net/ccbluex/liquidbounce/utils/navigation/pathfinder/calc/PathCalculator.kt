@@ -19,7 +19,7 @@
 
 package net.ccbluex.liquidbounce.utils.navigation.pathfinder.calc
 
-import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -30,6 +30,9 @@ import net.ccbluex.liquidbounce.utils.navigation.pathfinder.movement.*
 import net.minecraft.core.BlockPos
 
 private val pathCalcDispatcher = Dispatchers.Default + CoroutineName("PathFinder-Calc")
+
+/** ~one block of travel cost (ticks); how much "closeness" we'll trade to end a segment on the frontier. */
+private const val FRONTIER_TOLERANCE = 4.0
 
 private val CARDINAL_DIRS = arrayOf(
     intArrayOf(1, 0), intArrayOf(-1, 0), intArrayOf(0, 1), intArrayOf(0, -1),
@@ -53,7 +56,8 @@ object PathCalculator {
         ctx: CalculationContext,
         maxIterations: Int = 6000,
         maxCost: Double = Double.POSITIVE_INFINITY,
-    ): Path? = withContext(pathCalcDispatcher) {
+        heuristicWeight: Double = 1.0,
+    ): Path? = withContext(pathCalcDispatcher) { PathWorld.runCached {
         val startNode = PathNode(start)
         // Edge table: the cheapest Movement per (src, dest) edge, for exact reconstruction.
         val edges = EdgeTable()
@@ -65,6 +69,9 @@ object PathCalculator {
             heuristic = { node -> goal.heuristic(node.x, node.y, node.z) },
             maxIterations = maxIterations,
             maxCost = maxCost,
+            heuristicWeight = heuristicWeight.coerceAtLeast(1.0),
+            isFrontier = ::isNodeOnFrontier,
+            frontierTolerance = FRONTIER_TOLERANCE,
         ) ?: return@withContext null
 
         val nodes = result.nodes
@@ -91,7 +98,7 @@ object PathCalculator {
             totalCost = result.totalCost,
             reachedGoal = result.reachedGoal,
         )
-    }
+    } }
 
     private fun buildNeighbors(
         node: PathNode,
@@ -104,6 +111,7 @@ object PathCalculator {
         // Cardinal traverse
         if (MovementKind.WALK in allowed) {
             for (dir in CARDINAL_DIRS) {
+                if (!isChunkLoaded(node.x + dir[0], node.z + dir[1])) continue
                 val dest = PathNode(node.x + dir[0], node.y, node.z + dir[1])
                 val move = MovementTraverse(node, dest)
                 val cost = move.cost(ctx)
@@ -117,6 +125,7 @@ object PathCalculator {
         // Diagonal traverse
         if (MovementKind.DIAGONAL in allowed) {
             for (dir in DIAGONAL_DIRS) {
+                if (!isChunkLoaded(node.x + dir[0], node.z + dir[1])) continue
                 val dest = PathNode(node.x + dir[0], node.y, node.z + dir[1])
                 val move = MovementDiagonal(node, dest)
                 val cost = move.cost(ctx)
@@ -130,6 +139,7 @@ object PathCalculator {
         // Ascend (+1)
         if (MovementKind.ASCEND in allowed) {
             for (dir in CARDINAL_DIRS) {
+                if (!isChunkLoaded(node.x + dir[0], node.z + dir[1])) continue
                 val dest = PathNode(node.x + dir[0], node.y + 1, node.z + dir[1])
                 val move = MovementAscend(node, dest)
                 val cost = move.cost(ctx)
@@ -143,6 +153,7 @@ object PathCalculator {
         // Descend (-1)
         if (MovementKind.DESCEND in allowed) {
             for (dir in CARDINAL_DIRS) {
+                if (!isChunkLoaded(node.x + dir[0], node.z + dir[1])) continue
                 val dest = PathNode(node.x + dir[0], node.y - 1, node.z + dir[1])
                 val move = MovementDescend(node, dest)
                 val cost = move.cost(ctx)
@@ -200,6 +211,7 @@ object PathCalculator {
         if (MovementKind.SWIM in allowed) {
             if (isWater(node.toBlockPos())) {
                 for (dir in CARDINAL_DIRS) {
+                    if (!isChunkLoaded(node.x + dir[0], node.z + dir[1])) continue
                     val dest = PathNode(node.x + dir[0], node.y, node.z + dir[1])
                     val move = MovementSwim(node, dest)
                     val cost = move.cost(ctx)
@@ -222,6 +234,7 @@ object PathCalculator {
         // Dig — cardinal traverse through breakable blocks (Mode B)
         if (MovementKind.DIG in allowed) {
             for (dir in CARDINAL_DIRS) {
+                if (!isChunkLoaded(node.x + dir[0], node.z + dir[1])) continue
                 val dest = PathNode(node.x + dir[0], node.y, node.z + dir[1])
                 val move = MovementDig(node, dest)
                 val cost = move.cost(ctx)
@@ -266,6 +279,7 @@ object PathCalculator {
         // Place — bridge a support block under a cardinal neighbour (Mode B)
         if (MovementKind.PLACE in allowed) {
             for (dir in CARDINAL_DIRS) {
+                if (!isChunkLoaded(node.x + dir[0], node.z + dir[1])) continue
                 val dest = PathNode(node.x + dir[0], node.y, node.z + dir[1])
                 val move = MovementPlace(node, dest)
                 val cost = move.cost(ctx)
@@ -278,6 +292,17 @@ object PathCalculator {
 
         return result
     }
+
+    /**
+     * A node is "on the frontier" if any cardinal neighbour lies in a chunk that hasn't been
+     * received yet — i.e. it sits on the edge of the explorable world. Ending a best-effort
+     * segment here means the next chunks stream in as we walk, enabling navigation past render.
+     */
+    private fun isNodeOnFrontier(node: PathNode): Boolean =
+        !isChunkLoaded(node.x + 1, node.z) ||
+            !isChunkLoaded(node.x - 1, node.z) ||
+            !isChunkLoaded(node.x, node.z + 1) ||
+            !isChunkLoaded(node.x, node.z - 1)
 
     /** Build one MOVEMENT_BY_MOVEMENT segment per movement (no smoothing). */
     private fun buildDefaultSegments(movements: List<Movement>): List<PathSegment> {
@@ -300,20 +325,21 @@ object PathCalculator {
  * used — even when several movement kinds can reach the same destination node.
  */
 private class EdgeTable {
-    private val bySrc = Object2ObjectOpenHashMap<Long, Object2ObjectOpenHashMap<Long, MoveCost>>()
+    private val bySrc = Long2ObjectOpenHashMap<Long2ObjectOpenHashMap<MoveCost>>()
 
     fun record(src: PathNode, dest: PathNode, move: Movement, cost: Double) {
-        val inner = bySrc.getOrPut(src.packed) { Object2ObjectOpenHashMap() }
-        val known = inner[dest.packed]
+        var inner = bySrc.get(src.packed)
+        if (inner == null) {
+            inner = Long2ObjectOpenHashMap()
+            bySrc.put(src.packed, inner)
+        }
+        val known = inner.get(dest.packed)
         if (known == null || cost < known.cost) {
-            inner[dest.packed] = MoveCost(move, cost)
+            inner.put(dest.packed, MoveCost(move, cost))
         }
     }
 
-    fun get(src: PathNode, dest: PathNode): Movement? = bySrc[src.packed]?.get(dest.packed)?.move
+    fun get(src: PathNode, dest: PathNode): Movement? = bySrc.get(src.packed)?.get(dest.packed)?.move
 
     private class MoveCost(val move: Movement, val cost: Double)
 }
-
-private inline fun <K, V> Object2ObjectOpenHashMap<K, V>.getOrPut(key: K, default: () -> V): V =
-    this[key] ?: default().also { this[key] = it }

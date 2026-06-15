@@ -19,6 +19,7 @@
 package net.ccbluex.liquidbounce.features.module.modules.player
 
 import com.mojang.blaze3d.platform.InputConstants
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import net.ccbluex.liquidbounce.config.types.group.MutableGroupListValueGroup
 import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
@@ -58,6 +59,30 @@ object ModuleItemBind : ClientModule("ItemBind", ModuleCategories.PLAYER) {
             ItemBindEntry("Bind-$index")
         }
     )
+
+    /** A bind exposed for the HUD: one item + its short key label (assumes one item per key). */
+    data class HudBind(val item: net.minecraft.world.item.Item, val keyLabel: String)
+
+    /** Enabled binds that have both an item and a trigger key, for the Hud2 ItemBinds element. */
+    val hudBinds: List<HudBind>
+        get() = binds.entries.mapNotNull { bind ->
+            if (!bind.enabled || bind.trigger == InputConstants.UNKNOWN) {
+                return@mapNotNull null
+            }
+            val item = bind.items.firstOrNull() ?: return@mapNotNull null
+            HudBind(item, keyLabel(bind.trigger))
+        }
+
+    /**
+     * Always-English short key label: keyboard keys by name ("key.keyboard.r" → "R"), mouse
+     * buttons as M-numbers (left → M1, right → M2, middle → M3, …).
+     */
+    private fun keyLabel(key: InputConstants.Key): String {
+        if (key.type == InputConstants.Type.MOUSE) {
+            return "M${key.value + 1}"
+        }
+        return key.name.removePrefix("key.keyboard.").substringAfterLast('.').uppercase().take(5)
+    }
 
     @Suppress("unused")
     enum class BindHand(override val tag: String) : Tagged {
@@ -112,8 +137,18 @@ object ModuleItemBind : ClientModule("ItemBind", ModuleCategories.PLAYER) {
 
     @Suppress("unused")
     private val keyHandler = suspendHandler<KeyEvent> { event ->
-        if (event.action != GLFW.GLFW_PRESS || mc.screen != null) {
-            return@suspendHandler
+        fireTriggers(event.key, event.action)
+    }
+
+    // Mouse buttons fire a separate event (KeyEvent is keyboard-only)
+    @Suppress("unused")
+    private val mouseHandler = suspendHandler<net.ccbluex.liquidbounce.event.events.MouseButtonEvent> { event ->
+        fireTriggers(event.key, event.action)
+    }
+
+    private fun CoroutineScope.fireTriggers(triggerKey: InputConstants.Key, action: Int) {
+        if (action != GLFW.GLFW_PRESS || mc.screen != null || triggerKey == InputConstants.UNKNOWN) {
+            return
         }
 
         val now = System.currentTimeMillis()
@@ -121,7 +156,7 @@ object ModuleItemBind : ClientModule("ItemBind", ModuleCategories.PLAYER) {
             if (!bind.enabled || bind.items.isEmpty()) {
                 continue
             }
-            if (bind.trigger == InputConstants.UNKNOWN || bind.trigger != event.key) {
+            if (bind.trigger != triggerKey) {
                 continue
             }
             // Debounce: a bind cannot re-trigger while its use/swap-back is still pending

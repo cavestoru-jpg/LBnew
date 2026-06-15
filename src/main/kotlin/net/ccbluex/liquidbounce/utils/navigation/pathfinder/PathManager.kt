@@ -31,10 +31,12 @@ import net.ccbluex.liquidbounce.utils.client.chat
 import net.ccbluex.liquidbounce.utils.client.mc
 import net.ccbluex.liquidbounce.utils.client.player
 import net.ccbluex.liquidbounce.utils.navigation.pathfinder.movement.MovementKind
+import net.ccbluex.liquidbounce.utils.navigation.pathfinder.movement.isChunkLoaded
 import net.ccbluex.liquidbounce.utils.kotlin.EventPriorityConvention.CRITICAL_MODIFICATION
 import net.ccbluex.liquidbounce.utils.navigation.pathfinder.calc.CalculationContext
 import net.ccbluex.liquidbounce.utils.navigation.pathfinder.calc.Path
 import net.ccbluex.liquidbounce.utils.navigation.pathfinder.calc.PathCalculator
+import net.ccbluex.liquidbounce.utils.navigation.pathfinder.calc.PathNode
 import net.ccbluex.liquidbounce.utils.navigation.pathfinder.exec.PathExecutor
 import net.ccbluex.liquidbounce.utils.navigation.pathfinder.goal.Goal
 import net.ccbluex.liquidbounce.utils.navigation.pathfinder.goal.GoalBlock
@@ -50,6 +52,12 @@ data class PathConfig(
     val allowBreak: Boolean = false,
     val allowPlace: Boolean = false,
     val smoothing: Boolean = true,
+    /**
+     * Weighted-A* heuristic multiplier (>= 1.0). Higher = greedier toward the goal: reaches the
+     * loaded-chunk frontier sooner and with fewer iterations (better beyond render, faster calc),
+     * at the cost of slightly less optimal paths.
+     */
+    val heuristicWeight: Double = 1.3,
     /** Iteration budget for the pure-navigation pass. */
     val walkMaxIterations: Int = 6000,
     /** Iteration budget for the dig/place fallback pass (more, since those edges are costly). */
@@ -99,6 +107,14 @@ object PathManager : EventListener {
     private var failedReplans = 0
     private val maxFailedReplans = 5
 
+    // Beyond-render handling: when a partial path stops at the loaded-chunk boundary we are not
+    // stuck — we just need the next chunks to stream in. These waits are tracked separately and
+    // throttled more loosely so we don't falsely declare UNREACHABLE while walking off the map.
+    private var frontierWaits = 0
+    private val maxFrontierWaits = 60
+    private val frontierReplanCooldownTicks = 20
+    @Volatile private var waitingForChunks = false
+
     // Diagnostics — announce path composition / unreachable once per goto()
     private var announcedPath = false
 
@@ -117,6 +133,8 @@ object PathManager : EventListener {
         announcedPath = false
         lastBestHeuristic = Double.POSITIVE_INFINITY
         failedReplans = 0
+        frontierWaits = 0
+        waitingForChunks = false
         startCalculation(goal, config)
     }
 
@@ -132,6 +150,8 @@ object PathManager : EventListener {
         currentGoal = null
         transitionTo(Status.IDLE)
         replanRequested = false
+        waitingForChunks = false
+        frontierWaits = 0
     }
 
     fun pause() {
@@ -192,18 +212,28 @@ object PathManager : EventListener {
                     goal = goal,
                     ctx = baseCtx.copy(canMutate = false),
                     maxIterations = cfg.walkMaxIterations,
+                    heuristicWeight = cfg.heuristicWeight,
                 )
+
+                // If the walk path stops at the loaded-chunk boundary, the goal is simply beyond
+                // render — don't burn the (much larger) dig/place iteration budget trying to mine
+                // toward a region we can't even see yet. Walk to the frontier and re-plan once the
+                // next chunks have streamed in.
+                val walkFrontier = walkPath != null &&
+                    !walkPath.reachedGoal &&
+                    isFrontierLimited(walkPath.nodes.last())
 
                 // Pass 2: if walking doesn't fully reach the goal AND mutation is permitted,
                 // try the shortest dig/pillar/place route. Prefer it only when it actually
                 // reaches the goal (or walking found nothing at all).
                 var path = walkPath
-                if (walkPath?.reachedGoal != true && (cfg.allowBreak || cfg.allowPlace)) {
+                if (walkPath?.reachedGoal != true && !walkFrontier && (cfg.allowBreak || cfg.allowPlace)) {
                     val mutatePath = PathCalculator.calculate(
                         start = startPos,
                         goal = goal,
                         ctx = baseCtx.copy(canMutate = true),
                         maxIterations = cfg.mutateMaxIterations,
+                        heuristicWeight = cfg.heuristicWeight,
                     )
                     if (mutatePath != null && (walkPath == null || mutatePath.reachedGoal)) {
                         path = mutatePath
@@ -246,26 +276,48 @@ object PathManager : EventListener {
 
         // Stuck guard for segment replanning: if a partial path stops bringing us closer to
         // the goal across several consecutive replans, treat the goal as unreachable.
+        // A partial path that ends at the loaded-chunk boundary is a "waiting for chunks" case,
+        // not a stuck case — it gets a separate, much more lenient budget.
         val goal = currentGoal
         if (!path.reachedGoal && goal != null) {
             val endNode = path.nodes.last()
             val endHeuristic = goal.heuristic(endNode.x, endNode.y, endNode.z)
-            if (endHeuristic < lastBestHeuristic - 0.5) {
-                lastBestHeuristic = endHeuristic
-                failedReplans = 0
-            } else {
-                failedReplans++
-                if (failedReplans >= maxFailedReplans) {
-                    clearActivePath()
-                    transitionTo(Status.UNREACHABLE)
-                    chat("§b[PathFinder] §cЗастрял — цель недостижима")
-                    onFailed?.invoke(Status.UNREACHABLE)
-                    return
+            val frontier = isFrontierLimited(endNode)
+            waitingForChunks = frontier
+            when {
+                endHeuristic < lastBestHeuristic - 0.5 -> {
+                    // Real progress toward the goal — reset both budgets.
+                    lastBestHeuristic = endHeuristic
+                    failedReplans = 0
+                    frontierWaits = 0
+                }
+                frontier -> {
+                    // Parked at the render boundary; let chunks stream in and keep trying.
+                    frontierWaits++
+                    if (frontierWaits >= maxFrontierWaits) {
+                        clearActivePath()
+                        transitionTo(Status.UNREACHABLE)
+                        chat("§b[PathFinder] §cНе удаётся прогрузить чанки по пути к цели")
+                        onFailed?.invoke(Status.UNREACHABLE)
+                        return
+                    }
+                }
+                else -> {
+                    failedReplans++
+                    if (failedReplans >= maxFailedReplans) {
+                        clearActivePath()
+                        transitionTo(Status.UNREACHABLE)
+                        chat("§b[PathFinder] §cЗастрял — цель недостижима")
+                        onFailed?.invoke(Status.UNREACHABLE)
+                        return
+                    }
                 }
             }
         } else {
             lastBestHeuristic = Double.POSITIVE_INFINITY
             failedReplans = 0
+            frontierWaits = 0
+            waitingForChunks = false
         }
 
         currentPath = path
@@ -290,8 +342,19 @@ object PathManager : EventListener {
 
     private fun rebuildExecutor(path: Path) {
         if (!ModulePathFinder.enabled) return
+        val execCtx = CalculationContext(
+            allowParkour = config.allowParkour,
+            allowFallDamage = config.allowFallDamage,
+            maxFallBlocks = config.maxFallBlocks,
+            canSprint = config.canSprint,
+            allowBreak = config.allowBreak,
+            allowPlace = config.allowPlace,
+            canMutate = config.allowBreak || config.allowPlace,
+            smoothing = config.smoothing,
+        )
         executor = PathExecutor(
             path = path,
+            ctx = execCtx,
             owner = ModulePathFinder,
             rotations = ModulePathFinder.rotations,
             canSprint = config.canSprint,
@@ -336,6 +399,18 @@ object PathManager : EventListener {
         status = newStatus
     }
 
+    /**
+     * True if [node] sits on the loaded-chunk boundary, i.e. at least one cardinal neighbour lies
+     * in a chunk that hasn't been received from the server yet. Such a node is the legitimate end
+     * of a best-effort segment when travelling past the render distance — we walk there and wait
+     * for the next chunks instead of declaring the goal unreachable.
+     */
+    private fun isFrontierLimited(node: PathNode): Boolean =
+        !isChunkLoaded(node.x + 1, node.z) ||
+            !isChunkLoaded(node.x - 1, node.z) ||
+            !isChunkLoaded(node.x, node.z + 1) ||
+            !isChunkLoaded(node.x, node.z - 1)
+
     // ---- EVENT HANDLERS ----
 
     @Suppress("unused")
@@ -358,7 +433,9 @@ object PathManager : EventListener {
             replanCooldownRemaining--
         } else if (replanRequested && !calcInFlight.get()) {
             replanRequested = false
-            replanCooldownRemaining = config.replanCooldownTicks
+            // Give chunks time to stream in when parked at the render boundary.
+            replanCooldownRemaining =
+                if (waitingForChunks) frontierReplanCooldownTicks else config.replanCooldownTicks
             val g = currentGoal ?: return@tickHandler
             startCalculation(g, config)
         }

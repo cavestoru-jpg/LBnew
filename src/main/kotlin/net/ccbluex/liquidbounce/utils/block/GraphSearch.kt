@@ -41,6 +41,8 @@ private data class QueueEntry<T>(
     val node: T,
     val gScore: Double,
     val fScore: Double,
+    /** Raw (unweighted) heuristic for this node — used for best-effort closeness tracking. */
+    val hScore: Double = 0.0,
 )
 
 /**
@@ -123,6 +125,18 @@ data class BestEffortPath<T>(
  * best-so-far node, then re-plan from the new position. [BestEffortPath.reachedGoal] tells the
  * caller whether this is a final path or an intermediate segment.
  *
+ * [heuristicWeight] turns this into weighted A*: the priority queue orders by `g + W·h`. With
+ * `W > 1` the search dives toward the goal far more greedily — it reaches the loaded-chunk
+ * frontier in the goal's direction within a much smaller iteration budget (key for travelling
+ * past the render distance) at the cost of slightly suboptimal paths. `g` itself stays the true
+ * cost, so the reconstructed path is still valid.
+ *
+ * [isFrontier], when supplied, marks nodes that sit on the loaded-chunk boundary. If the goal
+ * isn't reached, a frontier node is preferred as the segment endpoint when it is essentially as
+ * close to the goal as the overall best node (within [frontierTolerance], in raw-heuristic units).
+ * This makes segments end where fresh chunks will stream in, without dragging us toward the map
+ * edge when the genuinely-closest reachable node is interior (e.g. walled-off goal in render).
+ *
  * Returns null only if there is genuinely nowhere to go (start has no usable neighbors).
  */
 fun <T> aStarBestEffort(
@@ -132,6 +146,9 @@ fun <T> aStarBestEffort(
     heuristic: ToDoubleFunction<T>,
     maxIterations: Int = Int.MAX_VALUE,
     maxCost: Double = Double.POSITIVE_INFINITY,
+    heuristicWeight: Double = 1.0,
+    isFrontier: ((T) -> Boolean)? = null,
+    frontierTolerance: Double = 0.0,
 ): BestEffortPath<T>? {
     require(maxIterations > 0) { "maxIterations must be positive." }
 
@@ -142,10 +159,15 @@ fun <T> aStarBestEffort(
     val previous = Object2ObjectOpenHashMap<T, T>()
 
     val queue = PriorityQueue(Comparator.comparingDouble(ToDoubleFunction(QueueEntry<T>::fScore)))
-    queue.add(QueueEntry(start, 0.0, heuristic.applyAsDouble(start)))
+    val startH = heuristic.applyAsDouble(start)
+    queue.add(QueueEntry(start, 0.0, heuristicWeight * startH, startH))
 
     var bestNode = start
-    var bestHeuristic = heuristic.applyAsDouble(start)
+    var bestHeuristic = startH
+
+    // Closest-to-goal node that also sits on the loaded-chunk frontier (if tracking is enabled).
+    var bestFrontierNode: T? = null
+    var bestFrontierHeuristic = Double.POSITIVE_INFINITY
 
     var iterations = 0
     while (queue.isNotEmpty()) {
@@ -164,10 +186,14 @@ fun <T> aStarBestEffort(
             return BestEffortPath(reconstructPath(start, current.node, previous), current.gScore, true)
         }
 
-        val h = current.fScore - current.gScore
+        val h = current.hScore
         if (h < bestHeuristic) {
             bestHeuristic = h
             bestNode = current.node
+        }
+        if (isFrontier != null && current.node != start && h < bestFrontierHeuristic && isFrontier(current.node)) {
+            bestFrontierHeuristic = h
+            bestFrontierNode = current.node
         }
 
         for (edge in neighbors(current.node)) {
@@ -186,9 +212,16 @@ fun <T> aStarBestEffort(
             gScores.put(edge.node, candidateG)
             previous.put(edge.node, current.node)
 
-            val fScore = candidateG + heuristic.applyAsDouble(edge.node)
-            queue.add(QueueEntry(edge.node, candidateG, fScore))
+            val hRaw = heuristic.applyAsDouble(edge.node)
+            val fScore = candidateG + heuristicWeight * hRaw
+            queue.add(QueueEntry(edge.node, candidateG, fScore, hRaw))
         }
+    }
+
+    // Prefer ending the segment at the loaded boundary when it's about as close to the goal.
+    val frontierNode = bestFrontierNode
+    if (frontierNode != null && frontierNode != start && bestFrontierHeuristic <= bestHeuristic + frontierTolerance) {
+        return BestEffortPath(reconstructPath(start, frontierNode, previous), gScores.getDouble(frontierNode), false)
     }
 
     if (bestNode == start) return null

@@ -625,6 +625,7 @@
   "liquidbounce.module.vomit.description": "Выбрасывает предметы из вашего инвентаря.",
   "liquidbounce.module.hud2.description": "Нативный стеклянный HUD: ватермарка и таргет-худ.",
   "liquidbounce.module.itemBind.description": "Бинды предметов на клавиши: свапает предмет в руку, использует и свапает обратно.",
+  "liquidbounce.module.autoSwap.description": "Циклически свапает предмет во второй руке по биндам.",
   "liquidbounce.module.xRay.description": "Отрисовывает только выбранные блоки.",
   "liquidbounce.module.zoom.description": "Позволяет сделать всё в мире больше или меньше.",
   "liquidbounce.module.macros.description": "Позволяет выполнять сообщения чата или действия с предметами по настраиваемым клавишам.",

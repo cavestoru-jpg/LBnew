@@ -19,7 +19,6 @@
 
 package net.ccbluex.liquidbounce.utils.navigation.pathfinder.movement
 
-import net.ccbluex.liquidbounce.utils.block.state
 import net.ccbluex.liquidbounce.utils.client.player
 import net.ccbluex.liquidbounce.utils.client.world
 import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
@@ -46,7 +45,7 @@ private const val INSTANT_BREAK_TICKS = 1.0
 
 /** Best mining tool currently in the hotbar for [state], or null (bare hand / none). */
 fun bestDigToolSlot(pos: BlockPos): HotbarItemSlot? {
-    val state = pos.state ?: return null
+    val state = cachedState(pos) ?: return null
     return Slots.Hotbar.findBestToolToMineBlock(state, ignoreDurability = false)
 }
 
@@ -64,7 +63,7 @@ fun throwawayBlockSlot(): HotbarItemSlot? = Slots.Hotbar.firstOrNull { slot ->
  * Fluids and unbreakable blocks (bedrock, getDestroySpeed < 0) return false.
  */
 fun isDiggable(pos: BlockPos): Boolean {
-    val state = pos.state ?: return false
+    val state = cachedState(pos) ?: return false
     if (state.isAir) return true
     if (!state.fluidState.isEmpty) return false
     if (player.isCreative) return true
@@ -77,7 +76,7 @@ fun isDiggable(pos: BlockPos): Boolean {
  * Air returns 0.
  */
 fun breakTicks(pos: BlockPos): Double {
-    val state = pos.state ?: return Double.POSITIVE_INFINITY
+    val state = cachedState(pos) ?: return Double.POSITIVE_INFINITY
     if (state.isAir) return 0.0
     if (!state.fluidState.isEmpty) return Double.POSITIVE_INFINITY
     if (player.isCreative) return INSTANT_BREAK_TICKS

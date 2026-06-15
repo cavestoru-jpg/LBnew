@@ -39,7 +39,8 @@ class MovementSwim(src: PathNode, dest: PathNode) : Movement(src, dest, Movement
     }
 
     override fun execute(exec: PathExecutor, event: MovementInputEvent): MovementStatus {
-        val target = dest.toVec3d(0.5, 0.0, 0.5)
+        // Aim at the block's mid-height so the swim look-vector has the right vertical component.
+        val target = dest.toVec3d(0.5, 0.5, 0.5)
         val pos = player.position()
         val dx = target.x - pos.x
         val dy = target.y - pos.y
@@ -49,12 +50,12 @@ class MovementSwim(src: PathNode, dest: PathNode) : Movement(src, dest, Movement
             return MovementStatus.SUCCESS
         }
 
-        exec.steerToward(target, event)
-        // Jump to surface/up in water
-        if (dy > 0.1) {
+        // Fast 1.13+ swimming: sprint along the look vector toward the target.
+        exec.swimToward(target, event)
+        // Near the surface the swim pose can break — a jump assists the final climb up.
+        if (dy > 0.3) {
             exec.setJump(event)
         }
-        exec.suppressSprint()
         return MovementStatus.RUNNING
     }
 

@@ -41,6 +41,10 @@ object ModulePathFinder : ClientModule("PathFinder", ModuleCategories.MOVEMENT) 
     private val allowBreak by boolean("AllowBreak", true)
     private val allowPlace by boolean("AllowPlace", true)
 
+    // Weighted-A* greediness. Higher = dives toward the goal faster (better beyond render distance
+    // and quicker calculation), lower = closer to optimal but slower. 1.0 = plain A*.
+    private val greediness by float("Greediness", 1.3f, 1.0f..3.0f)
+
     val rotations = tree(RotationsValueGroup(this))
 
     @Suppress("unused")
@@ -54,7 +58,7 @@ object ModulePathFinder : ClientModule("PathFinder", ModuleCategories.MOVEMENT) 
     private val renderHandler = handler<WorldRenderEvent> { event ->
         val path = PathManager.currentPath ?: return@handler
         renderEnvironmentForWorld(event.matrixStack) {
-            CometTrailRenderer.render(this, path, event.partialTicks)
+            PathBlockRenderer.render(this, path, event.partialTicks)
         }
     }
 
@@ -66,5 +70,6 @@ object ModulePathFinder : ClientModule("PathFinder", ModuleCategories.MOVEMENT) 
         allowBreak = allowBreak,
         allowPlace = allowPlace,
         smoothing = smoothing,
+        heuristicWeight = greediness.toDouble(),
     )
 }

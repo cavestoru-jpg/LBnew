@@ -41,7 +41,7 @@ class MovementDigDown(src: PathNode, dest: PathNode) : Movement(src, dest, Movem
         if (!ctx.canMutate || !ctx.allowBreak) return Double.POSITIVE_INFINITY
         if (!isDiggable(breakPos)) return Double.POSITIVE_INFINITY
         // Must land on solid ground one level below — otherwise this is a fall, not a dig-down.
-        if (!dest.toBlockPos().below().canStandOn()) return Double.POSITIVE_INFINITY
+        if (!canStandOnAt(dest.toBlockPos().below())) return Double.POSITIVE_INFINITY
         val t = breakTicks(breakPos)
         if (!t.isFinite()) return Double.POSITIVE_INFINITY
         return MovementCost.FALL_PER_BLOCK + t

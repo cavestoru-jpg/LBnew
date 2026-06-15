@@ -37,7 +37,7 @@ class MovementAscend(src: PathNode, dest: PathNode) : Movement(src, dest, Moveme
         if (!isPassable(dest.toBlockPos())) return Double.POSITIVE_INFINITY
         if (!isPassable(dest.toBlockPos().above())) return Double.POSITIVE_INFINITY
         // Dest must be standable
-        if (!dest.toBlockPos().below().canStandOn()) return Double.POSITIVE_INFINITY
+        if (!canStandOnAt(dest.toBlockPos().below())) return Double.POSITIVE_INFINITY
         // Need headroom above src too (3 blocks total for jump)
         val srcAbove2 = src.toBlockPos().above(2)
         if (!isBlockPassable(srcAbove2)) return Double.POSITIVE_INFINITY

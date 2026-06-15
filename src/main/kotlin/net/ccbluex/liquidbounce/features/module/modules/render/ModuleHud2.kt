@@ -37,7 +37,9 @@ import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.ModuleManager
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAimbot
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoClicker
+import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoSwap
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura
+import net.ccbluex.liquidbounce.features.module.modules.player.ModuleItemBind
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.gui.ItemImageAtlas
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
@@ -136,6 +138,8 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
         tree(ArmorHud)
         tree(HotbarHud)
         tree(CountersHud)
+        tree(ItemBindsHud)
+        tree(AutoSwapHud)
     }
 
     /** Used by the Gui mixins: vanilla hotbar pieces are hidden while ours render. */
@@ -225,25 +229,42 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
         return WatermarkGlass.request(blurStrength)
     }
 
-    // --- Dragging (while any screen, e.g. the inventory, is open) --------------------------------
+    // --- Dragging / edit mode (only while the chat is open) -------------------------------------
+
+    /** Edit mode (draggable panels + frames) is active only while the chat is open. */
+    private fun editMode(): Boolean = mc.screen is net.minecraft.client.gui.screens.ChatScreen
 
     private enum class DragTarget {
-        WATERMARK, TARGET_HUD, EFFECTS, NOTIFICATIONS, ARRAY_LIST, KEYSTROKES, INFO, SCOREBOARD, ARMOR, HOTBAR, COUNTERS
+        WATERMARK, TARGET_HUD, EFFECTS, NOTIFICATIONS, ARRAY_LIST, KEYSTROKES, INFO, SCOREBOARD, ARMOR, HOTBAR, COUNTERS, ITEM_BINDS, AUTO_SWAP
     }
 
-    /** Edit-mode frame: while a screen is open every draggable element shows its accent border. */
+    /** While the chat is open every fresh, enabled element shows one accent edit frame. */
     private fun submitEditOverlay(ctx: GuiGraphicsExtractor, bounds: PanelBounds, target: DragTarget) {
-        if (mc.screen == null || bounds.width <= 0f) {
+        if (!editMode() || bounds.width <= 0f || System.currentTimeMillis() - bounds.time >= 500) {
             return
         }
         val active = dragging === target
         val pad = 1.5f
-        val x0 = bounds.x - pad
-        val y0 = bounds.y - pad
-        val x1 = bounds.x + bounds.width + pad
-        val y1 = bounds.y + bounds.height + pad
         val ring = scaleAlpha(accentAt(0.25f, 1f), if (active) 0.95f else 0.45f)
         val fillTint = scaleAlpha(accentAt(0.25f, 1f), if (active) 0.10f else 0.04f)
+
+        // One common frame: tight union of the sub-rects when present (e.g. ArrayList), else the box
+        var bx0 = bounds.x
+        var by0 = bounds.y
+        var bx1 = bounds.x + bounds.width
+        var by1 = bounds.y + bounds.height
+        bounds.rects?.takeIf { it.isNotEmpty() }?.let { rects ->
+            bx0 = Float.POSITIVE_INFINITY; by0 = Float.POSITIVE_INFINITY
+            bx1 = Float.NEGATIVE_INFINITY; by1 = Float.NEGATIVE_INFINITY
+            for (rect in rects) {
+                bx0 = minOf(bx0, rect[0]); by0 = minOf(by0, rect[1])
+                bx1 = maxOf(bx1, rect[0] + rect[2]); by1 = maxOf(by1, rect[1] + rect[3])
+            }
+        }
+        val x0 = bx0 - pad
+        val y0 = by0 - pad
+        val x1 = bx1 + pad
+        val y1 = by1 + pad
 
         ctx.guiRenderState.addGuiElement(
             WatermarkGuiElement(
@@ -267,6 +288,28 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
         )
     }
 
+    /** Central edit-frame pass: draws a frame for every enabled element with fresh bounds. */
+    @Suppress("unused")
+    private val editFrameHandler = handler<OverlayRenderEvent> { event ->
+        if (!editMode()) {
+            return@handler
+        }
+        val ctx = event.context
+        if (Watermark.enabled) submitEditOverlay(ctx, Watermark.bounds, DragTarget.WATERMARK)
+        if (TargetHud.enabled) submitEditOverlay(ctx, TargetHud.bounds, DragTarget.TARGET_HUD)
+        if (EffectsHud.enabled) submitEditOverlay(ctx, EffectsHud.bounds, DragTarget.EFFECTS)
+        if (NotificationsHud.enabled) submitEditOverlay(ctx, NotificationsHud.bounds, DragTarget.NOTIFICATIONS)
+        if (ArrayListHud.enabled) submitEditOverlay(ctx, ArrayListHud.bounds, DragTarget.ARRAY_LIST)
+        if (KeystrokesHud.enabled) submitEditOverlay(ctx, KeystrokesHud.bounds, DragTarget.KEYSTROKES)
+        if (InfoHud.enabled) submitEditOverlay(ctx, InfoHud.bounds, DragTarget.INFO)
+        if (ScoreboardHud.enabled) submitEditOverlay(ctx, ScoreboardHud.bounds, DragTarget.SCOREBOARD)
+        if (ArmorHud.enabled) submitEditOverlay(ctx, ArmorHud.bounds, DragTarget.ARMOR)
+        if (HotbarHud.enabled) submitEditOverlay(ctx, HotbarHud.bounds, DragTarget.HOTBAR)
+        if (CountersHud.enabled) submitEditOverlay(ctx, CountersHud.bounds, DragTarget.COUNTERS)
+        if (ItemBindsHud.enabled) submitEditOverlay(ctx, ItemBindsHud.bounds, DragTarget.ITEM_BINDS)
+        if (AutoSwapHud.enabled) submitEditOverlay(ctx, AutoSwapHud.bounds, DragTarget.AUTO_SWAP)
+    }
+
     private var dragging: DragTarget? = null
     private var grabDX = 0f
     private var grabDY = 0f
@@ -282,17 +325,32 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
         var height = 0f
         var time = 0L
 
+        /**
+         * Optional precise sub-rectangles (each `[x, y, w, h]`). When present, hit testing and
+         * the edit frame use these instead of the bounding box — for staggered shapes like the
+         * ArrayList where the bounding box would catch a lot of empty space.
+         */
+        var rects: List<FloatArray>? = null
+
         fun set(x: Float, y: Float, width: Float, height: Float) {
             this.x = x
             this.y = y
             this.width = width
             this.height = height
             this.time = System.currentTimeMillis()
+            this.rects = null
         }
 
-        fun contains(mx: Float, my: Float): Boolean =
-            System.currentTimeMillis() - time < 500 &&
-                mx >= x && mx <= x + width && my >= y && my <= y + height
+        fun contains(mx: Float, my: Float): Boolean {
+            if (System.currentTimeMillis() - time >= 500) {
+                return false
+            }
+            val subRects = rects
+            if (subRects != null) {
+                return subRects.any { mx >= it[0] && mx <= it[0] + it[2] && my >= it[1] && my <= it[1] + it[3] }
+            }
+            return mx >= x && mx <= x + width && my >= y && my <= y + height
+        }
     }
 
     @Suppress("unused")
@@ -304,7 +362,7 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
             dragging = null
             return@handler
         }
-        if (event.action != 1 || mc.screen == null) {
+        if (event.action != 1 || !editMode()) {
             return@handler
         }
 
@@ -320,6 +378,8 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
             ScoreboardHud.enabled && ScoreboardHud.bounds.contains(mx, my) -> DragTarget.SCOREBOARD
             ArmorHud.enabled && ArmorHud.bounds.contains(mx, my) -> DragTarget.ARMOR
             CountersHud.enabled && CountersHud.bounds.contains(mx, my) -> DragTarget.COUNTERS
+            ItemBindsHud.enabled && ItemBindsHud.bounds.contains(mx, my) -> DragTarget.ITEM_BINDS
+            AutoSwapHud.enabled && AutoSwapHud.bounds.contains(mx, my) -> DragTarget.AUTO_SWAP
             HotbarHud.enabled && HotbarHud.bounds.contains(mx, my) -> DragTarget.HOTBAR
             Watermark.enabled && Watermark.bounds.contains(mx, my) -> DragTarget.WATERMARK
             else -> null
@@ -336,6 +396,8 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
                 DragTarget.ARMOR -> ArmorHud.bounds
                 DragTarget.HOTBAR -> HotbarHud.bounds
                 DragTarget.COUNTERS -> CountersHud.bounds
+                DragTarget.ITEM_BINDS -> ItemBindsHud.bounds
+                DragTarget.AUTO_SWAP -> AutoSwapHud.bounds
                 DragTarget.WATERMARK -> Watermark.bounds
             }
             grabDX = mx - bounds.x
@@ -403,7 +465,7 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
             // Dragging with the mouse while a screen (e.g. the inventory) is open
             val screenWidth = mc.window.guiScaledWidth.toFloat()
             val screenHeight = mc.window.guiScaledHeight.toFloat()
-            if (dragging == DragTarget.WATERMARK && mc.screen != null) {
+            if (dragging == DragTarget.WATERMARK && editMode()) {
                 val newX = mouseGuiX() - grabDX
                 val newY = mouseGuiY() - grabDY
                 offsetX = (if (corner.isRight) screenWidth - newX - width * scale else newX).coerceIn(0f, 1000f)
@@ -556,7 +618,7 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
             // Only real targets; while a screen is open the player's own (real) data is shown,
             // so the panel can still be dragged around from the inventory
             val info = currentTarget()
-                ?: (if (mc.screen != null) selfInfo() else null)
+                ?: (if (editMode()) selfInfo() else null)
                 ?: run {
                     currentKey = ""
                     shownSince = 0L
@@ -636,7 +698,7 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
             // Dragging with the mouse while a screen (e.g. the inventory) is open
             val screenWidth = mc.window.guiScaledWidth.toFloat()
             val screenHeight = mc.window.guiScaledHeight.toFloat()
-            if (dragging == DragTarget.TARGET_HUD && mc.screen != null) {
+            if (dragging == DragTarget.TARGET_HUD && editMode()) {
                 offsetX = (mouseGuiX() - grabDX - screenWidth * 0.5f).coerceIn(-2000f, 2000f)
                 offsetY = (mouseGuiY() - grabDY - screenHeight * 0.5f).coerceIn(-2000f, 2000f)
             }
@@ -1237,7 +1299,7 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
 
             // Visible with real effects; while a screen is open an empty placeholder row is
             // shown so the panel can be dragged around
-            if (effects.isEmpty() && mc.screen == null) {
+            if (effects.isEmpty() && !editMode()) {
                 wasVisible = false
                 maxDurations.clear()
                 appearStart.clear()
@@ -1318,7 +1380,7 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
             // Dragging with the mouse while a screen is open
             val screenWidth = mc.window.guiScaledWidth.toFloat()
             val screenHeight = mc.window.guiScaledHeight.toFloat()
-            if (dragging == DragTarget.EFFECTS && mc.screen != null) {
+            if (dragging == DragTarget.EFFECTS && editMode()) {
                 val newX = mouseGuiX() - grabDX
                 val newY = mouseGuiY() - grabDY
                 offsetX = (if (corner.isRight) screenWidth - newX - width * scale else newX).coerceIn(0f, 1000f)
@@ -1626,7 +1688,7 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
 
             // While a screen is open an inert sample toast is shown, so the stack can be dragged
             val rendered: List<Toast> = if (toasts.isEmpty()) {
-                if (mc.screen == null) {
+                if (!editMode()) {
                     return@handler
                 }
                 listOf(Toast(txtNotifications, txtDragMe, accentTo.argb, now - IN_MS.toLong(), Long.MAX_VALUE))
@@ -1669,7 +1731,7 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
 
             // Dragging with the mouse while a screen is open. The offset tracks the FIXED edge
             // of the stack — the one toasts emanate from (bottom for UP, top for DOWN).
-            if (dragging == DragTarget.NOTIFICATIONS && mc.screen != null) {
+            if (dragging == DragTarget.NOTIFICATIONS && editMode()) {
                 val newX = mouseGuiX() - grabDX
                 val newY = mouseGuiY() - grabDY
                 val newEdgeY = if (stackDirection == StackDirection.UP) newY + stackHeight * scale else newY
@@ -1954,7 +2016,7 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
             // Dragging with the mouse while a screen is open
             val screenWidth = mc.window.guiScaledWidth.toFloat()
             val screenHeight = mc.window.guiScaledHeight.toFloat()
-            if (dragging == DragTarget.ARRAY_LIST && mc.screen != null) {
+            if (dragging == DragTarget.ARRAY_LIST && editMode()) {
                 val newX = mouseGuiX() - grabDX
                 val newY = mouseGuiY() - grabDY
                 offsetX = (if (corner.isRight) screenWidth - newX - maxWidth * scale else newX).coerceIn(0f, 1000f)
@@ -1968,6 +2030,7 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
 
             // Rows, gliding smoothly to their sorted positions
             val glide = 1f - kotlin.math.exp(-GLIDE_SPEED * dt)
+            val rowRects = ArrayList<FloatArray>(measured.size)
             var targetY = 0f
             for ((index, row) in measured.withIndex()) {
                 val life = lives[index]
@@ -1997,6 +2060,9 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
                     anchorX - slide * scale
                 }
 
+                // Per-row hitbox (the list is staggered — a single box would catch empty space)
+                rowRects += floatArrayOf(rowGuiX, rowGuiY, row.rowWidth * scale, rowHeight * scale)
+
                 ctx.pose().pushMatrix()
                 ctx.pose().translate(rowGuiX, rowGuiY)
                 ctx.pose().scale(scale, scale)
@@ -2009,6 +2075,7 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
 
                 targetY += (rowHeight + ROW_GAP) * life
             }
+            bounds.rects = rowRects
         }
 
         @Suppress("LongParameterList")
@@ -2206,7 +2273,7 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
             // Dragging with the mouse while a screen is open
             val screenWidth = mc.window.guiScaledWidth.toFloat()
             val screenHeight = mc.window.guiScaledHeight.toFloat()
-            if (dragging == DragTarget.INFO && mc.screen != null) {
+            if (dragging == DragTarget.INFO && editMode()) {
                 val newX = mouseGuiX() - grabDX
                 val newY = mouseGuiY() - grabDY
                 offsetX = (if (corner.isRight) screenWidth - newX - width * scale else newX).coerceIn(0f, 1000f)
@@ -2384,7 +2451,7 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
             // Centered at the bottom of the screen; offsets are draggable deviations
             val screenWidth = mc.window.guiScaledWidth.toFloat()
             val screenHeight = mc.window.guiScaledHeight.toFloat()
-            if (dragging == DragTarget.HOTBAR && mc.screen != null) {
+            if (dragging == DragTarget.HOTBAR && editMode()) {
                 val newX = mouseGuiX() - grabDX
                 val newY = mouseGuiY() - grabDY
                 offsetX = ((newX - leftLocal * scale) - (screenWidth - ROW_WIDTH * scale) * 0.5f)
@@ -2773,7 +2840,7 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
             val ctx = event.context
             val armor = listOf(EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET)
                 .map { player.getItemBySlot(it) }
-            if (armor.all { it.isEmpty } && mc.screen == null) {
+            if (armor.all { it.isEmpty } && !editMode()) {
                 return@handler
             }
 
@@ -2792,7 +2859,7 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
             // Dragging with the mouse while a screen is open
             val screenWidth = mc.window.guiScaledWidth.toFloat()
             val screenHeight = mc.window.guiScaledHeight.toFloat()
-            if (dragging == DragTarget.ARMOR && mc.screen != null) {
+            if (dragging == DragTarget.ARMOR && editMode()) {
                 val newX = mouseGuiX() - grabDX
                 val newY = mouseGuiY() - grabDY
                 offsetX = (if (corner.isRight) screenWidth - newX - width * scale else newX).coerceIn(0f, 1000f)
@@ -2882,6 +2949,160 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
     }
 
     // =============================================================================================
+    // ItemBinds element (items bound to keys via ModuleItemBind)
+    // =============================================================================================
+
+    private object ItemBindsHud : ToggleableValueGroup(this, "ItemBinds", true) {
+
+        private const val COL_GAP = 3f
+        private const val BADGE_GAP = 2f
+        private const val BADGE_PAD_X = 3f
+        private const val BADGE_PAD_Y = 1.2f
+
+        private val corner by enumChoice("Corner", Corner.BOTTOM_RIGHT)
+        private var offsetX by float("OffsetX", 6f, 0f..1000f)
+        private var offsetY by float("OffsetY", 120f, 0f..1000f)
+        private val scale by float("Scale", 1f, 0.5f..3f)
+        private val itemScale by float("ItemScale", 1f, 0.5f..3f)
+
+        val bounds = PanelBounds()
+
+        @Suppress("unused", "detekt:LongMethod", "detekt:CognitiveComplexMethod")
+        private val renderHandler = handler<OverlayRenderEvent> { event ->
+            if (HideAppearance.isHidingNow || !ModuleItemBind.running) {
+                return@handler
+            }
+
+            val ctx = event.context
+            val editing = editMode()
+            val binds = ModuleItemBind.hudBinds
+            if (binds.isEmpty() && !editing) {
+                return@handler
+            }
+
+            val density = density(scale)
+            val labelPx = fontSize * 0.7f
+            val labelHeight = WatermarkFont.BRAND.lineHeight(labelPx, density)
+            val badgeHeight = labelHeight + BADGE_PAD_Y * 2f
+
+            val guiScaleF = mc.window.guiScale.toFloat().coerceAtLeast(1f)
+            val iconFactor = Math.round(itemScale * guiScaleF).coerceAtLeast(1)
+            val iconGuiScale = iconFactor / guiScaleF
+            val iconLocal = 16f * iconGuiScale / scale
+            val cellSize = iconLocal + 1.5f
+
+            // Per-column geometry: a column is as wide as its (item cell | key badge)
+            val count = if (binds.isEmpty()) 1 else binds.size
+            val labelWidths = FloatArray(count)
+            val badgeWidths = FloatArray(count)
+            val colWidths = FloatArray(count)
+            for (i in 0 until count) {
+                val label = binds.getOrNull(i)?.keyLabel ?: ""
+                labelWidths[i] = WatermarkFont.BRAND.width(label, labelPx, density)
+                badgeWidths[i] = if (label.isEmpty()) 0f else labelWidths[i] + BADGE_PAD_X * 2f
+                colWidths[i] = maxOf(cellSize, badgeWidths[i])
+            }
+            val colX = FloatArray(count)
+            var acc = 0f
+            for (i in 0 until count) {
+                colX[i] = acc
+                acc += colWidths[i] + COL_GAP
+            }
+            val width = (acc - COL_GAP).coerceAtLeast(cellSize)
+            val height = cellSize + BADGE_GAP + badgeHeight
+
+            // Dragging with the mouse while a screen is open
+            val screenWidth = mc.window.guiScaledWidth.toFloat()
+            val screenHeight = mc.window.guiScaledHeight.toFloat()
+            if (dragging == DragTarget.ITEM_BINDS && editMode()) {
+                val newX = mouseGuiX() - grabDX
+                val newY = mouseGuiY() - grabDY
+                offsetX = (if (corner.isRight) screenWidth - newX - width * scale else newX).coerceIn(0f, 1000f)
+                offsetY = (if (corner.isBottom) screenHeight - newY - height * scale else newY).coerceIn(0f, 1000f)
+            }
+
+            val x = if (corner.isRight) screenWidth - offsetX - width * scale else offsetX
+            val y = if (corner.isBottom) screenHeight - offsetY - height * scale else offsetY
+            bounds.set(x, y, width * scale, height * scale)
+
+            ctx.pose().pushMatrix()
+            ctx.pose().translate(x, y)
+            ctx.pose().scale(scale, scale)
+
+            // Item cells + key badges (separate rounded rects), all in one element
+            val feather = (1f / density.coerceAtLeast(0.01f)).coerceIn(0.2f, 1.5f)
+            val cellTop = scaleAlpha(backgroundTop.argb, 1f)
+            val cellBottom = scaleAlpha(backgroundBottom.argb, 1f)
+            val badgeY = cellSize + BADGE_GAP
+            ctx.guiRenderState.addGuiElement(
+                WatermarkGuiElement(
+                    RenderPipelines.GUI,
+                    TextureSetup.noTexture(),
+                    Matrix3x2f(ctx.pose()),
+                    ctx.scissorStack.peek(),
+                    ctx.watermarkBounds(-1f, -1f, width + 1f, height + 1f),
+                ) { pose ->
+                    val panelAt = { y0: Float, h: Float, vy: Float ->
+                        lerpArgb(cellTop, cellBottom, ((vy - y0) / h).coerceIn(0f, 1f))
+                    }
+                    val drawRect = { rx0: Float, ry0: Float, rx1: Float, ry1: Float, radius: Float ->
+                        val contour = buildContour(rx0, ry0, rx1, ry1, radius, 0f)
+                        val contourFeather = buildContour(rx0, ry0, rx1, ry1, radius, feather)
+                        emitFill(contour, (rx0 + rx1) * 0.5f, (ry0 + ry1) * 0.5f) { vx, vy ->
+                            addVertexWith2DPose(pose, vx, vy).setColor(panelAt(ry0, ry1 - ry0, vy))
+                        }
+                        emitRing(
+                            contour, contourFeather,
+                            { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(panelAt(ry0, ry1 - ry0, vy)) },
+                            { vx, vy ->
+                                addVertexWith2DPose(pose, vx, vy).setColor(panelAt(ry0, ry1 - ry0, vy) and 0xFFFFFF)
+                            },
+                        )
+                    }
+                    for (i in 0 until count) {
+                        val cellX = colX[i] + (colWidths[i] - cellSize) * 0.5f
+                        drawRect(cellX, 0f, cellX + cellSize, cellSize, 2f)
+                        if (badgeWidths[i] > 0f) {
+                            val badgeX = colX[i] + (colWidths[i] - badgeWidths[i]) * 0.5f
+                            drawRect(badgeX, badgeY, badgeX + badgeWidths[i], badgeY + badgeHeight, 2f)
+                        }
+                    }
+                }
+            )
+
+            // Key labels inside the badges (centered, accent)
+            for ((i, bind) in binds.withIndex()) {
+                val badgeX = colX[i] + (colWidths[i] - badgeWidths[i]) * 0.5f
+                val labelArgb = accentAt(0.25f, 1f)
+                WatermarkFont.BRAND.submit(
+                    ctx, bind.keyLabel,
+                    badgeX + BADGE_PAD_X,
+                    badgeY + BADGE_PAD_Y,
+                    labelPx, density,
+                ) { labelArgb }
+            }
+
+            ctx.pose().popMatrix()
+
+            // Item icons at a whole device-pixel factor, snapped to the grid
+            val itemSizeGui = 16f * iconGuiScale
+            for ((i, bind) in binds.withIndex()) {
+                val cellLocalX = colX[i] + (colWidths[i] - cellSize) * 0.5f
+                val cellGuiX = x + cellLocalX * scale
+                val inset = (cellSize * scale - itemSizeGui) * 0.5f
+                val gx = Math.round((cellGuiX + inset) * guiScaleF) / guiScaleF
+                val gy = Math.round((y + inset) * guiScaleF) / guiScaleF
+
+                ctx.pose().pushMatrix()
+                ctx.pose().translate(gx, gy)
+                ctx.pose().scale(iconGuiScale, iconGuiScale)
+                ctx.item(bind.item.defaultInstance, 0, 0)
+                ctx.pose().popMatrix()
+            }
+        }
+    }
+
+    // =============================================================================================
     // Counters element (PvP item counters: totems / gapples / pearls / arrows)
     // =============================================================================================
 
@@ -2928,7 +3149,7 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
             }
 
             // Visible entries; while a screen is open all cells show, so the panel is draggable
-            val editing = mc.screen != null
+            val editing = editMode()
             val visible = TRACKED.indices.filter { editing || counts[it] > 0 }
             if (visible.isEmpty()) {
                 return@handler
@@ -2947,7 +3168,7 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
             // Dragging with the mouse while a screen is open
             val screenWidth = mc.window.guiScaledWidth.toFloat()
             val screenHeight = mc.window.guiScaledHeight.toFloat()
-            if (dragging == DragTarget.COUNTERS && mc.screen != null) {
+            if (dragging == DragTarget.COUNTERS && editMode()) {
                 val newX = mouseGuiX() - grabDX
                 val newY = mouseGuiY() - grabDY
                 offsetX = (if (corner.isRight) screenWidth - newX - width * scale else newX).coerceIn(0f, 1000f)
@@ -3027,8 +3248,207 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
                 ctx.item(TRACKED[trackedIndex].defaultInstance, 0, 0)
                 ctx.pose().popMatrix()
             }
+        }
+    }
 
-            submitEditOverlay(ctx, bounds, DragTarget.COUNTERS)
+    // =============================================================================================
+    // AutoSwap element (off-hand item ⇄ next swap item, with a swap button)
+    // =============================================================================================
+
+    private object AutoSwapHud : ToggleableValueGroup(this, "AutoSwap", true) {
+
+        private const val GAP = 3f
+        private const val ARROW_W = 13f
+        private const val BTN_GAP = 3f
+        private const val BTN_PAD_Y = 1.6f
+
+        private val corner by enumChoice("Corner", Corner.BOTTOM_RIGHT)
+        private var offsetX by float("OffsetX", 6f, 0f..1000f)
+        private var offsetY by float("OffsetY", 170f, 0f..1000f)
+        private val scale by float("Scale", 1f, 0.5f..3f)
+        private val itemScale by float("ItemScale", 1f, 0.5f..3f)
+
+        val bounds = PanelBounds()
+
+        /** Swap button rect in gui (screen) units, for click + hover hit testing. */
+        private val buttonBounds = PanelBounds()
+
+        /** Clicking the swap button while a screen with a free cursor (e.g. inventory) is open. */
+        @Suppress("unused")
+        private val clickHandler = handler<MouseButtonEvent> { event ->
+            if (event.button != 0 || event.action != 1 || !enabled || !ModuleAutoSwap.running) {
+                return@handler
+            }
+            // Skip while the chat is open — there the panel is being dragged, not clicked.
+            if (mc.screen == null || editMode()) {
+                return@handler
+            }
+            if (buttonBounds.contains(mouseGuiX(), mouseGuiY())) {
+                ModuleAutoSwap.hudRequestSwap()
+            }
+        }
+
+        @Suppress("unused", "detekt:LongMethod")
+        private val renderHandler = handler<OverlayRenderEvent> { event ->
+            if (HideAppearance.isHidingNow || !ModuleAutoSwap.running) {
+                return@handler
+            }
+
+            val ctx = event.context
+            val editing = editMode()
+            val snapshot = ModuleAutoSwap.hudSnapshot
+            if (snapshot == null && !editing) {
+                return@handler
+            }
+            val currentStack = snapshot?.current ?: net.minecraft.world.item.ItemStack.EMPTY
+            val nextStack = snapshot?.next ?: net.minecraft.world.item.ItemStack.EMPTY
+
+            val density = density(scale)
+            val guiScaleF = mc.window.guiScale.toFloat().coerceAtLeast(1f)
+            val iconFactor = Math.round(itemScale * guiScaleF).coerceAtLeast(1)
+            val iconGuiScale = iconFactor / guiScaleF
+            val iconLocal = 16f * iconGuiScale / scale
+            val cellSize = iconLocal + 1.5f
+
+            // Row geometry: [cell] gap [arrow] gap [cell]
+            val arrowX0 = cellSize + GAP
+            val arrowX1 = arrowX0 + ARROW_W
+            val cell1X = arrowX1 + GAP
+            val rowWidth = cell1X + cellSize
+
+            // Button geometry below the row
+            val labelPx = fontSize * 0.7f
+            val labelHeight = WatermarkFont.BRAND.lineHeight(labelPx, density)
+            val buttonY = cellSize + BTN_GAP
+            val buttonHeight = labelHeight + BTN_PAD_Y * 2f
+
+            val width = rowWidth
+            val height = buttonY + buttonHeight
+
+            // Dragging with the mouse while the chat is open
+            val screenWidth = mc.window.guiScaledWidth.toFloat()
+            val screenHeight = mc.window.guiScaledHeight.toFloat()
+            if (dragging == DragTarget.AUTO_SWAP && editing) {
+                val newX = mouseGuiX() - grabDX
+                val newY = mouseGuiY() - grabDY
+                offsetX = (if (corner.isRight) screenWidth - newX - width * scale else newX).coerceIn(0f, 1000f)
+                offsetY = (if (corner.isBottom) screenHeight - newY - height * scale else newY).coerceIn(0f, 1000f)
+            }
+
+            val x = if (corner.isRight) screenWidth - offsetX - width * scale else offsetX
+            val y = if (corner.isBottom) screenHeight - offsetY - height * scale else offsetY
+            bounds.set(x, y, width * scale, height * scale)
+            buttonBounds.set(x, y + buttonY * scale, rowWidth * scale, buttonHeight * scale)
+
+            val hovered = mc.screen != null && !editing &&
+                buttonBounds.contains(mouseGuiX(), mouseGuiY())
+
+            ctx.pose().pushMatrix()
+            ctx.pose().translate(x, y)
+            ctx.pose().scale(scale, scale)
+
+            val feather = (1f / density.coerceAtLeast(0.01f)).coerceIn(0.2f, 1.5f)
+            val cellTop = scaleAlpha(backgroundTop.argb, 1f)
+            val cellBottom = scaleAlpha(backgroundBottom.argb, 1f)
+            val arrowColor = accentAt(0.3f, 1f)
+            val buttonAccent = accentAt(0.25f, 1f)
+
+            ctx.guiRenderState.addGuiElement(
+                WatermarkGuiElement(
+                    RenderPipelines.GUI,
+                    TextureSetup.noTexture(),
+                    Matrix3x2f(ctx.pose()),
+                    ctx.scissorStack.peek(),
+                    ctx.watermarkBounds(-1f, -1f, width + 1f, height + 1f),
+                ) { pose ->
+                    val panelAt = { y0: Float, h: Float, vy: Float ->
+                        lerpArgb(cellTop, cellBottom, ((vy - y0) / h).coerceIn(0f, 1f))
+                    }
+                    val drawRect = { rx0: Float, ry0: Float, rx1: Float, ry1: Float, radius: Float ->
+                        val contour = buildContour(rx0, ry0, rx1, ry1, radius, 0f)
+                        val contourFeather = buildContour(rx0, ry0, rx1, ry1, radius, feather)
+                        emitFill(contour, (rx0 + rx1) * 0.5f, (ry0 + ry1) * 0.5f) { vx, vy ->
+                            addVertexWith2DPose(pose, vx, vy).setColor(panelAt(ry0, ry1 - ry0, vy))
+                        }
+                        emitRing(
+                            contour, contourFeather,
+                            { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(panelAt(ry0, ry1 - ry0, vy)) },
+                            { vx, vy ->
+                                addVertexWith2DPose(pose, vx, vy).setColor(panelAt(ry0, ry1 - ry0, vy) and 0xFFFFFF)
+                            },
+                        )
+                    }
+                    val emitQuad = { qx0: Float, qy0: Float, qx1: Float, qy1: Float, c: Int ->
+                        addVertexWith2DPose(pose, qx0, qy0).setColor(c)
+                        addVertexWith2DPose(pose, qx0, qy1).setColor(c)
+                        addVertexWith2DPose(pose, qx1, qy1).setColor(c)
+                        addVertexWith2DPose(pose, qx1, qy0).setColor(c)
+                    }
+                    val emitTri = { ax: Float, ay: Float, bx: Float, by: Float, cx: Float, cy: Float, c: Int ->
+                        addVertexWith2DPose(pose, ax, ay).setColor(c)
+                        addVertexWith2DPose(pose, bx, by).setColor(c)
+                        addVertexWith2DPose(pose, cx, cy).setColor(c)
+                        addVertexWith2DPose(pose, cx, cy).setColor(c)
+                    }
+
+                    // Two item cells
+                    drawRect(0f, 0f, cellSize, cellSize, 2f)
+                    drawRect(cell1X, 0f, cell1X + cellSize, cellSize, 2f)
+
+                    // Double arrow (top → right, bottom → left) between the cells
+                    val aLeft = arrowX0 + 1.5f
+                    val aRight = arrowX1 - 1.5f
+                    val midY = cellSize * 0.5f
+                    val topY = midY - 2.2f
+                    val botY = midY + 2.2f
+                    val th = 0.55f
+                    val headLen = 3.0f
+                    val headH = 2.3f
+                    emitQuad(aLeft, topY - th, aRight - headLen, topY + th, arrowColor)
+                    emitTri(aRight - headLen, topY - headH, aRight - headLen, topY + headH, aRight, topY, arrowColor)
+                    emitQuad(aLeft + headLen, botY - th, aRight, botY + th, arrowColor)
+                    emitTri(aLeft + headLen, botY + headH, aLeft + headLen, botY - headH, aLeft, botY, arrowColor)
+
+                    // Swap button background (brightens on hover via an accent overlay)
+                    drawRect(0f, buttonY, rowWidth, buttonY + buttonHeight, 2f)
+                    if (hovered) {
+                        val glow = scaleAlpha(buttonAccent, 0.16f)
+                        val contour = buildContour(0f, buttonY, rowWidth, buttonY + buttonHeight, 2f, 0f)
+                        emitFill(contour, rowWidth * 0.5f, buttonY + buttonHeight * 0.5f) { vx, vy ->
+                            addVertexWith2DPose(pose, vx, vy).setColor(glow)
+                        }
+                    }
+                }
+            )
+
+            // Button label: the trigger key (like ItemBinds), centered, accent
+            val label = ModuleAutoSwap.hudKeyLabel.ifEmpty { "—" }
+            val labelW = WatermarkFont.BRAND.width(label, labelPx, density)
+            WatermarkFont.BRAND.submit(
+                ctx, label,
+                (rowWidth - labelW) * 0.5f,
+                buttonY + (buttonHeight - labelHeight) * 0.5f,
+                labelPx, density,
+            ) { buttonAccent }
+
+            ctx.pose().popMatrix()
+
+            // Item icons at a whole device-pixel factor, snapped to the grid
+            val itemSizeGui = 16f * iconGuiScale
+            val inset = (cellSize * scale - itemSizeGui) * 0.5f
+            val drawIcon = { cellLocalX: Float, stack: net.minecraft.world.item.ItemStack ->
+                if (!stack.isEmpty) {
+                    val gx = Math.round((x + cellLocalX * scale + inset) * guiScaleF) / guiScaleF
+                    val gy = Math.round((y + inset) * guiScaleF) / guiScaleF
+                    ctx.pose().pushMatrix()
+                    ctx.pose().translate(gx, gy)
+                    ctx.pose().scale(iconGuiScale, iconGuiScale)
+                    ctx.item(stack, 0, 0)
+                    ctx.pose().popMatrix()
+                }
+            }
+            drawIcon(0f, currentStack)
+            drawIcon(cell1X, nextStack)
         }
     }
 
@@ -3231,7 +3651,7 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
             // Dragging with the mouse while a screen is open
             val screenWidth = mc.window.guiScaledWidth.toFloat()
             val screenHeight = mc.window.guiScaledHeight.toFloat()
-            if (dragging == DragTarget.SCOREBOARD && mc.screen != null) {
+            if (dragging == DragTarget.SCOREBOARD && editMode()) {
                 val newX = mouseGuiX() - grabDX
                 val newY = mouseGuiY() - grabDY
                 offsetX = (if (corner.isRight) screenWidth - newX - width * scale else newX).coerceIn(0f, 1000f)
@@ -3396,7 +3816,7 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
             // Dragging with the mouse while a screen is open
             val screenWidth = mc.window.guiScaledWidth.toFloat()
             val screenHeight = mc.window.guiScaledHeight.toFloat()
-            if (dragging == DragTarget.KEYSTROKES && mc.screen != null) {
+            if (dragging == DragTarget.KEYSTROKES && editMode()) {
                 val newX = mouseGuiX() - grabDX
                 val newY = mouseGuiY() - grabDY
                 offsetX = (if (corner.isRight) screenWidth - newX - width * scale else newX).coerceIn(0f, 1000f)

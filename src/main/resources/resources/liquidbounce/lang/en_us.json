@@ -732,6 +732,7 @@
   "liquidbounce.module.voidEsp.description": "Highlight all surrounding positions that may be void.",
   "liquidbounce.module.hud2.description": "Native glass HUD: watermark and target HUD.",
   "liquidbounce.module.itemBind.description": "Binds items to keys: swaps the item into your hand, uses it and swaps back.",
+  "liquidbounce.module.autoSwap.description": "Cycles the off-hand item between configured items on a keybind.",
   "liquidbounce.module.xRay.description": "Only renders selected blocks.",
   "liquidbounce.module.zoom.description": "Allows you to make everything in your world appear smaller or bigger.",
   "liquidbounce.module.antiHunger.description": "Prevents you from getting hungry.",

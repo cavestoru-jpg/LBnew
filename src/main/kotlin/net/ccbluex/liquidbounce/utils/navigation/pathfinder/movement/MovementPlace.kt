@@ -43,9 +43,9 @@ class MovementPlace(src: PathNode, dest: PathNode) : Movement(src, dest, Movemen
         // Body must fit at the destination.
         if (!isPassable(dest.toBlockPos())) return Double.POSITIVE_INFINITY
         // Only relevant when there is no existing floor (otherwise Traverse handles it).
-        if (support.canStandOn()) return Double.POSITIVE_INFINITY
+        if (canStandOnAt(support)) return Double.POSITIVE_INFINITY
         // We bridge off our current floor — it must be solid to place against.
-        if (!src.toBlockPos().below().canStandOn()) return Double.POSITIVE_INFINITY
+        if (!canStandOnAt(src.toBlockPos().below())) return Double.POSITIVE_INFINITY
         return MovementCost.WALK + PLACE_TICKS
     }
 

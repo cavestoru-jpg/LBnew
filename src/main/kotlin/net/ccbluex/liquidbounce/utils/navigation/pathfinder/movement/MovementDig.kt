@@ -41,7 +41,7 @@ class MovementDig(src: PathNode, dest: PathNode) : Movement(src, dest, MovementK
     override fun cost(ctx: CalculationContext): Double {
         if (!ctx.allowBreak) return Double.POSITIVE_INFINITY
         // Destination must have solid ground to land on — otherwise this is a place/fall case.
-        if (!dest.toBlockPos().below().canStandOn()) return Double.POSITIVE_INFINITY
+        if (!canStandOnAt(dest.toBlockPos().below())) return Double.POSITIVE_INFINITY
 
         var total = MovementCost.WALK
         var blockedCount = 0
