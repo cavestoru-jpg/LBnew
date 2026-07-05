@@ -18,17 +18,23 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.combat
 
+import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
 import net.ccbluex.liquidbounce.event.tickConditional
 import net.ccbluex.liquidbounce.event.tickHandler
+import net.ccbluex.liquidbounce.features.misc.FriendManager
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.exploit.ModuleKick
+import net.ccbluex.liquidbounce.features.module.modules.misc.antibot.ModuleAntiBot
+import net.ccbluex.liquidbounce.utils.math.sq
+import net.minecraft.client.player.RemotePlayer
 import net.minecraft.core.component.DataComponents
 
 /**
  * AutoLeave module
  *
- * Automatically makes you leave the server whenever your health is low.
+ * Automatically makes you leave the server when your health is low, or (optionally) when another
+ * player appears within a configured radius.
  */
 object ModuleAutoLeave : ClientModule("AutoLeave", ModuleCategories.COMBAT) {
 
@@ -39,6 +45,22 @@ object ModuleAutoLeave : ClientModule("AutoLeave", ModuleCategories.COMBAT) {
      */
     private val delay by intRange("Delay", 0..0, 0..60, "ticks")
     private val mode by enumChoice("Mode", ModuleKick.KickModeEnum.QUIT)
+
+    /** Leave as soon as a (non-friend) player shows up within [OnPlayer.radius]. */
+    private object OnPlayer : ToggleableValueGroup(this, "OnPlayer", false) {
+        val radius by float("Radius", 32f, 1f..256f, "blocks")
+        val ignoreFriends by boolean("IgnoreFriends", true)
+        val ignoreBots by boolean("IgnoreBots", true)
+    }
+
+    init {
+        tree(OnPlayer)
+    }
+
+    private fun leave() {
+        ModuleKick.kick(mode)
+        enabled = false
+    }
 
     @Suppress("unused")
     private val tickHandler = tickHandler {
@@ -58,8 +80,28 @@ object ModuleAutoLeave : ClientModule("AutoLeave", ModuleCategories.COMBAT) {
         }
 
         if (passed) {
-            ModuleKick.kick(mode)
-            enabled = false
+            leave()
+        }
+    }
+
+    /** Leaves when another player enters the radius. */
+    @Suppress("unused")
+    private val playerDetectHandler = tickHandler {
+        if (!OnPlayer.enabled || mc.hasSingleplayerServer()) {
+            return@tickHandler
+        }
+
+        val radiusSq = OnPlayer.radius.sq().toDouble()
+        val intruder = world.players().any { other ->
+            other is RemotePlayer &&
+                other !== player &&
+                player.distanceToSqr(other) <= radiusSq &&
+                !(OnPlayer.ignoreFriends && FriendManager.isFriend(other)) &&
+                !(OnPlayer.ignoreBots && ModuleAntiBot.isBot(other))
+        }
+
+        if (intruder) {
+            leave()
         }
     }
 

@@ -23,6 +23,7 @@ import net.ccbluex.liquidbounce.config.types.group.ValueGroup
 import net.ccbluex.liquidbounce.event.EventListener
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.aiming.features.MovementCorrection
+import net.ccbluex.liquidbounce.utils.aiming.features.processors.DivertRotationProcessor
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.FailRotationProcessor
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.JitterRotationProcessor
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.ShortStopRotationProcessor
@@ -76,6 +77,13 @@ open class RotationsValueGroup(
     private val fail = if (combatSpecific) tree(FailRotationProcessor(owner)) else null
     private val jitter = if (combatSpecific) tree(JitterRotationProcessor(owner)) else null
 
+    /**
+     * Divert settings for the CAM_SNAP visible-camera mode: how the crosshair retracts back to the
+     * cursor once the aim override expires. Driven by [DivertRotationProcessor], which only runs on
+     * the reset/divert path (see [RotationTarget.towards]) and is inert on the aim phase.
+     */
+    val divert = tree(DivertRotationProcessor(owner))
+
     private val movementCorrection by enumChoice("MovementCorrection", movementCorrection)
     private val resetThreshold by float("ResetThreshold", 2f, 1f..180f)
     private val ticksUntilReset by int("TicksUntilReset", 5, 1..30, "ticks")
@@ -92,7 +100,10 @@ open class RotationsValueGroup(
             angleSmooth.activeMode,
             fail?.takeIf { it.running },
             shortStop?.takeIf { it.running },
-            jitter?.takeIf { it.running }
+            jitter?.takeIf { it.running },
+            // Divert is a no-op on the aim path; it only acts on the CAM_SNAP divert path in
+            // RotationTarget.towards(), so it can always be present without side effects.
+            divert.takeIf { it.running }
         ),
         ticksUntilReset,
         resetThreshold,

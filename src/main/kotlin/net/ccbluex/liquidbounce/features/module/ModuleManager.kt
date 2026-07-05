@@ -152,6 +152,7 @@ import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleVehicleBo
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleVehicleControl
 import net.ccbluex.liquidbounce.features.module.modules.movement.autododge.ModuleAutoDodge
 import net.ccbluex.liquidbounce.features.module.modules.movement.elytrafly.ModuleElytraFly
+import net.ccbluex.liquidbounce.features.module.modules.movement.elytrascanner.ModuleElytraGridScanner
 import net.ccbluex.liquidbounce.features.module.modules.movement.fly.ModuleFly
 import net.ccbluex.liquidbounce.features.module.modules.movement.highjump.ModuleHighJump
 import net.ccbluex.liquidbounce.features.module.modules.movement.inventorymove.ModuleInventoryMove
@@ -204,6 +205,8 @@ import net.ccbluex.liquidbounce.features.module.modules.render.ModuleBlockESP
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleBlockOutline
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleBreadcrumbs
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleChams
+import net.ccbluex.liquidbounce.features.module.modules.render.ModuleNebulaChams
+import net.ccbluex.liquidbounce.features.module.modules.render.ModuleHandChams
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleClickGui
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleCombineMobs
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleCrystalView
@@ -278,6 +281,7 @@ import net.ccbluex.liquidbounce.features.module.modules.world.fucker.ModuleFucke
 import net.ccbluex.liquidbounce.features.module.modules.world.nuker.ModuleNuker
 import net.ccbluex.liquidbounce.features.module.modules.world.packetmine.ModulePacketMine
 import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.ModuleScaffold
+import net.ccbluex.liquidbounce.features.module.modules.world.speedmine.ModuleSpeedMine
 import net.ccbluex.liquidbounce.features.module.modules.world.traps.ModuleAutoTrap
 import net.ccbluex.liquidbounce.script.ScriptApiRequired
 import net.ccbluex.liquidbounce.utils.client.clientStartDurationMs
@@ -583,6 +587,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleBlockWalk,
             ModuleElytraRecast,
             ModuleElytraMotion,
+            ModuleElytraGridScanner,
             ModuleGrimGlide,
             ModuleElytraFly,
             ModuleFly,
@@ -680,6 +685,8 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleAspect,
             ModuleAutoF5,
             ModuleChams,
+            ModuleNebulaChams,
+            ModuleHandChams,
             ModuleBedPlates,
             ModuleNoBob,
             ModuleNoFov,
@@ -731,6 +738,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleBlockIn,
             ModuleSurround,
             ModulePacketMine,
+            ModuleSpeedMine,
             ModuleHoleFiller,
             ModuleStrongholdFinder,
             ModuleNoInterpolation,

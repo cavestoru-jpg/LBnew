@@ -436,6 +436,17 @@ fun Entity.interpolateCurrentRotation(tickDelta: Float): Rotation {
 }
 
 /**
+ * Interpolated BODY yaw (the orientation the vanilla renderer and the server use for the torso),
+ * as opposed to the head yaw returned by [interpolateCurrentRotation].
+ */
+fun LivingEntity.interpolateBodyYaw(tickDelta: Float): Float {
+    if (this.tickCount == 0) {
+        return this.yBodyRot
+    }
+    return Mth.rotLerp(tickDelta, this.yBodyRotO, this.yBodyRot)
+}
+
+/**
  * Mirrors the vanilla damage-reduction pipeline after the base amount is known.
  *
  * By default, this returns the remaining damage before absorption so callers can compare it

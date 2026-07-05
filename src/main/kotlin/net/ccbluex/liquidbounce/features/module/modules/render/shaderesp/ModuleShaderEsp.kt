@@ -47,6 +47,7 @@ import net.ccbluex.liquidbounce.render.withPositionRelativeToCamera
 import net.ccbluex.liquidbounce.render.withPush
 import net.ccbluex.liquidbounce.utils.entity.RenderedEntities
 import net.ccbluex.liquidbounce.utils.entity.getActualHealth
+import net.ccbluex.liquidbounce.utils.entity.interpolateBodyYaw
 import net.ccbluex.liquidbounce.utils.entity.interpolateCurrentPosition
 import net.ccbluex.liquidbounce.utils.entity.interpolateCurrentRotation
 import net.ccbluex.liquidbounce.utils.render.WireframePlayer
@@ -56,6 +57,7 @@ import net.ccbluex.liquidbounce.utils.render.writeStd140
 import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.entity.player.Player
 import net.minecraft.world.phys.AABB
+import net.minecraft.util.Mth
 
 /**
  * ShaderEsp module
@@ -204,6 +206,7 @@ object ModuleShaderEsp : ClientModule("ShaderEsp", ModuleCategories.RENDER) {
         class Shader(override val parent: ModeValueGroup<*>) : EspMode("Shader") {
 
             private val glowMode by enumChoice("GlowMode", GlowMode.INNER)
+            private val bodyRotation by enumChoice("BodyRotation", BodyRotMode.SMOOTH)
             private val iterations by int("Iterations", 4, 1..8)
             private val offset by float("BlurStrength", 2.0f, 0.5f..4f)
             private val intensity by float("Intensity", 1.8f, 0.1f..3f)
@@ -240,12 +243,23 @@ object ModuleShaderEsp : ClientModule("ShaderEsp", ModuleCategories.RENDER) {
                     for (player in targets) {
                         val rot = player.interpolateCurrentRotation(partial)
                         wireframe.pos = player.interpolateCurrentPosition(partial)
-                        // Follow the look direction (interpolated yRot) instead of the body yaw,
-                        // which has a ~45° deadzone and makes the silhouette appear to snap.
-                        wireframe.yRot = rot.yaw
+                        if (bodyRotation == BodyRotMode.REALISTIC) {
+                            // Match the vanilla model: torso follows the body yaw (has a ~45° deadzone
+                            // snap), head turns toward the look direction.
+                            val bodyYaw = player.interpolateBodyYaw(partial)
+                            wireframe.yRot = bodyYaw
+                            wireframe.headYaw = Mth.wrapDegrees(rot.yaw - bodyYaw)
+                        } else {
+                            // Smooth: the whole silhouette follows the look direction continuously
+                            // (no deadzone snap).
+                            wireframe.yRot = rot.yaw
+                            wireframe.headYaw = 0f
+                        }
                         wireframe.xRot = rot.pitch
                         wireframe.pose = player.pose
                         wireframe.swimAmount = player.getSwimAmount(partial)
+                        wireframe.limbSwing = player.walkAnimation.position(partial)
+                        wireframe.limbSwingAmount = player.walkAnimation.speed(partial)
                         with(wireframe) {
                             renderModel(colorFor(player), Color4b.TRANSPARENT)
                         }
@@ -311,6 +325,11 @@ object ModuleShaderEsp : ClientModule("ShaderEsp", ModuleCategories.RENDER) {
                 OUTER("Outer", 0),
                 INNER("Inner", 1),
                 BOTH("Both", 2),
+            }
+
+            private enum class BodyRotMode(override val tag: String) : Tagged {
+                SMOOTH("Smooth"),
+                REALISTIC("Realistic"),
             }
         }
     }

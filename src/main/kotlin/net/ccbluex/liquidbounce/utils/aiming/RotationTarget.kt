@@ -20,6 +20,7 @@ package net.ccbluex.liquidbounce.utils.aiming
 
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.aiming.features.MovementCorrection
+import net.ccbluex.liquidbounce.utils.aiming.features.processors.DivertRotationProcessor
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.RotationProcessor
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.ShortStopRotationProcessor
 import net.ccbluex.liquidbounce.utils.client.RestrictedSingleUseAction
@@ -77,7 +78,28 @@ class RotationTarget(
     fun towards(currentRotation: Rotation, isResetting: Boolean): Rotation {
         if (isResetting) {
             entity = null
-            return process(currentRotation, player.rotation)
+            // While resetting we are returning to the player's *own* real rotation. Only the
+            // AngleSmooth (the first processor) should run here: the humanization processors
+            // (Fail/ShortStop/Jitter) would keep wobbling the rotation around the real rotation
+            // forever, so it could never converge exactly. Running only the smoother lets the
+            // silent rotation land precisely on the real rotation, which is required for a
+            // zero-delta hand-off when the override is finally released.
+            //
+            // CAM_SNAP is the one exception: it is a *visible* camera mode (no silent override to
+            // hand off cleanly), and its whole point is a divert (randomized retract). There the
+            // DivertRotationProcessor takes over the retract — it steps toward the cursor at a
+            // fixed speed with additive random noise, instead of the smoother's smooth settle.
+            if (movementCorrection != MovementCorrection.CAM_SNAP) {
+                val angleSmooth = processors.firstOrNull() ?: return player.rotation
+                return angleSmooth.process(this, currentRotation, player.rotation)
+            }
+
+            val divert = processors.firstOrNull { it is DivertRotationProcessor }
+            return if (divert != null) {
+                divert.process(this, currentRotation, player.rotation)
+            } else {
+                processors.firstOrNull()?.process(this, currentRotation, player.rotation) ?: player.rotation
+            }
         }
 
         return process(currentRotation, rotation)

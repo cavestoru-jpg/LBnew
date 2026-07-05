@@ -37,9 +37,11 @@ import kotlin.math.acos
 import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.ln
 import kotlin.math.log2
 import kotlin.math.max
 import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -122,6 +124,14 @@ class NaturalAngleSmooth(
      */
     private val pitchRatio by float("PitchRatio", 0.78f, 0.4f..1.2f, "×")
     private val axisJitter by float("AxisJitter", 0.12f, 0f..0.5f)
+
+    /**
+     * Engagement adaptation: aim is a touch more careful (slower) at the very start of a fight and
+     * ramps to full pace as it goes on — a macro arc over the engagement, not per-tick noise. This
+     * is the fraction ω is reduced by on the first tick of a new engagement (0 = off). Hitrate-safe:
+     * "careful early" is *more* accurate, and it's a small ω trim that fully recovers within ~2 s.
+     */
+    private val engagementWarmup by float("EngagementWarmup", 0.15f, 0f..0.5f)
 
     /** Per-session warping of the persistent identity gains (±fraction). */
     private val sessionWarping by float("SessionWarping", 0.12f, 0f..0.4f)
@@ -289,6 +299,9 @@ class NaturalAngleSmooth(
         /** Random human reaction delay (ticks) before re-aiming after the ray slips off. */
         val releaseDelay by intRange("ReleaseDelay", 0..1, 0..4, "ticks")
 
+        /** Inhibition of return: extra latency re-acquiring the spot we just left (attention effect). */
+        val iorDelay by intRange("IorDelay", 0..1, 0..3, "ticks")
+
         /** Sub-degree value-noise wander around the hold anchor (0 = frame-perfect freeze). */
         val microMotion by float("MicroMotion", 0.05f, 0f..1.0f, "°")
 
@@ -313,6 +326,9 @@ class NaturalAngleSmooth(
         /** Reaction latency (ticks) before a big turn starts — breaks the instant-snap correlation. */
         val reactionTicks by intRange("ReactionTicks", 1..3, 0..6, "ticks")
 
+        /** Ex-Gaussian tail (ticks) on the reaction — real reaction times have a long right tail. */
+        val reactionTail by float("ReactionTail", 1.0f, 0f..4f, "ticks")
+
         /** Overshoot past the target as a fraction of the turn, settled back by the corrections. */
         val overshoot by floatRange("Overshoot", 0.06f..0.16f, 0.0f..0.5f)
 
@@ -321,6 +337,15 @@ class NaturalAngleSmooth(
 
         /** Ease the launch in over this many ticks so the post-reaction start isn't a hard step. */
         val smoothLaunch by intRange("SmoothLaunch", 2..3, 0..6, "ticks")
+
+        /** Mousepad pickup: turns wider than this (°) get a brief mid-swing slowdown (a re-grip). */
+        val pickupAngle by float("PickupAngle", 140f, 60f..180f, "°")
+
+        /** Length of the pickup slowdown (ticks). 0 = no pickup. */
+        val pickupTicks by intRange("PickupTicks", 1..2, 0..4, "ticks")
+
+        /** ω multiplier during the pickup (lower = a more pronounced re-grip dip). */
+        val pickupSlowdown by float("PickupSlowdown", 0.25f, 0.05f..1.0f, "×")
     }
 
     private val bigTurn = tree(BigTurn())
@@ -369,6 +394,14 @@ class NaturalAngleSmooth(
     /** Launch ease-in countdown for a big turn (ramps ω up so the start isn't a hard step). */
     private var launchTicksLeft = 0
     private var launchTotal = 0
+
+    /** Mousepad-pickup state: armed for the current big turn, and the mid-swing slowdown countdown. */
+    private var pickupArmed = false
+    private var pickupTicksLeft = 0
+
+    /** Engagement adaptation: ticks aiming at a target this fight, and whether we had one last tick. */
+    private var engagementTicks = 0
+    private var hadTargetLastTick = false
 
     private val waypoints = ArrayList<Rotation>(6)
     private val arriveThresholds = ArrayList<Float>(6)
@@ -420,6 +453,12 @@ class NaturalAngleSmooth(
         updateTargetVelocity(rotationTarget, targetRotation)
         sessionTicks++
 
+        // Engagement adaptation: reset the careful-start ramp each time a fresh target is acquired.
+        val hasTarget = rotationTarget.entity != null
+        if (hasTarget && !hadTargetLastTick) engagementTicks = 0
+        engagementTicks = if (hasTarget) engagementTicks + 1 else 0
+        hadTargetLastTick = hasTarget
+
         // Hold-when-hitting and look-away lapses take priority over all motion.
         earlyExit(rotationTarget, currentRotation, targetRotation)?.let { return it }
 
@@ -468,10 +507,12 @@ class NaturalAngleSmooth(
         } else {
             1f
         }
-        // 2/3 power law + session drift + big-turn launch ramp + per-swing velocity skew fold into ω.
+        // All ω modulators fold in here: 2/3 power law, session drift, big-turn launch ramp,
+        // per-swing velocity skew, mid-swing mousepad pickup, and the engagement warmup arc.
+        val progress = (1f - distanceToTarget / swingStartDistance).coerceIn(0f, 1f)
         val omega = (swingOmega * sessionOmegaScale * omegaMul * sqrt(closeFactor) *
-            powerLawFactor() * sessionDrift(rng) * launchFactor() * skewFactor(distanceToTarget))
-            .coerceAtLeast(MIN_OMEGA)
+            powerLawFactor() * sessionDrift(rng) * launchFactor() * skewFactor(progress) *
+            pickupFactor(progress) * engagementFactor()).coerceAtLeast(MIN_OMEGA)
         // Per-axis ω: pitch is its own (typically slower) frequency so the two axes aren't synced.
         val omegaYaw = (omega * swingYawGain).coerceAtLeast(MIN_OMEGA)
         val omegaPitch = (omega * swingPitchGain).coerceAtLeast(MIN_OMEGA)
@@ -621,7 +662,8 @@ class NaturalAngleSmooth(
         if (holding) {
             holding = false
             holdAnchor = null
-            releaseTicksLeft = hold.releaseDelay.random().coerceAtLeast(0)
+            // Release delay + inhibition of return (slower to snap back to the spot we just left).
+            releaseTicksLeft = (hold.releaseDelay.random() + hold.iorDelay.random()).coerceAtLeast(0)
         }
         if (releaseTicksLeft > 0) {
             releaseTicksLeft--
@@ -753,11 +795,14 @@ class NaturalAngleSmooth(
         }
         buildWaypoints(currentRotation, delta, distance, overshoot)
 
-        // Reaction latency before a big turn starts — breaks the "appeared behind → instant snap" tell.
-        reactionTicksLeft = if (isBigTurn) bigTurn.reactionTicks.random().coerceAtLeast(0) else 0
+        // Reaction latency before a big turn starts (ex-Gaussian: bell + long right tail).
+        reactionTicksLeft = if (isBigTurn) exGaussianTicks(bigTurn.reactionTicks, bigTurn.reactionTail) else 0
         // Ease the launch in (ramp ω up) so the start after the reaction isn't a hard step.
         launchTotal = if (isBigTurn) bigTurn.smoothLaunch.random().coerceAtLeast(0) else 0
         launchTicksLeft = launchTotal
+        // Mousepad pickup: arm a brief mid-swing slowdown for very wide turns (a re-grip).
+        pickupArmed = isBigTurn && distance >= bigTurn.pickupAngle && bigTurn.pickupTicks.last > 0
+        pickupTicksLeft = 0
         plannedTarget = targetRotation
     }
 
@@ -870,10 +915,54 @@ class NaturalAngleSmooth(
      * raises ω early and lowers it late (front-loaded, early peak), a negative one does the reverse.
      * Progress is how far the swing has closed, so the endpoint is unaffected.
      */
-    private fun skewFactor(distanceToTarget: Float): Float {
+    private fun skewFactor(progress: Float): Float {
         if (swingSkew == 0f) return 1f
-        val progress = (1f - distanceToTarget / swingStartDistance).coerceIn(0f, 1f)
         return (1f + swingSkew * (0.5f - progress)).coerceAtLeast(SKEW_MIN_FACTOR)
+    }
+
+    /**
+     * Mousepad pickup: on a very wide turn a real player runs out of pad mid-swing, dips the speed
+     * for a tick or two and re-grips. Triggers once, around mid-swing, only if [pickupArmed].
+     * Hitrate-safe — it just delays arrival a hair on huge turns, never moves off the target.
+     */
+    private fun pickupFactor(progress: Float): Float {
+        if (pickupTicksLeft > 0) {
+            pickupTicksLeft--
+            return bigTurn.pickupSlowdown
+        }
+        if (pickupArmed && progress >= PICKUP_TRIGGER_PROGRESS) {
+            pickupArmed = false
+            pickupTicksLeft = (bigTurn.pickupTicks.random() - 1).coerceAtLeast(0)
+            return bigTurn.pickupSlowdown
+        }
+        return 1f
+    }
+
+    /**
+     * Engagement adaptation: a careful (slightly slower) start to each fight that ramps to full
+     * pace over [ENGAGEMENT_RAMP_TICKS]. Hitrate-positive — slower-early is more accurate — and it
+     * fully recovers within ~2 s, so sustained fights are unaffected.
+     */
+    private fun engagementFactor(): Float {
+        if (engagementWarmup <= 0f) return 1f
+        val t = (engagementTicks.toFloat() / ENGAGEMENT_RAMP_TICKS).coerceIn(0f, 1f)
+        return (1f - engagementWarmup) + engagementWarmup * t
+    }
+
+    /**
+     * Ex-Gaussian reaction time: a uniform draw from [range] (the gaussian-ish bulk) plus an
+     * exponential right tail of mean [tailMean] ticks — real reaction times occasionally run long,
+     * which a flat uniform never reproduces. The tail draw uses inverse-CDF on a uniform sample.
+     */
+    private fun exGaussianTicks(range: IntRange, tailMean: Float): Int {
+        val bulk = range.random()
+        val tail = if (tailMean > 0f) {
+            val u = ThreadLocalRandom.current().nextDouble().coerceIn(TAIL_EPS, 1.0)
+            (-tailMean * ln(u.toFloat())).roundToInt()
+        } else {
+            0
+        }
+        return (bulk + tail).coerceAtLeast(0)
     }
 
     /** 2/3 power law: lower ω the sharper the recent path curvature (heading change last tick). */
@@ -956,12 +1045,14 @@ class NaturalAngleSmooth(
         val index = log2(distance / targetWidth.coerceAtLeast(MIN_WIDTH) + 1f)
         val duration = (baseTime.endInclusive + distanceScaling * index).coerceAtLeast(MIN_DURATION)
 
-        val reactionTicks = if (bigTurn.enabled && distance >= bigTurn.threshold) {
-            bigTurn.reactionTicks.last
-        } else {
-            0
+        // Budget for the big-turn extras so KillAura over-estimates and is never late: reaction
+        // (bulk + ~2σ of the ex-Gaussian tail) plus the mousepad-pickup stall on very wide turns.
+        var extra = 0
+        if (bigTurn.enabled && distance >= bigTurn.threshold) {
+            extra += bigTurn.reactionTicks.last + ceil(bigTurn.reactionTail * TAIL_BUDGET_SIGMA).toInt()
+            if (distance >= bigTurn.pickupAngle) extra += bigTurn.pickupTicks.last
         }
-        return (ceil(duration * SETTLE_MARGIN).toInt() + reactionTicks).coerceAtLeast(1)
+        return (ceil(duration * SETTLE_MARGIN).toInt() + extra).coerceAtLeast(1)
     }
 
     /**
@@ -1037,5 +1128,13 @@ class NaturalAngleSmooth(
         const val LAUNCH_FLOOR = 0.35f
         // Floor for the per-swing velocity-skew ω multiplier (keeps it positive).
         const val SKEW_MIN_FACTOR = 0.2f
+        // Swing progress at which the mousepad pickup dip fires (mid-swing).
+        const val PICKUP_TRIGGER_PROGRESS = 0.45f
+        // Engagement warmup ramp length (~2 s at 20 tps).
+        const val ENGAGEMENT_RAMP_TICKS = 40f
+        // Floor for the ex-Gaussian tail's uniform sample (avoids -ln(0)).
+        const val TAIL_EPS = 0.05
+        // calculateTicks budgets this many tail-means for the reaction so it's rarely under-time.
+        const val TAIL_BUDGET_SIGMA = 2f
     }
 }

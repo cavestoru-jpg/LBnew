@@ -30,6 +30,7 @@ import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.render.drawCircle
 import net.ccbluex.liquidbounce.render.drawRoundedRect
+import net.ccbluex.liquidbounce.render.drawTriangle
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
 import net.ccbluex.liquidbounce.utils.inventory.InventoryAction
@@ -52,6 +53,7 @@ import kotlin.math.sin
  * screen, you point at any item and release to swap it in. All swaps run through the click
  * scheduler, so they stay in sync with InventoryMove / silent inventory opening.
  */
+@Suppress("TooManyFunctions")
 object ModuleAutoSwap : ClientModule("AutoSwap", ModuleCategories.COMBAT) {
 
     private const val HOLD_MS = 200L
@@ -59,7 +61,17 @@ object ModuleAutoSwap : ClientModule("AutoSwap", ModuleCategories.COMBAT) {
     private val trigger by key("Trigger")
     private val items by multiEnumChoice("Items", enumSetOf(SwapItem.TOTEM, SwapItem.GOLDEN_APPLE))
     private val onlyEnchanted by boolean("OnlyEnchanted", false)
+    private val wheelMode by enumChoice("WheelMode", WheelMode.HOLD)
     private val constraints = tree(PlayerInventoryConstraints())
+
+    @Suppress("unused")
+    enum class WheelMode(override val tag: String) : Tagged {
+        /** Hold the bind to open the wheel; release to pick. A quick tap cycles instead. */
+        HOLD("Hold"),
+
+        /** Tap the bind to open the wheel; tap again to pick (cycles when under 3 items). */
+        TOGGLE("Toggle"),
+    }
 
     @Suppress("unused")
     enum class SwapItem(
@@ -92,8 +104,9 @@ object ModuleAutoSwap : ClientModule("AutoSwap", ModuleCategories.COMBAT) {
 
     private fun enabledItems(): List<SwapItem> = SwapItem.entries.filter { it in items }
 
-    private fun findSlot(item: SwapItem): ItemSlot? =
-        Slots.HotbarAndInventory.findSlot { stack -> item.matches(stack, onlyEnchanted) }
+    private fun findSlot(item: SwapItem): ItemSlot? = Slots.HotbarAndInventory.findSlot { stack ->
+        item.matches(stack, onlyEnchanted)
+    }
 
     // --- Trigger (keyboard + mouse) -------------------------------------------------------------
 
@@ -107,47 +120,54 @@ object ModuleAutoSwap : ClientModule("AutoSwap", ModuleCategories.COMBAT) {
         if (trigger == InputConstants.UNKNOWN || trigger != key) {
             return
         }
+
+        when (wheelMode) {
+            WheelMode.HOLD -> handleHoldAction(action)
+            WheelMode.TOGGLE -> handleToggleAction(action)
+        }
+    }
+
+    private fun handleHoldAction(action: Int) {
         when (action) {
-            GLFW.GLFW_PRESS -> {
-                if (mc.screen == null) {
-                    holding = true
-                    pressAt = System.currentTimeMillis()
-                }
+            GLFW.GLFW_PRESS -> if (mc.screen == null) {
+                holding = true
+                pressAt = System.currentTimeMillis()
             }
 
             GLFW.GLFW_RELEASE -> {
                 if (wheelOpen) {
                     finalizeWheel()
                 } else if (holding) {
-                    // A tap — cycle to the next item
-                    cycleNext()
+                    cycleNext() // a tap
                 }
                 holding = false
             }
         }
     }
 
-    /** Advances the cycle and queues the swap of the next available item into the off-hand. */
-    private fun cycleNext() {
-        val enabled = enabledItems()
-        if (enabled.isEmpty()) {
+    private fun handleToggleAction(action: Int) {
+        if (action != GLFW.GLFW_PRESS) {
             return
         }
-        for (offset in 1..enabled.size) {
-            val index = (cycleIndex + offset) % enabled.size
-            val slot = findSlot(enabled[index])
-            if (slot != null) {
-                cycleIndex = index
-                pendingFrom = slot
-                return
-            }
+        when {
+            wheelOpen -> finalizeWheel()
+            mc.screen != null -> Unit
+            enabledItems().size >= 3 -> openWheel()
+            else -> cycleNext()
         }
     }
 
-    private fun queueSwap(item: SwapItem, index: Int) {
-        val slot = findSlot(item) ?: return
-        cycleIndex = index
-        pendingFrom = slot
+    /** Advances the cycle and queues the swap of the next available item into the off-hand. */
+    private fun cycleNext() {
+        val enabled = enabledItems()
+        for (offset in 1..enabled.size) {
+            val index = (cycleIndex + offset) % enabled.size
+            findSlot(enabled[index])?.let {
+                cycleIndex = index
+                pendingFrom = it
+                return
+            }
+        }
     }
 
     // --- Wheel ----------------------------------------------------------------------------------
@@ -158,20 +178,23 @@ object ModuleAutoSwap : ClientModule("AutoSwap", ModuleCategories.COMBAT) {
         mc.mouseHandler.releaseMouse()
     }
 
+    private fun finalizeWheel() {
+        val enabled = enabledItems()
+        val index = selectedIndex
+        if (index in enabled.indices) {
+            findSlot(enabled[index])?.let {
+                cycleIndex = index
+                pendingFrom = it
+            }
+        }
+        closeWheel()
+    }
+
     private fun closeWheel() {
         if (wheelOpen) {
             wheelOpen = false
             mc.mouseHandler.grabMouse()
         }
-    }
-
-    private fun finalizeWheel() {
-        val enabled = enabledItems()
-        val index = selectedIndex
-        if (index in enabled.indices) {
-            queueSwap(enabled[index], index)
-        }
-        closeWheel()
     }
 
     @Suppress("unused", "detekt:LongMethod")
@@ -206,20 +229,40 @@ object ModuleAutoSwap : ClientModule("AutoSwap", ModuleCategories.COMBAT) {
         val segAngle = (Math.PI * 2.0 / n).toFloat()
         val startAngle = (-Math.PI / 2.0).toFloat()
 
-        // Update selection from the cursor angle
+        // Update selection from the cursor angle — each item owns a full pie sector, so you
+        // only need to point at its *region*, not the item itself
         val dx = mx - cx
         val dy = my - cy
         selectedIndex = if (hypot(dx, dy) < deadZone) {
             -1
         } else {
             val angle = atan2(dy, dx)
-            var idx = Math.round((angle - startAngle) / segAngle)
+            val idx = Math.round((angle - startAngle) / segAngle)
             ((idx % n) + n) % n
         }
 
         // Backdrop ring
         ctx.drawCircle(cx, cy, ringRadius + cellSize, ringRadius - cellSize * 0.2f) {
             Color4b(12, 14, 20, 180).argb
+        }
+
+        // Highlight the selected sector (own geometry → matches the hit area exactly)
+        if (selectedIndex in enabled.indices) {
+            val sectorStart = startAngle + (selectedIndex - 0.5f) * segAngle
+            val inner = deadZone
+            val outer = ringRadius + cellSize
+            val steps = 12
+            val fill = Color4b(80, 95, 170, 90)
+            for (s in 0 until steps) {
+                val a0 = sectorStart + segAngle * (s / steps.toFloat())
+                val a1 = sectorStart + segAngle * ((s + 1) / steps.toFloat())
+                val ix0 = cx + inner * cos(a0); val iy0 = cy + inner * sin(a0)
+                val ix1 = cx + inner * cos(a1); val iy1 = cy + inner * sin(a1)
+                val ox0 = cx + outer * cos(a0); val oy0 = cy + outer * sin(a0)
+                val ox1 = cx + outer * cos(a1); val oy1 = cy + outer * sin(a1)
+                ctx.drawTriangle(ix0, iy0, ox0, oy0, ox1, oy1, fillColor = fill, cull = false)
+                ctx.drawTriangle(ix0, iy0, ox1, oy1, ix1, iy1, fillColor = fill, cull = false)
+            }
         }
 
         // Item cells around the ring

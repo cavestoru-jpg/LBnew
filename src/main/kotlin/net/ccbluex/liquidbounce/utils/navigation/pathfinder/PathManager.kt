@@ -62,7 +62,7 @@ data class PathConfig(
     val walkMaxIterations: Int = 6000,
     /** Iteration budget for the dig/place fallback pass (more, since those edges are costly). */
     val mutateMaxIterations: Int = 20000,
-    val replanCooldownTicks: Int = 8,
+    val replanCooldownTicks: Int = 5,
 )
 
 /**
@@ -367,6 +367,19 @@ object PathManager : EventListener {
         replanRequested = true
     }
 
+    private fun tryFastRepair(): Boolean {
+        val path = currentPath ?: return false
+        val exec = executor ?: return false
+        val repaired = PathRepair.tryRepair(path, exec.currentMovementIndex, config) ?: return false
+        currentPath = repaired
+        rebuildExecutor(repaired)
+        failedReplans = 0
+        frontierWaits = 0
+        waitingForChunks = false
+        lastBestHeuristic = Double.POSITIVE_INFINITY
+        return true
+    }
+
     private fun onArrived() {
         val goal = currentGoal ?: run { clearActivePath(); transitionTo(Status.ARRIVED); return }
         val pos = player.blockPosition()
@@ -428,15 +441,19 @@ object PathManager : EventListener {
             }
         }
 
-        // Replan throttle
         if (replanCooldownRemaining > 0) {
             replanCooldownRemaining--
         } else if (replanRequested && !calcInFlight.get()) {
             replanRequested = false
-            // Give chunks time to stream in when parked at the render boundary.
+            val g = currentGoal ?: return@tickHandler
+
+            if (tryFastRepair()) {
+                replanCooldownRemaining = config.replanCooldownTicks
+                return@tickHandler
+            }
+
             replanCooldownRemaining =
                 if (waitingForChunks) frontierReplanCooldownTicks else config.replanCooldownTicks
-            val g = currentGoal ?: return@tickHandler
             startCalculation(g, config)
         }
     }

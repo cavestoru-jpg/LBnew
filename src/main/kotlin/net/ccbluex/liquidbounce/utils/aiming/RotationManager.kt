@@ -33,6 +33,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.backtrack.ModuleB
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleFreeze
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.aiming.features.MovementCorrection
+import net.ccbluex.liquidbounce.utils.aiming.utils.RotationUtil.angleDifference
 import net.ccbluex.liquidbounce.utils.aiming.utils.setRotation
 import net.ccbluex.liquidbounce.utils.aiming.utils.withFixedYaw
 import net.ccbluex.liquidbounce.utils.client.RestrictedSingleUseAction
@@ -130,7 +131,9 @@ object RotationManager : EventListener {
 
         rotationTargetHandler.request(
             RequestHandler.Request(
-                if (plan.movementCorrection == MovementCorrection.CHANGE_LOOK) 1 else plan.ticksUntilReset,
+                // CHANGE_LOOK and CAM_SNAP both move the visible camera; they expire after a single
+                // tick and then either snap (CHANGE_LOOK) or jitter-divert (CAM_SNAP) back.
+                if (plan.movementCorrection.usesVisibleCamera()) 1 else plan.ticksUntilReset,
                 priority.priority,
                 provider,
                 plan
@@ -166,24 +169,48 @@ object RotationManager : EventListener {
 
         // Prevents any rotation changes when inventory is opened
         if (isRotatingAllowed(activeRotationTarget)) {
+            val resetting = rotationTarget == null
             val fromRotation = currentRotation ?: playerRotation
-            val rotation = activeRotationTarget.towards(fromRotation, rotationTarget == null)
+            val rotation = activeRotationTarget.towards(fromRotation, resetting)
                 // After generating the next rotation, we need to normalize it
                 .normalize()
 
-            val diff = rotation.angleTo(playerRotation)
+            if (resetting) {
+                // CHANGE_LOOK uses the actual camera and an empty processor list means no
+                // smoothing was requested - both release instantly. CAM_SNAP is a camera mode too
+                // but intentionally skips this so it falls into the smooth jittered divert below.
+                val instantRelease = activeRotationTarget.movementCorrection == MovementCorrection.CHANGE_LOOK
+                    || (activeRotationTarget.processors.isEmpty()
+                        && activeRotationTarget.movementCorrection != MovementCorrection.CAM_SNAP)
 
-            if (rotationTarget == null && (activeRotationTarget.movementCorrection == MovementCorrection.CHANGE_LOOK
-                    || activeRotationTarget.processors.isEmpty()
-                    || diff <= activeRotationTarget.resetThreshold)) {
-                currentRotation?.let { currentRotation ->
-                    player.yRot = player.withFixedYaw(currentRotation)
-                    player.yBob = player.yRot
-                    player.yBobO = player.yRot
+                // Difference between the rotation that is ALREADY being sent to the server and the
+                // player's real rotation. We only release once this is exactly zero, so the packet
+                // sent right after the release carries the same rotation that was already on the
+                // wire - no real-rotation packet is ever sent before the silent rotation has fully
+                // returned, and the hand-off introduces no extra (potentially non-GCD) jump.
+                val sentDiff = (currentRotation ?: playerRotation).angleTo(playerRotation)
+
+                if (instantRelease || sentDiff <= 0f) {
+                    currentRotation?.let { currentRotation ->
+                        player.yRot = player.withFixedYaw(currentRotation)
+                        player.yBob = player.yRot
+                        player.yBobO = player.yRot
+                    }
+
+                    currentRotation = null
+                    previousRotationTarget = null
+                } else {
+                    // Keep smoothly returning. Once we are within the reset threshold we land
+                    // EXACTLY on the real rotation (kept yaw-continuous with the previous step so
+                    // there is no 360° wrap) instead of skipping the remaining residual - this
+                    // guarantees the next tick can release with a zero-delta hand-off.
+                    currentRotation = if (rotation.angleTo(playerRotation) <= activeRotationTarget.resetThreshold) {
+                        realRotationContinuousWith(fromRotation, playerRotation)
+                    } else {
+                        rotation
+                    }
+                    previousRotationTarget = activeRotationTarget
                 }
-
-                currentRotation = null
-                previousRotationTarget = null
             } else {
                 currentRotation = rotation
                 previousRotationTarget = activeRotationTarget
@@ -204,7 +231,7 @@ object RotationManager : EventListener {
         val partialTicks = event.partialTicks
 
         if (isRotatingAllowed(activeRotationTarget)
-            && activeRotationTarget.movementCorrection == MovementCorrection.CHANGE_LOOK) {
+            && activeRotationTarget.movementCorrection.usesVisibleCamera()) {
             val playerRotation = playerRotation ?: return@handler
             val currentRotation = currentRotation ?: return@handler
             val timerSpeed = Timer.timerSpeed
@@ -218,7 +245,7 @@ object RotationManager : EventListener {
     private val mouseMovement = handler<MouseRotationEvent> { event ->
         val activeRotationTarget = this.activeRotationTarget ?: return@handler
         if (!isRotatingAllowed(activeRotationTarget) ||
-            activeRotationTarget.movementCorrection != MovementCorrection.CHANGE_LOOK) {
+            !activeRotationTarget.movementCorrection.usesVisibleCamera()) {
             return@handler
         }
 
@@ -241,6 +268,18 @@ object RotationManager : EventListener {
      * Checks if it should update the server-side rotations
      */
     private fun allowedToUpdate() = !CombatManager.shouldPauseRotation
+
+    /**
+     * Builds the player's real [target] rotation while keeping the yaw continuous with [previous]
+     * (the rotation that is currently on the wire). The returned rotation is numerically equal to
+     * the real rotation (same pitch, yaw ≡ target.yaw mod 360°) but expressed so that the delta to
+     * [previous] is the short way around - this avoids a 360°-style yaw jump on the final reset
+     * step while landing exactly on the real rotation.
+     */
+    private fun realRotationContinuousWith(previous: Rotation, target: Rotation): Rotation {
+        val yaw = previous.yaw + angleDifference(target.yaw, previous.yaw)
+        return Rotation(yaw, target.pitch, isNormalized = true)
+    }
 
     fun rotationMatchesPreviousRotation(): Boolean {
         val player = mc.player ?: return false

@@ -24,6 +24,7 @@ import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.misc.FriendManager
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
+import net.ccbluex.liquidbounce.features.module.modules.misc.antibot.ModuleAntiBot
 import net.ccbluex.liquidbounce.render.drawBox
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.renderEnvironmentForWorld
@@ -83,6 +84,20 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
 
     private var currentTarget: Player? = null
     private val targetRenderer = tree(TargetRenderer(this) { currentTarget })
+
+    /**
+     * Public hooks consumed by [net.ccbluex.liquidbounce.features.module.modules.world.speedmine.ModuleSpeedMine]
+     * for its GRIM rebreak / undermine-await coupling. [target] exposes the current combat target,
+     * [awaitingDrop] tracks block positions SpeedMine just broke (so crystal logic can avoid them),
+     * and [bilateralLock] mirrors the original client's hotbar arbitration flag.
+     */
+    val target: Player? get() = currentTarget
+
+    @JvmField
+    val awaitingDrop = java.util.concurrent.ConcurrentHashMap<BlockPos, Long>()
+
+    @JvmField
+    val bilateralLock = java.util.concurrent.atomic.AtomicBoolean(false)
 
     // Tick on which [aimAt] last issued a rotation. Used so KillAura can yield its
     // rotation to AutoCrystal (which aims at a higher priority) while we are active.
@@ -264,6 +279,7 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
             if (p === player) continue
             if (p.isDeadOrDying || p.health <= 0) continue
             if (FriendManager.isFriend(p)) continue
+            if (ModuleAntiBot.isBot(p)) continue
 
             val dist = player.distanceTo(p)
             if (dist > range + 2) continue

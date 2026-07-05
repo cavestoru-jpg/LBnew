@@ -47,6 +47,8 @@ private val RENDER_HEAD: AABB = HEAD.move(-LIMB.maxX, LIMB.maxY * 2, -HEAD.maxZ 
 
 private const val MODEL_SCALE = 1.9f
 
+private fun AABB.topCenter(): Vec3 = Vec3(this.center.x, this.maxY, this.center.z)
+
 private const val CROUCH_BODY_ROTATION = 28.64789f
 private const val CROUCH_ARM_ROTATION = 22.918312f
 
@@ -69,8 +71,14 @@ class WireframePlayer {
     var pos: Vec3 = Vec3.ZERO
     var yRot: Float = 0F
     var xRot: Float = 0F
+    /** Head yaw RELATIVE to the body ([yRot]); lets the head turn independently of the torso. */
+    var headYaw: Float = 0F
     var pose: Pose = Pose.STANDING
     var swimAmount: Float = 0F
+
+    /** Walk-cycle inputs (entity.walkAnimation position/speed) for limb swing. */
+    var limbSwing: Float = 0F
+    var limbSwingAmount: Float = 0F
 
     private val quaternion = Quaternionf()
 
@@ -91,6 +99,11 @@ class WireframePlayer {
                 val bodyYaw = -Mth.wrapDegrees(yRot)
                 poseStack.mulPose(quaternion.identity().rotationY(bodyYaw.toRadians()))
                 poseStack.scale(MODEL_SCALE, MODEL_SCALE, MODEL_SCALE)
+
+                // The body/limb boxes are authored spanning Z [0, LIMB.maxZ] instead of being centred
+                // on the entity origin, which shifts the whole silhouette forward by half a limb depth.
+                // Recentre on Z so the model sits on the actual entity position.
+                poseStack.translate(0.0, 0.0, -LIMB.maxZ / 2.0)
 
                 when (pose) {
                     Pose.CROUCHING -> renderCrouching(color, outlineColor)
@@ -116,17 +129,26 @@ class WireframePlayer {
         color: Color4b,
         outlineColor: Color4b,
     ) {
-        renderPart(RENDER_LEFT_LEG, color, outlineColor)
-        renderPart(RENDER_RIGHT_LEG, color, outlineColor)
+        // Walk cycle: legs/arms swing fore-aft around their top pivot (vanilla-style).
+        val swing = (limbSwing * 0.6662f).toDouble()
+        val amt = limbSwingAmount.coerceIn(0f, 1f).toDouble()
+        val legDeg = Math.toDegrees(Math.cos(swing) * 1.4 * amt).toFloat()
+        val legDegOpp = Math.toDegrees(Math.cos(swing + Math.PI) * 1.4 * amt).toFloat()
+        val armDeg = Math.toDegrees(Math.cos(swing + Math.PI) * 1.0 * amt).toFloat()
+        val armDegOpp = Math.toDegrees(Math.cos(swing) * 1.0 * amt).toFloat()
+
+        renderPart(RENDER_LEFT_LEG, color, outlineColor, pivot = RENDER_LEFT_LEG.topCenter(), xRot = legDegOpp)
+        renderPart(RENDER_RIGHT_LEG, color, outlineColor, pivot = RENDER_RIGHT_LEG.topCenter(), xRot = legDeg)
         renderPart(RENDER_BODY, color, outlineColor)
-        renderPart(RENDER_LEFT_ARM, color, outlineColor)
-        renderPart(RENDER_RIGHT_ARM, color, outlineColor)
+        renderPart(RENDER_LEFT_ARM, color, outlineColor, pivot = RENDER_LEFT_ARM.topCenter(), xRot = armDegOpp)
+        renderPart(RENDER_RIGHT_ARM, color, outlineColor, pivot = RENDER_RIGHT_ARM.topCenter(), xRot = armDeg)
         renderPart(
             box = RENDER_HEAD,
             color = color,
             outlineColor = outlineColor,
             pivot = RENDER_HEAD.bottomCenter,
             xRot = xRot,
+            yRot = headYaw,
         )
     }
 
@@ -163,6 +185,7 @@ class WireframePlayer {
             outlineColor = outlineColor,
             pivot = CROUCH_HEAD.bottomCenter,
             xRot = xRot,
+            yRot = headYaw,
         )
     }
 

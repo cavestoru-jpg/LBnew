@@ -451,6 +451,12 @@ class PathExecutor(
         wantSprint = false
     }
 
+    /** Release all directional input this tick (e.g. after overshooting, let friction settle us). */
+    fun releaseInput(event: MovementInputEvent) {
+        event.directionalInput = DirectionalInput.NONE
+        wantSprint = false
+    }
+
     // ---- Mode B: break / place helpers (driven once per tick by Dig/Pillar/Place movements) ----
 
     private val slotResetDelay = 4

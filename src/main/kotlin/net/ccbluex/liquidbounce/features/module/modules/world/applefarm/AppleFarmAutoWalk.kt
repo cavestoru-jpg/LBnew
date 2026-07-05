@@ -32,6 +32,9 @@ import net.minecraft.world.phys.Vec3
  */
 object AppleFarmAutoWalk : NavigationBaseValueGroup<Vec3?>(ModuleAutoAppleFarm, "AutoWalk", false) {
 
+    // Drops worth walking to: apples (loot), saplings (replanting) and logs (wood).
+    private val COLLECTIBLE = setOf(Items.APPLE, Items.OAK_SAPLING, Items.OAK_LOG)
+
     private val minimumDistance by float("MinimumDistance", 1.5f, 1f..4f)
     private val range by float("Range", 16f, 4f..48f)
 
@@ -58,7 +61,7 @@ object AppleFarmAutoWalk : NavigationBaseValueGroup<Vec3?>(ModuleAutoAppleFarm, 
         val rangeSq = range.sq().toDouble()
         return world.entitiesForRendering()
             .filterIsInstance<ItemEntity>()
-            .filter { it.item.item == Items.APPLE }
+            .filter { it.item.item in COLLECTIBLE }
             .filter { player.distanceToSqr(it) <= rangeSq }
             .minByOrNull { player.distanceToSqr(it) }
             ?.position()

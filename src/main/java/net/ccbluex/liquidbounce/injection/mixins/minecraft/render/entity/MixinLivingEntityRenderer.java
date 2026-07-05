@@ -196,6 +196,28 @@ public abstract class MixinLivingEntityRenderer<T extends LivingEntity, S extend
 
         var entity = ((EntityRenderStateAddition) state).liquid_bounce$getEntity();
 
+        // NebulaChams takes priority over the regular Chams when both are enabled.
+        if (ModuleNebulaChams.INSTANCE.getRunning() && ModuleNebulaChams.INSTANCE.getTargetBody()
+                && CombatExtensionsKt.shouldBeShown(entity)) {
+            RenderSetup renderSetup = ((MixinRenderTypeAccessor) original).getState();
+            boolean affectsOutline = ((MixinRenderSetupAccessor) (Object) renderSetup).getOutlineProperty() == RenderSetup.OutlineProperty.AFFECTS_OUTLINE;
+
+            switch (((MixinRenderTypeAccessor) original).getName()) {
+                case "entity_translucent" -> {
+                    return ModuleNebulaChams.bodyTranslucent(texture, affectsOutline);
+                }
+                case "entity_cutout" -> {
+                    return ModuleNebulaChams.bodyCutout(texture);
+                }
+                case "entity_cutout_no_cull" -> {
+                    return ModuleNebulaChams.bodyCutoutNoCull(texture, affectsOutline);
+                }
+                default -> {
+                    return original;
+                }
+            }
+        }
+
         if (ModuleChams.INSTANCE.getRunning() && CombatExtensionsKt.shouldBeShown(entity)) {
             RenderSetup renderSetup = ((MixinRenderTypeAccessor) original).getState();
             boolean affectsOutline = ((MixinRenderSetupAccessor) (Object) renderSetup).getOutlineProperty() == RenderSetup.OutlineProperty.AFFECTS_OUTLINE;

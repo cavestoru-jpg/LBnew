@@ -23,8 +23,8 @@ import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import net.ccbluex.liquidbounce.utils.block.WeightedEdge
-import net.ccbluex.liquidbounce.utils.block.aStarBestEffort
+import net.ccbluex.liquidbounce.utils.block.WeightedLongEdge
+import net.ccbluex.liquidbounce.utils.block.aStarBestEffortLong
 import net.ccbluex.liquidbounce.utils.navigation.pathfinder.goal.Goal
 import net.ccbluex.liquidbounce.utils.navigation.pathfinder.movement.*
 import net.minecraft.core.BlockPos
@@ -57,39 +57,53 @@ object PathCalculator {
         maxIterations: Int = 6000,
         maxCost: Double = Double.POSITIVE_INFINITY,
         heuristicWeight: Double = 1.0,
-    ): Path? = withContext(pathCalcDispatcher) { PathWorld.runCached {
-        val startNode = PathNode(start)
-        // Edge table: the cheapest Movement per (src, dest) edge, for exact reconstruction.
+    ): Path? = withContext(pathCalcDispatcher) {
+        calculateSync(start, goal, ctx, maxIterations, maxCost, heuristicWeight)
+    }
+
+    /**
+     * Synchronous, single-threaded path calculation (no dispatcher switch). Used by [calculate]
+     * off-thread and by the fast local repair path on the main thread.
+     */
+    fun calculateSync(
+        start: BlockPos,
+        goal: Goal,
+        ctx: CalculationContext,
+        maxIterations: Int = 6000,
+        maxCost: Double = Double.POSITIVE_INFINITY,
+        heuristicWeight: Double = 1.0,
+    ): Path? = PathWorld.runCached {
+        val startPacked = BlockPos.asLong(start.x, start.y, start.z)
         val edges = EdgeTable()
 
-        val result = aStarBestEffort(
-            start = startNode,
-            isGoal = { node -> goal.isInGoal(node.x, node.y, node.z) },
+        val result = aStarBestEffortLong(
+            start = startPacked,
+            isGoal = { node ->
+                goal.isInGoal(
+                    BlockPos.getX(node),
+                    BlockPos.getY(node),
+                    BlockPos.getZ(node),
+                )
+            },
             neighbors = { node -> buildNeighbors(node, ctx, edges) },
-            heuristic = { node -> goal.heuristic(node.x, node.y, node.z) },
+            heuristic = { node -> goal.heuristic(BlockPos.getX(node), BlockPos.getY(node), BlockPos.getZ(node)) },
             maxIterations = maxIterations,
             maxCost = maxCost,
             heuristicWeight = heuristicWeight.coerceAtLeast(1.0),
             isFrontier = ::isNodeOnFrontier,
             frontierTolerance = FRONTIER_TOLERANCE,
-        ) ?: return@withContext null
+        ) ?: return@runCached null
 
-        val nodes = result.nodes
-        if (nodes.size < 2) return@withContext null
+        val nodes = result.nodes.map { PathNode(it) }
+        if (nodes.size < 2) return@runCached null
 
-        // Reconstruct movements along the exact node chain A* chose.
         val movements = ArrayList<Movement>(nodes.size - 1)
         for (i in 1 until nodes.size) {
-            val move = edges.get(nodes[i - 1], nodes[i]) ?: return@withContext null
+            val move = edges.get(nodes[i - 1], nodes[i]) ?: return@runCached null
             movements.add(move)
         }
 
-        // Smooth only when this is a complete pure-navigation path.
-        val segments = if (ctx.smoothingEnabled && result.reachedGoal) {
-            PathSmoother.smooth(nodes, movements)
-        } else {
-            buildDefaultSegments(movements)
-        }
+        val segments = buildSegments(nodes, movements, ctx.smoothingEnabled)
 
         Path(
             nodes = nodes,
@@ -98,196 +112,45 @@ object PathCalculator {
             totalCost = result.totalCost,
             reachedGoal = result.reachedGoal,
         )
-    } }
+    }
 
     private fun buildNeighbors(
-        node: PathNode,
+        node: Long,
         ctx: CalculationContext,
         edges: EdgeTable,
-    ): Iterable<WeightedEdge<PathNode>> {
-        val result = ArrayList<WeightedEdge<PathNode>>(22)
+    ): Iterable<WeightedLongEdge> {
+        val result = ArrayList<WeightedLongEdge>(22)
         val allowed = ctx.allowedKinds()
+        val src = PathNode(node)
+        val x = src.x
+        val y = src.y
+        val z = src.z
 
-        // Cardinal traverse
         if (MovementKind.WALK in allowed) {
-            for (dir in CARDINAL_DIRS) {
-                if (!isChunkLoaded(node.x + dir[0], node.z + dir[1])) continue
-                val dest = PathNode(node.x + dir[0], node.y, node.z + dir[1])
-                val move = MovementTraverse(node, dest)
-                val cost = move.cost(ctx)
-                if (cost.isFinite()) {
-                    result.add(WeightedEdge(dest, cost))
-                    edges.record(node, dest, move, cost)
-                }
-            }
+            addCardinalMoves(x, y, z, y, ctx, edges, result, ::MovementTraverse)
         }
-
-        // Diagonal traverse
         if (MovementKind.DIAGONAL in allowed) {
-            for (dir in DIAGONAL_DIRS) {
-                if (!isChunkLoaded(node.x + dir[0], node.z + dir[1])) continue
-                val dest = PathNode(node.x + dir[0], node.y, node.z + dir[1])
-                val move = MovementDiagonal(node, dest)
-                val cost = move.cost(ctx)
-                if (cost.isFinite()) {
-                    result.add(WeightedEdge(dest, cost))
-                    edges.record(node, dest, move, cost)
-                }
-            }
+            addDiagonalMoves(x, y, z, y, ctx, edges, result, ::MovementDiagonal)
         }
-
-        // Ascend (+1)
         if (MovementKind.ASCEND in allowed) {
-            for (dir in CARDINAL_DIRS) {
-                if (!isChunkLoaded(node.x + dir[0], node.z + dir[1])) continue
-                val dest = PathNode(node.x + dir[0], node.y + 1, node.z + dir[1])
-                val move = MovementAscend(node, dest)
-                val cost = move.cost(ctx)
-                if (cost.isFinite()) {
-                    result.add(WeightedEdge(dest, cost))
-                    edges.record(node, dest, move, cost)
-                }
-            }
+            addCardinalMoves(x, y, z, y + 1, ctx, edges, result, ::MovementAscend)
         }
-
-        // Descend (-1)
         if (MovementKind.DESCEND in allowed) {
-            for (dir in CARDINAL_DIRS) {
-                if (!isChunkLoaded(node.x + dir[0], node.z + dir[1])) continue
-                val dest = PathNode(node.x + dir[0], node.y - 1, node.z + dir[1])
-                val move = MovementDescend(node, dest)
-                val cost = move.cost(ctx)
-                if (cost.isFinite()) {
-                    result.add(WeightedEdge(dest, cost))
-                    edges.record(node, dest, move, cost)
-                }
-            }
+            addCardinalMoves(x, y, z, y - 1, ctx, edges, result, ::MovementDescend)
         }
-
-        // Fall 2..maxFall straight down
-        if (MovementKind.FALL in allowed) {
-            for (fallDist in 2..ctx.maxFallBlocks) {
-                val dest = PathNode(node.x, node.y - fallDist, node.z)
-                // Check column is clear
-                var columnClear = true
-                for (dy in 1 until fallDist) {
-                    if (!isBlockPassable(BlockPos(node.x, node.y - dy, node.z))) {
-                        columnClear = false; break
-                    }
-                }
-                if (!columnClear) break
-                val move = MovementFall(node, dest, fallDist)
-                val cost = move.cost(ctx)
-                if (cost.isFinite()) {
-                    result.add(WeightedEdge(dest, cost))
-                    edges.record(node, dest, move, cost)
-                }
-            }
-        }
-
-        // Climb up/down (ladders/vines)
-        if (MovementKind.CLIMB in allowed) {
-            if (isClimbable(node.toBlockPos())) {
-                // Up
-                val up = PathNode(node.x, node.y + 1, node.z)
-                val moveUp = MovementClimb(node, up, goingUp = true)
-                val costUp = moveUp.cost(ctx)
-                if (costUp.isFinite()) {
-                    result.add(WeightedEdge(up, costUp))
-                    edges.record(node, up, moveUp, costUp)
-                }
-                // Down
-                val down = PathNode(node.x, node.y - 1, node.z)
-                val moveDown = MovementClimb(node, down, goingUp = false)
-                val costDown = moveDown.cost(ctx)
-                if (costDown.isFinite()) {
-                    result.add(WeightedEdge(down, costDown))
-                    edges.record(node, down, moveDown, costDown)
-                }
-            }
-        }
-
-        // Swim (horizontal in water)
-        if (MovementKind.SWIM in allowed) {
-            if (isWater(node.toBlockPos())) {
-                for (dir in CARDINAL_DIRS) {
-                    if (!isChunkLoaded(node.x + dir[0], node.z + dir[1])) continue
-                    val dest = PathNode(node.x + dir[0], node.y, node.z + dir[1])
-                    val move = MovementSwim(node, dest)
-                    val cost = move.cost(ctx)
-                    if (cost.isFinite()) {
-                        result.add(WeightedEdge(dest, cost))
-                        edges.record(node, dest, move, cost)
-                    }
-                }
-                // Swim up
-                val up = PathNode(node.x, node.y + 1, node.z)
-                val moveUp = MovementSwim(node, up)
-                val costUp = moveUp.cost(ctx)
-                if (costUp.isFinite()) {
-                    result.add(WeightedEdge(up, costUp))
-                    edges.record(node, up, moveUp, costUp)
-                }
-            }
-        }
-
-        // Dig — cardinal traverse through breakable blocks (Mode B)
+        if (MovementKind.FALL in allowed) addFallMoves(src, x, y, z, ctx, edges, result)
+        if (MovementKind.CLIMB in allowed) addClimbMoves(src, x, y, z, ctx, edges, result)
+        if (MovementKind.SWIM in allowed) addSwimMoves(src, x, y, z, ctx, edges, result)
         if (MovementKind.DIG in allowed) {
-            for (dir in CARDINAL_DIRS) {
-                if (!isChunkLoaded(node.x + dir[0], node.z + dir[1])) continue
-                val dest = PathNode(node.x + dir[0], node.y, node.z + dir[1])
-                val move = MovementDig(node, dest)
-                val cost = move.cost(ctx)
-                if (cost.isFinite()) {
-                    result.add(WeightedEdge(dest, cost))
-                    edges.record(node, dest, move, cost)
-                }
-            }
-
-            // Dig straight down — mine the floor and drop one level (reach underground goals)
-            val down = PathNode(node.x, node.y - 1, node.z)
-            val moveDown = MovementDigDown(node, down)
-            val costDown = moveDown.cost(ctx)
-            if (costDown.isFinite()) {
-                result.add(WeightedEdge(down, costDown))
-                edges.record(node, down, moveDown, costDown)
-            }
+            addCardinalMoves(x, y, z, y, ctx, edges, result, ::MovementDig)
+            addDigDownMove(src, x, y, z, ctx, edges, result)
         }
-
-        // Pillar — place a block underfoot and rise (Mode B)
-        if (MovementKind.PILLAR in allowed) {
-            val up = PathNode(node.x, node.y + 1, node.z)
-            val move = MovementPillar(node, up)
-            val cost = move.cost(ctx)
-            if (cost.isFinite()) {
-                result.add(WeightedEdge(up, cost))
-                edges.record(node, up, move, cost)
-            }
-        }
-
-        // Dig up — break the ceiling and pillar through it (needs both break + place)
+        if (MovementKind.PILLAR in allowed) addPillarMove(src, x, y, z, ctx, edges, result)
         if (MovementKind.DIG in allowed && MovementKind.PILLAR in allowed) {
-            val up = PathNode(node.x, node.y + 1, node.z)
-            val move = MovementDigUp(node, up)
-            val cost = move.cost(ctx)
-            if (cost.isFinite()) {
-                result.add(WeightedEdge(up, cost))
-                edges.record(node, up, move, cost)
-            }
+            addDigUpMove(src, x, y, z, ctx, edges, result)
         }
-
-        // Place — bridge a support block under a cardinal neighbour (Mode B)
         if (MovementKind.PLACE in allowed) {
-            for (dir in CARDINAL_DIRS) {
-                if (!isChunkLoaded(node.x + dir[0], node.z + dir[1])) continue
-                val dest = PathNode(node.x + dir[0], node.y, node.z + dir[1])
-                val move = MovementPlace(node, dest)
-                val cost = move.cost(ctx)
-                if (cost.isFinite()) {
-                    result.add(WeightedEdge(dest, cost))
-                    edges.record(node, dest, move, cost)
-                }
-            }
+            addCardinalMoves(x, y, z, y, ctx, edges, result, ::MovementPlace)
         }
 
         return result
@@ -298,11 +161,14 @@ object PathCalculator {
      * received yet — i.e. it sits on the edge of the explorable world. Ending a best-effort
      * segment here means the next chunks stream in as we walk, enabling navigation past render.
      */
-    private fun isNodeOnFrontier(node: PathNode): Boolean =
-        !isChunkLoaded(node.x + 1, node.z) ||
-            !isChunkLoaded(node.x - 1, node.z) ||
-            !isChunkLoaded(node.x, node.z + 1) ||
-            !isChunkLoaded(node.x, node.z - 1)
+    private fun isNodeOnFrontier(node: Long): Boolean {
+        val x = BlockPos.getX(node)
+        val z = BlockPos.getZ(node)
+        return !isChunkLoaded(x + 1, z) ||
+            !isChunkLoaded(x - 1, z) ||
+            !isChunkLoaded(x, z + 1) ||
+            !isChunkLoaded(x, z - 1)
+    }
 
     /** Build one MOVEMENT_BY_MOVEMENT segment per movement (no smoothing). */
     private fun buildDefaultSegments(movements: List<Movement>): List<PathSegment> {
@@ -317,6 +183,150 @@ object PathCalculator {
         }
     }
 
+    /**
+     * Rebuild segment list from nodes/movements. Public so the fast repair path can splice a local
+     * detour onto an existing route without recalculating the whole path.
+     */
+    fun buildSegments(nodes: List<PathNode>, movements: List<Movement>, smoothing: Boolean): List<PathSegment> =
+        if (smoothing) PathSmoother.smooth(nodes, movements) else buildDefaultSegments(movements)
+
+}
+
+private inline fun addCardinalMoves(
+    x: Int, srcY: Int, z: Int, destY: Int,
+    ctx: CalculationContext,
+    edges: EdgeTable,
+    result: ArrayList<WeightedLongEdge>,
+    factory: (PathNode, PathNode) -> Movement,
+) {
+    val src = PathNode(x, srcY, z)
+    for (dir in CARDINAL_DIRS) {
+        val dx = x + dir[0]
+        val dz = z + dir[1]
+        if (!isChunkLoaded(dx, dz)) continue
+        val dest = PathNode(dx, destY, dz)
+        addIfValid(factory(src, dest), ctx, edges, result)
+    }
+}
+
+private inline fun addDiagonalMoves(
+    x: Int, srcY: Int, z: Int, destY: Int,
+    ctx: CalculationContext,
+    edges: EdgeTable,
+    result: ArrayList<WeightedLongEdge>,
+    factory: (PathNode, PathNode) -> Movement,
+) {
+    val src = PathNode(x, srcY, z)
+    for (dir in DIAGONAL_DIRS) {
+        val dx = x + dir[0]
+        val dz = z + dir[1]
+        if (!isChunkLoaded(dx, dz)) continue
+        val dest = PathNode(dx, destY, dz)
+        addIfValid(factory(src, dest), ctx, edges, result)
+    }
+}
+
+private fun addIfValid(
+    move: Movement,
+    ctx: CalculationContext,
+    edges: EdgeTable,
+    result: ArrayList<WeightedLongEdge>,
+) {
+    val cost = move.cost(ctx)
+    if (cost.isFinite()) {
+        result.add(WeightedLongEdge(move.dest.packed, cost))
+        edges.record(move.src, move.dest, move, cost)
+    }
+}
+
+private fun addFallMoves(
+    src: PathNode,
+    x: Int,
+    y: Int,
+    z: Int,
+    ctx: CalculationContext,
+    edges: EdgeTable,
+    result: ArrayList<WeightedLongEdge>,
+) {
+    for (fallDist in 2..ctx.maxFallBlocks) {
+        var columnClear = true
+        for (dy in 1 until fallDist) {
+            if (!isBlockPassable(BlockPos(x, y - dy, z))) {
+                columnClear = false
+                break
+            }
+        }
+        if (!columnClear) break
+        val dest = PathNode(x, y - fallDist, z)
+        addIfValid(MovementFall(src, dest, fallDist), ctx, edges, result)
+    }
+}
+
+private fun addClimbMoves(
+    src: PathNode,
+    x: Int,
+    y: Int,
+    z: Int,
+    ctx: CalculationContext,
+    edges: EdgeTable,
+    result: ArrayList<WeightedLongEdge>,
+) {
+    if (!isClimbable(src.toBlockPos())) return
+    addIfValid(MovementClimb(src, PathNode(x, y + 1, z), goingUp = true), ctx, edges, result)
+    addIfValid(MovementClimb(src, PathNode(x, y - 1, z), goingUp = false), ctx, edges, result)
+}
+
+private fun addSwimMoves(
+    src: PathNode,
+    x: Int,
+    y: Int,
+    z: Int,
+    ctx: CalculationContext,
+    edges: EdgeTable,
+    result: ArrayList<WeightedLongEdge>,
+) {
+    if (!isWater(src.toBlockPos())) return
+    addCardinalMoves(x, y, z, y, ctx, edges, result, ::MovementSwim)
+    addIfValid(MovementSwim(src, PathNode(x, y + 1, z)), ctx, edges, result)
+}
+
+private fun addDigDownMove(
+    src: PathNode,
+    x: Int,
+    y: Int,
+    z: Int,
+    ctx: CalculationContext,
+    edges: EdgeTable,
+    result: ArrayList<WeightedLongEdge>,
+) {
+    val dest = PathNode(x, y - 1, z)
+    addIfValid(MovementDigDown(src, dest), ctx, edges, result)
+}
+
+private fun addPillarMove(
+    src: PathNode,
+    x: Int,
+    y: Int,
+    z: Int,
+    ctx: CalculationContext,
+    edges: EdgeTable,
+    result: ArrayList<WeightedLongEdge>,
+) {
+    val dest = PathNode(x, y + 1, z)
+    addIfValid(MovementPillar(src, dest), ctx, edges, result)
+}
+
+private fun addDigUpMove(
+    src: PathNode,
+    x: Int,
+    y: Int,
+    z: Int,
+    ctx: CalculationContext,
+    edges: EdgeTable,
+    result: ArrayList<WeightedLongEdge>,
+) {
+    val dest = PathNode(x, y + 1, z)
+    addIfValid(MovementDigUp(src, dest), ctx, edges, result)
 }
 
 /**

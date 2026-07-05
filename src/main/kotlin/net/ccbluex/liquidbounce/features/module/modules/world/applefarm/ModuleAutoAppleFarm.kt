@@ -21,7 +21,11 @@ package net.ccbluex.liquidbounce.features.module.modules.world.applefarm
 import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
 import net.ccbluex.liquidbounce.config.utils.asRefreshable
 import net.ccbluex.liquidbounce.event.events.NotificationEvent
+import net.ccbluex.liquidbounce.event.events.ScheduleInventoryActionEvent
+import net.ccbluex.liquidbounce.event.events.KeybindIsPressedEvent
+import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.event.tickHandler
+import net.ccbluex.liquidbounce.event.tickUntil
 import net.ccbluex.liquidbounce.event.waitTicks
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
@@ -39,16 +43,27 @@ import net.ccbluex.liquidbounce.utils.client.SilentHotbar
 import net.ccbluex.liquidbounce.utils.client.notification
 import net.ccbluex.liquidbounce.utils.entity.rotation
 import net.ccbluex.liquidbounce.utils.inventory.Slots
+import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
+import net.ccbluex.liquidbounce.utils.inventory.InventoryAction
+import net.ccbluex.liquidbounce.utils.inventory.InventoryConstraints
+import net.ccbluex.liquidbounce.utils.inventory.PlayerInventoryConstraints
+import net.ccbluex.liquidbounce.utils.inventory.findItemsInContainer
 import net.ccbluex.liquidbounce.utils.inventory.findClosestSlot
 import net.ccbluex.liquidbounce.utils.inventory.hasInventorySpace
+import net.ccbluex.liquidbounce.utils.item.isFood
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.ccbluex.liquidbounce.utils.raytracing.raytraceBlock
+import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen
+import net.minecraft.client.gui.screens.inventory.InventoryScreen
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
+import net.minecraft.world.InteractionHand
 import net.minecraft.world.item.AxeItem
 import net.minecraft.world.item.HoeItem
+import net.minecraft.world.item.Item
 import net.minecraft.world.item.Items
 import net.minecraft.world.level.block.Blocks
+import net.minecraft.world.level.block.ChestBlock
 import net.minecraft.world.level.block.state.BlockState
 import net.minecraft.world.phys.AABB
 import net.minecraft.world.phys.BlockHitResult
@@ -98,6 +113,10 @@ object ModuleAutoAppleFarm : ClientModule("AutoAppleFarm", ModuleCategories.WORL
         private val useDelay = intRange("UseDelay", 250..600, 0..20000, "ms").asRefreshable()
         val swapBackDelay by intRange("SwapBackDelay", 1..2, 1..20, "ticks")
 
+        /** Auto-move bone meal from the main inventory into the hotbar so it can be used. */
+        val swapToHotbar by boolean("SwapToHotbar", true)
+        val constraints = tree(PlayerInventoryConstraints())
+
         val isReady get() = chronometer.hasElapsed(useDelay.current.toLong())
 
         fun reset() {
@@ -107,6 +126,71 @@ object ModuleAutoAppleFarm : ClientModule("AutoAppleFarm", ModuleCategories.WORL
     }
 
     private val disableOnFullInventory by boolean("DisableOnFullInventory", true)
+
+    /** Pauses the farm to eat (apples) when hungry, then resumes. */
+    private object AutoEat : ToggleableValueGroup(this, "AutoEat", false) {
+        private val minHunger by int("MinHunger", 16, 0..20)
+        var forceUseKey = false
+            private set
+
+        /** True while we still need to eat - used to pause the farm loop. */
+        val needsToEat get() = enabled && player.foodData.foodLevel < minHunger
+
+        @Suppress("unused")
+        private val eatHandler = tickHandler {
+            if (player.foodData.foodLevel >= minHunger) {
+                return@tickHandler
+            }
+            if (Slots.Hotbar.findClosestSlot { it.isFood } == null) {
+                // No food in the hotbar yet; the hotbar-swap handler will bring an apple. Try later.
+                forceUseKey = false
+                return@tickHandler
+            }
+            tickUntil {
+                val slot = Slots.Hotbar.findClosestSlot { it.isFood } ?: return@tickUntil true
+                SilentHotbar.selectSlotSilently(this@AutoEat, slot, 2)
+                forceUseKey = true
+                player.foodData.foodLevel >= minHunger
+            }
+            forceUseKey = false
+            SilentHotbar.resetSlot(this@AutoEat)
+        }
+
+        @Suppress("unused")
+        private val keyHandler = handler<KeybindIsPressedEvent> { event ->
+            if (forceUseKey && event.keyBinding == mc.options.keyUse) {
+                event.isPressed = true
+            }
+        }
+
+        override fun onDisabled() {
+            forceUseKey = false
+            SilentHotbar.resetSlot(this)
+        }
+    }
+
+    /** Throws away excess oak saplings (keeps [keep]) and sticks. */
+    private object DropSaplings : ToggleableValueGroup(this, "DropSaplings", false) {
+        val keep by int("Keep", 64, 0..640)
+        val dropSticks by boolean("DropSticks", true)
+        val constraints = tree(PlayerInventoryConstraints())
+    }
+
+    /**
+     * Stores farmed apples into a nearby chest and restocks bone meal from it. Opens the chest only
+     * when the inventory is full (to deposit) or bone meal has run out (to restock).
+     */
+    private object ChestStorage : ToggleableValueGroup(this, "ChestStorage", false) {
+        val range by float("Range", 4.5f, 1f..6f)
+        val depositApples by boolean("DepositApples", true)
+        val depositLogs by boolean("DepositLogs", true)
+        val withdrawBoneMeal by boolean("WithdrawBoneMeal", true)
+        val boneMealTarget by int("BoneMealTarget", 128, 1..1024)
+        val constraints = tree(InventoryConstraints())
+
+        /** Suppresses re-opening a chest for bone meal when it turned out to have none. */
+        val emptyCooldown = Chronometer()
+    }
 
     internal val rotations = tree(RotationsValueGroup(this))
 
@@ -118,6 +202,9 @@ object ModuleAutoAppleFarm : ClientModule("AutoAppleFarm", ModuleCategories.WORL
         tree(AppleFarmAutoWalk)
         tree(AutoPlant)
         tree(AutoUseBoneMeal)
+        tree(AutoEat)
+        tree(DropSaplings)
+        tree(ChestStorage)
     }
 
     override fun onDisabled() {
@@ -127,6 +214,18 @@ object ModuleAutoAppleFarm : ClientModule("AutoAppleFarm", ModuleCategories.WORL
 
     @Suppress("unused", "CognitiveComplexMethod", "ReturnCount")
     private val farmHandler = tickHandler {
+        // Pause while a chest GUI is open or while we are stocking a chest (the chest handlers act).
+        if (chestScreenOpen()) {
+            return@tickHandler
+        }
+        // Pause while we need to eat (AutoEat takes over).
+        if (AutoEat.needsToEat) {
+            return@tickHandler
+        }
+        if (ChestStorage.enabled && needsStorage() && findChest() != null) {
+            return@tickHandler
+        }
+
         if (disableOnFullInventory && !hasInventorySpace()) {
             notification(name, "Inventory is full — AutoAppleFarm disabled", NotificationEvent.Severity.ERROR)
             enabled = false
@@ -333,6 +432,168 @@ object ModuleAutoAppleFarm : ClientModule("AutoAppleFarm", ModuleCategories.WORL
 
         SilentHotbar.selectSlotSilently(this, slot, ticksUntilReset = 2)
         return true
+    }
+
+    // --- Chest storage + sapling dropping ---
+
+    private fun chestScreenOpen(): Boolean {
+        val screen = mc.screen
+        return screen is AbstractContainerScreen<*> && screen !is InventoryScreen
+    }
+
+    private fun countItem(item: Item): Int =
+        Slots.All.sumOf { if (it.itemStack.`is`(item)) it.itemStack.count else 0 }
+
+    /** Nearest reachable chest within range, or null. */
+    private fun findChest(): BlockPos? =
+        player.eyePosition.searchBlocksInRangeSorted(ChestStorage.range) { _, state -> state.block is ChestBlock }
+            .firstOrNull { (pos, state) ->
+                raytraceBlockRotation(
+                    player.eyePosition, pos, state,
+                    range = ChestStorage.range.toDouble(),
+                    wallsRange = ChestStorage.range.toDouble(),
+                ) != null
+            }?.first
+
+    /** True when we should visit a chest: inventory full (to deposit) or out of bone meal (to restock). */
+    private fun needsStorage(): Boolean {
+        if (!ChestStorage.enabled) return false
+        val full = (ChestStorage.depositApples || ChestStorage.depositLogs) && !hasInventorySpace()
+        val needBone = ChestStorage.withdrawBoneMeal && AutoUseBoneMeal.enabled &&
+            countItem(Items.BONE_MEAL) <= 0 && ChestStorage.emptyCooldown.hasElapsed(8000)
+        return full || needBone
+    }
+
+    /** Aims at and opens the nearest chest while [needsStorage]. Transfers are done by the scheduler. */
+    @Suppress("unused")
+    private val chestOpenHandler = tickHandler {
+        if (!ChestStorage.enabled || chestScreenOpen() || !needsStorage()) {
+            return@tickHandler
+        }
+        val chest = findChest() ?: return@tickHandler
+        val state = world.getBlockState(chest)
+        val (rotation, _) = raytraceBlockRotation(
+            player.eyePosition, chest, state,
+            range = ChestStorage.range.toDouble(),
+            wallsRange = ChestStorage.range.toDouble(),
+        ) ?: return@tickHandler
+
+        RotationManager.setRotationTarget(
+            rotation,
+            valueGroup = rotations,
+            priority = Priority.IMPORTANT_FOR_USAGE_1,
+            provider = this@ModuleAutoAppleFarm,
+        )
+
+        val currentRot = RotationManager.currentRotation ?: player.rotation
+        val hit = raytraceBlock(ChestStorage.range.toDouble(), currentRot, chest, state)
+        if (hit != null && hit.blockPos == chest) {
+            interaction.useItemOn(player, InteractionHand.MAIN_HAND, hit)
+            waitTicks(3)
+        }
+    }
+
+    /** While a chest is open: deposit apples, then withdraw bone meal up to the target, then close. */
+    @Suppress("unused")
+    private val chestTransferHandler = handler<ScheduleInventoryActionEvent> { event ->
+        if (!ChestStorage.enabled) return@handler
+        val screen = mc.screen as? AbstractContainerScreen<*> ?: return@handler
+        if (screen is InventoryScreen) return@handler
+
+        val actions = mutableListOf<InventoryAction>()
+
+        // Deposit apples / logs into the chest (frees inventory space).
+        val depositItems = buildList {
+            if (ChestStorage.depositApples) add(Items.APPLE)
+            if (ChestStorage.depositLogs) add(Items.OAK_LOG)
+        }
+        if (depositItems.isNotEmpty()) {
+            Slots.HotbarAndInventory
+                .filter { slot -> depositItems.any { slot.itemStack.`is`(it) } }
+                .forEach { actions += InventoryAction.Click.performQuickMove(screen, it) }
+        }
+
+        // Withdraw bone meal one stack at a time until we reach the target.
+        if (ChestStorage.withdrawBoneMeal && countItem(Items.BONE_MEAL) < ChestStorage.boneMealTarget) {
+            val boneMeal = screen.findItemsInContainer().firstOrNull { it.itemStack.`is`(Items.BONE_MEAL) }
+            if (boneMeal != null) {
+                actions += InventoryAction.Click.performQuickMove(screen, boneMeal)
+            } else {
+                // Chest has no bone meal - don't keep reopening it for restocking.
+                ChestStorage.emptyCooldown.reset()
+            }
+        }
+
+        if (actions.isEmpty()) {
+            event.schedule(ChestStorage.constraints, InventoryAction.CloseScreen(screen))
+        } else {
+            event.schedule(ChestStorage.constraints, actions)
+        }
+    }
+
+    /** Throws away excess oak saplings (keeping [DropSaplings.keep]) and all sticks. */
+    @Suppress("unused")
+    private val dropSaplingsHandler = handler<ScheduleInventoryActionEvent> { event ->
+        if (!DropSaplings.enabled || chestScreenOpen()) return@handler
+
+        val toDrop = mutableListOf<InventoryAction>()
+
+        // Saplings: keep some for replanting, throw the excess.
+        var kept = 0
+        for (slot in Slots.HotbarAndInventory.filter { it.itemStack.`is`(Items.OAK_SAPLING) }) {
+            if (kept >= DropSaplings.keep) {
+                toDrop += InventoryAction.Click.performThrow(screen = null, slot)
+            } else {
+                kept += slot.itemStack.count
+            }
+        }
+
+        // Sticks: junk drop from leaves, never needed - throw all of them.
+        if (DropSaplings.dropSticks) {
+            Slots.HotbarAndInventory
+                .filter { it.itemStack.`is`(Items.STICK) }
+                .forEach { toDrop += InventoryAction.Click.performThrow(screen = null, it) }
+        }
+
+        if (toDrop.isNotEmpty()) {
+            event.schedule(DropSaplings.constraints, toDrop)
+        }
+    }
+
+    /** Moves bone meal / food from the main inventory into a free hotbar slot so they can be used. */
+    @Suppress("unused")
+    private val ensureHotbarHandler = handler<ScheduleInventoryActionEvent> { event ->
+        if (chestScreenOpen()) return@handler
+
+        var swap: InventoryAction? = null
+        if (AutoUseBoneMeal.enabled && AutoUseBoneMeal.swapToHotbar) {
+            swap = swapToHotbar(Items.BONE_MEAL, Slots.OffhandWithHotbar.findClosestSlot(Items.BONE_MEAL) != null)
+        }
+        if (swap == null && AutoEat.enabled) {
+            swap = swapToHotbar(Items.APPLE, Slots.Hotbar.findClosestSlot { it.isFood } != null)
+        }
+
+        if (swap != null) {
+            event.schedule(AutoUseBoneMeal.constraints, swap)
+        }
+    }
+
+    /** Builds a swap of [item] from the main inventory into a hotbar slot, unless already available. */
+    private fun swapToHotbar(item: Item, alreadyAvailable: Boolean): InventoryAction? {
+        if (alreadyAvailable) return null
+        val from = Slots.Inventory.findSlot(item) ?: return null
+        val to = pickHotbarSlot() ?: return null
+        return InventoryAction.Click.performSwap(screen = null, from, to)
+    }
+
+    /** A hotbar slot to drop bone meal into: an empty one, else one not holding a tool/sapling. */
+    private fun pickHotbarSlot(): HotbarItemSlot? {
+        Slots.Hotbar.firstOrNull { it.itemStack.isEmpty }?.let { return it }
+        return Slots.Hotbar.firstOrNull {
+            val stack = it.itemStack
+            stack.item !is AxeItem && stack.item !is HoeItem &&
+                !stack.`is`(Items.OAK_SAPLING) && !stack.`is`(Items.BONE_MEAL)
+        }
     }
 
     // --- Block predicates (oak only) ---

@@ -103,15 +103,18 @@ abstract class NavigationBaseValueGroup<T>(
         priority = CRITICAL_MODIFICATION
     ) { event ->
         val context = createNavigationContext()
-        val goal = calculateGoalPosition(context) ?: return@handler
+        val goal = calculateGoalPosition(context)
 
-        ModuleDebug.debugGeometry(
-            this,
-            "Goal",
-            ModuleDebug.DebuggedPoint(goal, Color4b.BLUE, size = 0.4)
-        )
+        if (goal != null) {
+            ModuleDebug.debugGeometry(
+                this,
+                "Goal",
+                ModuleDebug.DebuggedPoint(goal, Color4b.BLUE, size = 0.4)
+            )
 
-        event.directionalInput = calculateDirectionalInput(event.directionalInput, goal)
+            event.directionalInput = calculateDirectionalInput(event.directionalInput, goal)
+        }
+
         handleMovementAssist(event, context)
     }
 

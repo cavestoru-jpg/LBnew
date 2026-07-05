@@ -134,7 +134,7 @@ open class Clicker<T>(
     fun willClickAt(tick: Int = 1) = getClickAmount(tick) > 0
 
     fun getClickAmount(tick: Int = 0): Int {
-        if (isEnforcedClick()) {
+        if (isEnforcedClick(tick)) {
             return 1
         }
         return clickArray.get(tick)

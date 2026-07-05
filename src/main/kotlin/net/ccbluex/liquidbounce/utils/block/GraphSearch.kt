@@ -18,6 +18,9 @@
  */
 package net.ccbluex.liquidbounce.utils.block
 
+import it.unimi.dsi.fastutil.longs.Long2DoubleOpenHashMap
+import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap
+import it.unimi.dsi.fastutil.longs.LongArrayList
 import it.unimi.dsi.fastutil.objects.Object2DoubleOpenHashMap
 import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap
 import java.util.PriorityQueue
@@ -241,6 +244,183 @@ private fun <T> reconstructPath(
     while (current != start) {
         val parent = previous[current]
             ?: return emptyList()
+        current = parent
+        reversedPath.add(current)
+    }
+
+    reversedPath.reverse()
+    return reversedPath
+}
+
+// ---------------------------------------------------------------------------
+//  Packed-long variant (no boxed keys) — used by the pathfinder hot path.
+// ---------------------------------------------------------------------------
+
+@JvmRecord
+private data class QueueLongEntry(
+    val node: Long,
+    val gScore: Double,
+    val fScore: Double,
+    val hScore: Double = 0.0,
+)
+
+/**
+ * Long-keyed A* best-effort search. Identical semantics to [aStarBestEffort], but the node space
+ * is packed block positions (e.g. [net.minecraft.core.BlockPos.asLong]) so the open/closed maps
+ * can use primitive `long` keys. This removes almost all per-iteration boxing in the pathfinder
+ * hot path and is the key to fast route rebuilding.
+ */
+fun aStarBestEffortLong(
+    start: Long,
+    isGoal: (Long) -> Boolean,
+    neighbors: (Long) -> Iterable<WeightedLongEdge>,
+    heuristic: (Long) -> Double,
+    maxIterations: Int = Int.MAX_VALUE,
+    maxCost: Double = Double.POSITIVE_INFINITY,
+    heuristicWeight: Double = 1.0,
+    isFrontier: ((Long) -> Boolean)? = null,
+    frontierTolerance: Double = 0.0,
+): BestEffortPath<Long>? {
+    require(maxIterations > 0) { "maxIterations must be positive." }
+    return LongAStarSearch(
+        start, isGoal, neighbors, heuristic, maxIterations, maxCost, heuristicWeight, isFrontier, frontierTolerance,
+    ).run()
+}
+
+@JvmRecord
+data class WeightedLongEdge(
+    val node: Long,
+    val cost: Double,
+)
+
+private class LongAStarSearch(
+    private val start: Long,
+    private val isGoal: (Long) -> Boolean,
+    private val neighbors: (Long) -> Iterable<WeightedLongEdge>,
+    private val heuristic: (Long) -> Double,
+    private val maxIterations: Int,
+    private val maxCost: Double,
+    private val heuristicWeight: Double,
+    private val isFrontier: ((Long) -> Boolean)?,
+    private val frontierTolerance: Double,
+) {
+    private val gScores = Long2DoubleOpenHashMap().apply {
+        defaultReturnValue(Double.POSITIVE_INFINITY)
+        put(start, 0.0)
+    }
+    private val previous = Long2LongOpenHashMap().apply {
+        defaultReturnValue(Long.MIN_VALUE)
+    }
+    private val queue = PriorityQueue<QueueLongEntry>(compareBy { it.fScore })
+    private val tracker: LongSearchTracker
+
+    init {
+        val startH = heuristic(start)
+        queue.add(QueueLongEntry(start, 0.0, heuristicWeight * startH, startH))
+        tracker = LongSearchTracker(start, startH)
+    }
+
+    fun run(): BestEffortPath<Long>? {
+        var iterations = 0
+        while (queue.isNotEmpty()) {
+            iterations++
+            if (iterations > maxIterations) break
+
+            val current = queue.poll()
+            val bestCurrentG = gScores.get(current.node)
+            if (current.gScore > bestCurrentG || current.gScore > maxCost) continue
+            if (isGoal(current.node)) {
+                return tracker.buildPath(gScores, previous, current.node, true)
+            }
+
+            tracker.update(current.node, current.hScore, isFrontier)
+            relaxEdges(current)
+        }
+        return tracker.bestPath(gScores, previous, frontierTolerance)
+    }
+
+    private fun relaxEdges(current: QueueLongEntry) {
+        for (edge in neighbors(current.node)) {
+            require(edge.cost >= 0.0) { "Path search edge costs must be non-negative." }
+            val candidateG = current.gScore + edge.cost
+            if (candidateG > maxCost) continue
+            val knownG = gScores.get(edge.node)
+            if (candidateG >= knownG) continue
+            gScores.put(edge.node, candidateG)
+            previous.put(edge.node, current.node)
+            val hRaw = heuristic(edge.node)
+            val fScore = candidateG + heuristicWeight * hRaw
+            queue.add(QueueLongEntry(edge.node, candidateG, fScore, hRaw))
+        }
+    }
+}
+
+private class LongSearchTracker(
+    private val start: Long,
+    startH: Double,
+) {
+    var bestNode = start
+        private set
+    var bestHeuristic = startH
+        private set
+    var bestFrontierNode: Long? = null
+        private set
+    var bestFrontierHeuristic = Double.POSITIVE_INFINITY
+        private set
+
+    fun update(node: Long, h: Double, isFrontier: ((Long) -> Boolean)?) {
+        if (h < bestHeuristic) {
+            bestHeuristic = h
+            bestNode = node
+        }
+        if (isFrontier != null && node != start && h < bestFrontierHeuristic && isFrontier(node)) {
+            bestFrontierHeuristic = h
+            bestFrontierNode = node
+        }
+    }
+
+    fun buildPath(
+        gScores: Long2DoubleOpenHashMap,
+        previous: Long2LongOpenHashMap,
+        node: Long,
+        reachedGoal: Boolean,
+    ): BestEffortPath<Long> = BestEffortPath(
+        reconstructPathLong(start, node, previous),
+        gScores.get(node),
+        reachedGoal,
+    )
+
+    fun bestPath(
+        gScores: Long2DoubleOpenHashMap,
+        previous: Long2LongOpenHashMap,
+        frontierTolerance: Double,
+    ): BestEffortPath<Long>? {
+        val frontierNode = bestFrontierNode
+        if (frontierNode != null && frontierNode != start &&
+            bestFrontierHeuristic <= bestHeuristic + frontierTolerance
+        ) {
+            return buildPath(gScores, previous, frontierNode, false)
+        }
+        if (bestNode == start) return null
+        return buildPath(gScores, previous, bestNode, false)
+    }
+}
+
+private fun reconstructPathLong(
+    start: Long,
+    goal: Long,
+    previous: Long2LongOpenHashMap,
+): List<Long> {
+    val reversedPath = LongArrayList()
+
+    var current = goal
+    reversedPath.add(current)
+
+    while (current != start) {
+        val parent = previous.get(current)
+        if (parent == Long.MIN_VALUE) {
+            return emptyList()
+        }
         current = parent
         reversedPath.add(current)
     }

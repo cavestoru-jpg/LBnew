@@ -45,12 +45,25 @@ class MovementDescend(src: PathNode, dest: PathNode) : Movement(src, dest, Movem
         val dx = target.x - pos.x
         val dz = target.z - pos.z
 
-        if (dx * dx + dz * dz < 0.5 * 0.5 && player.onGround() && pos.y <= dest.y + 0.1) {
+        // Landed anywhere over the destination block's footprint → done (don't demand exact centre).
+        if (player.onGround() && pos.y <= dest.y + 0.1 && dx * dx + dz * dz < 0.7 * 0.7) {
             return MovementStatus.SUCCESS
         }
 
-        exec.steerToward(target, event)
-        exec.suppressSprint() // don't sprint off edges for safe descent
+        // Have we already passed the target along the travel axis (inertia carried us over)?
+        // dot(travelDir, playerToTarget) < 0 means the target is now behind us.
+        val dirX = (dest.x - src.x).toDouble()
+        val dirZ = (dest.z - src.z).toDouble()
+        val passed = dirX * dx + dirZ * dz < 0.0
+
+        if (passed) {
+            // Don't steer back to the centre — that's the half-block hop. Let friction settle us
+            // onto the block we've already reached.
+            exec.releaseInput(event)
+        } else {
+            exec.steerToward(target, event)
+            exec.suppressSprint() // don't sprint off edges for safe descent
+        }
         return MovementStatus.RUNNING
     }
 

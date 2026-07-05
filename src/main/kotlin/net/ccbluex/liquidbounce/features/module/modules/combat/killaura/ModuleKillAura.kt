@@ -34,6 +34,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoCrystal
 import net.ccbluex.liquidbounce.features.module.modules.combat.elytratarget.ModuleElytraTarget
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.KillAuraRotationsValueGroup.KillAuraRotationTiming.ON_TICK
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.KillAuraRotationsValueGroup.KillAuraRotationTiming.SNAP
+import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.KillAuraRotationsValueGroup.KillAuraRotationTiming.TICKED
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura.RaycastMode.TRACE_ALL
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura.RaycastMode.TRACE_NONE
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura.RaycastMode.TRACE_ONLYENEMY
@@ -201,7 +202,14 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
             return@tickHandler
         }
 
-        val rotation = (if (rotations.rotationTiming == ON_TICK) {
+        val rotation = (if (rotations.rotationTiming == ON_TICK || rotations.rotationTiming == TICKED) {
+            // [ON_TICK] and [TICKED] resolve the strike rotation freshly here instead of trusting
+            // the last AngleSmooth step ([RotationManager.currentRotation]). A slow smoother may
+            // not have closed the full gap in the aim phase, and a ray-check against that
+            // not-yet-arrived rotation would report "not looking at entity" → the hit is skipped
+            // and the cycle has to repeat, which reads as a strike delay. Computing the on-target
+            // rotation directly means the strike can fire the instant the weapon is ready, even if
+            // the visible crosshair is still catching up.
             findRotation(target, range.interactionRange, range.interactionThroughWallsRange)?.rotation
         } else {
             null
@@ -419,6 +427,14 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
             // our rotation is unable to be ready in time, we can at least start aiming towards
             // the target.
             ON_TICK -> if (ticks <= 1) {
+                return true
+            }
+
+            // [TICKED] runs a fixed rotate → strike → release cycle of [AimTicks] homing ticks
+            // plus one strike tick plus one instant release back to the cursor (minimum 3 ticks
+            // at AimTicks = 1). Like SNAP it only feeds RotationManager while a click is exactly
+            // AimTicks ticks away, so the homing phase ends right on the strike tick.
+            TICKED -> if (!rotations.tickedGateOpen()) {
                 return true
             }
 

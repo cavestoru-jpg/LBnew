@@ -235,10 +235,11 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
     private fun editMode(): Boolean = mc.screen is net.minecraft.client.gui.screens.ChatScreen
 
     private enum class DragTarget {
-        WATERMARK, TARGET_HUD, EFFECTS, NOTIFICATIONS, ARRAY_LIST, KEYSTROKES, INFO, SCOREBOARD, ARMOR, HOTBAR, COUNTERS, ITEM_BINDS, AUTO_SWAP
+        WATERMARK, TARGET_HUD, EFFECTS, NOTIFICATIONS, ARRAY_LIST,
+        KEYSTROKES, INFO, SCOREBOARD, ARMOR, HOTBAR, COUNTERS, ITEM_BINDS, AUTO_SWAP
     }
 
-    /** While the chat is open every fresh, enabled element shows one accent edit frame. */
+    /** While the chat is open every fresh, enabled element shows its accent edit frame. */
     private fun submitEditOverlay(ctx: GuiGraphicsExtractor, bounds: PanelBounds, target: DragTarget) {
         if (!editMode() || bounds.width <= 0f || System.currentTimeMillis() - bounds.time >= 500) {
             return
@@ -248,23 +249,19 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
         val ring = scaleAlpha(accentAt(0.25f, 1f), if (active) 0.95f else 0.45f)
         val fillTint = scaleAlpha(accentAt(0.25f, 1f), if (active) 0.10f else 0.04f)
 
-        // One common frame: tight union of the sub-rects when present (e.g. ArrayList), else the box
-        var bx0 = bounds.x
-        var by0 = bounds.y
-        var bx1 = bounds.x + bounds.width
-        var by1 = bounds.y + bounds.height
-        bounds.rects?.takeIf { it.isNotEmpty() }?.let { rects ->
-            bx0 = Float.POSITIVE_INFINITY; by0 = Float.POSITIVE_INFINITY
-            bx1 = Float.NEGATIVE_INFINITY; by1 = Float.NEGATIVE_INFINITY
-            for (rect in rects) {
-                bx0 = minOf(bx0, rect[0]); by0 = minOf(by0, rect[1])
-                bx1 = maxOf(bx1, rect[0] + rect[2]); by1 = maxOf(by1, rect[1] + rect[3])
-            }
+        // Frame each sub-rect when present (matches the real hitbox — e.g. ArrayList rows),
+        // otherwise a single box around the bounding rectangle
+        val frames = bounds.rects?.takeIf { it.isNotEmpty() }
+            ?: listOf(floatArrayOf(bounds.x, bounds.y, bounds.width, bounds.height))
+
+        var ex0 = Float.POSITIVE_INFINITY
+        var ey0 = Float.POSITIVE_INFINITY
+        var ex1 = Float.NEGATIVE_INFINITY
+        var ey1 = Float.NEGATIVE_INFINITY
+        for (rect in frames) {
+            ex0 = minOf(ex0, rect[0]); ey0 = minOf(ey0, rect[1])
+            ex1 = maxOf(ex1, rect[0] + rect[2]); ey1 = maxOf(ey1, rect[1] + rect[3])
         }
-        val x0 = bx0 - pad
-        val y0 = by0 - pad
-        val x1 = bx1 + pad
-        val y1 = by1 + pad
 
         ctx.guiRenderState.addGuiElement(
             WatermarkGuiElement(
@@ -272,18 +269,24 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
                 TextureSetup.noTexture(),
                 Matrix3x2f(ctx.pose()),
                 ctx.scissorStack.peek(),
-                ctx.watermarkBounds(x0 - 1f, y0 - 1f, x1 + 1f, y1 + 1f),
+                ctx.watermarkBounds(ex0 - pad - 1f, ey0 - pad - 1f, ex1 + pad + 1f, ey1 + pad + 1f),
             ) { pose ->
-                val outer = buildContour(x0, y0, x1, y1, 3f, 0f)
-                val inner = buildContour(x0, y0, x1, y1, 3f, -1f)
-                emitFill(outer, (x0 + x1) * 0.5f, (y0 + y1) * 0.5f) { vx, vy ->
-                    addVertexWith2DPose(pose, vx, vy).setColor(fillTint)
+                for (rect in frames) {
+                    val x0 = rect[0] - pad
+                    val y0 = rect[1] - pad
+                    val x1 = rect[0] + rect[2] + pad
+                    val y1 = rect[1] + rect[3] + pad
+                    val outer = buildContour(x0, y0, x1, y1, 3f, 0f)
+                    val inner = buildContour(x0, y0, x1, y1, 3f, -1f)
+                    emitFill(outer, (x0 + x1) * 0.5f, (y0 + y1) * 0.5f) { vx, vy ->
+                        addVertexWith2DPose(pose, vx, vy).setColor(fillTint)
+                    }
+                    emitRing(
+                        inner, outer,
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(ring) },
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(ring) },
+                    )
                 }
-                emitRing(
-                    inner, outer,
-                    { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(ring) },
-                    { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(ring) },
-                )
             }
         )
     }
@@ -1295,7 +1298,7 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
             }
 
             val ctx = event.context
-            val effects = player.activeEffects.filter { it.showIcon() }
+            val effects = player.activeEffects.toList()
 
             // Visible with real effects; while a screen is open an empty placeholder row is
             // shown so the panel can be dragged around
@@ -3214,8 +3217,9 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
                 }
             )
 
-            // Counts (our font, bottom-right inside each cell)
+            // Counts (our font, aligned to each icon's bottom-right corner like a vanilla stack count)
             val countPx = fontSize * 0.68f
+            val insetLocal = (cellSize - iconLocal) * 0.5f
             for ((position, trackedIndex) in visible.withIndex()) {
                 val count = counts[trackedIndex]
                 if (count <= 0) {
@@ -3224,10 +3228,13 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
                 val text = count.toString()
                 val textWidth = WatermarkFont.TEXT.width(text, countPx, density)
                 val textHeight = WatermarkFont.TEXT.lineHeight(countPx, density)
+                val cellLeft = position * (cellSize + CELL_GAP)
+                val iconRight = cellLeft + insetLocal + iconLocal
+                val iconBottom = insetLocal + iconLocal
                 WatermarkFont.TEXT.submit(
                     ctx, text,
-                    position * (cellSize + CELL_GAP) + cellSize - textWidth - 1f,
-                    cellSize - textHeight - 0.3f,
+                    iconRight - textWidth,
+                    iconBottom - textHeight,
                     countPx, density,
                 ) { -1 }
             }
