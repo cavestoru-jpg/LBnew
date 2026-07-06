@@ -78,7 +78,8 @@ object ModuleBowPop : ClientModule("BowPop", ModuleCategories.COMBAT) {
                     && bow && player.useItem.`is`(Items.BOW)
             }
             is ServerboundUseItemPacket -> {
-                packet.hand == InteractionHand.MAIN_HAND && when (player.getItemInHand(InteractionHand.MAIN_HAND).item) {
+                val item = player.getItemInHand(InteractionHand.MAIN_HAND).item
+                packet.hand == InteractionHand.MAIN_HAND && when (item) {
                     Items.ENDER_PEARL -> pearls
                     Items.EXPERIENCE_BOTTLE -> experience
                     Items.EGG -> eggs
