@@ -493,6 +493,9 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
     /**
      * Shared scoring used by all place candidates. Returns null if the candidate
      * is filtered out (low damage, hurts a friend, or unsafe self damage).
+     *
+     * When [NoSelfDamage] is enabled the final score also penalizes self damage so that
+     * crystals which deal more damage to us than to the target are avoided.
      */
     private fun scorePlacement(crystalPos: Vec3, target: Player): Float? {
         val targetDamage = calculateDamage(crystalPos, target)
@@ -506,6 +509,7 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
 
             if (selfDamage >= health - 2.0f) return null
             if (selfDamage > maxSelfDamage) return null
+            if (targetDamage <= selfDamage) return null
 
             return targetDamage - selfDamage * 0.5f
         }
