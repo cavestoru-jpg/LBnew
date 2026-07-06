@@ -48,8 +48,10 @@ import net.minecraft.client.player.ClientInput
 import net.minecraft.client.player.LocalPlayer
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Position
+import net.minecraft.core.RegistryAccess
 import net.minecraft.core.Vec3i
 import net.minecraft.core.component.DataComponents
+import net.minecraft.core.registries.Registries
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket
 import net.minecraft.network.protocol.game.ServerboundMoveVehiclePacket
 import net.minecraft.server.level.ServerLevel
@@ -74,7 +76,10 @@ import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.ItemUseAnimation
 import net.minecraft.world.item.ShieldItem
 import net.minecraft.world.item.component.UseEffects
+import net.minecraft.world.item.enchantment.EnchantmentHelper
 import net.minecraft.world.item.enchantment.Enchantments
+import net.ccbluex.liquidbounce.utils.item.armorToughness
+import net.ccbluex.liquidbounce.utils.item.armorValue
 import net.minecraft.world.level.ClipContext
 import net.minecraft.world.level.Explosion
 import net.minecraft.world.level.GameType
@@ -520,14 +525,72 @@ fun LivingEntity.getEffectiveDamage(
 
     // Do we need to take the timeUntilRegen mechanic into account?
 
-    amount = this.getDamageAfterArmorAbsorb(source, amount)
-    amount = this.getDamageAfterMagicAbsorb(source, amount)
+    // Remote players' armor/protection are stored in equipment slots, not the synced inventory,
+    // so vanilla's Player#getArmorValue() returns 0 for them. Compute reduction manually from
+    // the equipment slots to match the damage the server will actually deal.
+    val (armor, toughness, protection) = this.getArmorAndProtection(source)
+    amount = getDamageAfterArmorAbsorb(amount, armor, toughness)
+    amount = getDamageAfterMagicAbsorb(amount, protection)
 
     if (includeAbsorption) {
         amount = (amount - this.absorptionAmount).coerceAtLeast(0.0F)
     }
 
     return amount
+}
+
+/**
+ * Returns the total armor value, toughness and Protection level from the entity's equipment slots.
+ * Needed because remote players do not have a synced [Inventory]; armor lives in equipment slots.
+ */
+private fun LivingEntity.getArmorAndProtection(source: DamageSource): Triple<Int, Float, Int> {
+    if (source.`is`(DamageTypeTags.BYPASSES_ARMOR)) {
+        return Triple(0, 0f, 0)
+    }
+
+    var armor = 0
+    var toughness = 0f
+    var protection = 0
+
+    for (slot in ARMOR_SLOTS) {
+        val stack = this.getItemBySlot(slot)
+        if (stack.isEmpty) continue
+
+        armor += stack.armorValue.toInt()
+        toughness += stack.armorToughness.toFloat()
+        val protectionHolder = this.level().registryAccess()
+            .lookupOrThrow(Registries.ENCHANTMENT)
+            .getOrThrow(Enchantments.PROTECTION)
+        protection += EnchantmentHelper.getItemEnchantmentLevel(protectionHolder, stack)
+    }
+
+    return Triple(armor, toughness, protection)
+}
+
+private val ARMOR_SLOTS = arrayOf(
+    EquipmentSlot.FEET,
+    EquipmentSlot.LEGS,
+    EquipmentSlot.CHEST,
+    EquipmentSlot.HEAD
+)
+
+/**
+ * Mirrors [net.minecraft.world.damagesource.CombatRules.getDamageAfterAbsorb].
+ */
+private fun getDamageAfterArmorAbsorb(damage: Float, armor: Int, toughness: Float): Float {
+    if (armor <= 0) return damage
+    val f = 2.0f + toughness / 4.0f
+    val g = (armor - damage / f).coerceIn(armor * 0.2f, 20.0f)
+    return damage * (1.0f - g / 25.0f)
+}
+
+/**
+ * Mirrors [net.minecraft.world.damagesource.CombatRules.getDamageAfterMagicAbsorb].
+ */
+private fun getDamageAfterMagicAbsorb(damage: Float, protection: Int): Float {
+    if (protection <= 0) return damage
+    val clamped = protection.toFloat().coerceIn(0.0f, 20.0f)
+    return damage * (1.0f - clamped / 25.0f)
 }
 
 /**
