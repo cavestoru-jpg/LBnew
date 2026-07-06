@@ -24,6 +24,7 @@ import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.misc.FriendManager
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
+import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura
 import net.ccbluex.liquidbounce.features.module.modules.misc.antibot.ModuleAntiBot
 import net.ccbluex.liquidbounce.render.drawBox
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
@@ -80,6 +81,11 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
     private val placeDelay by int("PlaceDelay", 0, 0..20)
     private val breakDelay by int("BreakDelay", 0, 0..20)
     private val minDamage by float("MinDamage", 4.0f, 0.0f..36.0f)
+
+    // When enabled, AutoCrystal will not place obsidian while KillAura has a target
+    // within the configured range. This gives KillAura priority and avoids slot/rot conflicts.
+    private val killAuraPriority by boolean("KillAuraPriority", true)
+    private val killAuraPriorityRange by float("KillAuraPriorityRange", 3.0f, 1.0f..6.0f)
 
     // Grim safety: minimum gap between action packets to avoid action-rate checks.
     private val grimActionRate by int("GrimActionRateMs", 20, 0..100)
@@ -230,7 +236,7 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
                 renderUnderminePos = null
             }
 
-            if (targetPos == null && autoObsidian && targetCrystal == null) {
+            if (targetPos == null && autoObsidian && targetCrystal == null && !shouldYieldToKillAura()) {
                 val obsidianPos = findBestObsidianPos(target)
                 if (obsidianPos != null) {
                     val obsidianSlot = findHotbarSlot(Items.OBSIDIAN)
@@ -597,6 +603,20 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
      */
     private fun calculateDamage(crystalPos: Vec3, target: Player): Float =
         target.getDamageFromExplosion(crystalPos, power = 6f)
+
+    /**
+     * Returns true when AutoCrystal should yield to KillAura (i.e. KillAura is active and has
+     * a target within the configured range). Prevents obsidian placement from fighting the
+     * melee slot/rotations while KillAura can still deal damage.
+     */
+    private fun shouldYieldToKillAura(): Boolean {
+        if (!killAuraPriority) return false
+
+        val kaTarget = ModuleKillAura.targetTracker.target ?: return false
+        if (kaTarget.isDeadOrDying || kaTarget.health <= 0) return false
+
+        return player.distanceTo(kaTarget) <= killAuraPriorityRange
+    }
 
     private fun wouldHurtFriend(crystalPos: Vec3): Boolean {
         for (p in world.players()) {
