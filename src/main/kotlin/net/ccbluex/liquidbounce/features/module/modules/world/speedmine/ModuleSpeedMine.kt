@@ -98,7 +98,6 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
     private val awaitAutoCrystal by boolean("AwaitAutoCrystal", true)
     private val instantAsync by boolean("InstantAsync", true)
     private val doubleMine by boolean("DoubleMine", false)
-    private val doubleMinePacketOrder by enumChoice("DoubleMinePacketOrder", DoubleMinePacketOrder.NEW)
     private val startMode by enumChoice("StartMode", StartMode.ABORT)
     private val factor by float("Factor", 1f, 0.5f..3f)
     private val rotate by boolean("Rotate", true)
@@ -472,7 +471,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
 
     private fun send(packet: ServerboundPlayerActionPacket) = network.send(packet)
 
-    private fun sendSwing() = network.send(ServerboundSwingPacket(InteractionHand.MAIN_HAND))
+    private fun sendSwing() = player.swing(InteractionHand.MAIN_HAND)
 
     private fun timingPriority(): Priority = when (timing) {
         Timing.VANILLA -> Priority.IMPORTANT_FOR_USAGE_1
@@ -646,32 +645,18 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         }
 
         private fun sendDoubleMineStart(startDirection: Direction) {
-            if (mine.doubleMinePacketOrder == DoubleMinePacketOrder.NEW) {
-                mine.sequenced { seq ->
-                    ServerboundPlayerActionPacket(
-                        ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, pos, startDirection, seq
-                    )
-                }
-                mine.send(
-                    ServerboundPlayerActionPacket(
-                        ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK,
-                        pos.offset(0, 500, 0),
-                        Direction.DOWN
-                    )
+            // Old order: START then immediate STOP with an in-between ABORT to keep Grim happy.
+            // New order: vanilla START -> ABORT -> STOP.
+            mine.sequenced { seq ->
+                ServerboundPlayerActionPacket(
+                    ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, pos, startDirection, seq
                 )
-            } else {
-                mine.sequenced { seq ->
-                    ServerboundPlayerActionPacket(
-                        ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, pos, startDirection, seq
-                    )
-                }
-                mine.sequenced { seq ->
-                    ServerboundPlayerActionPacket(
-                        ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, pos, startDirection, seq
-                    )
-                }
             }
-
+            mine.send(
+                ServerboundPlayerActionPacket(
+                    ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK, pos, startDirection
+                )
+            )
             mine.sequenced { seq ->
                 ServerboundPlayerActionPacket(
                     ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, pos, startDirection, seq
@@ -713,8 +698,8 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             val now = System.currentTimeMillis()
             if (shouldResend(now)) {
                 if (groundStates.isEmpty() || mine.rebreak != Rebreak.NCP_AIR) {
-                    start(dir)
                     mine.player.swing(InteractionHand.MAIN_HAND)
+                    start(dir)
                     lastResendAt = now
                 } else {
                     val state = mine.world.getBlockState(pos)
@@ -920,11 +905,6 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         BLOCK("Block"),
         GROW("Grow"),
         SHRINK("Shrink"),
-    }
-
-    enum class DoubleMinePacketOrder(override val tag: String) : Tagged {
-        OLD("Old"),
-        NEW("New"),
     }
 
     enum class ResetReason {
