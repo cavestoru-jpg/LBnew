@@ -33,6 +33,7 @@ import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.event.sequenceHandler
 import net.ccbluex.liquidbounce.event.tickUntil
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAimbot
+import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoAnchor
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoClicker
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoCrystal
 import net.ccbluex.liquidbounce.features.module.modules.world.automobheal.AutoMobHeal
@@ -480,6 +481,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             // Combat
             ModuleAimbot,
             ModuleAutoArmor,
+            ModuleAutoAnchor,
             ModuleAutoBow,
             ModuleAutoClicker,
             ModuleAutoCrystal,
