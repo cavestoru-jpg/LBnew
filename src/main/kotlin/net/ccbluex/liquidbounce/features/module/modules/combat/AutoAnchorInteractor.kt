@@ -55,6 +55,11 @@ internal object AutoAnchorInteractor {
         return BlockHitResult(targetPoint, side, anchor, false)
     }
 
+    fun buildPlacementHit(base: BlockPos, side: Direction): BlockHitResult? {
+        val targetPoint = base.center.add(0.0, 0.5, 0.0)
+        return BlockHitResult(targetPoint, side, base, false)
+    }
+
     fun aimAt(vec: Vec3, rotations: RotationsValueGroup, provider: ClientModule) {
         RotationManager.setRotationTarget(
             Rotation.lookingAt(point = vec, from = player.eyePosition),

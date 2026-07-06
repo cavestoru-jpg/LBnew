@@ -59,12 +59,14 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
 
     private val autoCharge by boolean("AutoCharge", true)
     private val autoDetonate by boolean("AutoDetonate", true)
+    private val autoPlace by boolean("AutoPlace", true)
     private val antiFriend by boolean("AntiFriend", true)
     private val noSelfDamage by boolean("NoSelfDamage", true)
     private val onlyAirborne by boolean("OnlyAirborne", true)
     private val highlight by boolean("Highlight", true)
     private val range by float("Range", 4.0f, 1.0f..6.0f)
     private val wallsRange by float("WallsRange", 3.0f, 0.0f..6.0f)
+    private val placeDelay by int("PlaceDelay", 250, 0..1000, "ms")
     private val chargeDelay by int("ChargeDelay", 350, 0..1000, "ms")
     private val detonateDelay by int("DetonateDelay", 250, 0..1000, "ms")
     private val actionRate by int("ActionRate", 4, 1..20)
@@ -80,6 +82,7 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
 
     private val chargeChronometer = Chronometer()
     private val detonateChronometer = Chronometer()
+    private val placeChronometer = Chronometer()
     private var actionsThisWindow = 0
     private var windowStart = 0L
     private var lastActionTick = 0
@@ -87,6 +90,7 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
     override fun onEnabled() {
         chargeChronometer.reset()
         detonateChronometer.reset()
+        placeChronometer.reset()
         actionsThisWindow = 0
         windowStart = 0L
         lastActionTick = 0
@@ -118,40 +122,58 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
             return@handler
         }
 
-        val anchor = AutoAnchorFinder.findBestAnchor(target, range, minDamage, maxSelfDamage,
-            antiFriend, noSelfDamage) ?: run {
-            clearAnchor()
-            return@handler
-        }
-        targetAnchor = anchor
-        renderAnchor = anchor
-
-        val state = anchor.getState() ?: return@handler
-        val block = state.block
-        if (block !is RespawnAnchorBlock) return@handler
-        val charged = block.isCharged(state)
-
         val jitter = if (actionRate > 1) (0..50).random() else 0
+        val anchor = AutoAnchorFinder.findBestAnchor(target, range, minDamage, maxSelfDamage,
+            antiFriend, noSelfDamage)
 
-        if (autoDetonate && charged && detonateChronometer.hasAtLeastElapsed(detonateDelay.toLong() + jitter)) {
-            if (onlyAirborne && target.onGround()) return@handler
+        if (anchor != null) {
+            targetAnchor = anchor
+            renderAnchor = anchor
 
-            if (tryDetonate(anchor)) {
-                detonateChronometer.reset()
+            val state = anchor.getState() ?: return@handler
+            val block = state.block
+            if (block !is RespawnAnchorBlock) return@handler
+            val charged = block.isCharged(state)
+
+            if (autoDetonate && charged && detonateChronometer.hasAtLeastElapsed(detonateDelay.toLong() + jitter)) {
+                if (onlyAirborne && target.onGround()) return@handler
+
+                if (tryDetonate(anchor)) {
+                    detonateChronometer.reset()
+                    chargeChronometer.reset()
+                    placeChronometer.reset()
+                    actionsThisWindow++
+                    lastActionTick = player.tickCount
+                    return@handler
+                }
+            }
+
+            if (autoCharge && !charged && chargeChronometer.hasAtLeastElapsed(chargeDelay.toLong() + jitter)) {
+                if (tryCharge(anchor)) {
+                    chargeChronometer.reset()
+                    actionsThisWindow++
+                    lastActionTick = player.tickCount
+                    renderCharge = anchor
+                    return@handler
+                }
+            }
+        }
+
+        if (autoPlace && placeChronometer.hasAtLeastElapsed(placeDelay.toLong() + jitter)) {
+            val base = AutoAnchorFinder.findAnchorPlacement(target, range, minDamage, maxSelfDamage,
+                antiFriend, noSelfDamage)
+            if (base != null && tryPlaceAnchor(base)) {
+                placeChronometer.reset()
                 chargeChronometer.reset()
+                detonateChronometer.reset()
                 actionsThisWindow++
                 lastActionTick = player.tickCount
                 return@handler
             }
         }
 
-        if (autoCharge && !charged && chargeChronometer.hasAtLeastElapsed(chargeDelay.toLong() + jitter)) {
-            if (tryCharge(anchor)) {
-                chargeChronometer.reset()
-                actionsThisWindow++
-                lastActionTick = player.tickCount
-                renderCharge = anchor
-            }
+        if (anchor == null) {
+            clearAnchor()
         }
     }
 
@@ -189,6 +211,17 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
 
     private fun getSlot(item: Item): Int? =
         Slots.OffhandWithHotbar.findClosestSlot(item)?.inventorySlot
+
+    private fun tryPlaceAnchor(base: BlockPos): Boolean {
+        val slot = getSlot(Items.RESPAWN_ANCHOR) ?: return false
+        if (!AutoAnchorInteractor.isLookingAtAnchor(base, Direction.UP, range, wallsRange)) {
+            AutoAnchorInteractor.aimAt(base.center.add(0.0, 0.5, 0.0), rotations, this)
+            return false
+        }
+        val hit = AutoAnchorInteractor.buildPlacementHit(base, Direction.UP) ?: return false
+        AutoAnchorInteractor.clickBlockAvoidingDuplicateSlot(hit, slot, SwingMode.HIDE_BOTH)
+        return true
+    }
 
     private fun tryDetonate(anchor: BlockPos): Boolean {
         val slot = getSlot(Items.RESPAWN_ANCHOR) ?: return false

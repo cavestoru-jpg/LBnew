@@ -84,12 +84,12 @@ internal object AutoAnchorFinder {
         antiFriend: Boolean,
         noSelfDamage: Boolean,
     ): Float? {
-        if (!isAnchorBase(pos)) return null
+        if (!isAnchor(pos)) return null
 
         val distToPlayer = sqrt(player.position().distanceToSqr(pos.center))
         if (distToPlayer > range) return null
 
-        if (noSelfDamage && !hasLineOfSightToAnchor(pos, player)) return null
+        if (noSelfDamage && !hasLineOfSight(pos, player)) return null
 
         val explosionPos = pos.center.add(0.0, 0.5, 0.0)
         if (antiFriend && wouldHurtFriend(explosionPos)) return null
@@ -107,13 +107,87 @@ internal object AutoAnchorFinder {
         return targetDamage
     }
 
-    private fun isAnchorBase(pos: BlockPos): Boolean {
-        val state = pos.getState() ?: return false
-        val block = state.block
-        return block is RespawnAnchorBlock || block == Blocks.OBSIDIAN || block == Blocks.BEDROCK
+    /**
+     * Finds an obsidian/bedrock base where the player can place a new respawn anchor.
+     * Returns the base position (the block to click on); the anchor will be placed on
+     * [base.above()].
+     */
+    @Suppress("ReturnCount")
+    fun findAnchorPlacement(
+        target: Player,
+        range: Float,
+        minDamage: Float,
+        maxSelfDamage: Float,
+        antiFriend: Boolean,
+        noSelfDamage: Boolean,
+    ): BlockPos? {
+        val targetPos = target.blockPosition()
+        val radius = ceil(range).toInt()
+        var bestBase: BlockPos? = null
+        var bestScore = Float.NEGATIVE_INFINITY
+
+        for (x in -radius..radius) {
+            for (y in -3..3) {
+                for (z in -radius..radius) {
+                    val base = targetPos.offset(x, y, z)
+                    val score = scoreAnchorPlacement(base, target, range, minDamage, maxSelfDamage,
+                        antiFriend, noSelfDamage) ?: continue
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestBase = base
+                    }
+                }
+            }
+        }
+
+        return bestBase
     }
 
-    private fun hasLineOfSightToAnchor(pos: BlockPos, from: Player): Boolean {
+    @Suppress("ReturnCount")
+    private fun scoreAnchorPlacement(
+        base: BlockPos,
+        target: Player,
+        range: Float,
+        minDamage: Float,
+        maxSelfDamage: Float,
+        antiFriend: Boolean,
+        noSelfDamage: Boolean,
+    ): Float? {
+        val state = base.getState() ?: return null
+        val block = state.block
+        if (block != Blocks.OBSIDIAN && block != Blocks.BEDROCK) return null
+
+        val placePos = base.above()
+        if (!world.getBlockState(placePos).isAir) return null
+        if (!world.getBlockState(placePos.above()).isAir) return null
+
+        val distToPlayer = sqrt(player.position().distanceToSqr(placePos.center))
+        if (distToPlayer > range) return null
+
+        if (noSelfDamage && !hasLineOfSight(placePos, player)) return null
+
+        val explosionPos = placePos.center.add(0.0, 0.5, 0.0)
+        if (antiFriend && wouldHurtFriend(explosionPos)) return null
+
+        val targetDamage = calculateDamage(explosionPos, target)
+        if (targetDamage < minDamage) return null
+
+        if (noSelfDamage) {
+            val selfDamage = calculateDamage(explosionPos, player)
+            val health = player.health + player.absorptionAmount
+            if (selfDamage >= health - 2.0f || selfDamage > maxSelfDamage) return null
+            return targetDamage - selfDamage * 0.5f
+        }
+
+        return targetDamage
+    }
+
+    private fun isAnchor(pos: BlockPos): Boolean {
+        val state = pos.getState() ?: return false
+        return state.block is RespawnAnchorBlock
+    }
+
+    private fun hasLineOfSight(pos: BlockPos, from: Player): Boolean {
         val result = from.level().clip(
             ClipContext(
                 from.eyePosition,
