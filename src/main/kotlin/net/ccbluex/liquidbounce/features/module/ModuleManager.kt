@@ -38,6 +38,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoCrystal
 import net.ccbluex.liquidbounce.features.module.modules.world.automobheal.AutoMobHeal
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoLeave
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoRod
+import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleBowPop
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoShoot
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoSwap
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoWeapon
@@ -503,6 +504,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleKeepSprint,
             ModuleMaceKill,
             ModuleNoMissCooldown,
+            ModuleBowPop,
 
             // Exploit
             ModuleAbortBreaking,
