@@ -260,13 +260,9 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         if (event.origin != TransferOrigin.INCOMING) return@handler
         val packet = event.packet
         if (packet is ClientboundBlockUpdatePacket && rebreak == Rebreak.GRIM && instantAsync) {
-            if (packet.blockState.block == Blocks.OBSIDIAN) {
-                for (action in actions) {
-                    if (action.isInstantRemining() && action.pos == packet.pos &&
-                        (!cev(packet.pos) || !awaitAutoCrystal)
-                    ) {
-                        action.update(async = true)
-                    }
+            for (action in actions) {
+                if (action.pos == packet.pos && action.isInstantRemining()) {
+                    action.update(async = true)
                 }
             }
         }
@@ -431,10 +427,8 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
     private fun switchTo(tool: ItemSlot?, from: Int = -1) {
         when (tool) {
             is HotbarItemSlot -> tool.hotbarIndex?.let { idx ->
-                when (switchMode) {
-                    SwitchMode.Silent -> SilentHotbar.selectSlotSilently(this, idx, 2)
-                    else -> player.inventory.selectedSlot = idx
-                }
+                player.inventory.selectedSlot = idx
+                network.sendHeldItemChange(idx)
             }
 
             is InventoryItemSlot -> {
@@ -466,8 +460,9 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                 to = HotbarItemSlot(player.inventory.selectedSlot),
             ).performAction()
             swappedTool = null
-        } else if (switchMode != SwitchMode.Silent && prevSlot in 0..8) {
+        } else if (prevSlot in 0..8) {
             player.inventory.selectedSlot = prevSlot
+            network.sendHeldItemChange(prevSlot)
         }
     }
 
@@ -779,8 +774,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         }
 
         fun isInstantRemining() = mineBreaks > 0 && mine.rebreak == Rebreak.GRIM &&
-            (!mine.cev(pos) || !mine.awaitAutoCrystal || mine.unconfirmedBreaks.containsKey(pos)) &&
-            (pos == mine.lastClickedBlock || mine.actions.size <= 1)
+            mine.unconfirmedBreaks.containsKey(pos)
 
         private fun breakBlock(tool: ItemSlot, prevSlot: Int, dir: Direction) {
             mine.switchTo(tool, -1)

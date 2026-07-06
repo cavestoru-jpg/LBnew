@@ -33,7 +33,6 @@ import net.ccbluex.liquidbounce.utils.aiming.RotationManager
 import net.ccbluex.liquidbounce.utils.aiming.RotationsValueGroup
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.block.SwingMode
-import net.ccbluex.liquidbounce.utils.client.SilentHotbar
 import net.ccbluex.liquidbounce.utils.combat.attackEntity
 import net.ccbluex.liquidbounce.utils.entity.getDamageFromExplosion
 import net.ccbluex.liquidbounce.utils.entity.lastRenderPos
@@ -139,7 +138,6 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
     private val scheduled = mutableListOf<Pair<Int, () -> Unit>>()
 
     override fun onEnabled() {
-        SilentHotbar.selectSlotSilently(this, player.inventory.selectedSlot, 0)
         super.onEnabled()
     }
 
@@ -153,7 +151,6 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
         renderUnderminePos = null
         breakTimer = 0
         placeTimer = 0
-        SilentHotbar.resetSlot(this)
         lastActionSlot = -1
         scheduled.clear()
         super.onDisabled()
@@ -238,7 +235,6 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
                 if (obsidianPos != null) {
                     val obsidianSlot = findHotbarSlot(Items.OBSIDIAN)
                     if (obsidianSlot != -1 && placeTimer >= placeDelay) {
-                        aimAt(obsidianPos.center.add(0.0, 0.5, 0.0))
                         placeBlock(obsidianPos, obsidianSlot)
                         placeTimer = 0
                         return@handler
@@ -250,7 +246,7 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
 
             val placePos = targetPos
             if (placePos != null && (targetCrystal == null || brokeThisTick)) {
-                if (lastPlacedPos == placePos && System.currentTimeMillis() - lastPlaceTime < 50) {
+                if (lastPlacedPos == placePos && System.currentTimeMillis() - lastPlaceTime < 100) {
                     return@handler
                 }
 
@@ -259,7 +255,6 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
                 }
 
                 if (hasCrystalInHand() && placeTimer >= placeDelay) {
-                    aimAt(placePos.center.add(0.0, 1.0, 0.0))
                     placeCrystal(placePos)
                     lastPlacedPos = placePos
                     lastPlaceTime = System.currentTimeMillis()
@@ -638,6 +633,7 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
         val hitVec = Vec3(pos.x + 0.5, pos.y + 1.0, pos.z + 0.5)
         val hitResult = BlockHitResult(hitVec, Direction.UP, pos, false)
 
+        aimAtIfChanged(hitVec)
         ensureHeldItemSynced(hand)
 
         interaction.useItemOn(player, hand, hitResult)
@@ -666,17 +662,23 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
             side.stepZ * 0.5
         )
 
-        SilentHotbar.selectSlotSilently(this, slot, 2)
-        ensureHeldItemSynced(InteractionHand.MAIN_HAND)
+        val prevSlot = player.inventory.selectedSlot
+        player.inventory.selectedSlot = slot
+        player.connection.sendHeldItemChange(slot)
 
-        aimAt(hitVec)
+        aimAtIfChanged(hitVec)
 
         val hit = BlockHitResult(hitVec, side, neighbor, false)
         interaction.useItemOn(player, InteractionHand.MAIN_HAND, hit)
+
+        player.inventory.selectedSlot = prevSlot
+        player.connection.sendHeldItemChange(prevSlot)
     }
 
     private fun attackCrystal(crystal: EndCrystal) {
         if (!rateLimit()) return
+
+        aimAtIfChanged(crystal.boundingBox.center)
 
         if (throughWalls) {
             // HIDE_CLIENT sends the server swing but hides the client animation.
@@ -714,9 +716,10 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
         if (player.offhandItem.`is`(Items.END_CRYSTAL)) return
 
         val slot = findHotbarSlot(Items.END_CRYSTAL)
-        if (slot == -1) return
+        if (slot == -1 || slot == player.inventory.selectedSlot) return
 
-        SilentHotbar.selectSlotSilently(this, slot, 2)
+        player.inventory.selectedSlot = slot
+        player.connection.sendHeldItemChange(slot)
     }
 
     /**
@@ -726,12 +729,11 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
     private fun ensureHeldItemSynced(hand: InteractionHand) {
         if (hand == InteractionHand.OFF_HAND) return
 
-        val serversideSlot = SilentHotbar.serversideSlot
-        if (serversideSlot != lastActionSlot) {
-            player.connection.sendHeldItemChange(serversideSlot)
+        val currentSlot = player.inventory.selectedSlot
+        if (currentSlot != lastActionSlot) {
+            player.connection.sendHeldItemChange(currentSlot)
         }
-        lastActionSlot = serversideSlot
-        player.inventory.selectedSlot = serversideSlot
+        lastActionSlot = currentSlot
     }
 
     private fun findHotbarSlot(item: net.minecraft.world.item.Item): Int {
@@ -741,6 +743,14 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
             }
         }
         return -1
+    }
+
+    private fun aimAtIfChanged(vec: Vec3) {
+        val rotation = Rotation.lookingAt(point = vec, from = player.eyePosition)
+        if (RotationManager.serverRotation.equals(rotation)) {
+            return
+        }
+        aimAt(vec)
     }
 
     private fun aimAt(vec: Vec3) {
