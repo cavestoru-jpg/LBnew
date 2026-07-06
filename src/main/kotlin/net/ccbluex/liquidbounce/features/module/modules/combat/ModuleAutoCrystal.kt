@@ -32,11 +32,13 @@ import net.ccbluex.liquidbounce.render.withPositionRelativeToCamera
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
 import net.ccbluex.liquidbounce.utils.aiming.RotationsValueGroup
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
-import net.ccbluex.liquidbounce.utils.combat.attackEntity
 import net.ccbluex.liquidbounce.utils.block.SwingMode
+import net.ccbluex.liquidbounce.utils.client.SilentHotbar
+import net.ccbluex.liquidbounce.utils.combat.attackEntity
 import net.ccbluex.liquidbounce.utils.entity.getDamageFromExplosion
 import net.ccbluex.liquidbounce.utils.entity.lastRenderPos
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
+import net.ccbluex.liquidbounce.utils.network.sendHeldItemChange
 import net.ccbluex.liquidbounce.utils.render.TargetRenderer
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
@@ -45,13 +47,13 @@ import net.minecraft.world.entity.Entity
 import net.minecraft.world.entity.boss.enderdragon.EndCrystal
 import net.minecraft.world.entity.player.Player
 import net.minecraft.world.item.Items
+import net.minecraft.world.level.ClipContext
 import net.minecraft.world.level.block.Blocks
 import net.minecraft.world.phys.AABB
 import net.minecraft.world.phys.BlockHitResult
 import net.minecraft.world.phys.HitResult
 import net.minecraft.world.phys.Vec3
 import kotlin.math.ceil
-import kotlin.math.sqrt
 
 /**
  * AutoCrystal module
@@ -78,6 +80,9 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
     private val placeDelay by int("PlaceDelay", 0, 0..20)
     private val breakDelay by int("BreakDelay", 0, 0..20)
     private val minDamage by float("MinDamage", 4.0f, 0.0f..36.0f)
+
+    // Grim safety: minimum gap between action packets to avoid action-rate checks.
+    private val grimActionRate by int("GrimActionRateMs", 20, 0..100)
     private val maxSelfDamage by float("MaxSelfDamage", 10.0f, 0.0f..36.0f)
 
     private val rotations = tree(RotationsValueGroup(this))
@@ -118,15 +123,19 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
 
     private var lastPlacedPos: BlockPos? = null
     private var lastPlaceTime = 0L
-    private var oldSlot = -1
-    private var crystalSlotSwapped = false
+
+    // Grim: track last action packet time to enforce rate limits.
+    private var lastActionPacketTime = 0L
+
+    // Forced item sync to prevent Grim Slot-Desync / BadPackets.
+    private var lastActionSlot = -1
 
     private var renderPlacePos: BlockPos? = null
     private var renderCrystal: EndCrystal? = null
     private var renderUnderminePos: BlockPos? = null
 
     override fun onEnabled() {
-        oldSlot = player.inventory.selectedSlot
+        SilentHotbar.selectSlotSilently(this, player.inventory.selectedSlot, 0)
         super.onEnabled()
     }
 
@@ -140,9 +149,8 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
         renderUnderminePos = null
         breakTimer = 0
         placeTimer = 0
-        restoreSlot()
-        oldSlot = -1
-        crystalSlotSwapped = false
+        SilentHotbar.resetSlot(this)
+        lastActionSlot = -1
         super.onDisabled()
     }
 
@@ -157,6 +165,12 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
             return@handler
         }
 
+        val airborneOnly = onlyAirborne && !target.onGround()
+        val canAct = !onlyAirborne || airborneOnly
+        if (!canAct) {
+            return@handler
+        }
+
         var brokeThisTick = false
 
         if (autoBreak) {
@@ -164,20 +178,13 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
             renderCrystal = targetCrystal
 
             val crystal = targetCrystal
-            if (crystal != null) {
-                val canBreak = !onlyAirborne || !target.onGround()
-
-                if (canBreak) {
-                    aimAt(crystal.boundingBox.center)
-
-                    if (breakTimer >= breakDelay) {
-                        attackCrystal(crystal)
-                        breakTimer = 0
-                        brokeThisTick = true
-                    } else {
-                        breakTimer++
-                    }
-                }
+            if (crystal != null && breakTimer >= breakDelay) {
+                aimAt(crystal.boundingBox.center)
+                attackCrystal(crystal)
+                breakTimer = 0
+                brokeThisTick = true
+            } else if (crystal != null) {
+                breakTimer++
             }
         }
 
@@ -199,16 +206,13 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
                 val obsidianPos = findBestObsidianPos(target)
                 if (obsidianPos != null) {
                     val obsidianSlot = findHotbarSlot(Items.OBSIDIAN)
-                    if (obsidianSlot != -1) {
+                    if (obsidianSlot != -1 && placeTimer >= placeDelay) {
                         aimAt(obsidianPos.center.add(0.0, 0.5, 0.0))
-
-                        if (placeTimer >= placeDelay) {
-                            placeBlock(obsidianPos, obsidianSlot)
-                            placeTimer = 0
-                        } else {
-                            placeTimer++
-                        }
+                        placeBlock(obsidianPos, obsidianSlot)
+                        placeTimer = 0
                         return@handler
+                    } else if (obsidianSlot != -1) {
+                        placeTimer++
                     }
                 }
             }
@@ -223,21 +227,15 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
                     switchToCrystal()
                 }
 
-                if (hasCrystalInHand()) {
+                if (hasCrystalInHand() && placeTimer >= placeDelay) {
                     aimAt(placePos.center.add(0.0, 1.0, 0.0))
-
-                    if (placeTimer >= placeDelay) {
-                        placeCrystal(placePos)
-                        restoreSlot()
-                        lastPlacedPos = placePos
-                        lastPlaceTime = System.currentTimeMillis()
-                        placeTimer = 0
-                    } else {
-                        placeTimer++
-                    }
+                    placeCrystal(placePos)
+                    lastPlacedPos = placePos
+                    lastPlaceTime = System.currentTimeMillis()
+                    placeTimer = 0
+                } else if (hasCrystalInHand()) {
+                    placeTimer++
                 }
-            } else {
-                restoreSlot()
             }
         }
     }
@@ -259,7 +257,7 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
                 val tickDelta = event.partialTicks
                 val renderPos = crystal.lastRenderPos().lerp(crystal.position(), tickDelta.toDouble())
                 withPositionRelativeToCamera(renderPos) {
-                    drawBox(AABB(-0.5, 0.0, -0.5, 0.5, 1.0, 0.5), Color4b(255, 0, 0, 96), null)
+                    drawBox(AABB(-0.5, 0.0, -0.5, 0.5, 1.0, 1.0), Color4b(255, 0, 0, 96), null)
                 }
             }
 
@@ -304,6 +302,8 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
             val distance = player.distanceTo(entity)
             if (distance > range) continue
 
+            if (!throughWalls && !hasLineOfSight(player.eyePosition, entity.boundingBox.center)) continue
+
             val targetDamage = calculateDamage(entity.position(), target)
             if (targetDamage < minDamage) continue
 
@@ -344,12 +344,17 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
                 for (z in -r..r) {
                     val pos = playerPos.offset(x, y, z)
 
+                    if (awaitingDrop.containsKey(pos)) continue
+                    if (awaitingDrop.containsKey(pos.above())) continue
+
                     if (!canPlaceCrystal(pos)) continue
 
                     val distToPlayer = player.position().distanceTo(pos.center)
                     if (distToPlayer > range) continue
 
                     val crystalPos = Vec3(pos.x + 0.5, pos.y + 1.0, pos.z + 0.5)
+
+                    if (!throughWalls && !hasLineOfSight(player.eyePosition, crystalPos)) continue
 
                     val score = scorePlacement(crystalPos, target) ?: continue
                     if (score > bestScore) {
@@ -375,6 +380,9 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
                 for (z in -r..r) {
                     val pos = playerPos.offset(x, y, z)
 
+                    if (awaitingDrop.containsKey(pos)) continue
+                    if (awaitingDrop.containsKey(pos.above())) continue
+
                     if (player.position().distanceTo(pos.center) > range) continue
                     if (!world.getBlockState(pos).canBeReplaced()) continue
                     if (!world.getBlockState(pos.above()).isAir) continue
@@ -399,6 +407,9 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
                     if (blocked) continue
 
                     val crystalPos = Vec3(pos.x + 0.5, pos.y + 1.0, pos.z + 0.5)
+
+                    if (!throughWalls && !hasLineOfSight(player.eyePosition, crystalPos)) continue
+
                     val score = scorePlacement(crystalPos, target) ?: continue
                     if (score > bestScore) {
                         bestScore = score
@@ -422,6 +433,8 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
             for (y in -3..2) {
                 for (z in -r..r) {
                     val pos = playerPos.offset(x, y, z)
+
+                    if (awaitingDrop.containsKey(pos)) continue
 
                     if (player.position().distanceTo(pos.center) > range) continue
 
@@ -463,6 +476,8 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
                     ) below else pos
                     val crystalPos = Vec3(obsBase.x + 0.5, obsBase.y + 1.0, obsBase.z + 0.5)
 
+                    if (!throughWalls && !hasLineOfSight(player.eyePosition, crystalPos)) continue
+
                     val score = scorePlacement(crystalPos, target) ?: continue
                     if (score > bestScore) {
                         bestScore = score
@@ -498,7 +513,22 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
         return targetDamage
     }
 
+    private fun hasLineOfSight(from: Vec3, to: Vec3): Boolean {
+        val result = player.level().clip(
+            ClipContext(
+                from,
+                to,
+                ClipContext.Block.COLLIDER,
+                ClipContext.Fluid.NONE,
+                player
+            )
+        )
+        return result.type == HitResult.Type.MISS
+    }
+
     private fun mineBlock(pos: BlockPos) {
+        if (!rateLimit()) return
+
         aimAt(pos.center)
 
         network.send(
@@ -513,7 +543,6 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
                 pos, Direction.UP
             )
         )
-        player.swing(InteractionHand.MAIN_HAND)
     }
 
     /**
@@ -553,20 +582,21 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
     }
 
     private fun placeCrystal(pos: BlockPos) {
-        val offhand = player.offhandItem.`is`(Items.END_CRYSTAL)
-        val mainhand = player.mainHandItem.`is`(Items.END_CRYSTAL)
-        if (!offhand && !mainhand) return
+        if (!rateLimit()) return
 
-        val hand = if (offhand) InteractionHand.OFF_HAND else InteractionHand.MAIN_HAND
+        val hand = getCrystalHand() ?: return
 
         val hitVec = Vec3(pos.x + 0.5, pos.y + 1.0, pos.z + 0.5)
         val hitResult = BlockHitResult(hitVec, Direction.UP, pos, false)
 
+        ensureHeldItemSynced(hand)
+
         interaction.useItemOn(player, hand, hitResult)
-        player.swing(hand)
     }
 
     private fun placeBlock(pos: BlockPos, slot: Int) {
+        if (!rateLimit()) return
+
         var neighbor: BlockPos? = null
         var side: Direction? = null
 
@@ -581,57 +611,81 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
 
         if (neighbor == null || side == null) return
 
-        val prevSlot = player.inventory.selectedSlot
-        player.inventory.selectedSlot = slot
-
         val hitVec = Vec3.atCenterOf(neighbor).add(
             side.stepX * 0.5,
             side.stepY * 0.5,
             side.stepZ * 0.5
         )
 
+        val prevSlot = player.inventory.selectedSlot
+        if (slot != prevSlot) {
+            player.connection.sendHeldItemChange(slot)
+        }
+        player.inventory.selectedSlot = slot
+        lastActionSlot = slot
+
         aimAt(hitVec)
 
         val hit = BlockHitResult(hitVec, side, neighbor, false)
         interaction.useItemOn(player, InteractionHand.MAIN_HAND, hit)
-        player.swing(InteractionHand.MAIN_HAND)
-
-        player.inventory.selectedSlot = prevSlot
     }
 
     private fun attackCrystal(crystal: EndCrystal) {
+        if (!rateLimit()) return
+
         if (throughWalls) {
-            // Packet-based attack ignores reach/wall checks (the wyvern "through walls" path)
             attackEntity(crystal, SwingMode.HIDE_BOTH)
         } else {
             interaction.attack(player, crystal)
         }
-        player.swing(InteractionHand.MAIN_HAND)
+    }
+
+    /**
+     * Enforces a configurable minimum gap between any action packet (place/attack/mine).
+     * Grim tracks rapid action sequences; spacing them by at least [grimActionRate] ms
+     * reduces BadPackets and action-rate flags.
+     */
+    private fun rateLimit(): Boolean {
+        val now = System.currentTimeMillis()
+        return if (now - lastActionPacketTime >= grimActionRate) {
+            lastActionPacketTime = now
+            true
+        } else {
+            false
+        }
     }
 
     private fun hasCrystalInHand(): Boolean =
-        player.offhandItem.`is`(Items.END_CRYSTAL) || player.mainHandItem.`is`(Items.END_CRYSTAL)
+        getCrystalHand() != null
+
+    private fun getCrystalHand(): InteractionHand? {
+        if (player.offhandItem.`is`(Items.END_CRYSTAL)) return InteractionHand.OFF_HAND
+        if (player.mainHandItem.`is`(Items.END_CRYSTAL)) return InteractionHand.MAIN_HAND
+        return null
+    }
 
     private fun switchToCrystal() {
         if (player.offhandItem.`is`(Items.END_CRYSTAL)) return
 
-        for (i in 0..<9) {
-            if (player.inventory.getItem(i).`is`(Items.END_CRYSTAL)) {
-                if (!crystalSlotSwapped) {
-                    oldSlot = player.inventory.selectedSlot
-                    crystalSlotSwapped = true
-                }
-                player.inventory.selectedSlot = i
-                return
-            }
-        }
+        val slot = findHotbarSlot(Items.END_CRYSTAL)
+        if (slot == -1) return
+
+        SilentHotbar.selectSlotSilently(this, slot, 2)
     }
 
-    private fun restoreSlot() {
-        if (crystalSlotSwapped && oldSlot != -1) {
-            player.inventory.selectedSlot = oldSlot
-            crystalSlotSwapped = false
+    /**
+     * Grim: ensure the held item the server thinks we have matches the hand
+     * used for the next action. Off-hand never needs a slot sync.
+     */
+    private fun ensureHeldItemSynced(hand: InteractionHand) {
+        if (hand == InteractionHand.OFF_HAND) return
+
+        val serversideSlot = SilentHotbar.serversideSlot
+        if (serversideSlot != lastActionSlot) {
+            player.connection.sendHeldItemChange(serversideSlot)
+            lastActionSlot = serversideSlot
         }
+        player.inventory.selectedSlot = serversideSlot
     }
 
     private fun findHotbarSlot(item: net.minecraft.world.item.Item): Int {
