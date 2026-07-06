@@ -341,23 +341,23 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
 
             if (antiFriend && wouldHurtFriend(entity.position())) continue
 
-            if (noPlayer) {
-                val selfDamage = calculateDamage(entity.position(), player)
-                val health = player.health + player.absorptionAmount
+            // Always filter crystals that would kill or exceed the self-damage limit.
+            val selfDamage = calculateDamage(entity.position(), player)
+            val health = player.health + player.absorptionAmount
 
-                if (selfDamage >= health - 2.0f) continue
-                if (selfDamage > maxSelfDamage) continue
+            if (selfDamage >= health - 2.0f) continue
+            if (selfDamage > maxSelfDamage) continue
 
-                val score = targetDamage - selfDamage * 0.5f
-                if (score > bestScore) {
-                    bestScore = score
-                    bestCrystal = entity
-                }
+            val score = if (noPlayer) {
+                if (targetDamage <= selfDamage) continue
+                targetDamage - selfDamage * 0.5f
             } else {
-                if (targetDamage > bestScore) {
-                    bestScore = targetDamage
-                    bestCrystal = entity
-                }
+                targetDamage - selfDamage * 0.3f
+            }
+
+            if (score > bestScore) {
+                bestScore = score
+                bestCrystal = entity
             }
         }
 
@@ -535,18 +535,20 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
 
         if (antiFriend && wouldHurtFriend(crystalPos)) return null
 
-        if (noPlayer) {
-            val selfDamage = calculateDamage(crystalPos, player)
-            val health = player.health + player.absorptionAmount
+        // Always reject placements that would kill us or exceed the self-damage limit,
+        // regardless of the NoSelfDamage toggle. The toggle only strengthens the rule.
+        val selfDamage = calculateDamage(crystalPos, player)
+        val health = player.health + player.absorptionAmount
 
-            if (selfDamage >= health - 2.0f) return null
-            if (selfDamage > maxSelfDamage) return null
+        if (selfDamage >= health - 2.0f) return null
+        if (selfDamage > maxSelfDamage) return null
+
+        return if (noPlayer) {
             if (targetDamage <= selfDamage) return null
-
-            return targetDamage - selfDamage * 0.5f
+            targetDamage - selfDamage * 0.5f
+        } else {
+            targetDamage - selfDamage * 0.3f
         }
-
-        return targetDamage
     }
 
     private fun hasLineOfSight(from: Vec3, to: Vec3): Boolean {
