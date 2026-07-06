@@ -345,7 +345,8 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
             val selfDamage = calculateDamage(entity.position(), player)
             val health = player.health + player.absorptionAmount
 
-            if (selfDamage >= health - 2.0f) continue
+            // Always reject crystals that would be lethal to us.
+            if (selfDamage >= health) continue
             if (selfDamage > maxSelfDamage) continue
 
             val score = if (noPlayer) {
@@ -540,7 +541,8 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
         val selfDamage = calculateDamage(crystalPos, player)
         val health = player.health + player.absorptionAmount
 
-        if (selfDamage >= health - 2.0f) return null
+        // Always reject placements that would be lethal to us.
+        if (selfDamage >= health) return null
         if (selfDamage > maxSelfDamage) return null
 
         return if (noPlayer) {
