@@ -27,6 +27,11 @@ import net.ccbluex.liquidbounce.utils.client.SilentHotbar
 import net.ccbluex.liquidbounce.utils.network.sendHeldItemChange
 import net.minecraft.network.protocol.game.ClientboundSetHeldSlotPacket
 
+/**
+ * NoSlotSet module
+ *
+ * Prevents the server from forcing the selected hotbar slot to change.
+ */
 object ModuleNoSlotSet : ClientModule("NoSlotSet", ModuleCategories.PLAYER) {
     @Suppress("unused")
     private val packetHandler = handler<PacketEvent> { event ->

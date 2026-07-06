@@ -48,6 +48,11 @@ import net.minecraft.world.entity.projectile.arrow.ThrownTrident
 import net.minecraft.world.phys.AABB
 import net.minecraft.world.phys.Vec3
 
+/**
+ * AutoDodge module
+ *
+ * Automatically adjusts movement and rotation to evade incoming arrows and tridents.
+ */
 object ModuleAutoDodge : ClientModule("AutoDodge", ModuleCategories.COMBAT) {
     private const val MIN_PACKET_DISTANCE = 0.9
     private const val MIN_PACKET_DISTANCE_SQ = MIN_PACKET_DISTANCE * MIN_PACKET_DISTANCE

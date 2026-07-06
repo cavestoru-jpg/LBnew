@@ -22,6 +22,11 @@ package net.ccbluex.liquidbounce.features.module.modules.misc.reporthelper
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 
+/**
+ * Report Helper module
+ *
+ * Automatically confirms and sends player reports for suspected rule-breakers.
+ */
 object ModuleReportHelper : ClientModule("ReportHelper", ModuleCategories.PLAYER, aliases = listOf("AutoReport")) {
 
     init {

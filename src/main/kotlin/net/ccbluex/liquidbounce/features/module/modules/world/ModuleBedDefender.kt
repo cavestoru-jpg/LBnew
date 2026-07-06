@@ -44,6 +44,9 @@ import net.minecraft.core.BlockPos
 import net.minecraft.world.item.BlockItem
 import net.minecraft.world.level.block.BedBlock
 
+/**
+ * Automatically places blocks around selected beds to protect them from being broken.
+ */
 object ModuleBedDefender : ClientModule("BedDefender", category = ModuleCategories.WORLD) {
 
     private val maxLayers by int("MaxLayers", 1, 1..5)

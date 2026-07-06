@@ -27,6 +27,11 @@ import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.minecraft.world.phys.shapes.Shapes
 
+/**
+ * AirJump module
+ *
+ * Allows jumping while in the air, including a double-jump and ghost-block mode.
+ */
 object ModuleAirJump : ClientModule("AirJump", ModuleCategories.MOVEMENT) {
 
     val mode by enumChoice("Mode", Mode.JUMP_FREELY)

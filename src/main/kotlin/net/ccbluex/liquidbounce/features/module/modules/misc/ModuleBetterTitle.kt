@@ -36,6 +36,10 @@ import net.minecraft.ChatFormatting
 import net.minecraft.client.gui.Gui
 import net.minecraft.network.chat.Component
 
+/**
+ * Translates server titles and subtitles into the configured language and can display
+ * them in chat or overwrite the original title.
+ */
 object ModuleBetterTitle : ClientModule(
     "BetterTitle", ModuleCategories.RENDER, aliases = listOf("BetterSubtitle")
 ) {

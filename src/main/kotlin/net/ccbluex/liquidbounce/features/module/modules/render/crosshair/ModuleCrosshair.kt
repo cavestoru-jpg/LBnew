@@ -24,6 +24,9 @@ import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.render.crosshair.modes.CrosshairCircle
 import net.ccbluex.liquidbounce.features.module.modules.render.crosshair.modes.CrosshairCS2
 
+/**
+ * Replaces the default crosshair with customizable visual styles.
+ */
 object ModuleCrosshair : ClientModule("Crosshair", ModuleCategories.RENDER) {
     val modes =
         choices("Mode", 0) {

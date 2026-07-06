@@ -31,6 +31,11 @@ import net.ccbluex.liquidbounce.features.module.modules.misc.antibot.modes.Matri
 import net.minecraft.world.entity.Entity
 import net.minecraft.world.entity.player.Player
 
+/**
+ * AntiBot module
+ *
+ * Detects and ignores bot entities spawned by anti-cheat plugins or minigame servers.
+ */
 object ModuleAntiBot : ClientModule("AntiBot", ModuleCategories.MISC) {
 
     val modes = choices("Mode", CustomAntiBotMode, arrayOf(

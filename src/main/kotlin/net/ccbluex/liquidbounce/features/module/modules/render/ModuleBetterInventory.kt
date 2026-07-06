@@ -39,6 +39,9 @@ import net.minecraft.core.component.DataComponents
 import net.minecraft.world.inventory.Slot
 import net.minecraft.world.item.ItemStack
 
+/**
+ * Improves the inventory HUD with item cooldown text, container previews and click highlights.
+ */
 object ModuleBetterInventory : ClientModule("BetterInventory", ModuleCategories.RENDER) {
 
     private object HighlightClicked : ToggleableValueGroup(this, "HighlightClicked", enabled = true) {

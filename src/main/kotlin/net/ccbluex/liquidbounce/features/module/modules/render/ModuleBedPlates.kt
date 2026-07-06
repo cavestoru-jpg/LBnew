@@ -53,6 +53,9 @@ import net.minecraft.world.level.block.Blocks
 import org.joml.Vector2f
 import java.util.function.Predicate
 
+/**
+ * Renders a HUD overlay showing nearby beds and their protective layers as item stacks.
+ */
 object ModuleBedPlates : ClientModule("BedPlates", ModuleCategories.RENDER), BedBlockTracker.Subscriber {
     private val ROMAN_NUMERALS = arrayOf("", "I", "II", "III", "IV", "V", "VI", "VII", "VIII")
 

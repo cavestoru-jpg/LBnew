@@ -32,6 +32,11 @@ import net.minecraft.client.gui.screens.PauseScreen
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen
 import java.util.function.BooleanSupplier
 
+/**
+ * AutoQueue module
+ *
+ * Automatically queues into the next game on supported minigame servers.
+ */
 object ModuleAutoQueue : ClientModule("AutoQueue", ModuleCategories.PLAYER, aliases = listOf("AutoPlay")) {
     val presets = choices("Presets", AutoQueueHypixelSW, arrayOf(
         AutoQueueHypixelSW,

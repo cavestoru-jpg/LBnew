@@ -40,6 +40,7 @@ import net.ccbluex.liquidbounce.utils.entity.lastRenderPos
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.ccbluex.liquidbounce.utils.network.sendHeldItemChange
 import net.ccbluex.liquidbounce.utils.render.TargetRenderer
+import net.ccbluex.liquidbounce.utils.raytracing.raytraceBlock
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
 import net.minecraft.world.InteractionHand
@@ -134,6 +135,9 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
     private var renderCrystal: EndCrystal? = null
     private var renderUnderminePos: BlockPos? = null
 
+    /** Tick-deferred tasks for packet sequences that need spacing (e.g. undermine START/STOP). */
+    private val scheduled = mutableListOf<Pair<Int, () -> Unit>>()
+
     override fun onEnabled() {
         SilentHotbar.selectSlotSilently(this, player.inventory.selectedSlot, 0)
         super.onEnabled()
@@ -151,11 +155,33 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
         placeTimer = 0
         SilentHotbar.resetSlot(this)
         lastActionSlot = -1
+        scheduled.clear()
         super.onDisabled()
+    }
+
+    private fun schedule(delay: Int, task: () -> Unit) {
+        scheduled.add(delay.coerceAtLeast(0) to task)
+    }
+
+    private fun processScheduled() {
+        val run = ArrayList<() -> Unit>()
+        val it = scheduled.listIterator()
+        while (it.hasNext()) {
+            val (delay, task) = it.next()
+            if (delay <= 0) {
+                run.add(task)
+                it.remove()
+            } else {
+                it.set((delay - 1) to task)
+            }
+        }
+        run.forEach { it() }
     }
 
     @Suppress("unused", "CognitiveComplexMethod", "LongMethod", "NestedBlockDepth", "ReturnCount")
     private val tickHandler = handler<GameTickEvent> {
+        processScheduled()
+
         val target = findTarget()
         currentTarget = target
 
@@ -538,20 +564,34 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
     private fun mineBlock(pos: BlockPos) {
         if (!rateLimit()) return
 
+        val dir = faceOf(pos)
         aimAt(pos.center)
 
         network.send(
             net.minecraft.network.protocol.game.ServerboundPlayerActionPacket(
                 net.minecraft.network.protocol.game.ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK,
-                pos, Direction.UP
+                pos, dir
             )
         )
-        network.send(
-            net.minecraft.network.protocol.game.ServerboundPlayerActionPacket(
-                net.minecraft.network.protocol.game.ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK,
-                pos, Direction.UP
+        // Grim and NCP both flag same-tick START/STOP pairs for blocks that were not recently targeted.
+        schedule(1) {
+            network.send(
+                net.minecraft.network.protocol.game.ServerboundPlayerActionPacket(
+                    net.minecraft.network.protocol.game.ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK,
+                    pos, dir
+                )
             )
-        )
+        }
+    }
+
+    private fun faceOf(pos: BlockPos): Direction {
+        val state = world.getBlockState(pos)
+        return raytraceBlock(
+            range = player.blockInteractionRange() + 1.0,
+            rotation = RotationManager.serverRotation,
+            pos = pos,
+            state = state,
+        )?.direction ?: player.direction
     }
 
     /**
@@ -626,12 +666,8 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
             side.stepZ * 0.5
         )
 
-        val prevSlot = player.inventory.selectedSlot
-        if (slot != prevSlot) {
-            player.connection.sendHeldItemChange(slot)
-        }
-        player.inventory.selectedSlot = slot
-        lastActionSlot = slot
+        SilentHotbar.selectSlotSilently(this, slot, 2)
+        ensureHeldItemSynced(InteractionHand.MAIN_HAND)
 
         aimAt(hitVec)
 
@@ -643,7 +679,8 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
         if (!rateLimit()) return
 
         if (throughWalls) {
-            attackEntity(crystal, SwingMode.HIDE_BOTH)
+            // HIDE_CLIENT sends the server swing but hides the client animation.
+            attackEntity(crystal, SwingMode.HIDE_CLIENT)
         } else {
             interaction.attack(player, crystal)
         }
@@ -692,8 +729,8 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
         val serversideSlot = SilentHotbar.serversideSlot
         if (serversideSlot != lastActionSlot) {
             player.connection.sendHeldItemChange(serversideSlot)
-            lastActionSlot = serversideSlot
         }
+        lastActionSlot = serversideSlot
         player.inventory.selectedSlot = serversideSlot
     }
 
@@ -707,7 +744,11 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
     }
 
     private fun aimAt(vec: Vec3) {
-        lastAimTick = mc.player?.tickCount ?: lastAimTick
+        val player = mc.player ?: return
+        if (player.tickCount == lastAimTick) {
+            return
+        }
+        lastAimTick = player.tickCount
         RotationManager.setRotationTarget(
             Rotation.lookingAt(point = vec, from = player.eyePosition),
             valueGroup = rotations,

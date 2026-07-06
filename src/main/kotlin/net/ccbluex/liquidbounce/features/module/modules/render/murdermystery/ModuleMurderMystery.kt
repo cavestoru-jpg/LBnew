@@ -46,6 +46,9 @@ import net.minecraft.world.item.BowItem
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.phys.AABB
 
+/**
+ * Assists in Hypixel Murder Mystery by marking murderers/detectives and playing alert sounds.
+ */
 object ModuleMurderMystery : ClientModule("MurderMystery", ModuleCategories.RENDER) {
     var playHurt = false
     var playBow = false

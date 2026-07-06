@@ -52,6 +52,7 @@ import net.ccbluex.liquidbounce.utils.inventory.findBestToolToMineBlock
 import net.ccbluex.liquidbounce.utils.item.getEnchantment
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.ccbluex.liquidbounce.utils.raytracing.raytraceBlock
+import net.ccbluex.liquidbounce.utils.network.sendHeldItemChange
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket
@@ -137,6 +138,9 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
     /** Tick-deferred tasks: (ticks remaining, action). Replaces hellhit's TaskScheduler. */
     private val scheduled = mutableListOf<Pair<Int, () -> Unit>>()
 
+    /** Lock for the tick-deferred [scheduled] list, which is written from the packet handler thread. */
+    private val scheduledLock = Any()
+
     override fun onDisabled() = reset()
 
     override fun onEnabled() = reset()
@@ -145,28 +149,31 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         action?.abort()
         action = null
         swappedTool = null
-        scheduled.clear()
+        synchronized(scheduledLock) {
+            scheduled.clear()
+        }
         unconfirmedBreaks.clear()
         SilentHotbar.resetSlot(this)
     }
 
     private fun schedule(delay: Int, task: () -> Unit) {
-        scheduled.add(delay.coerceAtLeast(0) to task)
+        synchronized(scheduledLock) {
+            scheduled.add(delay.coerceAtLeast(0) to task)
+        }
     }
 
     private fun processScheduled() {
-        if (scheduled.isEmpty()) {
-            return
-        }
         val run = ArrayList<() -> Unit>()
-        val it = scheduled.listIterator()
-        while (it.hasNext()) {
-            val (delay, task) = it.next()
-            if (delay <= 0) {
-                run.add(task)
-                it.remove()
-            } else {
-                it.set((delay - 1) to task)
+        synchronized(scheduledLock) {
+            val it = scheduled.listIterator()
+            while (it.hasNext()) {
+                val (delay, task) = it.next()
+                if (delay <= 0) {
+                    run.add(task)
+                    it.remove()
+                } else {
+                    it.set((delay - 1) to task)
+                }
             }
         }
         run.forEach { it() }
@@ -239,9 +246,12 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
 
     @Suppress("unused")
     private val packetHandler = handler<PacketEvent> { event ->
-        if (event.origin == TransferOrigin.OUTGOING && resetOnSwitch &&
-            event.packet is ServerboundSetCarriedItemPacket && switchMode != SwitchMode.Silent
+        if (event.origin == TransferOrigin.OUTGOING &&
+            event.packet is ServerboundSetCarriedItemPacket &&
+            resetOnSwitch && switchMode != SwitchMode.Silent
         ) {
+            // Only reset if the server has actually been told a different hotbar slot.
+            // Silent hotbar changes do not send this packet; they are filtered elsewhere.
             schedule(0) { action?.restart() }
         }
     }
@@ -400,10 +410,18 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         }
         bestHit ?: return false
 
+        val slotIdx = slot.hotbarIndex ?: return false
         val prevSlot = player.inventory.selectedSlot
-        switchTo(slot)
+        val prevServersideSlot = SilentHotbar.serversideSlot
+        SilentHotbar.selectSlotSilently(this, slotIdx, 2)
+        network.sendHeldItemChange(slotIdx)
+        player.inventory.selectedSlot = slotIdx
         doPlacement(bestHit, swingMode = SwingMode.HIDE_CLIENT)
-        switchBack(prevSlot)
+        SilentHotbar.resetSlot(this)
+        if (prevServersideSlot != slotIdx) {
+            network.sendHeldItemChange(prevServersideSlot)
+        }
+        player.inventory.selectedSlot = prevSlot
         return true
     }
 
@@ -472,15 +490,19 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             }
             // Anticheat-specific opener after START (Abort / Stop / nothing)
             when (startMode) {
-                StartMode.ABORT -> send(
-                    ServerboundPlayerActionPacket(
-                        ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK, pos, Direction.DOWN
+                StartMode.ABORT -> schedule(1) {
+                    send(
+                        ServerboundPlayerActionPacket(
+                            ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK, pos, Direction.DOWN
+                        )
                     )
-                )
-                StartMode.STOP -> sequenced { seq ->
-                    ServerboundPlayerActionPacket(
-                        ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, pos, dir, seq
-                    )
+                }
+                StartMode.STOP -> schedule(1) {
+                    sequenced { seq ->
+                        ServerboundPlayerActionPacket(
+                            ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, pos, dir, seq
+                        )
+                    }
                 }
                 StartMode.NONE -> {}
             }
@@ -562,21 +584,14 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             val prevSlot = player.inventory.selectedSlot
             val dir = faceOf(pos)
             val tool = toolSlot(pos)
-            val send = {
+
+            val completeBreak = {
                 switchTo(tool)
-                if (withStart) {
-                    sequenced { seq ->
-                        ServerboundPlayerActionPacket(
-                            ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, pos, dir, seq
-                        )
-                    }
-                }
                 sequenced { seq ->
                     ServerboundPlayerActionPacket(
                         ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, pos, dir, seq
                     )
                 }
-                network.send(ServerboundSwingPacket(InteractionHand.MAIN_HAND))
                 unconfirmedBreaks[pos] = System.currentTimeMillis()
 
                 if (autoCrystalIntegration) {
@@ -591,6 +606,21 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                     schedule(1) { switchBack(prevSlot) }
                 } else {
                     switchBack(prevSlot)
+                }
+            }
+
+            val send = {
+                switchTo(tool)
+                if (withStart) {
+                    sequenced { seq ->
+                        ServerboundPlayerActionPacket(
+                            ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, pos, dir, seq
+                        )
+                    }
+                    // Grim/NCP flag same-tick START/STOP; defer the completion.
+                    schedule(1) { completeBreak() }
+                } else {
+                    completeBreak()
                 }
             }
 

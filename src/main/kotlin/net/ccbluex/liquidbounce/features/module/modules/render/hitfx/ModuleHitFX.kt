@@ -31,6 +31,9 @@ import net.minecraft.sounds.SoundSource
 import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.level.block.Blocks
 
+/**
+ * Plays custom particles and sounds when hitting living entities.
+ */
 object ModuleHitFX : ClientModule("HitFX", ModuleCategories.RENDER) {
 
     init {

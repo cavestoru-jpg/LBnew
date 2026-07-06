@@ -30,6 +30,9 @@ import net.minecraft.client.CameraType
 import net.minecraft.client.CameraType.THIRD_PERSON_BACK
 import net.minecraft.client.CameraType.THIRD_PERSON_FRONT
 
+/**
+ * Lets you rotate the camera freely while holding the module bind without affecting player movement.
+ */
 object ModuleFreeLook : ClientModule(
     "FreeLook", ModuleCategories.RENDER, disableOnQuit = true, bindAction = InputBind.BindAction.HOLD
 ) {

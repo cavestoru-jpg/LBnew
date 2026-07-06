@@ -32,6 +32,9 @@ import net.ccbluex.liquidbounce.utils.collection.ExpiringList.Companion.Expiring
 import net.ccbluex.liquidbounce.utils.math.Easing
 import net.minecraft.world.phys.Vec3
 
+/**
+ * Draws expanding colored circles around the player's feet when they jump.
+ */
 object ModuleJumpEffect : ClientModule("JumpEffect", ModuleCategories.RENDER) {
 
     private val endRadius by floatRange("EndRadius", 0.15F..0.8F, 0F..3F)

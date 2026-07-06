@@ -36,6 +36,11 @@ import net.ccbluex.liquidbounce.utils.aiming.RotationsValueGroup
 import net.ccbluex.liquidbounce.utils.client.SilentHotbar
 import net.ccbluex.liquidbounce.utils.combat.CombatManager
 
+/**
+ * AutoBuff module
+ *
+ * Automatically uses potions, food, and other items to heal or buff the player.
+ */
 object ModuleAutoBuff : ClientModule(
     name = "AutoBuff",
     category = ModuleCategories.PLAYER,

@@ -31,6 +31,10 @@ import net.ccbluex.liquidbounce.utils.entity.handItems
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.ccbluex.liquidbounce.utils.render.trajectory.HeldItemTrajectoryResolver
 
+/**
+ * Automatically aims projectiles such as bows and throwable items at the nearest target,
+ * taking the projectile's trajectory into account.
+ */
 object ModuleProjectileAimbot : ClientModule("ProjectileAimbot", ModuleCategories.COMBAT) {
 
     private val targetSelector = TargetSelector()

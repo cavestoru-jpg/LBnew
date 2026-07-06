@@ -29,6 +29,11 @@ import net.ccbluex.liquidbounce.features.module.modules.movement.longjump.modes.
 import net.ccbluex.liquidbounce.features.module.modules.movement.longjump.modes.nocheatplus.NoCheatPlusBow
 import net.ccbluex.liquidbounce.utils.entity.moving
 
+/**
+ * LongJump module
+ *
+ * Extends the player's jump distance using bypasses for specific anti-cheat systems.
+ */
 object ModuleLongJump : ClientModule("LongJump", ModuleCategories.MOVEMENT) {
 
     val mode = choices(

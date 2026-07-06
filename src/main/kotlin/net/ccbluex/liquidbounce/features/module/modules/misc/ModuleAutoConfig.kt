@@ -35,6 +35,10 @@ import net.ccbluex.liquidbounce.utils.client.regular
 import net.ccbluex.liquidbounce.utils.text.rootDomain
 import net.minecraft.client.gui.screens.ConnectScreen
 
+/**
+ * Automatically loads a stored configuration when joining a server whose address matches
+ * a known saved config.
+ */
 object ModuleAutoConfig : ClientModule(
     "AutoConfig",
     ModuleCategories.MISC,

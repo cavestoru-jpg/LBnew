@@ -33,6 +33,10 @@ import net.minecraft.world.InteractionHand
 import net.minecraft.world.entity.Entity
 import net.minecraft.world.phys.Vec3
 
+/**
+ * A drone-control aimbot that opens a dedicated screen and automatically aims at the selected target
+ * with projectile trajectories.
+ */
 object ModuleDroneControl : ClientModule("DroneControl", ModuleCategories.COMBAT) {
 
     private val rotations = tree(RotationsValueGroup(this))

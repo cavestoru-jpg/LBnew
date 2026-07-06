@@ -44,6 +44,11 @@ import net.minecraft.network.chat.ClickEvent
 import net.minecraft.network.chat.HoverEvent
 import java.time.LocalDateTime
 
+/**
+ * Debug Recorder module
+ *
+ * Records game events and packet data for later analysis by developers and testers.
+ */
 object ModuleDebugRecorder : ClientModule("DebugRecorder", ModuleCategories.MISC, disableOnQuit = true) {
 
     init {

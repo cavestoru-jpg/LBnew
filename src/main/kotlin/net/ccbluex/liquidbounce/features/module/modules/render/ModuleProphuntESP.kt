@@ -30,6 +30,9 @@ import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket
 import net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket
 import net.minecraft.world.entity.item.FallingBlockEntity
 
+/**
+ * Highlights falling blocks and block updates to help locate hidden players in Prop Hunt.
+ */
 object ModuleProphuntESP : ClientModule("ProphuntESP", ModuleCategories.RENDER,
     aliases = listOf("BlockUpdateDetector", "FallingBlockESP")
 ) {

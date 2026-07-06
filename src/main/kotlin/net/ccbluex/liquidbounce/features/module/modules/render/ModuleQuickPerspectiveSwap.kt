@@ -22,6 +22,9 @@ import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.utils.input.InputBind
 
+/**
+ * Temporarily swaps to third-person perspective while holding the module bind.
+ */
 object ModuleQuickPerspectiveSwap : ClientModule(
     "QuickPerspectiveSwap", ModuleCategories.RENDER, disableOnQuit = true, bindAction = InputBind.BindAction.HOLD
 ) {

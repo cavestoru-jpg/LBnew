@@ -57,6 +57,10 @@ import net.minecraft.world.entity.Entity
 import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.phys.Vec3
 
+/**
+ * Delays incoming entity-movement packets to make the target easier to hit
+ * by rewinding their hitbox position.
+ */
 object ModuleBacktrack : ClientModule("Backtrack", ModuleCategories.COMBAT) {
 
     private val range by floatRange("Range", 1f..3f, 0f..10f)

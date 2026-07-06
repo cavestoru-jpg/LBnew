@@ -22,6 +22,9 @@ package net.ccbluex.liquidbounce.features.module.modules.combat
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 
+/**
+ * Removes or cancels the attack cooldown that is applied when the player misses an attack.
+ */
 object ModuleNoMissCooldown : ClientModule("NoMissCooldown", ModuleCategories.COMBAT) {
 
     /**

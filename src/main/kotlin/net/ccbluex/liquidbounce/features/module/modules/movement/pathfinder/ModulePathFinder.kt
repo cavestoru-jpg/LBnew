@@ -29,6 +29,11 @@ import net.ccbluex.liquidbounce.utils.navigation.pathfinder.PathConfig
 import net.ccbluex.liquidbounce.utils.navigation.pathfinder.PathManager
 import net.ccbluex.liquidbounce.utils.aiming.RotationsValueGroup
 
+/**
+ * PathFinder module
+ *
+ * Computes and renders a navigation path to the target, optionally breaking or placing blocks.
+ */
 object ModulePathFinder : ClientModule("PathFinder", ModuleCategories.MOVEMENT) {
 
     // Auto strategy: walk if a pure-navigation route exists, otherwise dig/place the shortest route.

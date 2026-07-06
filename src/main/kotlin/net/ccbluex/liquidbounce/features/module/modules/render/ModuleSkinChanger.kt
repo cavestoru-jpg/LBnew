@@ -64,6 +64,9 @@ import java.io.IOException
 import java.util.function.Supplier
 import kotlin.time.Duration.Companion.seconds
 
+/**
+ * Replaces the local player skin with a custom online or file-based skin and optionally uploads it.
+ */
 object ModuleSkinChanger : ClientModule("SkinChanger", ModuleCategories.RENDER) {
 
     /**
