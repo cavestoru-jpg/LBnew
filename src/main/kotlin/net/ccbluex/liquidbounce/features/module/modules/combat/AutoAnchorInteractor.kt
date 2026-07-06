@@ -37,17 +37,20 @@ internal object AutoAnchorInteractor {
 
     private var lastUsedSlot = -1
 
-    fun isLookingAtAnchor(anchor: BlockPos, side: Direction, range: Float, wallsRange: Float): Boolean {
-        val serverRotation = RotationManager.serverRotation ?: return false
-        val state = anchor.getState() ?: return false
-        val hit = raytraceBlock(
+    fun raytraceToAnchor(anchor: BlockPos, range: Float, wallsRange: Float): BlockHitResult? {
+        val serverRotation = RotationManager.serverRotation ?: return null
+        val state = anchor.getState() ?: return null
+        return raytraceBlock(
             range.toDouble().coerceAtLeast(wallsRange.toDouble()),
             serverRotation,
             anchor,
             state
-        ) ?: return false
+        )?.takeIf { it.type == HitResult.Type.BLOCK && it.blockPos == anchor }
+    }
 
-        return hit.type == HitResult.Type.BLOCK && hit.blockPos == anchor && hit.direction == side
+    fun isLookingAtAnchor(anchor: BlockPos, side: Direction, range: Float, wallsRange: Float): Boolean {
+        val hit = raytraceToAnchor(anchor, range, wallsRange) ?: return false
+        return hit.direction == side
     }
 
     fun buildBlockHit(anchor: BlockPos, side: Direction): BlockHitResult? {
@@ -112,6 +115,38 @@ internal object AutoAnchorInteractor {
         if (actionResult.shouldSwingHand()) {
             swingMode.swing(hand)
         }
+
+        if (hand == InteractionHand.MAIN_HAND && slot != prevHotbarSlot) {
+            player.connection.sendHeldItemChange(prevHotbarSlot)
+            lastUsedSlot = prevHotbarSlot
+        }
+
+        player.inventory.selectedSlot = prevHotbarSlot
+    }
+
+    /**
+     * Sends a block-use packet (charge/detonate) from [slot] and always swings.
+     * Unlike [clickBlockAvoidingDuplicateSlot], this does not predict the item's
+     * client-side [useOn] behaviour, which is important for respawn-anchor charge
+     * and detonation interactions.
+     */
+    fun interactBlock(rayTraceResult: BlockHitResult, slot: Int, swingMode: SwingMode) {
+        val hand = if (slot == Inventory.SLOT_OFFHAND) InteractionHand.OFF_HAND else InteractionHand.MAIN_HAND
+        val prevHotbarSlot = player.inventory.selectedSlot
+
+        if (hand == InteractionHand.MAIN_HAND && slot != prevHotbarSlot) {
+            if (slot == lastUsedSlot) return
+            player.inventory.selectedSlot = slot
+            player.connection.sendHeldItemChange(slot)
+            lastUsedSlot = slot
+        } else {
+            lastUsedSlot = prevHotbarSlot
+        }
+
+        interaction.startPrediction(world) { sequence ->
+            ServerboundUseItemOnPacket(hand, rayTraceResult, sequence)
+        }
+        swingMode.swing(hand)
 
         if (hand == InteractionHand.MAIN_HAND && slot != prevHotbarSlot) {
             player.connection.sendHeldItemChange(prevHotbarSlot)

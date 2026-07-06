@@ -164,8 +164,9 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
                 antiFriend, noSelfDamage)
             if (base != null && tryPlaceAnchor(base)) {
                 placeChronometer.reset()
-                chargeChronometer.reset()
-                detonateChronometer.reset()
+                // Allow immediate charge/detonate on the freshly placed anchor
+                chargeChronometer.reset(System.currentTimeMillis() - chargeDelay.toLong())
+                detonateChronometer.reset(System.currentTimeMillis() - detonateDelay.toLong())
                 actionsThisWindow++
                 lastActionTick = player.tickCount
                 return@handler
@@ -234,13 +235,13 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
     }
 
     private fun interactWithAnchor(anchor: BlockPos, slot: Int): Boolean {
-        if (!AutoAnchorInteractor.isLookingAtAnchor(anchor, Direction.UP, range, wallsRange)) {
-            AutoAnchorInteractor.aimAt(anchor.center.add(0.0, 0.5, 0.0), rotations, this)
+        val hit = AutoAnchorInteractor.raytraceToAnchor(anchor, range, wallsRange)
+        if (hit == null) {
+            AutoAnchorInteractor.aimAt(anchor.center, rotations, this)
             return false
         }
 
-        val hit = AutoAnchorInteractor.buildBlockHit(anchor, Direction.UP) ?: return false
-        AutoAnchorInteractor.clickBlockAvoidingDuplicateSlot(hit, slot, SwingMode.HIDE_BOTH)
+        AutoAnchorInteractor.interactBlock(hit, slot, SwingMode.HIDE_BOTH)
         return true
     }
 }
