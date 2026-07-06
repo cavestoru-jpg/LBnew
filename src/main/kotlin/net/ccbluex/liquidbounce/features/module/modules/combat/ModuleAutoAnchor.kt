@@ -41,9 +41,11 @@ import net.minecraft.core.Direction
 import net.minecraft.world.entity.player.Player
 import net.minecraft.world.item.Item
 import net.minecraft.world.item.Items
+import net.minecraft.world.level.block.Blocks
 import net.minecraft.world.level.block.RespawnAnchorBlock
 import net.minecraft.world.phys.AABB
 import net.minecraft.world.phys.Vec3
+import kotlin.math.sqrt
 
 /**
  * AutoAnchor module
@@ -77,7 +79,9 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
 
     private var currentTarget: Player? = null
     private var targetAnchor: BlockPos? = null
+    private var targetBase: BlockPos? = null
     private var renderAnchor: BlockPos? = null
+    private var renderBase: BlockPos? = null
     private var renderCharge: BlockPos? = null
 
     private val chargeChronometer = Chronometer()
@@ -100,7 +104,9 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
     override fun onDisabled() {
         currentTarget = null
         targetAnchor = null
+        targetBase = null
         renderAnchor = null
+        renderBase = null
         renderCharge = null
         actionsThisWindow = 0
     }
@@ -128,7 +134,9 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
 
         if (anchor != null) {
             targetAnchor = anchor
+            targetBase = null
             renderAnchor = anchor
+            renderBase = null
 
             val state = anchor.getState() ?: return@handler
             val block = state.block
@@ -160,16 +168,24 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
         }
 
         if (autoPlace && placeChronometer.hasAtLeastElapsed(placeDelay.toLong() + jitter)) {
-            val base = AutoAnchorFinder.findAnchorPlacement(target, range, minDamage, maxSelfDamage,
-                antiFriend, noSelfDamage)
-            if (base != null && tryPlaceAnchor(base)) {
-                placeChronometer.reset()
-                // Allow immediate charge/detonate on the freshly placed anchor
-                chargeChronometer.reset(System.currentTimeMillis() - chargeDelay.toLong())
-                detonateChronometer.reset(System.currentTimeMillis() - detonateDelay.toLong())
-                actionsThisWindow++
-                lastActionTick = player.tickCount
-                return@handler
+            val base = targetBase?.takeIf { isStillValidPlacement(it) }
+                ?: AutoAnchorFinder.findAnchorPlacement(target, range, minDamage, maxSelfDamage,
+                    antiFriend, noSelfDamage)
+            if (base != null) {
+                targetBase = base
+                renderBase = base
+                if (tryPlaceAnchor(base)) {
+                    targetBase = null
+                    placeChronometer.reset()
+                    chargeChronometer.reset(System.currentTimeMillis() - chargeDelay.toLong())
+                    detonateChronometer.reset(System.currentTimeMillis() - detonateDelay.toLong())
+                    actionsThisWindow++
+                    lastActionTick = player.tickCount
+                    return@handler
+                }
+            } else {
+                targetBase = null
+                renderBase = null
             }
         }
 
@@ -177,6 +193,15 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
             clearAnchor()
         }
     }
+
+    private fun isStillValidPlacement(base: BlockPos): Boolean {
+        val placePos = base.above()
+        val state = base.getState() ?: return false
+        val validBase = state.block == Blocks.OBSIDIAN || state.block == Blocks.BEDROCK
+        val inRange = sqrt(player.position().distanceToSqr(placePos.center)) <= range
+        return validBase && world.getBlockState(placePos).isAir && inRange
+    }
+
 
     private val renderHandler = handler<WorldRenderEvent> { event ->
         if (!highlight) return@handler
@@ -206,7 +231,9 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
 
     private fun clearAnchor() {
         targetAnchor = null
+        targetBase = null
         renderAnchor = null
+        renderBase = null
         renderCharge = null
     }
 
@@ -216,7 +243,7 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
     private fun tryPlaceAnchor(base: BlockPos): Boolean {
         val slot = getSlot(Items.RESPAWN_ANCHOR) ?: return false
         if (!AutoAnchorInteractor.isLookingAtAnchor(base, Direction.UP, range, wallsRange)) {
-            AutoAnchorInteractor.aimAt(base.center.add(0.0, 0.5, 0.0), rotations, this)
+            AutoAnchorInteractor.aimAt(base.center.add(0.0, 0.6, 0.0), rotations, this)
             return false
         }
         val hit = AutoAnchorInteractor.buildPlacementHit(base, Direction.UP) ?: return false

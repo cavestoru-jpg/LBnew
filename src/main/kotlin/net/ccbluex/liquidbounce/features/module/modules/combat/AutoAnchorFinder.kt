@@ -159,7 +159,6 @@ internal object AutoAnchorFinder {
 
         val placePos = base.above()
         if (!world.getBlockState(placePos).isAir) return null
-        if (!world.getBlockState(placePos.above()).isAir) return null
 
         val distToPlayer = sqrt(player.position().distanceToSqr(placePos.center))
         if (distToPlayer > range) return null
