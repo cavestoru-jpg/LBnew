@@ -158,6 +158,11 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
     private val tickHandler = handler<GameTickEvent> {
         val target = findTarget()
         currentTarget = target
+
+        // Remove stale SpeedMine break markers so the map does not grow indefinitely.
+        val now = System.currentTimeMillis()
+        awaitingDrop.entries.removeIf { now - it.value > 1000 }
+
         if (target == null) {
             renderPlacePos = null
             renderCrystal = null

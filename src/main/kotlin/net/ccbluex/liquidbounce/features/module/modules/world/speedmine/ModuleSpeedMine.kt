@@ -34,6 +34,7 @@ import net.ccbluex.liquidbounce.render.drawBox
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.renderEnvironmentForWorld
 import net.ccbluex.liquidbounce.render.withPositionRelativeToCamera
+import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoCrystal
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
 import net.ccbluex.liquidbounce.utils.aiming.RotationsValueGroup
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
@@ -109,6 +110,8 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
     private val switchMode by enumChoice("SwitchMode", SwitchMode.Silent)
     private val swapTiming by enumChoice("SwapTiming", SwapTiming.ONCE)
     private val swapDelay by boolean("SwapDelay", false)
+    private val durabilityThreshold by int("DurabilityThreshold", 4, 0..20)
+    private val autoCrystalIntegration by boolean("AutoCrystalIntegration", true)
 
     // Block replacement
     private val replace by boolean("Replace", false)
@@ -179,7 +182,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         val iterator = unconfirmedBreaks.iterator()
         while (iterator.hasNext()) {
             val next = iterator.next()
-            if (System.currentTimeMillis() - next.value > 200 || world.isEmptyBlock(next.key)) {
+            if (System.currentTimeMillis() - next.value > 500 || world.isEmptyBlock(next.key)) {
                 iterator.remove()
             }
         }
@@ -283,6 +286,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         }
         val pool = if (inventoryTool) Slots.HotbarAndInventory else Slots.Hotbar
         return pool.findBestToolToMineBlock(state, ignoreDurability = true)
+            ?.takeIf { it.itemStack.maxDamage - it.itemStack.damageValue > durabilityThreshold }
     }
 
     private fun strengthOf(pos: BlockPos, state: BlockState, tool: ItemStack?, onGround: Boolean): Float {
@@ -371,13 +375,34 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         if (slot.hotbarIndex == null) {
             return false
         }
-        val hit = mc.hitResult as? BlockHitResult ?: return false
-        if (hit.blockPos.relative(hit.direction) != pos) {
-            return false
+
+        // Find a neighboring block we can click on to place into `pos`.
+        val placeRange = player.blockInteractionRange() + 0.5
+        val eye = player.eyePosition
+        var bestHit: BlockHitResult? = null
+        for (dir in Direction.values()) {
+            val neighbor = pos.relative(dir)
+            if (world.isEmptyBlock(neighbor)) continue
+            val clickPoint = Vec3.atCenterOf(neighbor)
+            if (clickPoint.distanceTo(eye) > placeRange) continue
+            // Raytrace from the player to the neighbor block face; use the opposite
+            // direction so the placed block ends up in `pos`.
+            val hit = raytraceBlock(
+                range = placeRange,
+                rotation = Rotation.lookingAt(point = clickPoint, from = eye),
+                pos = neighbor,
+                state = world.getBlockState(neighbor),
+            )
+            if (hit != null && hit.blockPos.relative(hit.direction) == pos) {
+                bestHit = hit
+                break
+            }
         }
+        bestHit ?: return false
+
         val prevSlot = player.inventory.selectedSlot
         switchTo(slot)
-        doPlacement(hit, swingMode = SwingMode.HIDE_CLIENT)
+        doPlacement(bestHit, swingMode = SwingMode.HIDE_CLIENT)
         switchBack(prevSlot)
         return true
     }
@@ -554,14 +579,18 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                 network.send(ServerboundSwingPacket(InteractionHand.MAIN_HAND))
                 unconfirmedBreaks[pos] = System.currentTimeMillis()
 
-                if (swapDelay) {
-                    schedule(1) { switchBack(prevSlot) }
-                } else {
-                    switchBack(prevSlot)
+                if (autoCrystalIntegration) {
+                    ModuleAutoCrystal.awaitingDrop[pos] = System.currentTimeMillis()
                 }
 
                 if (replace && rebreak != Rebreak.INSTANT) {
                     replaceBlock(pos)
+                }
+
+                if (swapDelay) {
+                    schedule(1) { switchBack(prevSlot) }
+                } else {
+                    switchBack(prevSlot)
                 }
             }
 
