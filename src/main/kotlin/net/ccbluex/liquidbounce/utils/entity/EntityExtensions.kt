@@ -528,9 +528,9 @@ fun LivingEntity.getEffectiveDamage(
     // Remote players' armor/protection are stored in equipment slots, not the synced inventory,
     // so vanilla's Player#getArmorValue() returns 0 for them. Compute reduction manually from
     // the equipment slots to match the damage the server will actually deal.
-    val (armor, toughness, protection) = this.getArmorAndProtection(source)
-    amount = getDamageAfterArmorAbsorb(amount, armor, toughness)
-    amount = getDamageAfterMagicAbsorb(amount, protection)
+    val stats = this.getArmorAndProtection(source)
+    amount = getDamageAfterArmorAbsorb(amount, stats.armor, stats.toughness)
+    amount = getDamageAfterMagicAbsorb(amount, stats.protection, stats.blastProtection)
 
     if (includeAbsorption) {
         amount = (amount - this.absorptionAmount).coerceAtLeast(0.0F)
@@ -543,14 +543,26 @@ fun LivingEntity.getEffectiveDamage(
  * Returns the total armor value, toughness and Protection level from the entity's equipment slots.
  * Needed because remote players do not have a synced [Inventory]; armor lives in equipment slots.
  */
-private fun LivingEntity.getArmorAndProtection(source: DamageSource): Triple<Int, Float, Int> {
+private data class ArmorAndProtection(
+    val armor: Int,
+    val toughness: Float,
+    val protection: Int,
+    val blastProtection: Int
+)
+
+private fun LivingEntity.getArmorAndProtection(source: DamageSource): ArmorAndProtection {
     if (source.`is`(DamageTypeTags.BYPASSES_ARMOR)) {
-        return Triple(0, 0f, 0)
+        return ArmorAndProtection(0, 0f, 0, 0)
     }
 
     var armor = 0
     var toughness = 0f
     var protection = 0
+    var blastProtection = 0
+
+    val registry = this.level().registryAccess().lookupOrThrow(Registries.ENCHANTMENT)
+    val protectionHolder = registry.getOrThrow(Enchantments.PROTECTION)
+    val blastProtectionHolder = registry.getOrThrow(Enchantments.BLAST_PROTECTION)
 
     for (slot in ARMOR_SLOTS) {
         val stack = this.getItemBySlot(slot)
@@ -558,13 +570,11 @@ private fun LivingEntity.getArmorAndProtection(source: DamageSource): Triple<Int
 
         armor += stack.armorValue.toInt()
         toughness += stack.armorToughness.toFloat()
-        val protectionHolder = this.level().registryAccess()
-            .lookupOrThrow(Registries.ENCHANTMENT)
-            .getOrThrow(Enchantments.PROTECTION)
         protection += EnchantmentHelper.getItemEnchantmentLevel(protectionHolder, stack)
+        blastProtection += EnchantmentHelper.getItemEnchantmentLevel(blastProtectionHolder, stack)
     }
 
-    return Triple(armor, toughness, protection)
+    return ArmorAndProtection(armor, toughness, protection, blastProtection)
 }
 
 private val ARMOR_SLOTS = arrayOf(
@@ -585,12 +595,26 @@ private fun getDamageAfterArmorAbsorb(damage: Float, armor: Int, toughness: Floa
 }
 
 /**
- * Mirrors [net.minecraft.world.damagesource.CombatRules.getDamageAfterMagicAbsorb].
+ * Mirrors [net.minecraft.world.damagesource.CombatRules.getDamageAfterMagicAbsorb]
+ * and applies Blast Protection's extra reduction against explosions.
  */
-private fun getDamageAfterMagicAbsorb(damage: Float, protection: Int): Float {
-    if (protection <= 0) return damage
-    val clamped = protection.toFloat().coerceIn(0.0f, 20.0f)
-    return damage * (1.0f - clamped / 25.0f)
+private fun getDamageAfterMagicAbsorb(damage: Float, protection: Int, blastProtection: Int): Float {
+    if (damage <= 0.0f) return 0.0f
+    var amount = damage
+
+    if (protection > 0) {
+        val clamped = protection.toFloat().coerceIn(0.0f, 20.0f)
+        amount *= (1.0f - clamped / 25.0f)
+    }
+
+    if (blastProtection > 0) {
+        // Vanilla Blast Protection: 1 level = 0.5 damage reduction per hit,
+        // capped at 20 (in reality max 16, but clamped for safety).
+        val blastReduction = (blastProtection * 0.5f).coerceAtMost(20.0f)
+        amount *= (1.0f - blastReduction / 25.0f)
+    }
+
+    return amount
 }
 
 /**
