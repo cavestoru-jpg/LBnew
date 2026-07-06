@@ -29,12 +29,12 @@ import net.ccbluex.liquidbounce.event.events.WorldRenderEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
+import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoCrystal
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleFreeCam
 import net.ccbluex.liquidbounce.render.drawBox
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.renderEnvironmentForWorld
 import net.ccbluex.liquidbounce.render.withPositionRelativeToCamera
-import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoCrystal
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
 import net.ccbluex.liquidbounce.utils.aiming.RotationsValueGroup
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
@@ -51,10 +51,11 @@ import net.ccbluex.liquidbounce.utils.inventory.Slots
 import net.ccbluex.liquidbounce.utils.inventory.findBestToolToMineBlock
 import net.ccbluex.liquidbounce.utils.item.getEnchantment
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
-import net.ccbluex.liquidbounce.utils.raytracing.raytraceBlock
 import net.ccbluex.liquidbounce.utils.network.sendHeldItemChange
+import net.ccbluex.liquidbounce.utils.raytracing.raytraceBlock
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
+import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket
 import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket
 import net.minecraft.network.protocol.game.ServerboundSwingPacket
@@ -70,19 +71,17 @@ import net.minecraft.world.phys.AABB
 import net.minecraft.world.phys.BlockHitResult
 import net.minecraft.world.phys.Vec3
 import net.minecraft.world.phys.shapes.Shapes
+import java.util.LinkedList
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.pow
 
 /**
  * SpeedMine module
  *
  * Breaks the block you are mining faster than vanilla allows. Ported from the hellhit client's
- * `SpeedMine`, rebuilt on LiquidBounce's API with a clean single-target state machine.
- *
- * Most of the original options are here (timings, start/switch/swap behavior, await, phase,
- * on-eating, reset-on-switch, replace, render). The pieces that depended on integrations that
- * do not exist here — the AutoCrystal-coupled Grim/NCP rebreak variants and double-mine — were
- * left out in favor of a reliable Off/Instant rebreak.
+ * `SpeedMine`, rebuilt on LiquidBounce's API with full support for double-mine, Grim/NCP air
+ * rebreak, replace, on-eating bypass and ignore-block exposure for other modules.
  */
 @Suppress("TooManyFunctions", "LargeClass")
 object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
@@ -96,7 +95,11 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
     // Packet-mode behavior
     private val timing by enumChoice("Timing", Timing.SEQUENTIAL)
     private val rebreak by enumChoice("Rebreak", Rebreak.OFF)
-    private val startMode by enumChoice("StartMode", StartMode.NONE)
+    private val awaitAutoCrystal by boolean("AwaitAutoCrystal", true)
+    private val instantAsync by boolean("InstantAsync", true)
+    private val doubleMine by boolean("DoubleMine", false)
+    private val doubleMinePacketOrder by enumChoice("DoubleMinePacketOrder", DoubleMinePacketOrder.NEW)
+    private val startMode by enumChoice("StartMode", StartMode.ABORT)
     private val factor by float("Factor", 1f, 0.5f..3f)
     private val rotate by boolean("Rotate", true)
     private val await by boolean("Await", true)
@@ -129,11 +132,25 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
 
     private val rotations = tree(RotationsValueGroup(this))
 
-    private var action: MineAction? = null
+    /** Currently tracked mining actions. Up to two when [doubleMine] is enabled. */
+    private val actions = LinkedList<MineAction>()
     private var swappedTool: InventoryItemSlot? = null
+
+    /** Last block the player actually clicked, used by double-mine eviction logic. */
+    private var lastClickedBlock: BlockPos? = null
+
+    /** Last block successfully broken (for getIgnoreBlocks fallback). */
+    private var lastBreakedBlock: BlockPos? = null
+    private var lastBreakTime = 0L
+
+    /** Prevents other code from swapping the hotbar while a break is in-flight. */
+    var hotBarLock = AtomicBoolean(false)
 
     /** Positions recently sent a break for (await/phase): pos -> time. */
     private val unconfirmedBreaks = ConcurrentHashMap<BlockPos, Long>()
+
+    /** Block positions explicitly asked to stop mining. */
+    private val stopRequests = mutableSetOf<BlockPos>()
 
     /** Tick-deferred tasks: (ticks remaining, action). Replaces hellhit's TaskScheduler. */
     private val scheduled = mutableListOf<Pair<Int, () -> Unit>>()
@@ -141,13 +158,16 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
     /** Lock for the tick-deferred [scheduled] list, which is written from the packet handler thread. */
     private val scheduledLock = Any()
 
-    override fun onDisabled() = reset()
+    override fun onDisabled() = reset(ResetReason.TOGGLE)
 
-    override fun onEnabled() = reset()
+    override fun onEnabled() = reset(ResetReason.TOGGLE)
 
-    private fun reset() {
-        action?.abort()
-        action = null
+    private fun reset(reason: ResetReason = ResetReason.TOGGLE) {
+        actions.forEach { it.reset(reason) }
+        actions.clear()
+        lastBreakedBlock = null
+        lastClickedBlock = null
+        hotBarLock.set(false)
         swappedTool = null
         synchronized(scheduledLock) {
             scheduled.clear()
@@ -180,7 +200,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
     }
 
     @Suppress("unused")
-    private val worldChangeHandler = handler<WorldChangeEvent> { reset() }
+    private val worldChangeHandler = handler<WorldChangeEvent> { reset(ResetReason.TOGGLE) }
 
     @Suppress("unused", "ReturnCount")
     private val tickHandler = handler<GameTickEvent> {
@@ -208,23 +228,20 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         }
 
         // Eating handling
-        if (player.isUsingItem) {
-            when (pauseEat) {
-                OnEating.PAUSE -> return@handler
-                OnEating.RESET -> {
-                    action?.abort()
-                    action = null
-                    return@handler
-                }
-                else -> {}
-            }
+        if (player.isUsingItem && pauseEat == OnEating.PAUSE) {
+            return@handler
+        }
+        if (player.isUsingItem && pauseEat == OnEating.RESET) {
+            reset(ResetReason.EATING)
+            return@handler
         }
 
-        action?.let { current ->
-            if (current.tick()) {
-                action = null
-            }
+        stopRequests.forEach { requested ->
+            actions.removeIf { it.pos == requested }
         }
+        stopRequests.clear()
+
+        actions.removeIf { it.update() }
     }
 
     @Suppress("unused")
@@ -234,25 +251,36 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         }
         event.cancelEvent()
 
-        if (action?.pos == event.pos) {
-            return@handler
-        }
-
-        action?.abort()
         val direction = (mc.hitResult as? BlockHitResult)?.direction ?: player.direction
-        action = MineAction(event.pos, direction)
-        player.swing(InteractionHand.MAIN_HAND)
+        startMine(event.pos, direction)
     }
 
     @Suppress("unused")
-    private val packetHandler = handler<PacketEvent> { event ->
+    private val receivePacketHandler = handler<PacketEvent> { event ->
+        if (event.origin != TransferOrigin.INCOMING) return@handler
+        val packet = event.packet
+        if (packet is ClientboundBlockUpdatePacket && rebreak == Rebreak.GRIM && instantAsync) {
+            if (packet.blockState.block == Blocks.OBSIDIAN) {
+                for (action in actions) {
+                    if (action.isInstantRemining() && action.pos == packet.pos &&
+                        (!cev(packet.pos) || !awaitAutoCrystal)
+                    ) {
+                        action.update(async = true)
+                    }
+                }
+            }
+        }
+    }
+
+    @Suppress("unused")
+    private val sendPacketHandler = handler<PacketEvent> { event ->
         if (event.origin == TransferOrigin.OUTGOING &&
             event.packet is ServerboundSetCarriedItemPacket &&
-            resetOnSwitch && switchMode != SwitchMode.Silent
+            resetOnSwitch && switchMode != SwitchMode.Silent && rebreak != Rebreak.GRIM
         ) {
             // Only reset if the server has actually been told a different hotbar slot.
             // Silent hotbar changes do not send this packet; they are filtered elsewhere.
-            schedule(0) { action?.restart() }
+            schedule(0) { actions.forEach { it.reset(ResetReason.SWITCH) } }
         }
     }
 
@@ -266,6 +294,70 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
     fun canPhase() = running && phase && mode == Mode.PACKET &&
         unconfirmedBreaks.any { System.currentTimeMillis() - it.value < 200 }
 
+    fun alreadyActing(blockPos: BlockPos) = actions.any { it.pos == blockPos }
+
+    fun startMine(pos: BlockPos, direction: Direction?) {
+        if (!canBreak(pos) || player.abilities.instabuild || mode == Mode.DAMAGE) return
+
+        if (!alreadyActing(pos)) {
+            if (!doubleMine) {
+                if (actions.isNotEmpty()) {
+                    actions.removeFirst().cancel()
+                }
+            }
+
+            if (doubleMine && actions.size >= 2) {
+                actions.first { it.pos == lastClickedBlock }.let {
+                    it.cancel()
+                    actions.remove(it)
+                }
+            }
+
+            lastClickedBlock = pos
+
+            if (actions.size >= 2) {
+                throw IllegalStateException("Already mining!")
+            } else {
+                actions.add(MineAction(pos, direction))
+            }
+            player.swing(InteractionHand.MAIN_HAND)
+        }
+    }
+
+    fun getIgnoreBlocks(targetAfter: Boolean = true): List<BlockPos> {
+        if (actions.isEmpty()) {
+            return emptyList()
+        }
+        if (actions.size == 1 && validMineIgnore(actions.first())) {
+            return listOf(actions.first().pos)
+        }
+        if (actions.size == 2) {
+            val last = actions.first { it.pos == lastClickedBlock }
+            if (validMineIgnore(last)) {
+                return listOf(actions.first().pos, last.pos)
+            }
+        }
+        val recentlyBroken = System.currentTimeMillis() - lastBreakTime < 200 && lastBreakedBlock != null
+        if (recentlyBroken && targetAfter) {
+            return listOf(lastBreakedBlock!!)
+        }
+        return emptyList()
+    }
+
+    private fun validMineIgnore(action: MineAction) =
+        action.progress < 1f &&
+            action.progress + (action.progress - action.prevProgress) * 2.5f >= 1f &&
+            !world.isEmptyBlock(action.pos)
+
+    private fun cev(bp: BlockPos): Boolean {
+        val target = ModuleAutoCrystal.target
+        return ModuleAutoCrystal.running && target != null && bp.y > target.y + 1
+    }
+
+    private fun stopMining(pos: BlockPos) {
+        stopRequests.add(pos)
+    }
+
     // --- Helpers --------------------------------------------------------------------------------
 
     private fun canBreak(pos: BlockPos): Boolean {
@@ -273,7 +365,8 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         if (state.isAir || state.block.defaultDestroyTime() == -1f) {
             return false
         }
-        return player.eyePosition.distanceTo(Vec3.atCenterOf(pos)) <= player.blockInteractionRange() + 0.5
+        return player.eyePosition.distanceTo(Vec3.atCenterOf(pos)) <= player.blockInteractionRange() + 0.5 ||
+            (doubleMine && pos != lastClickedBlock)
     }
 
     private fun faceOf(pos: BlockPos): Direction {
@@ -331,7 +424,11 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         return (if (speedValue < 0f) 0f else speedValue) * factor
     }
 
-    private fun switchTo(tool: ItemSlot?) {
+    /**
+     * @param from Original slot index for [SwitchMode.Alternative] swap-back.
+     *        -1 means "use the tool slot itself".
+     */
+    private fun switchTo(tool: ItemSlot?, from: Int = -1) {
         when (tool) {
             is HotbarItemSlot -> tool.hotbarIndex?.let { idx ->
                 when (switchMode) {
@@ -342,14 +439,23 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
 
             is InventoryItemSlot -> {
                 swappedTool = tool
+                val sourceSlot = if (from != -1) {
+                    // Alternative mode may ask to swap the original inventory slot back,
+                    // not necessarily the currently best tool.
+                    InventoryItemSlot(from)
+                } else {
+                    tool
+                }
                 InventoryAction.Click.performSwap(
-                    from = tool,
+                    from = sourceSlot,
                     to = HotbarItemSlot(player.inventory.selectedSlot),
                 ).performAction()
             }
 
             else -> {}
         }
+        ModuleAutoCrystal.bilateralLock.set(false)
+        hotBarLock.set(false)
     }
 
     private fun switchBack(prevSlot: Int) {
@@ -371,6 +477,8 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
 
     private fun send(packet: ServerboundPlayerActionPacket) = network.send(packet)
 
+    private fun sendSwing() = network.send(ServerboundSwingPacket(InteractionHand.MAIN_HAND))
+
     private fun timingPriority(): Priority = when (timing) {
         Timing.VANILLA -> Priority.IMPORTANT_FOR_USAGE_1
         Timing.SEQUENTIAL -> Priority.IMPORTANT_FOR_USAGE_2
@@ -378,6 +486,10 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
     }
 
     private fun replaceBlock(pos: BlockPos): Boolean {
+        if (hotBarLock.get()) {
+            return false
+        }
+
         val slot = Slots.Hotbar.findSlot { stack ->
             val item = stack.item
             item is BlockItem && replaceBlocks.contains(item.block)
@@ -395,8 +507,6 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             if (world.isEmptyBlock(neighbor)) continue
             val clickPoint = Vec3.atCenterOf(neighbor)
             if (clickPoint.distanceTo(eye) > placeRange) continue
-            // Raytrace from the player to the neighbor block face; use the opposite
-            // direction so the placed block ends up in `pos`.
             val hit = raytraceBlock(
                 range = placeRange,
                 rotation = Rotation.lookingAt(point = clickPoint, from = eye),
@@ -432,232 +542,341 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         if (!render || mode != Mode.PACKET) {
             return@handler
         }
-        val current = action ?: return@handler
-        if (world.isEmptyBlock(current.pos)) {
-            return@handler
-        }
 
-        val f = (current.prevProgress + (current.progress - current.prevProgress) * event.partialTicks)
-            .coerceIn(0f, 1f)
-        val x = current.pos.x.toDouble()
-        val y = current.pos.y.toDouble()
-        val z = current.pos.z.toDouble()
-        val inset = (1.0 - f) * 0.5
-        val box = when (renderMode) {
-            RenderMode.BLOCK -> AABB(current.pos)
-            RenderMode.GROW -> AABB(x, y, z, x + 1, y + f, z + 1)
-            RenderMode.SHRINK -> AABB(
-                x + inset, y + inset, z + inset,
-                x + 1 - inset, y + 1 - inset, z + 1 - inset,
-            )
-        }
-        val face = startColor.interpolateTo(endColor, f.toDouble())
-        val outline = startColor.alpha(255).interpolateTo(endColor.alpha(255), f.toDouble())
+        actions.forEach { current ->
+            if (world.isEmptyBlock(current.pos)) {
+                return@forEach
+            }
 
-        renderEnvironmentForWorld(event.matrixStack) {
-            withPositionRelativeToCamera {
-                drawBox(box, face, outline)
+            val f = (current.prevProgress + (current.progress - current.prevProgress) * event.partialTicks)
+                .coerceIn(0f, 1f)
+            val x = current.pos.x.toDouble()
+            val y = current.pos.y.toDouble()
+            val z = current.pos.z.toDouble()
+            val inset = (1.0 - f) * 0.5
+            val box = when (renderMode) {
+                RenderMode.BLOCK -> AABB(current.pos)
+                RenderMode.GROW -> AABB(x, y, z, x + 1, y + f, z + 1)
+                RenderMode.SHRINK -> AABB(
+                    x + inset, y + inset, z + inset,
+                    x + 1 - inset, y + 1 - inset, z + 1 - inset,
+                )
+            }
+            val face = startColor.interpolateTo(endColor, f.toDouble())
+            val outline = startColor.alpha(255).interpolateTo(endColor.alpha(255), f.toDouble())
+
+            renderEnvironmentForWorld(event.matrixStack) {
+                withPositionRelativeToCamera {
+                    drawBox(box, face, outline)
+                }
             }
         }
     }
-
     // --- Mine action ----------------------------------------------------------------------------
 
-    class MineAction(val pos: BlockPos, initialDirection: Direction) {
+    class MineAction(val pos: BlockPos, direction: Direction?) {
         var progress = 0f
             private set
         var prevProgress = 0f
             private set
-        private var started = false
-        private var brokenOnce = false
+
+        private val groundStates = ArrayDeque<Boolean>()
+        var mineBreaks = 0
         private var lastStartAt = 0L
+        private var lastResendAt = 0L
+
+        private val mine = ModuleSpeedMine
 
         init {
-            sendStart(initialDirection)
+            start(direction)
         }
 
-        private fun sendStart(dir: Direction) {
-            val prevSlot = player.inventory.selectedSlot
-            // SwapTiming.ALWAYS: hold the proper tool during the start packets, then swap back
-            if (swapTiming == SwapTiming.ALWAYS && switchTool) {
-                switchTo(toolSlot(pos))
+        private fun start(direction: Direction?) {
+            val startDirection = direction ?: mine.player.direction
+            val prevSlot = mine.player.inventory.selectedSlot
+            val pickSlot = mine.toolSlot(pos)
+
+            if (mine.swapTiming == SwapTiming.ALWAYS && mine.switchTool) {
+                if (pickSlot == null) return
+                mine.switchTo(pickSlot, -1)
             }
 
-            sequenced { seq ->
-                ServerboundPlayerActionPacket(
-                    ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, pos, dir, seq
-                )
-            }
-            // Anticheat-specific opener after START (Abort / Stop / nothing)
-            when (startMode) {
-                StartMode.ABORT -> schedule(1) {
-                    send(
-                        ServerboundPlayerActionPacket(
-                            ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK, pos, Direction.DOWN
-                        )
-                    )
-                }
-                StartMode.STOP -> schedule(1) {
-                    sequenced { seq ->
-                        ServerboundPlayerActionPacket(
-                            ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, pos, dir, seq
-                        )
+            sendStartSequence(startDirection)
+
+            if (mine.swapTiming == SwapTiming.ALWAYS && mine.switchTool) {
+                mine.hotBarLock.set(true)
+                if (mine.swapDelay) {
+                    mine.schedule(1) {
+                        mine.switchBack(prevSlot)
+                        mine.hotBarLock.set(false)
                     }
-                }
-                StartMode.NONE -> {}
-            }
-
-            if (swapTiming == SwapTiming.ALWAYS && switchTool) {
-                if (swapDelay) {
-                    schedule(1) { switchBack(prevSlot) }
                 } else {
-                    switchBack(prevSlot)
+                    mine.switchBack(prevSlot)
+                    mine.hotBarLock.set(false)
                 }
             }
 
-            started = true
             progress = 0f
             prevProgress = 0f
             lastStartAt = System.currentTimeMillis()
         }
 
-        /** Advances mining; returns true when finished and the action should be dropped. */
-        @Suppress("ReturnCount")
-        fun tick(): Boolean {
-            if (world.isEmptyBlock(pos)) {
-                if (rebreak != Rebreak.INSTANT) {
-                    return true
+        private fun sendStartSequence(startDirection: Direction) {
+            if (mine.doubleMine) {
+                sendDoubleMineStart(startDirection)
+            } else {
+                mine.sequenced { seq ->
+                    ServerboundPlayerActionPacket(
+                        ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, pos, startDirection, seq
+                    )
                 }
-                started = false
+                when (mine.startMode) {
+                    StartMode.ABORT -> mine.schedule(1) {
+                        mine.send(
+                            ServerboundPlayerActionPacket(
+                                ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK, pos, Direction.DOWN
+                            )
+                        )
+                    }
+                    StartMode.STOP -> mine.schedule(1) {
+                        mine.sequenced { seq ->
+                            ServerboundPlayerActionPacket(
+                                ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, pos, startDirection, seq
+                            )
+                        }
+                    }
+                    StartMode.NONE -> {}
+                }
+            }
+        }
+
+        private fun sendDoubleMineStart(startDirection: Direction) {
+            if (mine.doubleMinePacketOrder == DoubleMinePacketOrder.NEW) {
+                mine.sequenced { seq ->
+                    ServerboundPlayerActionPacket(
+                        ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, pos, startDirection, seq
+                    )
+                }
+                mine.send(
+                    ServerboundPlayerActionPacket(
+                        ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK,
+                        pos.offset(0, 500, 0),
+                        Direction.DOWN
+                    )
+                )
+            } else {
+                mine.sequenced { seq ->
+                    ServerboundPlayerActionPacket(
+                        ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, pos, startDirection, seq
+                    )
+                }
+                mine.sequenced { seq ->
+                    ServerboundPlayerActionPacket(
+                        ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, pos, startDirection, seq
+                    )
+                }
+            }
+
+            mine.sequenced { seq ->
+                ServerboundPlayerActionPacket(
+                    ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, pos, startDirection, seq
+                )
+            }
+        }
+
+        private fun shouldResend(now: Long): Boolean =
+            progress == 0f && prevProgress == -1f && mine.mode == Mode.PACKET &&
+                now - lastResendAt > mine.retryDelay &&
+                !(mineBreaks > 0 && mine.rebreak == Rebreak.GRIM &&
+                    (pos == mine.lastClickedBlock || mine.actions.size <= 1))
+
+        /** Advances mining; returns true when the action should be removed. */
+        @Suppress("ReturnCount", "CognitiveComplexMethod", "LongMethod")
+        fun update(async: Boolean = false): Boolean {
+            val dir = mine.faceOf(pos)
+            val firstActive = mine.actions.firstOrNull { !mine.world.isEmptyBlock(it.pos) }
+            val instantRemining = isInstantRemining()
+            val tool = mine.toolSlot(pos)
+
+            if (mineBreaks > 0 && mine.doubleMine && pos != mine.lastClickedBlock) {
+                cancel()
+                return true
+            }
+
+            if (!mine.canBreak(pos)) {
+                cancel()
+                return true
+            }
+
+            if (mine.world.isEmptyBlock(pos)) {
                 progress = 0f
                 prevProgress = -1f
-                return false
+                groundStates.add(mine.player.onGround())
+                return pos != mine.lastClickedBlock && mine.actions.size > 1
             }
 
-            if (!canBreak(pos)) {
-                return rebreak != Rebreak.INSTANT
-            }
-
-            // Instant re-break: block is back — break it now (START + STOP same tick)
-            if (rebreak == Rebreak.INSTANT && brokenOnce) {
-                finish(withStart = true)
-                started = false
-                progress = 0f
-                prevProgress = -1f
-                return false
-            }
-
-            if (!started) {
-                sendStart(faceOf(pos))
-                return false
-            }
-
-            // Re-send START periodically while stuck at 0 (server dropped the start)
-            if (progress == 0f && System.currentTimeMillis() - lastStartAt > retryDelay) {
-                sendStart(faceOf(pos))
-                player.swing(InteractionHand.MAIN_HAND)
-                return false
-            }
-
-            val state = world.getBlockState(pos)
-            val tool = toolSlot(pos)
-
-            prevProgress = progress
-            progress += strengthOf(pos, state, tool?.itemStack, player.onGround())
-
-            if (progress >= 1f) {
-                // Await: don't fire again on a block still pending confirmation
-                if (await && unconfirmedBreaks.containsKey(pos)) {
-                    progress = 1f
-                    prevProgress = 1f
-                    return false
+            val now = System.currentTimeMillis()
+            if (shouldResend(now)) {
+                if (groundStates.isEmpty() || mine.rebreak != Rebreak.NCP_AIR) {
+                    start(dir)
+                    mine.player.swing(InteractionHand.MAIN_HAND)
+                    lastResendAt = now
+                } else {
+                    val state = mine.world.getBlockState(pos)
+                    groundStates.forEach {
+                        prevProgress = progress
+                        progress += mine.strengthOf(pos, state, tool?.itemStack, it)
+                    }
                 }
-                finish(withStart = false)
-                brokenOnce = true
-                started = false
-                return rebreak != Rebreak.INSTANT
+                return false
+            }
+
+            if (tool == null) {
+                return false
+            }
+
+            if (mine.player.isUsingItem && mine.pauseEat == OnEating.GRIM) {
+                prevProgress = progress
+                progress += mine.strengthOf(pos, mine.world.getBlockState(pos), tool.itemStack, mine.player.onGround())
+                return false
+            }
+
+            if (progress >= 1 || instantRemining) {
+                val activeCount = mine.actions.count { !mine.world.isEmptyBlock(it.pos) }
+                val isBlockedDoubleMine = firstActive != null && firstActive == this && activeCount == 2
+                if (!isBlockedDoubleMine) {
+                    val state = mine.world.getBlockState(pos)
+                    val canBreakNow = !state.isAir && !state.liquid() &&
+                        (!mine.unconfirmedBreaks.containsKey(pos) || !mine.await)
+                    if (canBreakNow) {
+                        val doBreak = { if (!async) breakBlock(tool, mine.player.inventory.selectedSlot, dir) }
+
+                        if (mine.rotate) {
+                            val rotation = Rotation.lookingAt(
+                                point = Vec3.atCenterOf(pos).add(0.0, 0.5, 0.0),
+                                from = mine.player.eyePosition
+                            )
+                            RotationManager.setRotationTarget(
+                                rotation,
+                                considerInventory = false,
+                                valueGroup = mine.rotations,
+                                priority = mine.timingPriority(),
+                                provider = ModuleSpeedMine,
+                                whenReached = RestrictedSingleUseAction({ true }, doBreak),
+                            )
+                        }
+
+                        if (async || !mine.rotate) {
+                            doBreak()
+                        }
+                    }
+                }
+            } else {
+                prevProgress = progress
+                progress += mine.strengthOf(pos, mine.world.getBlockState(pos), tool.itemStack, mine.player.onGround())
             }
             return false
         }
 
-        private fun finish(withStart: Boolean) {
-            val prevSlot = player.inventory.selectedSlot
-            val dir = faceOf(pos)
-            val tool = toolSlot(pos)
+        fun isInstantRemining() = mineBreaks > 0 && mine.rebreak == Rebreak.GRIM &&
+            (!mine.cev(pos) || !mine.awaitAutoCrystal || mine.unconfirmedBreaks.containsKey(pos)) &&
+            (pos == mine.lastClickedBlock || mine.actions.size <= 1)
 
-            val completeBreak = {
-                switchTo(tool)
-                sequenced { seq ->
+        private fun breakBlock(tool: ItemSlot, prevSlot: Int, dir: Direction) {
+            mine.switchTo(tool, -1)
+            mine.hotBarLock.set(true)
+
+            mine.sequenced { seq ->
+                ServerboundPlayerActionPacket(
+                    ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, pos, dir, seq
+                )
+            }
+
+            if (mine.rebreak == Rebreak.NCP_AIR) {
+                mine.send(
+                    ServerboundPlayerActionPacket(
+                        ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK, pos, Direction.DOWN
+                    )
+                )
+                mine.sequenced { seq ->
                     ServerboundPlayerActionPacket(
                         ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, pos, dir, seq
                     )
                 }
-                unconfirmedBreaks[pos] = System.currentTimeMillis()
-
-                if (autoCrystalIntegration) {
-                    ModuleAutoCrystal.awaitingDrop[pos] = System.currentTimeMillis()
-                }
-
-                if (replace && rebreak != Rebreak.INSTANT) {
-                    replaceBlock(pos)
-                }
-
-                if (swapDelay) {
-                    schedule(1) { switchBack(prevSlot) }
-                } else {
-                    switchBack(prevSlot)
+                mine.sequenced { seq ->
+                    ServerboundPlayerActionPacket(
+                        ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, pos, dir, seq
+                    )
                 }
             }
 
-            val send = {
-                switchTo(tool)
-                if (withStart) {
-                    sequenced { seq ->
-                        ServerboundPlayerActionPacket(
-                            ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, pos, dir, seq
-                        )
-                    }
-                    // Grim/NCP flag same-tick START/STOP; defer the completion.
-                    schedule(1) { completeBreak() }
-                } else {
-                    completeBreak()
-                }
+            if (mine.autoCrystalIntegration) {
+                ModuleAutoCrystal.awaitingDrop[pos] = System.currentTimeMillis()
             }
 
-            if (rotate) {
-                val rotation = Rotation.lookingAt(point = Vec3.atCenterOf(pos), from = player.eyePosition)
-                RotationManager.setRotationTarget(
-                    rotation,
-                    considerInventory = false,
-                    valueGroup = rotations,
-                    priority = timingPriority(),
-                    provider = ModuleSpeedMine,
-                    whenReached = RestrictedSingleUseAction({ true }) { send() },
-                )
+            groundStates.clear()
+            mine.sendSwing()
+
+            val delay = if ((mine.doubleMine && mineBreaks < 1) || mine.swapDelay) 1 else 0
+            if (delay != 0) {
+                mine.schedule(delay) { mine.switchBack(prevSlot) }
             } else {
-                send()
+                mine.switchBack(prevSlot)
+            }
+
+            mine.lastBreakTime = System.currentTimeMillis()
+            mine.lastBreakedBlock = pos
+
+            mineBreaks++
+            mine.unconfirmedBreaks[pos] = System.currentTimeMillis()
+
+            prevProgress = 0f
+            progress = prevProgress
+
+            if (mine.replace && !mine.hotBarLock.get() && !mine.doubleMine) {
+                if (mine.replaceBlock(pos)) {
+                    mine.stopMining(pos)
+                }
             }
         }
 
         /** Reset progress and re-open the break (used by reset-on-switch). */
-        fun restart() {
-            if (world.isEmptyBlock(pos)) {
+        fun reset(reason: ResetReason) {
+            groundStates.clear()
+            val dir = mine.faceOf(pos)
+
+            if (reason == ResetReason.SWITCH && mine.rebreak == Rebreak.NCP_AIR && mine.world.isEmptyBlock(pos)) {
+                progress = 0f
+                prevProgress = progress
+                mine.sequenced { seq ->
+                    ServerboundPlayerActionPacket(
+                        ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, pos, dir, seq
+                    )
+                }
                 return
             }
-            send(
+
+            if (progress == 0f && prevProgress == 0f) return
+
+            progress = 0f
+            prevProgress = progress
+            mine.send(
                 ServerboundPlayerActionPacket(
                     ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK, pos, Direction.DOWN
                 )
             )
-            sendStart(faceOf(pos))
+            start(dir)
         }
 
-        fun abort() {
-            send(
-                ServerboundPlayerActionPacket(
-                    ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK, pos, Direction.DOWN
+        fun cancel() {
+            groundStates.clear()
+            if (progress != 0f || prevProgress != 0f) {
+                mine.send(
+                    ServerboundPlayerActionPacket(
+                        ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK, pos, Direction.DOWN
+                    )
                 )
-            )
+            }
         }
     }
 
@@ -675,6 +894,8 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
     enum class Rebreak(override val tag: String) : Tagged {
         OFF("Off"),
         INSTANT("Instant"),
+        GRIM("Grim"),
+        NCP_AIR("NCPAir"),
     }
 
     enum class StartMode(override val tag: String) : Tagged {
@@ -705,5 +926,16 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         BLOCK("Block"),
         GROW("Grow"),
         SHRINK("Shrink"),
+    }
+
+    enum class DoubleMinePacketOrder(override val tag: String) : Tagged {
+        OLD("Old"),
+        NEW("New"),
+    }
+
+    enum class ResetReason {
+        SWITCH,
+        TOGGLE,
+        EATING,
     }
 }

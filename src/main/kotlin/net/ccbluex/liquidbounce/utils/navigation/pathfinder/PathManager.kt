@@ -90,8 +90,9 @@ object PathManager : EventListener {
     private var onArrive: (() -> Unit)? = null
     private var onFailed: ((Status) -> Unit)? = null
 
-    // Coroutine scope for background calculation
-    private val calcScope = CoroutineScope(Dispatchers.Default + SupervisorJob() + CoroutineName("PathManager"))
+    // Coroutine scope for background calculation. Recreated on stop() so cancelled coroutines
+    // from a previous world/session cannot leak or interfere with new path requests.
+    private var calcScope = CoroutineScope(Dispatchers.Default + SupervisorJob() + CoroutineName("PathManager"))
     private var calcJob: Job? = null
     private val calcInFlight = AtomicBoolean(false)
 
@@ -145,6 +146,10 @@ object PathManager : EventListener {
 
     fun stop() {
         cancelCalc()
+        // Cancel the entire old calculation scope and replace it so any in-flight or queued
+        // coroutines from the previous session cannot keep running after stop().
+        calcScope.cancel()
+        calcScope = CoroutineScope(Dispatchers.Default + SupervisorJob() + CoroutineName("PathManager"))
         executor = null
         currentPath = null
         currentGoal = null
