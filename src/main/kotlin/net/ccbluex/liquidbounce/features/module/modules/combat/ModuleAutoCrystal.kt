@@ -207,7 +207,7 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
 
             val crystal = targetCrystal
             if (crystal != null && breakTimer >= breakDelay) {
-                aimAt(crystal.boundingBox.center)
+                aimAtIfChanged(crystal.boundingBox.center)
                 attackCrystal(crystal)
                 breakTimer = 0
                 brokeThisTick = true
@@ -560,22 +560,24 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
         if (!rateLimit()) return
 
         val dir = faceOf(pos)
-        aimAt(pos.center)
+        aimAtIfChanged(pos.center)
+        player.swing(InteractionHand.MAIN_HAND)
 
-        network.send(
+        interaction.startPrediction(world) { seq ->
             net.minecraft.network.protocol.game.ServerboundPlayerActionPacket(
                 net.minecraft.network.protocol.game.ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK,
-                pos, dir
+                pos, dir, seq
             )
-        )
+        }
+
         // Grim and NCP both flag same-tick START/STOP pairs for blocks that were not recently targeted.
         schedule(1) {
-            network.send(
+            interaction.startPrediction(world) { seq ->
                 net.minecraft.network.protocol.game.ServerboundPlayerActionPacket(
                     net.minecraft.network.protocol.game.ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK,
-                    pos, dir
+                    pos, dir, seq
                 )
-            )
+            }
         }
     }
 
@@ -634,9 +636,21 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
         val hitResult = BlockHitResult(hitVec, Direction.UP, pos, false)
 
         aimAtIfChanged(hitVec)
+
+        val prevSlot = player.inventory.selectedSlot
+        val slot = findHotbarSlot(Items.END_CRYSTAL)
+        if (hand == InteractionHand.MAIN_HAND && slot != -1 && slot != prevSlot) {
+            player.inventory.selectedSlot = slot
+            player.connection.sendHeldItemChange(slot)
+        }
         ensureHeldItemSynced(hand)
 
         interaction.useItemOn(player, hand, hitResult)
+
+        if (hand == InteractionHand.MAIN_HAND && player.inventory.selectedSlot != prevSlot) {
+            player.inventory.selectedSlot = prevSlot
+            player.connection.sendHeldItemChange(prevSlot)
+        }
     }
 
     private fun placeBlock(pos: BlockPos, slot: Int) {
@@ -662,11 +676,11 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
             side.stepZ * 0.5
         )
 
+        aimAtIfChanged(hitVec)
+
         val prevSlot = player.inventory.selectedSlot
         player.inventory.selectedSlot = slot
         player.connection.sendHeldItemChange(slot)
-
-        aimAtIfChanged(hitVec)
 
         val hit = BlockHitResult(hitVec, side, neighbor, false)
         interaction.useItemOn(player, InteractionHand.MAIN_HAND, hit)
@@ -679,13 +693,7 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
         if (!rateLimit()) return
 
         aimAtIfChanged(crystal.boundingBox.center)
-
-        if (throughWalls) {
-            // HIDE_CLIENT sends the server swing but hides the client animation.
-            attackEntity(crystal, SwingMode.HIDE_CLIENT)
-        } else {
-            interaction.attack(player, crystal)
-        }
+        attackEntity(crystal, SwingMode.HIDE_CLIENT)
     }
 
     /**
@@ -747,7 +755,7 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
 
     private fun aimAtIfChanged(vec: Vec3) {
         val rotation = Rotation.lookingAt(point = vec, from = player.eyePosition)
-        if (RotationManager.serverRotation.equals(rotation)) {
+        if (RotationManager.serverRotation.approximatelyEquals(rotation, tolerance = 1.5f)) {
             return
         }
         aimAt(vec)
