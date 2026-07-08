@@ -64,6 +64,15 @@ object ModuleCriticals : ClientModule("Criticals", ModuleCategories.COMBAT) {
         )
     }.apply(::tagBy)
 
+    // --- "Always" crit-mode leniency (KillAura gate) ---
+    // In ALWAYS mode KillAura only swings when a crit is physically possible. The vanilla gate is
+    // strict (cooldown must be >90% charged and the player must not sprint), so with fast weapons /
+    // high CPS / while sprinting it skips a lot of swings. These knobs relax that gate: swing once
+    // the cooldown reaches [alwaysCritTolerance] and (optionally) while sprinting — more hits land,
+    // at the cost of some of them not actually being crits.
+    private val alwaysCritTolerance by float("AlwaysCritTolerance", 0.7f, 0.0f..1.0f)
+    private val alwaysWhileSprinting by boolean("AlwaysWhileSprinting", true)
+
     object WhenSprinting : ToggleableValueGroup(ModuleCriticals, "WhenSprinting", false) {
 
         enum class StopSprintingMode(override val tag: String) : Tagged {
@@ -167,11 +176,16 @@ object ModuleCriticals : ClientModule("Criticals", ModuleCategories.COMBAT) {
             return when (this) {
                 IGNORE -> true
                 SMART -> !shouldWaitForCrit(target, ignoreState = true)
-                // Always: attack whenever a crit is physically possible (airborne + full cooldown).
-                // The fallDistance check is intentionally dropped here so KillAura does not skip
-                // swings while the player is still rising; the server will still only apply crit
-                // damage during the falling part of the jump.
-                ALWAYS -> canDoCriticalHit(ignoreOnGround = true)
+                // Always: attack whenever a crit is physically possible. The fallDistance check is
+                // intentionally dropped here so KillAura does not skip swings while the player is
+                // still rising; the server will still only apply crit damage during the falling
+                // part of the jump. Cooldown/sprint strictness is relaxed by [alwaysCritTolerance]
+                // and [alwaysWhileSprinting] so it lands more hits (trading some real crits).
+                ALWAYS -> canDoCriticalHit(
+                    ignoreOnGround = true,
+                    ignoreSprint = alwaysWhileSprinting,
+                    cooldownThreshold = alwaysCritTolerance
+                )
             }
         }
 
@@ -220,8 +234,12 @@ object ModuleCriticals : ClientModule("Criticals", ModuleCategories.COMBAT) {
         return blockingConditions.none { it }
     }
 
-    fun canDoCriticalHit(ignoreOnGround: Boolean = false, ignoreSprint: Boolean = false) =
-        allowsCriticalHit(ignoreOnGround) && player.getAttackStrengthScale(0.5f) > 0.9f &&
+    fun canDoCriticalHit(
+        ignoreOnGround: Boolean = false,
+        ignoreSprint: Boolean = false,
+        cooldownThreshold: Float = 0.9f
+    ) =
+        allowsCriticalHit(ignoreOnGround) && player.getAttackStrengthScale(0.5f) > cooldownThreshold &&
             (!player.isSprinting || ignoreSprint)
 
     fun wouldDoCriticalHit(ignoreSprint: Boolean = false) =
