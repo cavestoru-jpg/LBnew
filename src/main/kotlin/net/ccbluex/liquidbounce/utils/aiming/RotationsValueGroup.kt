@@ -29,12 +29,12 @@ import net.ccbluex.liquidbounce.utils.aiming.features.processors.JitterRotationP
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.ShortStopRotationProcessor
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.AccelerationAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.AiAngleSmooth
+import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.ChaoticAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.HumanAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.InterpolationAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.LinearAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.NaturalAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.SigmoidAngleSmooth
-import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.StochasticAngleSmooth
 import net.ccbluex.liquidbounce.utils.client.RestrictedSingleUseAction
 import net.minecraft.world.entity.Entity
 
@@ -57,18 +57,16 @@ open class RotationsValueGroup(
             interpolationAngleSmooth,
             AccelerationAngleSmooth(it),
             HumanAngleSmooth(it),
-            StochasticAngleSmooth(it),
+            ChaoticAngleSmooth(it),
             NaturalAngleSmooth(it),
             if (combatSpecific) AiAngleSmooth(it, interpolationAngleSmooth ?: linearAngleSmooth) else null
         ).toTypedArray()
     }
 
-    val isStochasticActive: Boolean
-        get() = angleSmooth.activeMode is StochasticAngleSmooth
-
     /**
      * True when the active smoother wants a randomized (fanned) aim anchor rather than the single
-     * deterministic best point — currently Human and Stochastic. See [AngleSmooth.prefersFannedAimPoint].
+     * deterministic best point — currently Human, Chaotic and Natural.
+     * See [AngleSmooth.prefersFannedAimPoint].
      */
     val prefersFannedAimPoint: Boolean
         get() = angleSmooth.activeMode.prefersFannedAimPoint

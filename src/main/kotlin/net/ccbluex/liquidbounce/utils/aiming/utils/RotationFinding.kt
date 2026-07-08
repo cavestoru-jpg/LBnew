@@ -693,7 +693,7 @@ private fun pointOnSide(side: Direction, x: Double, y: Double, vec: Vec3): Vec3 
 }
 
 /**
- * Multi-point fanning aim picker for the [Stochastic] angle-smooth path.
+ * Multi-point fanning aim picker for the Chaotic/Human angle-smooth path.
  *
  * Samples [pointCount] uniformly-distributed candidate points across [box] (with an inset margin
  * so we never aim at the very edge where a single-pixel mismatch turns into a miss), raytraces
@@ -702,7 +702,7 @@ private fun pointOnSide(side: Direction, x: Double, y: Double, vec: Vec3): Vec3 
  * [currentRotation] at random.
  *
  * Why fanning: the regular [raytraceBox] path always picks the *single* best preferred spot, so
- * a strong humanizer like Stochastic ends up aiming at a deterministic spot every click. Fanning
+ * a strong humanizer like Chaotic ends up aiming at a deterministic spot every click. Fanning
  * gives the rotation a small grab-bag of equally-good spots so the click target shifts each
  * attack while the aim path stays on the hitbox.
  *

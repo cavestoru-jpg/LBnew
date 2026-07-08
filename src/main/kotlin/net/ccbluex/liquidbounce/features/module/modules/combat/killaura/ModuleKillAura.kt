@@ -255,7 +255,7 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
     private val isInSprintRecoveryWindow: Boolean
         get() = (mc.player?.tickCount ?: Int.MAX_VALUE) < sprintBlockUntilTick
 
-    // Fanned aim anchor (Human/Stochastic smoothers), held as box-relative proportions so it
+    // Fanned aim anchor (Human/Chaotic smoothers), held as box-relative proportions so it
     // tracks the moving target between re-rolls instead of teleporting to a fresh random spot
     // every tick. Per-tick re-rolling kept path-based smoothers from ever converging on the
     // hitbox (the "rotation goes strange / never locks on" bug). Re-rolled on a short window.
@@ -473,7 +473,7 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
         debugGeometry("Box") { ModuleDebug.DebuggedBox(point.box, Color4b.ORANGE.with(a = 90)) }
         debugGeometry("Point") { ModuleDebug.DebuggedPoint(point.pos, Color4b.WHITE, size = 0.1) }
 
-        // Strong humanizers (Human, Stochastic) get a fanning aim-point picker: many random spots
+        // Strong humanizers (Human, Chaotic) get a fanning aim-point picker: many random spots
         // on the hitbox, then a random pick from the few closest to the current rotation. The
         // chosen anchor is HELD (as box-relative proportions, so it tracks the moving target) for a
         // short window rather than re-rolled every tick — a per-tick re-roll gives the smoother a
