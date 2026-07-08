@@ -24,21 +24,11 @@ import org.jspecify.annotations.NullMarked;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.gen.Accessor;
 
-import java.util.Map;
-
 @NullMarked
 @Mixin(RenderSetup.class)
 public interface MixinRenderSetupAccessor {
 
     @Accessor
     RenderSetup.OutlineProperty getOutlineProperty();
-
-    /**
-     * The internal `Map<String, TextureBinding>` (TextureBinding is package-private). Values can be cast
-     * to {@link MixinTextureBindingAccessor} to read the bound texture {@code location()} Identifier -
-     * used by NebulaChams to rebuild an item render type from the original's atlas texture.
-     */
-    @Accessor("textures")
-    Map<String, Object> liquid_bounce$getTextureBindings();
 
 }

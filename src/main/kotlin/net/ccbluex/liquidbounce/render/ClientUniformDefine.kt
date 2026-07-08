@@ -39,9 +39,6 @@ enum class ClientUniformDefine(val uboName: String, val size: Int) {
     KILL_WAVE("u_KillWave", std140Size { vec4 + vec4 }),
     HAWEN_COMPOSITE("HawenCompositeData", std140Size { vec4 + vec4 + vec4 }),
     HAWEN_KAWASE("KawaseBlurData", std140Size { vec4 }),
-    SHADER_ESP_COMPOSITE("ShaderEspData", std140Size { vec4 + vec4 + vec4 }),
-    NEBULA_CHAMS("NebulaChamsData", std140Size { vec4 + vec4 + vec4 + vec4 + vec4 + vec4 }),
-    HAND_CHAMS("HandChamsData", std140Size { vec4 + vec4 + vec4 + vec4 }),
     ;
 
     fun label(): String = "${LiquidBounce.CLIENT_NAME} Uniform ${this.uboName} (${this.size}b)"

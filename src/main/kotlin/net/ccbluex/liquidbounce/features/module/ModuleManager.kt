@@ -214,8 +214,6 @@ import net.ccbluex.liquidbounce.features.module.modules.render.ModuleBlockESP
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleBlockOutline
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleBreadcrumbs
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleChams
-import net.ccbluex.liquidbounce.features.module.modules.render.ModuleNebulaChams
-import net.ccbluex.liquidbounce.features.module.modules.render.ModuleHandChams
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleClickGui
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleCombineMobs
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleCrystalView
@@ -261,7 +259,6 @@ import net.ccbluex.liquidbounce.features.module.modules.render.cameraclip.Module
 import net.ccbluex.liquidbounce.features.module.modules.render.crosshair.ModuleCrosshair
 import net.ccbluex.liquidbounce.features.module.modules.render.esp.ModuleESP
 import net.ccbluex.liquidbounce.features.module.modules.render.hats.ModuleHats
-import net.ccbluex.liquidbounce.features.module.modules.render.shaderesp.ModuleShaderEsp
 import net.ccbluex.liquidbounce.features.module.modules.render.hitfx.ModuleHitFX
 import net.ccbluex.liquidbounce.features.module.modules.render.murdermystery.ModuleMurderMystery
 import net.ccbluex.liquidbounce.features.module.modules.render.nametags.ModuleNametags
@@ -681,7 +678,6 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleDamageParticles,
             ModuleParticles,
             ModuleESP,
-            ModuleShaderEsp,
             ModuleLogoffSpot,
             ModuleFreeCam,
             ModuleSmoothCamera,
@@ -703,8 +699,6 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleAspect,
             ModuleAutoF5,
             ModuleChams,
-            ModuleNebulaChams,
-            ModuleHandChams,
             ModuleBedPlates,
             ModuleNoBob,
             ModuleNoFov,

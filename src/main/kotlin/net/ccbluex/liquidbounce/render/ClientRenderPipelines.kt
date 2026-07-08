@@ -482,20 +482,6 @@ object ClientRenderPipelines {
         withDepthStencilState(optional())
     }
 
-    /**
-     * ShaderEsp composite: blurred glow (`texture0`) + sharp silhouette (`texture1`).
-     * Enables inner/outer glow masking, an outline ring, and crisp chams.
-     */
-    val ShaderEspComposite = newPipeline("shader_esp_composite") {
-        screenQuadSnippet()
-        withFragmentShader(ClientShaders.Fragment.ShaderEspComposite)
-        withSampler("texture0")
-        withSampler("texture1")
-        withUniformBuffer(ClientUniformDefine.SHADER_ESP_COMPOSITE)
-        withColorTargetState(ColorTargetState(BlendFunction.TRANSLUCENT_PREMULTIPLIED_ALPHA))
-        withDepthStencilState(optional())
-    }
-
     @JvmField
     val HawenKawaseDown = newPipeline("hawen_kawase_down") {
         screenQuadSnippet()

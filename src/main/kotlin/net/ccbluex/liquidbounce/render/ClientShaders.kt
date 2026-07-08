@@ -69,9 +69,6 @@ sealed class ClientShaders(val type: ShaderType) : ShaderSource {
         @JvmField
         val KillWave = "kill_wave"("shaders/kill_effect/wave.vsh")
 
-        @JvmField
-        val NebulaChams = "nebula_chams"("shaders/nebulachams/nebula.vsh")
-
     }
 
     object Fragment : ClientShaders(ShaderType.FRAGMENT) {
@@ -129,15 +126,6 @@ sealed class ClientShaders(val type: ShaderType) : ShaderSource {
 
         @JvmField
         val HawenKawaseUp = "hawen_kawase_up"("shaders/hawenesp/kawase_up.fsh")
-
-        @JvmField
-        val ShaderEspComposite = "shader_esp_composite"("shaders/shaderesp/composite.fsh")
-
-        @JvmField
-        val NebulaChams = "nebula_chams"("shaders/nebulachams/nebula.fsh")
-
-        @JvmField
-        val HandChams = "hand_chams"("shaders/handchams/hand.fsh")
 
     }
 
