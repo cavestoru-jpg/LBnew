@@ -20,6 +20,7 @@
     import MutableListSetting from "../list/MutableListSetting.svelte";
     import ItemListSetting from "../list/ItemListSetting.svelte";
     import RegistryListSetting from "../list/RegistryListSetting.svelte";
+    import ItemSetting from "../ItemSetting.svelte";
     import ItemChooseSetting from "../ItemChooseSetting.svelte";
     import ItemsChooseSetting from "../ItemsChooseSetting.svelte";
     import GroupListSetting from "../GroupListSetting.svelte";
@@ -63,6 +64,8 @@
         <ItemListSetting {path} bind:setting={setting} on:change/>
     {:else if setting.valueType === "REGISTRY_LIST" }
         <RegistryListSetting {path} bind:setting={setting} on:change/>
+    {:else if setting.valueType === "ITEM" }
+        <ItemSetting {path} bind:setting={setting} on:change/>
     {:else if setting.valueType === "ITEM_CHOOSE" }
         <ItemChooseSetting {path} bind:setting={setting} on:change/>
     {:else if setting.valueType === "ITEMS_CHOOSE" }

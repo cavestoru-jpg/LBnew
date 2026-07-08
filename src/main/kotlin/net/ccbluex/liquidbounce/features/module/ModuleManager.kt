@@ -34,25 +34,32 @@ import net.ccbluex.liquidbounce.event.sequenceHandler
 import net.ccbluex.liquidbounce.event.tickUntil
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAimbot
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoAnchor
+import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoAnchor2
+import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoCart
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoClicker
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoCrystal
-import net.ccbluex.liquidbounce.features.module.modules.world.automobheal.AutoMobHeal
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoLeave
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoRod
-import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleBowPop
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoShoot
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoSwap
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoWeapon
+import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleBowPop
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleFakeLag
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleHitbox
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleKeepSprint
+import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleKnockbackDelay
+import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleKnockbackDisplace
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleMaceKill
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleNoMissCooldown
+import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleSpearLunge
+import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleSpearReach
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleSuperKnockback
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleSwordBlock
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleTickBase
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleTimerRange
+import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleTotemHit
 import net.ccbluex.liquidbounce.features.module.modules.combat.aimbot.ModuleAutoBow
+import net.ccbluex.liquidbounce.features.module.modules.world.automobheal.AutoMobHeal
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoarmor.ModuleAutoArmor
 import net.ccbluex.liquidbounce.features.module.modules.combat.backtrack.ModuleBacktrack
 import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.ModuleCriticals
@@ -480,9 +487,11 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
         val builtin = arrayOf(
             // Combat
             ModuleAimbot,
-            ModuleAutoArmor,
             ModuleAutoAnchor,
+            ModuleAutoAnchor2,
+            ModuleAutoArmor,
             ModuleAutoBow,
+            ModuleAutoCart,
             ModuleAutoClicker,
             ModuleAutoCrystal,
             AutoMobHeal,
@@ -495,10 +504,15 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleCriticals,
             ModuleHitbox,
             ModuleKillAura,
+            ModuleKnockbackDelay,
+            ModuleKnockbackDisplace,
             ModuleTpAura,
             ModuleSuperKnockback,
+            ModuleSpearReach,
+            ModuleSpearLunge,
             ModuleTimerRange,
             ModuleTickBase,
+            ModuleTotemHit,
             ModuleVelocity,
             ModuleBacktrack,
             ModuleSwordBlock,

@@ -167,7 +167,11 @@ object ModuleCriticals : ClientModule("Criticals", ModuleCategories.COMBAT) {
             return when (this) {
                 IGNORE -> true
                 SMART -> !shouldWaitForCrit(target, ignoreState = true)
-                ALWAYS -> wouldDoCriticalHit()
+                // Always: attack whenever a crit is physically possible (airborne + full cooldown).
+                // The fallDistance check is intentionally dropped here so KillAura does not skip
+                // swings while the player is still rising; the server will still only apply crit
+                // damage during the falling part of the jump.
+                ALWAYS -> canDoCriticalHit(ignoreOnGround = true)
             }
         }
 

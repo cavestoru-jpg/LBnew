@@ -58,7 +58,8 @@ export type ModuleSetting =
     | Vec3Setting
     | KeySetting
     | FileSetting
-    | CurveSetting;
+    | CurveSetting
+    | ItemSetting;
 
 export type File = string;
 
@@ -112,6 +113,9 @@ export interface TextSetting extends Setting<string> {
 }
 
 export interface ItemChooseSetting extends Setting<string> {
+}
+
+export interface ItemSetting extends Setting<string> {
 }
 
 export interface ItemsChooseSetting extends Setting<string[]> {
@@ -228,15 +232,15 @@ export interface PlayerData {
     selectedSlot: number;
     gameMode: string;
     health: number,
-    actualHealth: number;
-    maxHealth: number;
-    absorption: number;
-    yaw: number;
-    pitch: number;
-    armor: number;
-    food: number;
-    air: number;
-    maxAir: number;
+    actualHealth: number,
+    maxHealth: number,
+    absorption: number,
+    yaw: number,
+    pitch: number,
+    armor: number,
+    food: number,
+    air: number,
+    maxAir: number,
     experienceLevel: number;
     experienceProgress: number;
     effects: StatusEffect[];

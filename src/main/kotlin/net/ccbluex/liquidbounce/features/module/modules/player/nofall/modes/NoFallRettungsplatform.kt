@@ -47,7 +47,7 @@ internal object NoFallRettungsplatform : NoFallMode("Rettungsplatform") {
      * We are not checking for the item name, as there are different language options causing issues.
      */
     private val itemToPlatform
-        get() = Slots.OffhandWithHotbar.findClosestSlot(Items.BLAZE_ROD, Items.MAGMA_CREAM)
+        get() = Slots.OffhandWithHotbar.findClosestSlot(listOf(Items.BLAZE_ROD, Items.MAGMA_CREAM))
 
     @Suppress("unused")
     private val tickHandler = tickHandler {

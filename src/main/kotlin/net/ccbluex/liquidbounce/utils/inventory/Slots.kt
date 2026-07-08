@@ -25,18 +25,6 @@ import net.minecraft.world.item.Item
 import net.minecraft.world.item.ItemStack
 import java.util.function.Predicate
 
-fun <T : HotbarItemSlot> Iterable<T>.findClosestSlot(item: Item): T? =
-    findClosestSlot { it.item === item }
-
-fun <T : HotbarItemSlot> Iterable<T>.findClosestSlot(itemTag: TagKey<Item>): T? =
-    findClosestSlot { it.`is`(itemTag) }
-
-fun <T : HotbarItemSlot> Iterable<T>.findClosestSlot(vararg items: Item): T? =
-    findClosestSlot { it.item in items }
-
-fun <T : HotbarItemSlot> Iterable<T>.findClosestSlot(items: Collection<Item>): T? =
-    findClosestSlot { it.item in items }
-
 inline fun <T : HotbarItemSlot> Iterable<T>.findClosestSlot(predicate: (ItemStack) -> Boolean): T? {
     var candidate: T? = null
     for (slot in this) {
@@ -50,6 +38,15 @@ inline fun <T : HotbarItemSlot> Iterable<T>.findClosestSlot(predicate: (ItemStac
     return candidate
 }
 
+fun <T : HotbarItemSlot> Iterable<T>.findClosestSlot(item: Item): T? =
+    findClosestSlot { it.item === item }
+
+fun <T : HotbarItemSlot> Iterable<T>.findClosestSlot(itemTag: TagKey<Item>): T? =
+    findClosestSlot { stack -> stack.`is`(itemTag) }
+
+fun <T : HotbarItemSlot> Iterable<T>.findClosestSlot(items: Collection<Item>): T? =
+    findClosestSlot { it.item in items }
+
 class Slots<T : ItemSlot>(private val slots: List<T>) : List<T> by slots {
     val stacks: Array<ItemStack>
         get() = slots.mapToArray { it.itemStack }
@@ -58,6 +55,9 @@ class Slots<T : ItemSlot>(private val slots: List<T>) : List<T> by slots {
         get() = slots.mapToArray { it.itemStack.item }
 
     fun findSlot(item: Item): T? = findSlot { it.item === item }
+    fun findSlot(itemTag: TagKey<Item>): T? = findSlot { it.`is`(itemTag) }
+    fun findSlot(vararg items: Item): T? = findSlot { it.item in items }
+    fun findSlot(items: Collection<Item>): T? = findSlot { it.item in items }
 
     inline fun findSlot(predicate: (ItemStack) -> Boolean): T? {
         return if (mc.player == null) null else find { predicate(it.itemStack) }
