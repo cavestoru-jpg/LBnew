@@ -19,6 +19,7 @@
 package net.ccbluex.liquidbounce.features.module.modules.combat.killaura
 
 import com.google.gson.JsonObject
+import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
 import net.ccbluex.liquidbounce.config.types.list.Tagged
 
 import net.ccbluex.liquidbounce.event.events.RotationUpdateEvent
@@ -122,8 +123,25 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
      */
     internal var waitTicks = 0
 
+    /**
+     * Human reaction delay before the first strike. Once the aim first lands on a hittable target,
+     * KillAura waits a randomized [HitDelay.delay] (ms, sampled from-to) before the first hit, so a
+     * fresh engagement doesn't fire the instant the crosshair snaps on — it reacts like a person.
+     * Re-rolled every time a target is (re-)acquired; subsequent hits on the same locked target are
+     * governed by the normal clicker CPS, not this delay.
+     */
+    object HitDelay : ToggleableValueGroup(this, "HitDelay", false) {
+        val delay by intRange("Delay", 150..250, 0..2000, "ms")
+    }
+
+    // Nanotime the aim first became hittable this engagement (0 = not currently acquired), plus the
+    // reaction delay rolled for it.
+    private var aimAcquiredAt = 0L
+    private var rolledHitDelayMs = 0
+
     init {
         tree(KillAuraAutoBlock)
+        tree(HitDelay)
         tree(TargetRenderer(this) {
             targetTracker.target?.takeUnless { ModuleElytraTarget.isSameTargetRendering(it) }
         })
@@ -136,6 +154,7 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
         targetTracker.reset()
         failedHits.clear()
         KillAuraNotifyWhenFail.failedHitsIncrement = 0
+        resetHitDelay()
     }
 
     @Suppress("unused")
@@ -184,6 +203,9 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
         }
 
         if (target == null) {
+            // No target — reset the reaction timer so the next engagement re-rolls its delay.
+            resetHitDelay()
+
             val hasUnblocked = KillAuraAutoBlock.stopBlocking()
 
             // Deal with fake swing when there is no target
@@ -308,6 +330,9 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
 
         // Check if our target is in range, otherwise deal with auto block
         if (!isInRange) {
+            // Aim isn't on a hittable target — drop the reaction timer so re-acquiring re-rolls it.
+            resetHitDelay()
+
             if (KillAuraAutoBlock.enabled && KillAuraAutoBlock.onScanRange &&
                 player.squaredBoxedDistanceTo(target) <= range.scanRange.sq()) {
                 if (KillAuraClicker.ticksSinceLastClick >= KillAuraAutoBlock.reblockTicks) {
@@ -330,6 +355,15 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
         debugParameter("Valid Rotation") { rotation }
 
         val mainHandStack = player.mainHandItem
+
+        // Human reaction delay: hold the first strike of an engagement until the rolled delay has
+        // elapsed. Keep auto-blocking while we wait so the pause reads as a defensive beat.
+        if (!hitDelayElapsed()) {
+            if (KillAuraClicker.ticksSinceLastClick >= KillAuraAutoBlock.reblockTicks) {
+                KillAuraAutoBlock.startBlocking()
+            }
+            return
+        }
 
         // Attack enemy, according to the attack scheduler
         if (clicker.isClickTick && canAttackNow(target, mainHandStack) &&
@@ -598,6 +632,33 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
         val isInventoryBlockingAttack = (isInventoryOpen || isInContainerScreen) &&
             !ignoreOpenInventory && !simulateInventoryClosing
         return !isInventoryBlockingAttack
+    }
+
+    /**
+     * Reaction-delay gate. Called every tick the aim is on a hittable target: on the first such
+     * tick of an engagement it stamps [aimAcquiredAt] and rolls a delay from [HitDelay.delay];
+     * returns true only once that many milliseconds have elapsed. Disabled group = always ready.
+     */
+    private fun hitDelayElapsed(): Boolean {
+        if (!HitDelay.enabled) {
+            aimAcquiredAt = 0L
+            return true
+        }
+
+        val now = System.nanoTime()
+        if (aimAcquiredAt == 0L) {
+            aimAcquiredAt = now
+            rolledHitDelayMs = HitDelay.delay.random()
+        }
+
+        val elapsedMs = (now - aimAcquiredAt) / 1_000_000L
+        debugParameter("Hit Delay Left") { (rolledHitDelayMs - elapsedMs).coerceAtLeast(0L) }
+        return elapsedMs >= rolledHitDelayMs
+    }
+
+    /** Clears the reaction-delay timer so the next target acquisition re-rolls the delay. */
+    private fun resetHitDelay() {
+        aimAcquiredAt = 0L
     }
 
     enum class RaycastMode(override val tag: String) : Tagged {
