@@ -32,6 +32,7 @@ import java.util.concurrent.ThreadLocalRandom
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.pow
+import kotlin.math.sqrt
 
 /**
  * Chaotic — human-motor-model rotation. Instead of stacking random multipliers on a factor curve,
@@ -62,6 +63,24 @@ import kotlin.math.pow
  *    session, so the profile is heavily randomized tick-to-tick yet looks like one consistent
  *    person across a fight instead of a bot re-rolling everything.
  *
+ * **Anti-pattern (resistance to an ML classifier trained on movement traces)**
+ * A neural net doesn't look at single ticks — it fits the *statistics* of a trace. The cheap,
+ * robust tells a classifier grabs first are: a flat (white) noise spectrum, stationary parameter
+ * distributions, perfectly independent yaw/pitch axes, and an aim error that is zero-mean white
+ * (i.e. the crosshair sits on the geometric optimum on average). These layers remove those:
+ *  - *Pink (1/f) tremor*: physiological hand tremor and motor noise are pink, not white. A
+ *    Voss-McCartney generator gives the tremor a 1/f rolloff instead of a flat spectrum, and a
+ *    shared common component couples yaw/pitch so the axes correlate like one hand, not two RNGs.
+ *  - *Non-stationary session drift*: an ultra-slow walk warps the speed gain over
+ *    minutes (warm-up / fatigue), so a single fitted distribution never matches the whole trace.
+ *  - *Systematic aim bias*: a slow Ornstein-Uhlenbeck offset added to the perceived target means
+ *    the aim carries a low-frequency, correlated error and never centres on the geometric optimum
+ *    — real aiming error has structure over seconds, aimbot error is white and ~zero.
+ *
+ * GCD quantisation (the classic "sub-sensitivity precision" tell) is handled downstream by
+ * [Rotation.normalize] in RotationManager, so every value emitted here is snapped to the player's
+ * real mouse-sensitivity grid before it reaches the server.
+ *
  * Combined with the hitbox-fanning aim-point picker in KillAura, the goal is minimum misses with
  * maximum aim-profile variance.
  */
@@ -90,6 +109,25 @@ class ChaoticAngleSmooth(parent: ModeValueGroup<*>) : FactorAngleSmooth("Chaotic
     private inner class Tremor : ToggleableValueGroup(this, "Tremor", true) {
         val amplitude by float("Amplitude", 0.05f, 0f..0.5f, "°")
         val perDegree by float("PerDegree", 0.02f, 0f..0.2f)
+        // 0 = fully independent yaw/pitch tremor, 1 = fully shared (one hand). Real motor noise is
+        // correlated across axes; independent RNG per axis is a classifier tell.
+        val coupling by float("Coupling", 0.45f, 0f..1f)
+    }
+
+    // --- Anti-pattern: non-stationary session drift (warm-up / fatigue) ---
+    private inner class SessionDrift : ToggleableValueGroup(this, "SessionDrift", true) {
+        // Peak fractional deviation of the speed gain (0.12 = up to ±12% slower/faster).
+        val amount by float("Amount", 0.12f, 0f..0.4f)
+        // OU step per tick — tiny, so the warp plays out over minutes, not seconds.
+        val speed by float("Speed", 0.0016f, 0.0001f..0.02f)
+    }
+
+    // --- Anti-pattern: persistent systematic aim bias (low-frequency, correlated error) ---
+    private inner class SystematicBias : ToggleableValueGroup(this, "SystematicBias", true) {
+        val maxYaw by float("MaxYaw", 0.8f, 0f..3f, "°")
+        val maxPitch by float("MaxPitch", 0.5f, 0f..3f, "°")
+        val reversion by float("Reversion", 0.02f, 0.001f..0.2f)
+        val step by float("Step", 0.05f, 0.001f..0.5f, "°")
     }
 
     private inner class Hesitation : ToggleableValueGroup(this, "Hesitation", true) {
@@ -109,6 +147,13 @@ class ChaoticAngleSmooth(parent: ModeValueGroup<*>) : FactorAngleSmooth("Chaotic
     private val tremor = tree(Tremor())
     private val hesitation = tree(Hesitation())
     private val idleDrift = tree(IdleDrift())
+    private val sessionDrift = tree(SessionDrift())
+    private val systematicBias = tree(SystematicBias())
+
+    // Pink (1/f) noise sources: one per axis plus a shared common driver that couples them.
+    private val pinkYaw = PinkNoise()
+    private val pinkPitch = PinkNoise()
+    private val pinkCommon = PinkNoise()
 
     // Session personality — rolled once per game session.
     private val gainYaw: Float
@@ -142,6 +187,12 @@ class ChaoticAngleSmooth(parent: ModeValueGroup<*>) : FactorAngleSmooth("Chaotic
     private var driftYaw = 0f
     private var driftPitch = 0f
 
+    // Anti-pattern slow-walk state (persists across engagements — not reset on aim release, so the
+    // "personality" stays coherent within a session instead of re-rolling every fight).
+    private var sessDrift = 0f
+    private var biasYaw = 0f
+    private var biasPitch = 0f
+
     private var lastCallAt = 0L
 
     override fun process(
@@ -158,8 +209,12 @@ class ChaoticAngleSmooth(parent: ModeValueGroup<*>) : FactorAngleSmooth("Chaotic
         }
         lastCallAt = now
 
+        stepSlowWalks(rng)
+
         updatePerception(rng, currentRotation, targetRotation)
-        val aim = perceived ?: targetRotation
+        // The perceived target carries the persistent systematic bias, so the aim never centres on
+        // the geometric optimum and its error has slow, correlated structure over seconds.
+        val aim = biasedAim(perceived ?: targetRotation)
 
         // Plan lifecycle: land the current sub-movement, then either correct or settle.
         if (planTick >= max(planYawTicks, planPitchTicks)) {
@@ -171,10 +226,13 @@ class ChaoticAngleSmooth(parent: ModeValueGroup<*>) : FactorAngleSmooth("Chaotic
             }
         }
 
+        // Non-stationary gain: warm-up/fatigue warp so a single fitted speed distribution never
+        // matches the whole trace.
+        val driftMul = 1f + sessDrift
         val virtual = Rotation(aim.yaw + errYaw, aim.pitch + errPitch)
         val delta = currentRotation.rotationDeltaTo(virtual)
-        var stepYaw = axisStep(delta.deltaYaw, planTick, planYawTicks) * gainYaw
-        var stepPitch = axisStep(delta.deltaPitch, planTick, planPitchTicks) * gainPitch
+        var stepYaw = axisStep(delta.deltaYaw, planTick, planYawTicks) * gainYaw * driftMul
+        var stepPitch = axisStep(delta.deltaPitch, planTick, planPitchTicks) * gainPitch * driftMul
         planTick++
 
         // Hesitation: brief mid-motion slowdown, never a dead stop.
@@ -191,12 +249,15 @@ class ChaoticAngleSmooth(parent: ModeValueGroup<*>) : FactorAngleSmooth("Chaotic
             }
         }
 
-        // Tremor: physiological jitter, louder while the hand moves fast.
+        // Tremor: pink (1/f) physiological jitter, louder while the hand moves fast, with a shared
+        // component so the two axes correlate like one hand.
         var tremorYaw = 0f
         var tremorPitch = 0f
         if (tremor.enabled) {
-            tremorYaw = rng.nextGaussian().toFloat() * (tremor.amplitude + tremor.perDegree * abs(stepYaw))
-            tremorPitch = rng.nextGaussian().toFloat() * (tremor.amplitude + tremor.perDegree * abs(stepPitch)) * 0.8f
+            val common = pinkCommon.next()
+            tremorYaw = pinkTremor(pinkYaw, common) * (tremor.amplitude + tremor.perDegree * abs(stepYaw))
+            tremorPitch = pinkTremor(pinkPitch, common) *
+                (tremor.amplitude + tremor.perDegree * abs(stepPitch)) * 0.8f
         }
 
         ModuleDebug.debugParameter(this, "PlanTick", planTick)
@@ -296,8 +357,9 @@ class ChaoticAngleSmooth(parent: ModeValueGroup<*>) : FactorAngleSmooth("Chaotic
         val virtual = Rotation(aim.yaw + driftYaw, aim.pitch + driftPitch)
         val delta = currentRotation.rotationDeltaTo(virtual)
         val pull = if (idleDrift.enabled) idleDrift.pull.random() else 0.3f
-        val tremorYaw = if (tremor.enabled) rng.nextGaussian().toFloat() * tremor.amplitude else 0f
-        val tremorPitch = if (tremor.enabled) rng.nextGaussian().toFloat() * tremor.amplitude * 0.8f else 0f
+        val common = if (tremor.enabled) pinkCommon.next() else 0f
+        val tremorYaw = if (tremor.enabled) pinkTremor(pinkYaw, common) * tremor.amplitude else 0f
+        val tremorPitch = if (tremor.enabled) pinkTremor(pinkPitch, common) * tremor.amplitude * 0.8f else 0f
 
         ModuleDebug.debugParameter(this, "DriftYaw", driftYaw)
         ModuleDebug.debugParameter(this, "DriftPitch", driftPitch)
@@ -324,6 +386,53 @@ class ChaoticAngleSmooth(parent: ModeValueGroup<*>) : FactorAngleSmooth("Chaotic
 
     /** Minimum-jerk position profile: s(t) = 10t³ − 15t⁴ + 6t⁵, the velocity bell of human reaches. */
     private fun minJerk(t: Float): Float = t * t * t * (10f - 15f * t + 6f * t * t)
+
+    /**
+     * Advances the two ultra-slow Ornstein-Uhlenbeck walks that make the trace non-stationary:
+     * [sessDrift] (speed warp over minutes) and [biasYaw]/[biasPitch] (persistent aim offset over
+     * seconds). Both are mean-reverting so they wander without running away.
+     */
+    private fun stepSlowWalks(rng: ThreadLocalRandom) {
+        if (sessionDrift.enabled) {
+            val a = sessionDrift.amount
+            sessDrift = ((1f - sessionDrift.speed) * sessDrift +
+                rng.nextGaussian().toFloat() * sessionDrift.speed * a)
+                .coerceIn(-a, a)
+        } else {
+            sessDrift = 0f
+        }
+
+        if (systematicBias.enabled) {
+            biasYaw = ((1f - systematicBias.reversion) * biasYaw +
+                rng.nextGaussian().toFloat() * systematicBias.step)
+                .coerceIn(-systematicBias.maxYaw, systematicBias.maxYaw)
+            biasPitch = ((1f - systematicBias.reversion) * biasPitch +
+                rng.nextGaussian().toFloat() * systematicBias.step)
+                .coerceIn(-systematicBias.maxPitch, systematicBias.maxPitch)
+        } else {
+            biasYaw = 0f
+            biasPitch = 0f
+        }
+    }
+
+    /** Applies the persistent systematic bias to an aim point (pitch stays clamped to legal range). */
+    private fun biasedAim(aim: Rotation): Rotation =
+        if (systematicBias.enabled) {
+            Rotation(aim.yaw + biasYaw, (aim.pitch + biasPitch).coerceIn(-90f, 90f))
+        } else {
+            aim
+        }
+
+    /**
+     * One pink-noise sample coupled with the shared common driver [common] (sampled once per tick).
+     * [tremor.coupling] mixes the per-axis source with the common one so yaw/pitch correlate like a
+     * single hand rather than two independent RNGs — an independence a classifier reads as machine-
+     * generated.
+     */
+    private fun pinkTremor(axis: PinkNoise, common: Float): Float {
+        val c = tremor.coupling
+        return axis.next() * (1f - c) + common * c
+    }
 
     private fun resetState() {
         perceived = null
@@ -354,6 +463,39 @@ class ChaoticAngleSmooth(parent: ModeValueGroup<*>) : FactorAngleSmooth("Chaotic
             abs(yawDiff) * 0.28f + 0.35f,
             abs(pitchDiff) * 0.24f + 0.30f
         )
+    }
+
+    /**
+     * Voss-McCartney pink-noise generator: sums [octaves] white-noise rows updated at halving rates
+     * (row k re-rolls every 2^k samples). The result has a 1/f power spectrum — the spectral
+     * signature of physiological tremor and real motor noise — instead of the flat spectrum of a
+     * plain RNG, which is one of the cheapest tells for a frequency-domain classifier. Output is
+     * normalised to roughly unit standard deviation so it scales cleanly by a degree amplitude.
+     */
+    private class PinkNoise(private val octaves: Int = 5) {
+        private val rows = FloatArray(octaves)
+        private var runningSum = 0f
+        private var counter = 0
+        private val norm = sqrt(octaves / 3f)
+
+        init {
+            val r = ThreadLocalRandom.current()
+            for (i in rows.indices) {
+                rows[i] = r.nextFloat() * 2f - 1f
+                runningSum += rows[i]
+            }
+        }
+
+        fun next(): Float {
+            counter++
+            // The row to re-roll is the number of trailing zero bits of the counter: row 0 half the
+            // time, row 1 a quarter, and so on — the classic Voss-McCartney schedule.
+            val row = Integer.numberOfTrailingZeros(counter).coerceAtMost(rows.size - 1)
+            val sample = ThreadLocalRandom.current().nextFloat() * 2f - 1f
+            runningSum += sample - rows[row]
+            rows[row] = sample
+            return runningSum / norm
+        }
     }
 
     private companion object {
