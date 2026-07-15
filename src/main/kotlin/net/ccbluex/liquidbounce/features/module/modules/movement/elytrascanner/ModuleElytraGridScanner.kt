@@ -124,11 +124,7 @@ object ModuleElytraGridScanner : ClientModule("ElytraGridScanner", ModuleCategor
     private val detectSpawners by boolean("DetectSpawners", true)
     private val detectObfuscatedDungeons by boolean("DetectObfuscatedDungeons", true)
 
-    private val mode by choices("Mode", ElytraFlyMode, arrayOf(ElytraFlyMode, FireworkMode))
-
-    @Suppress("UNCHECKED_CAST")
-    private val modes: ModeValueGroup<Mode>
-        get() = mode as ModeValueGroup<Mode>
+    private val modes = choices("Mode", ElytraFlyMode, arrayOf(ElytraFlyMode, FireworkMode))
 
     private val waypoints = mutableListOf<Vec3>()
     private var waypointIndex = 0
