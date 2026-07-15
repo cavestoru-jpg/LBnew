@@ -72,9 +72,44 @@ $z.Entries | Where-Object { $_.FullName -like "*hawenesp*" } | ForEach-Object { 
 $z.Dispose()
 ```
 
-## Shader ESP (ported from `C:\Users\caves\Music\hawen-output`)
+## Porting modules from other clients (echo, syntax, hawen, ...)
 
-ESP module: `features/module/modules/render/esp/ModuleESP.kt`; modes in
+- Source trees seen so far: `C:\Users\caves\Music\echo` (Java/Fabric, Stonecutter),
+  `C:\Users\caves\Music\hawen-output` (decompiled Java); "syntax" client snippets
+  are provided inline by the user (Yarn mappings).
+- A port is NOT done when it merely compiles. Checklist:
+  1. Read the ORIGINAL source fully; port semantics, not shape. Event mapping:
+     echo `EventStartAttack.Pre` (pre-handleKeybinds click) -> raw GLFW press
+     handlers (`MouseButtonEvent`/`KeyEvent` vs `mc.options.keyAttack.key`);
+     `EventOnAttackEntity` -> `AttackEntityEvent` (fires only for resolved
+     in-range attacks - NOT a substitute for startAttack hooks!);
+     `EventHandleInput.Post` -> `InputHandleEvent`; `EventTick` -> `GameTickEvent`
+     (tick HEAD). Consuming a pending vanilla click: decrement the access-widened
+     `KeyMapping.clickCount`.
+  2. Use sanctioned LB mechanisms: `BlinkManager` for packet queueing (NEVER
+     `packet.handle()` from the netty thread), `RotationManager.setRotationTarget`
+     with `MovementCorrection.SILENT` (NEVER assign `RotationManager.currentRotation`),
+     `MovementInputEvent` + `DirectionalInput.NONE` to stop the player,
+     `sendPacketSilently`, `Slots.*` for inventory, `interaction.useItemOn` /
+     `MinecraftAccessor.callStartUseItem()/callStartAttack()` for vanilla actions.
+  3. **Grim-safety is a hard requirement** (github.com/GrimAnticheat/Grim):
+     verify the WORKING logic doesn't flag - no impossible rotations (aim modulo
+     360 / snap deltas; Grim `DuplicateRotPlace` needs settled-rotation gates, see
+     `RotationConvergenceTracker`), no input/movement packet mismatches (if the
+     server must see "stopped", genuinely stop via MovementInputEvent so position
+     deltas and `ServerboundPlayerInputPacket` stay truthful), no interact/swing
+     packets while a container is server-side open, no badpackets (wrong sequence
+     ids, duplicated use packets, packets from stale connections). Document the
+     reasoning in code comments.
+  4. Verify each agent-produced port yourself: diff review + spot-check disputed
+     lines against the original + `compileKotlin` (and `compileJava` when mixin
+     accessors change).
+- InventoryMove Bypass/Legit (syntax GuiMove port) lives in
+  `movement/inventorymove/InventoryMoveGuiBypass.kt`; movement in GUI MUST go
+  through `shouldHandleInputs` (MixinKeyboardInput) - never press KeyMappings
+  manually (that broke the module once).
+
+## Shader ESP (ported from `C:\Users\caves\Music\hawen-output`)ESP module: `features/module/modules/render/esp/ModuleESP.kt`; modes in
 `.../esp/modes/`. Modes registered in `ModuleESP.modes` choices list.
 
 Screen-space shader ESP pipeline (all box-silhouette based — silhouettes are
