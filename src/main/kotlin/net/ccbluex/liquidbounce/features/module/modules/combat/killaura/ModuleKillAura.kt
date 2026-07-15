@@ -171,20 +171,16 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
             waitTicks--
         }
 
-        // Make sure killaura-logic is not running while inventory is open
         val isInInventoryScreen = isInventoryOpen || mc.screen is ContainerScreen
         val shouldResetTarget = player.isSpectator || player.isDeadOrDying || !requirementsMet
 
         if (isInInventoryScreen && !ignoreOpenInventory || shouldResetTarget) {
-            // Reset current target
             targetTracker.reset()
             return@handler
         }
 
-        // Update the current target tracker to make sure you attack the best enemy
         updateTarget()
 
-        // Update Auto Weapon
         ModuleAutoWeapon.onTarget(targetTracker.target)
     }
 
@@ -208,10 +204,9 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
 
             val hasUnblocked = KillAuraAutoBlock.stopBlocking()
 
-            // Deal with fake swing when there is no target
             if (KillAuraFailSwing.enabled && requirementsMet) {
-                if (hasUnblocked && KillAuraAutoBlock.pauseOnUnblockTicks > 0) {
-                    waitTicks = KillAuraAutoBlock.pauseOnUnblockTicks
+                if (hasUnblocked && KillAuraAutoBlock.pauseOnUnblockTicks > 0)
+                { waitTicks = KillAuraAutoBlock.pauseOnUnblockTicks
                 } else {
                     dealWithFakeSwing(null)
                 }
@@ -219,19 +214,11 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
             return@tickHandler
         }
 
-        // Check if the module should (not) continue after the blocking state is updated
         if (!requirementsMet) {
             return@tickHandler
         }
 
         val rotation = (if (rotations.rotationTiming == ON_TICK || rotations.rotationTiming == TICKED) {
-            // [ON_TICK] and [TICKED] resolve the strike rotation freshly here instead of trusting
-            // the last AngleSmooth step ([RotationManager.currentRotation]). A slow smoother may
-            // not have closed the full gap in the aim phase, and a ray-check against that
-            // not-yet-arrived rotation would report "not looking at entity" → the hit is skipped
-            // and the cycle has to repeat, which reads as a strike delay. Computing the on-target
-            // rotation directly means the strike can fire the instant the weapon is ready, even if
-            // the visible crosshair is still catching up.
             findRotation(target, range.interactionRange, range.interactionThroughWallsRange)?.rotation
         } else {
             null
@@ -240,8 +227,7 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
         val crosshairTarget = when {
             raycast != TRACE_NONE -> {
                 findEntityInCrosshair(range.interactionRange.toDouble(), rotation, predicate = {
-                    when (raycast) {
-                        TRACE_ONLYENEMY -> it.shouldBeAttacked()
+                    when (raycast) { TRACE_ONLYENEMY -> it.shouldBeAttacked()
                         TRACE_ALL -> true
                         else -> false
                     }
@@ -277,30 +263,16 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
     private val isInSprintRecoveryWindow: Boolean
         get() = (mc.player?.tickCount ?: Int.MAX_VALUE) < sprintBlockUntilTick
 
-    // Fanned aim anchor (Human/Chaotic smoothers), held as box-relative proportions so it
-    // tracks the moving target between re-rolls instead of teleporting to a fresh random spot
-    // every tick. Per-tick re-rolling kept path-based smoothers from ever converging on the
-    // hitbox (the "rotation goes strange / never locks on" bug). Re-rolled on a short window.
     private var heldFanProp: Vec3? = null
     private var fanTicksLeft = 0
 
     @Suppress("unused")
     private val sprintHandler = handler<SprintEvent> { event ->
         if (shouldBlockSprinting && (event.source == SprintEvent.Source.MOVEMENT_TICK ||
-                event.source == SprintEvent.Source.INPUT)) {
-            event.sprint = false
+                event.source == SprintEvent.Source.INPUT)) { event.sprint = false
         }
     }
 
-    /**
-     * Clears the local sprint flag so [sendIsSprintingIfNeeded] in the movement tick
-     * (which fires AFTER our game handler) sends STOP_SPRINTING naturally through the
-     * movement path. The attack fires on the NEXT tick, so the server sees
-     * [STOP_SPRINTING from movement] → [attack] in the correct order — a crit.
-     *
-     * No explicit STOP_SPRINTING packet is sent from our code, so BadPacketsF cannot
-     * trigger. [player.isSprinting] = false is set without going through the network.
-     */
     private fun prepareSprintForCrit() {
         if (!shouldBlockSprinting) return
         if (!player.isSprinting) return
@@ -308,29 +280,19 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
     }
 
     @Suppress("CognitiveComplexMethod", "CyclomaticComplexMethod")
-    private fun attackTarget(target: Entity, rotation: Rotation) {
-        // Make it seem like we are blocking
-        KillAuraAutoBlock.makeSeemBlock()
-
+    private fun attackTarget(target: Entity, rotation: Rotation) { KillAuraAutoBlock.makeSeemBlock()
         debugParameter("Rotation") { rotation }
         debugParameter("Target") { target.scoreboardName }
-
         val attackHitResult = isLookingAtEntity(
-            toEntity = target,
-            rotation = rotation,
-            range = range.interactionRange.toDouble(),
-            throughWallsRange = range.interactionThroughWallsRange.toDouble()
+            toEntity = target, rotation = rotation,
+            range = range.interactionRange.toDouble(), throughWallsRange = range.interactionThroughWallsRange.toDouble()
         )
-
         debugParameter("Target Hit Result") { attackHitResult?.location }
-
         val isInRange = ModuleElytraTarget.canIgnoreKillAuraRotations ||
             attackHitResult != null && range.isInRange(pos = attackHitResult.location)
         debugParameter("Is In Range") { isInRange }
 
-        // Check if our target is in range, otherwise deal with auto block
         if (!isInRange) {
-            // Aim isn't on a hittable target — drop the reaction timer so re-acquiring re-rolls it.
             resetHitDelay()
 
             if (KillAuraAutoBlock.enabled && KillAuraAutoBlock.onScanRange &&
@@ -341,8 +303,6 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
 
                 return
             }
-
-            // Make sure we are not blocking
             val hasUnblocked = KillAuraAutoBlock.stopBlocking()
             if (hasUnblocked && KillAuraAutoBlock.pauseOnUnblockTicks > 0) {
                 waitTicks = KillAuraAutoBlock.pauseOnUnblockTicks
@@ -356,8 +316,7 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
 
         val mainHandStack = player.mainHandItem
 
-        // Human reaction delay: hold the first strike of an engagement until the rolled delay has
-        // elapsed. Keep auto-blocking while we wait so the pause reads as a defensive beat.
+
         if (!hitDelayElapsed()) {
             if (KillAuraClicker.ticksSinceLastClick >= KillAuraAutoBlock.reblockTicks) {
                 KillAuraAutoBlock.startBlocking()
@@ -365,18 +324,14 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
             return
         }
 
-        // Attack enemy, according to the attack scheduler
         if (clicker.isClickTick && canAttackNow(target, mainHandStack) &&
             !KillAuraAutoBlock.isPrioritizingBlocking) {
             clicker.prepareForAttack(rotation) {
-                // On each click, we check if we are still ready to attack
                 if (!canAttackNow(target, mainHandStack)) {
                     return@prepareForAttack false
                 }
 
-                // Attack enemy
                 attackEntity(target, SwingMode.DO_NOT_HIDE, keepSprint && !shouldBlockSprinting)
-                // After a crit attack, open a window where sprint is allowed again.
                 if (criticalsSelectionMode != CriticalsSelectionMode.IGNORE) {
                     val recover = sprintRecoverTicks.random()
                     if (recover > 0) sprintBlockUntilTick = player.tickCount + recover
@@ -398,7 +353,6 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
     }
 
     private fun updateTarget() {
-        // Calculate maximum range based on enemy distance
         val maximumRange = if (targetTracker.closestSquaredEnemyDistance > range.interactionRange.sq()) {
             range.scanRange
         } else {
@@ -410,7 +364,6 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
         val squaredMaxRange = maximumRange.sq()
         val squaredNormalRange = range.interactionRange.sq()
 
-        // Find a suitable target
         val target = targetTracker.targets()
             .filter { entity -> entity.squaredBoxedDistanceTo(player) <= squaredMaxRange }
             .sortedBy { entity -> if (entity.squaredBoxedDistanceTo(player) <= squaredNormalRange) 0 else 1 }
