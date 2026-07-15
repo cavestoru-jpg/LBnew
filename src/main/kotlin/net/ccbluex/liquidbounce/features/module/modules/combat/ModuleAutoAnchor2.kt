@@ -22,7 +22,7 @@ import com.mojang.blaze3d.platform.InputConstants
 import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.events.GameTickEvent
 import net.ccbluex.liquidbounce.event.events.InputHandleEvent
-import net.ccbluex.liquidbounce.event.events.KeyEvent
+import net.ccbluex.liquidbounce.event.events.RotationUpdateEvent
 import net.ccbluex.liquidbounce.event.events.WorldRenderEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.ClientModule
@@ -34,286 +34,365 @@ import net.ccbluex.liquidbounce.render.withPositionRelativeToCamera
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
 import net.ccbluex.liquidbounce.utils.aiming.RotationsValueGroup
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
-import net.ccbluex.liquidbounce.utils.block.SwingMode
 import net.ccbluex.liquidbounce.utils.block.getState
-import net.ccbluex.liquidbounce.utils.block.isCharged
 import net.ccbluex.liquidbounce.utils.client.interaction
 import net.ccbluex.liquidbounce.utils.client.player
 import net.ccbluex.liquidbounce.utils.client.world
 import net.ccbluex.liquidbounce.utils.combat.autoanchor.AnchorAimSearch
+import net.ccbluex.liquidbounce.utils.combat.autoanchor.AnchorPlacementHit
+import net.ccbluex.liquidbounce.utils.combat.autoanchor.AnchorPlacementUtils as Placement
+import net.ccbluex.liquidbounce.utils.combat.autoanchor.RotationConvergenceTracker
 import net.ccbluex.liquidbounce.utils.combat.shouldBeAttacked
 import net.ccbluex.liquidbounce.utils.entity.getDamageFromExplosion
-import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
-import net.ccbluex.liquidbounce.utils.inventory.Slots
-import net.ccbluex.liquidbounce.utils.inventory.findClosestSlot
-import net.ccbluex.liquidbounce.utils.kotlin.Priority
-import net.ccbluex.liquidbounce.utils.network.sendHeldItemChange
 import net.ccbluex.liquidbounce.utils.input.isPressed
-import net.ccbluex.liquidbounce.utils.raytracing.raytraceBlock
+import net.ccbluex.liquidbounce.utils.inventory.Slots
+import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
-import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket
+import net.minecraft.util.Mth
 import net.minecraft.world.InteractionHand
+import net.minecraft.world.InteractionResult
 import net.minecraft.world.entity.LivingEntity
-import net.minecraft.world.entity.player.Player
 import net.minecraft.world.item.BlockItem
-import net.minecraft.world.item.Item
 import net.minecraft.world.item.Items
-import net.minecraft.world.level.ClipContext
+import net.minecraft.world.level.block.Blocks
 import net.minecraft.world.level.block.RespawnAnchorBlock
 import net.minecraft.world.phys.AABB
 import net.minecraft.world.phys.BlockHitResult
 import net.minecraft.world.phys.HitResult
 import net.minecraft.world.phys.Vec3
-import kotlin.math.ceil
-import kotlin.math.sqrt
+import org.lwjgl.glfw.GLFW
 
 /**
- * AutoAnchor2 module — Echo AutoAnchor port.
+ * AutoAnchor2 module
  *
- * Combines Echo's charge/detonation sequence with LiquidBounce's placement and
- * rotation abstractions. Unlike the legacy [ModuleAutoAnchor], this module can
- * optionally place the respawn anchor itself, place a safety block between the
- * player and anchor, and fully rotate to the anchor aim point.
+ * Faithful port of echo's AutoAnchor: picks an anchor placement near the closest
+ * target (exposure-scored), places it, and runs the optional safety-block ->
+ * charge -> explode sequence with real slot-swap bookkeeping and Grim
+ * DuplicateRotPlace rotation gating.
  *
- * Echo-style features kept:
- *   - Activate key / hold mode (same-use-key support via the regular bind system)
- *   - Auto placement with exposure-aware scoring near the closest target
- *   - Safety block placement before charging (optional)
- *   - Charge count / charge delay / explode delay
- *   - Silent / non-silent auto-aim to the anchor aim point
+ * Intentional deviations from echo (documented):
+ * - Silent Aim / Aim Speed are replaced by LiquidBounce's standard
+ *   [RotationsValueGroup] (`Rotations` tree), which provides speed/silent/
+ *   movement-correction semantics natively; aim targets are submitted per tick
+ *   on [RotationUpdateEvent] instead of per frame.
+ * - Echo cancels vanilla `startUseItem` (EventStartUseItem.Pre) while driving
+ *   when ActivateKey == Use key. LiquidBounce has no cancellable hook there, so
+ *   we consume `keyUse.clickCount` at tick HEAD instead. Residual risk: in Hold
+ *   mode the vanilla held-use branch (`keyUse.isDown` + rightClickDelay == 0)
+ *   can still fire an occasional duplicate use while the key is held.
+ * - Render preview is recomputed once per tick, not per frame.
  */
-@Suppress("MagicNumber", "LargeClass", "TooManyFunctions", "CognitiveComplexMethod", "ReturnCount", "LoopWithTooManyJumpStatements", "MaxLineLength", "UnusedParameter")
+@Suppress(
+    "MagicNumber", "TooManyFunctions", "CognitiveComplexMethod", "ReturnCount",
+    "LoopWithTooManyJumpStatements", "LongMethod", "ComplexCondition"
+)
 object ModuleAutoAnchor2 : ClientModule("AutoAnchor2", ModuleCategories.COMBAT) {
-
-    private enum class Mode(override val tag: String) : Tagged {
-        CLICK("Click"),
-        HOLD("Hold")
-    }
-
-    private val mode by enumChoice("Mode", Mode.CLICK, Mode.entries.toSet())
-    private val activateKey by key("ActivateKey", InputConstants.UNKNOWN)
-    private val repeat by boolean("Repeat", true)
-    private val autoAim by boolean("AutoAim", true)
-    private val silentAim by boolean("SilentAim", false)
-    private val aimSpeed by int("AimSpeed", 120, 0..600)
-    private val renderPosition by boolean("RenderPosition", true)
-    private val fillColor by color("FillColor", Color4b(255, 120, 0, 96))
-    private val outlineColor by color("OutlineColor", Color4b(255, 255, 255, 96))
-    private val canPlaceLegit by boolean("CanPlaceLegit", true)
-    private val safeAnchor by boolean("SafeAnchor", false)
-    private val safetyTimeout by intRange("SafetyTimeout", 0..2000, 0..2000, "ms")
-    private val minDamage by float("MinDamage", 6.0f, 0.0f..20.0f)
-    private val charges by intRange("Charges", 1..4, 1..4, " charges")
-    private val chargeDelay by intRange("ChargeDelay", 1..1, 0..20, " ticks")
-    private val explodeSlot by int("ExplodeSlot", 1, 1..9)
-    private val explodeDelay by intRange("ExplodeDelay", 1..1, 0..20, " ticks")
-    private val range by float("Range", 4.0f, 1.0f..6.0f)
-    private val wallsRange by float("WallsRange", 3.0f, 0.0f..6.0f)
-    private val actionRate by int("ActionRate", 4, 1..20)
-    private val noSelfDamage by boolean("NoSelfDamage", true)
-    private val maxSelfDamage by float("MaxSelfDamage", 8.0f, 0.0f..36.0f)
-
-    private val rotations = tree(RotationsValueGroup(this))
-
-    private enum class AnchorStep { PLACE_SAFETY, CHARGE, EXPLODE }
 
     private const val VANILLA_PLACE_COOLDOWN_TICKS = 4
     private const val MAX_ANCHOR_CHARGES = 4
     private const val ROTATION_SETTLE_THRESHOLD = 1.7f
 
+    private enum class Mode(override val tag: String) : Tagged {
+        HOLD("Hold"),
+        CLICK("Click")
+    }
+
+    private enum class AnchorStep { PLACE_SAFETY, CHARGE, EXPLODE }
+
+    // -- Settings (echo's set; SilentAim/AimSpeed replaced by the Rotations tree) --
+
+    private val mode by enumChoice("Mode", Mode.CLICK, Mode.entries.toSet())
+
+    /** If this matches the Use key, the sequence can start from a held respawn anchor. */
+    private val activateKey by key("ActivateKey")
+
+    /** Hold mode only: keep running cycles while the key is held. */
+    private val repeat by boolean("Repeat", true)
+    private val autoAim by boolean("AutoAim", true)
+    private val rotations = tree(RotationsValueGroup(this))
+    private val renderPosition by boolean("RenderPosition", true)
+    private val fillColor by color("FillColor", Color4b(255, 120, 0, 96))
+    private val outlineColor by color("OutlineColor", Color4b(255, 255, 255, 96))
+
+    /** Only use positions where the placement raycast is legit. */
+    private val canPlaceLegit by boolean("CanPlaceLegit", true)
+
+    /** Place a safety block at your feet between you and the anchor before charging. */
+    private val safeAnchor by boolean("SafeAnchor", false)
+
+    /** Give up on the safety block after this long and proceed to charging anyway. */
+    private val safetyTimeout by int("SafetyTimeout", 200, 0..2000, "ms")
+
+    /** Skip the safety block if the anchor wouldn't deal at least this much damage to you. */
+    private val minDamage by float("MinDamage", 6.0f, 0.0f..20.0f)
+    private val charges by intRange("Charges", 1..1, 1..MAX_ANCHOR_CHARGES, " charges")
+    private val chargeDelay by intRange("ChargeDelay", 1..1, 0..20, " ticks")
+    private val explodeSlot by int("ExplodeSlot", 1, 1..9)
+    private val explodeDelay by intRange("ExplodeDelay", 1..1, 0..20, " ticks")
+
+    // -- State --
+
+    private var clickQueued = false
+    private var keyWasDown = false
+    private var holdCycleCompleted = false
     private var placeCooldown = 0
     private var anchorStep: AnchorStep? = null
     private var activeAnchorPos: BlockPos? = null
     private var remainingCharges = 0
     private var nextAnchorActionTick = 0
+
+    /** Aim point picked once per sequence; revalidated so a freshly placed
+     *  safety block can force a re-pick onto an unobstructed face. */
     private var cachedAnchorAim: Vec3? = null
+
+    /** Wall-clock at PLACE_SAFETY entry; used by [safetyTimeout]. */
     private var safetyStepStartMillis = 0L
-    private var clickQueued = false
-    private var holdCycleCompleted = false
-    private var wasAiming = false
-    private var keyWasDown = false
 
-    private var currentTarget: LivingEntity? = null
-    private var renderAnchor: BlockPos? = null
-    private var renderBase: BlockPos? = null
+    private val rotationTracker = RotationConvergenceTracker()
 
-    private var actionsThisWindow = 0
-    private var windowStart = 0L
-    private var lastActionTick = 0
+    // Slot-swap bookkeeping: echo holds ONE real swap across the whole sequence
+    // (SwapStateManager root slot) and restores 1 tick after the sequence ends.
+    private var originalSlot = -1
+    private var swapBackAt = Int.MIN_VALUE
+
+    /** Per-tick cached best placement position for the render preview. */
+    private var renderPos: BlockPos? = null
+
+    // -- Lifecycle --
 
     override fun onEnabled() {
-        placeCooldown = 0
-        resetAnchorSequence()
         clickQueued = false
+        keyWasDown = false
         holdCycleCompleted = false
-        wasAiming = false
-        currentTarget = null
-        renderAnchor = null
-        renderBase = null
-        actionsThisWindow = 0
-        windowStart = 0L
-        lastActionTick = 0
+        placeCooldown = 0
+        rotationTracker.reset()
+        resetAnchorSequence()
+        renderPos = null
+        originalSlot = -1
+        swapBackAt = Int.MIN_VALUE
         super.onEnabled()
     }
 
     override fun onDisabled() {
-        resetAnchorSequence()
         clickQueued = false
+        keyWasDown = false
         holdCycleCompleted = false
-        wasAiming = false
-        currentTarget = null
-        renderAnchor = null
-        renderBase = null
-        actionsThisWindow = 0
-        disengageRotations()
+        placeCooldown = 0
+        resetAnchorSequence()
+        renderPos = null
+        // Echo: SwapStateManager.cancel(this, true) -- restore the root slot immediately.
+        if (originalSlot in 0..8 && mc.player != null) {
+            player.inventory.selectedSlot = originalSlot
+        }
+        originalSlot = -1
+        swapBackAt = Int.MIN_VALUE
     }
 
-    private val tickHandler = handler<GameTickEvent> {
-        if (placeCooldown > 0) placeCooldown--
-
-        val now = System.currentTimeMillis()
-        if (now - windowStart >= 1000L) {
-            actionsThisWindow = 0
-            windowStart = now
-        }
-        if (actionsThisWindow >= actionRate || player.tickCount == lastActionTick) {
-            return@handler
-        }
-
-        val target = findTarget(range) ?: run {
-            currentTarget = null
-            resetAnchorSequence()
-            return@handler
-        }
-        currentTarget = target
-
-        val keyDown = isActivateKeyDown
-
-        if (mode == Mode.HOLD) {
-            if (!keyDown) {
-                keyWasDown = false
-                resetAnchorSequence()
-                return@handler
-            }
-            if (!repeat && holdCycleCompleted && !isAnchorSequenceActive()) {
-                return@handler
-            }
-        } else {
-            // CLICK
-            if (!clickQueued && !isAnchorSequenceActive()) {
-                return@handler
-            }
-            if (!keyDown && clickQueued) {
-                clickQueued = false
-            }
-        }
-
-        if (isAnchorSequenceActive()) {
-            continueAnchorSequence()
-            return@handler
-        }
-
-        runFreshAnchorPlacement()
-    }
+    // -- Tick state machine (echo onTick) --
 
     @Suppress("unused")
-    private val inputHandler = handler<InputHandleEvent> {
-        val keyDown = isActivateKeyDown
+    private val tickHandler = handler<GameTickEvent> {
+        rotationTracker.update()
+        if (placeCooldown > 0) placeCooldown--
 
-        if (mode == Mode.HOLD) {
+        updateRenderPreview()
+
+        if (mc.screen != null) {
+            clickQueued = false
+            resetAnchorSequence()
+            handleInactive()
+            keyWasDown = false
+            return@handler
+        }
+
+        val sameUseKey = isSameUseKey()
+        val holdMode = mode == Mode.HOLD
+        val keyDown = isActivateKeyDown()
+
+        if (sameUseKey) consumeUseKeyClicks(holdMode, keyDown)
+        if (holdMode && !keyDown) holdCycleCompleted = false
+
+        if (!holdMode && keyDown && !keyWasDown && (!sameUseKey || isHoldingRespawnAnchor())) {
+            clickQueued = true
+            if (!isAnchorSequenceActive()) {
+                placeCooldown = 0
+            }
+        }
+
+        val active = if (holdMode) keyDown else clickQueued || isAnchorSequenceActive()
+        if (!active) {
+            resetAnchorSequence()
+            handleInactive()
             keyWasDown = keyDown
             return@handler
         }
 
-        // CLICK
-        if (keyDown && !keyWasDown) {
-            clickQueued = true
+        if (holdMode && !repeat && holdCycleCompleted && !isAnchorSequenceActive()) {
+            handleInactive()
+            keyWasDown = keyDown
+            return@handler
         }
+
+        if (sameUseKey && !isAnchorSequenceActive() && !isHoldingRespawnAnchor()) {
+            if (!holdMode) clickQueued = false
+            if (originalSlot == -1) handleInactive()
+            keyWasDown = keyDown
+            return@handler
+        }
+
+        if (isAnchorSequenceActive()) {
+            continueAnchorSequence()
+            keyWasDown = keyDown
+            return@handler
+        }
+
+        // Begin the sequence on an existing anchor under the crosshair. This also
+        // covers echo's pendingUseKeyAnchorPos (captured from the cancelled use event).
+        val existingAnchor = currentBlockHit()?.blockPos?.takeIf { isRespawnAnchor(it) }
+        if (existingAnchor != null) {
+            if (!isAnchorWithinInteractionRange(existingAnchor)) {
+                if (!holdMode) clickQueued = false
+                handleInactive()
+                keyWasDown = keyDown
+                return@handler
+            }
+            beginAnchorSequence(existingAnchor, rollChargeCount())
+            keyWasDown = keyDown
+            return@handler
+        }
+
         keyWasDown = keyDown
+        runFreshAnchorPlacement(holdMode, sameUseKey)
     }
 
-    private val isActivateKeyDown: Boolean
-        get() {
-            val useKey = mc.options.keyUse.key
-            if (activateKey == useKey) {
-                return mc.options.keyUse.isDown
-            }
+    /**
+     * Echo cancels EventStartUseItem.Pre while the module drives. Closest LB
+     * equivalent: eat the pending use-key clicks at tick HEAD (before
+     * handleKeybinds consumes them), so vanilla doesn't duplicate our use packets.
+     */
+    private fun consumeUseKeyClicks(holdMode: Boolean, keyDown: Boolean) {
+        val keyUse = mc.options.keyUse
+        if (keyUse.clickCount <= 0) return
+        if (holdMode && !keyDown && !isAnchorSequenceActive()) return
 
-            return when (activateKey) {
-                useKey -> false
-                else -> activateKey.isPressed
-            }
-        }
-
-    private val renderHandler = handler<WorldRenderEvent> { event ->
-        if (!renderPosition) return@handler
-
-        renderEnvironmentForWorld(event.matrixStack) {
-            renderAnchor?.let { pos ->
-                val color = if (isChargedAnchor(pos)) Color4b(0, 255, 0, 96) else fillColor
-                withPositionRelativeToCamera(Vec3.atLowerCornerOf(pos)) {
-                    drawBox(AABB(0.0, 0.0, 0.0, 1.0, 1.0, 1.0), color, outlineColor)
-                }
-            }
-            renderBase?.let { pos ->
-                withPositionRelativeToCamera(Vec3.atLowerCornerOf(pos)) {
-                    drawBox(AABB(0.0, 0.0, 0.0, 1.0, 1.0, 1.0), Color4b(0, 165, 255, 64), outlineColor)
-                }
-            }
+        val driving = isAnchorSequenceActive() || originalSlot != -1 ||
+            swapBackAt != Int.MIN_VALUE || isHoldingRespawnAnchor()
+        if (driving) {
+            keyUse.clickCount = 0
         }
     }
 
-    private fun runFreshAnchorPlacement() {
-        val partialTick = mc.getDeltaTracker().getGameTimeDeltaPartialTick(false)
-        val bestHit = findBestPlacementHit(partialTick)
+    /** Handles the "no active sequence yet, no anchor under cursor" branch -- find a spot, swap, place. */
+    private fun runFreshAnchorPlacement(holdMode: Boolean, useHeldAnchorSlot: Boolean) {
+        // Same-use-key flow: the user drives placement by looking at a block.
+        // Auto-aim is reserved for charging/exploding, so we force the manual
+        // path here even when Auto Aim is enabled.
+        val useAutoAim = autoAim && !useHeldAnchorSlot
+        val partialTick = Placement.partialTick()
 
-        if (bestHit == null) {
-            clickQueued = false
-            return
-        }
+        var autoAimHit: AnchorPlacementHit? = null
+        var manualHit: BlockHitResult? = null
 
-        val anchorSlot = findHotbarSlot(Items.RESPAWN_ANCHOR) ?: run {
-            clickQueued = false
-            return
-        }
-
-        if (placeCooldown > 0) return
-        if (anchorSlot.itemStack.item != Items.RESPAWN_ANCHOR) return
-
-        if (autoAim) {
-            val aimPoint = bestHit.hitResult.location
-            if (!isRotationSettled(aimPoint)) {
-                setRotation(aimPoint)
+        if (useAutoAim) {
+            autoAimHit = findBestPlacementHit(partialTick)
+            if (autoAimHit == null) {
+                manualHit = currentBlockHit()
+                if (manualHit == null) {
+                    if (!holdMode) clickQueued = false
+                    handleInactive()
+                    return
+                }
+            }
+        } else {
+            manualHit = currentBlockHit()
+            if (manualHit == null) {
+                if (!holdMode) clickQueued = false
+                handleInactive()
                 return
             }
         }
 
-        if (canPlaceLegit && !isReadyToPlace(bestHit, partialTick)) return
+        val anchorSlot = if (useHeldAnchorSlot) {
+            player.inventory.selectedSlot
+        } else {
+            Slots.Hotbar.findSlot(Items.RESPAWN_ANCHOR)?.hotbarIndex ?: run {
+                clickQueued = false
+                handleInactive()
+                return
+            }
+        }
 
-        placeAnchor(bestHit, anchorSlot)
-    }
+        if (!useHeldAnchorSlot && !swapToIfNeeded(anchorSlot)) return
+        if (placeCooldown > 0) return
+        if (player.mainHandItem.item !== Items.RESPAWN_ANCHOR) return
 
-    private fun placeAnchor(placement: PlacementHit, anchorSlot: HotbarItemSlot) {
-        val hit = placement.hitResult
-        if (!clickBlock(hit, anchorSlot)) return
+        val hitResult: BlockHitResult
+        val placedAnchorPos: BlockPos?
+        if (autoAimHit != null) {
+            if (!isReadyToPlace(autoAimHit)) return
+            hitResult = autoAimHit.hitResult
+            placedAnchorPos = autoAimHit.placementPos
+        } else {
+            hitResult = manualHit!!
+            placedAnchorPos = hitResult.blockPos.relative(hitResult.direction)
+            if (!isManualAnchorPlacementValid(placedAnchorPos)) {
+                if (!holdMode) clickQueued = false
+                handleInactive()
+                return
+            }
+        }
+
+        val result = interactWithBlock(hitResult, true)
         placeCooldown = VANILLA_PLACE_COOLDOWN_TICKS
-        beginAnchorSequence(placement.placementPos, rollChargeCount())
+        if (result.consumesAction()) rotationTracker.markInteraction()
+
+        if (result.consumesAction() && placedAnchorPos != null) {
+            beginAnchorSequence(placedAnchorPos, rollChargeCount())
+        } else if (!holdMode) {
+            finishAnchorSequence()
+        }
+
+        if (holdMode && !result.consumesAction()) {
+            placeCooldown = placeCooldown.coerceAtLeast(1)
+        }
     }
+
+    // -- Aiming (echo onMouseUpdate; LB submits per tick before RotationManager.update) --
+
+    @Suppress("unused")
+    private val rotationUpdateHandler = handler<RotationUpdateEvent> {
+        if (!autoAim || mc.screen != null || !isActionActive() ||
+            (isSameUseKey() && !isAnchorSequenceActive())
+        ) {
+            // Not submitting a target lets the rotation plan expire (echo: disengage).
+            return@handler
+        }
+
+        val aimPoint = findActiveAimPoint() ?: return@handler
+        RotationManager.setRotationTarget(
+            Rotation.lookingAt(point = aimPoint, from = player.eyePosition),
+            valueGroup = rotations,
+            priority = Priority.IMPORTANT_FOR_PLAYER_LIFE,
+            provider = this@ModuleAutoAnchor2
+        )
+    }
+
+    // -- Sequence state machine --
 
     private fun beginAnchorSequence(anchorPos: BlockPos, chargeCount: Int) {
         activeAnchorPos = anchorPos
         remainingCharges = (chargeCount - getAnchorCharge(anchorPos)).coerceAtLeast(0)
         anchorStep = if (safeAnchor) AnchorStep.PLACE_SAFETY else AnchorStep.CHARGE
-        nextAnchorActionTick = player.tickCount + if (anchorStep == AnchorStep.CHARGE) rollTickDelay(chargeDelay) else 0
-        cachedAnchorAim = AnchorAimSearch.findClearAimPoint(anchorPos, partialTick())
+        nextAnchorActionTick = player.tickCount +
+            if (anchorStep == AnchorStep.CHARGE) rollTickDelay(chargeDelay) else 0
+        cachedAnchorAim = AnchorAimSearch.findClearAimPoint(anchorPos, Placement.partialTick())
         safetyStepStartMillis = System.currentTimeMillis()
-        renderAnchor = anchorPos
     }
 
     private fun continueAnchorSequence() {
-        val pos = activeAnchorPos ?: run { finishAnchorSequence(); return }
-        if (!isRespawnAnchor(pos) || !isAnchorWithinInteractionRange(pos)) {
+        val anchorPos = activeAnchorPos
+        if (anchorPos == null || !isRespawnAnchor(anchorPos) || !isAnchorWithinInteractionRange(anchorPos)) {
             finishAnchorSequence()
             return
         }
@@ -323,171 +402,24 @@ object ModuleAutoAnchor2 : ClientModule("AutoAnchor2", ModuleCategories.COMBAT) 
             AnchorStep.PLACE_SAFETY -> placeSafetyBlock()
             AnchorStep.CHARGE -> chargeActiveAnchor()
             AnchorStep.EXPLODE -> explodeActiveAnchor()
-            null -> {}
-        }
-    }
-
-    private fun placeSafetyBlock() {
-        val ranked = rankedSafetyCandidates()
-
-        if (!shouldPlaceSafety(ranked)) {
-            advanceToChargeStep()
-            return
-        }
-
-        val timeoutMs = safetyTimeout.random()
-        if (timeoutMs > 0 && System.currentTimeMillis() - safetyStepStartMillis >= timeoutMs) {
-            advanceToChargeStep()
-            return
-        }
-
-        val placement = pickSafetyPlacement(ranked) ?: return
-        if (autoAim) {
-            val aimPoint = placement.hitResult.location
-            if (!isRotationSettled(aimPoint)) {
-                setRotation(aimPoint)
-                return
-            }
-        }
-        if (canPlaceLegit && !isReadyToPlace(placement, partialTick())) return
-
-        val safetySlot = findSafetyBlockSlot() ?: run { advanceToChargeStep(); return }
-        if (clickBlock(placement.hitResult, safetySlot)) {
-            placeCooldown = VANILLA_PLACE_COOLDOWN_TICKS
-            advanceToChargeStep()
-        }
-    }
-
-    private fun shouldPlaceSafety(ranked: List<BlockPos>): Boolean {
-        if (!safeAnchor) return false
-        val pos = activeAnchorPos ?: return false
-        if (minDamage > 0.0f) {
-            val selfDamage = calculateDamage(Vec3.atCenterOf(pos).add(0.0, 0.5, 0.0), player)
-            if (selfDamage < minDamage) return false
-        }
-        val ideal = ranked.firstOrNull() ?: return false
-        return world.getBlockState(ideal).isAir
-    }
-
-    private fun rankedSafetyCandidates(): List<BlockPos> {
-        val result = ArrayList<BlockPos>(8)
-        val anchorPos = activeAnchorPos ?: return result
-        val feet = player.blockPosition()
-        val feetCenter = Vec3.atCenterOf(feet)
-        val anchorCenter = Vec3.atCenterOf(anchorPos)
-        val toAnchor = anchorCenter.subtract(feetCenter)
-
-        for (dx in -1..1) {
-            for (dz in -1..1) {
-                if (dx == 0 && dz == 0) continue
-                val pos = feet.offset(dx, 0, dz)
-                val toCand = Vec3.atCenterOf(pos).subtract(feetCenter)
-                if (toCand.x * toAnchor.x + toCand.z * toAnchor.z <= 0.0) continue
-                result.add(pos)
-            }
-        }
-        result.sortBy { Vec3.atCenterOf(it).distanceToSqr(anchorCenter) }
-        return result
-    }
-
-    private fun pickSafetyPlacement(ranked: List<BlockPos>): PlacementHit? {
-        for (pos in ranked) {
-            val hit = trySafetyPlacementAt(pos) ?: continue
-            return hit
-        }
-        return null
-    }
-
-    private fun trySafetyPlacementAt(pos: BlockPos): PlacementHit? {
-        if (pos == activeAnchorPos) return null
-        if (!isValidPlacement(pos)) return null
-        if (!hasSupportingFace(pos)) return null
-        if (collidesWithPlayer(pos)) return null
-        if (hasBlockingEntity(AABB(pos))) return null
-
-        val hit = findPlacementHit(pos, canPlaceLegit) ?: return null
-        val eye = player.getEyePosition(partialTick())
-        val range = player.blockInteractionRange().toDouble()
-        if (eye.distanceToSqr(hit.hitResult.location) > range * range) return null
-        return hit
-    }
-
-    private fun advanceToChargeStep() {
-        anchorStep = AnchorStep.CHARGE
-        nextAnchorActionTick = player.tickCount + rollTickDelay(chargeDelay)
-    }
-
-    private fun chargeActiveAnchor() {
-        val pos = activeAnchorPos ?: return
-        val currentCharge = getAnchorCharge(pos)
-        if (remainingCharges <= 0 || currentCharge >= MAX_ANCHOR_CHARGES) {
-            beginExplodeStepOrFinish()
-            return
-        }
-
-        val glowstoneSlot = findHotbarSlot(Items.GLOWSTONE) ?: run {
-            remainingCharges = 0
-            beginExplodeStepOrFinish()
-            return
-        }
-
-        if (glowstoneSlot.itemStack.item != Items.GLOWSTONE) return
-
-        val hit = getReadyAnchorHit(pos) ?: return
-        if (clickBlock(hit, glowstoneSlot)) {
-            remainingCharges--
-            if (remainingCharges <= 0) {
-                anchorStep = AnchorStep.EXPLODE
-                nextAnchorActionTick = player.tickCount + rollTickDelay(explodeDelay)
-            } else {
-                nextAnchorActionTick = player.tickCount + rollTickDelay(chargeDelay)
-            }
-        }
-    }
-
-    private fun beginExplodeStepOrFinish() {
-        val pos = activeAnchorPos ?: return
-        if (getAnchorCharge(pos) <= 0) {
-            finishAnchorSequence()
-            return
-        }
-        anchorStep = AnchorStep.EXPLODE
-        nextAnchorActionTick = player.tickCount + rollTickDelay(explodeDelay)
-    }
-
-    private fun explodeActiveAnchor() {
-        val pos = activeAnchorPos ?: return
-        val currentCharge = getAnchorCharge(pos)
-        if (currentCharge <= 0) {
-            finishAnchorSequence()
-            return
-        }
-
-        val targetSlot = explodeSlot - 1
-        val slot = HotbarItemSlot.mainHandSlots.find { it.hotbarIndex == targetSlot } ?: return
-        val stack = slot.itemStack
-        if (stack.item == Items.GLOWSTONE && currentCharge < MAX_ANCHOR_CHARGES) {
-            finishAnchorSequence()
-            return
-        }
-
-        val hit = getReadyAnchorHit(pos) ?: return
-        if (clickBlock(hit, slot)) {
-            placeCooldown = VANILLA_PLACE_COOLDOWN_TICKS
-            finishAnchorSequence()
+            null -> Unit
         }
     }
 
     private fun finishAnchorSequence() {
         resetAnchorSequence()
-        if (mode == Mode.HOLD && enabled) {
+        if (mode == Mode.HOLD && isActivateKeyDown()) {
             if (!repeat) {
                 holdCycleCompleted = true
+                scheduleSwapBack(1)
+            } else if (isSameUseKey()) {
+                scheduleSwapBack(1)
             }
             return
         }
         holdCycleCompleted = false
         clickQueued = false
+        scheduleSwapBack(1)
     }
 
     private fun resetAnchorSequence() {
@@ -496,43 +428,341 @@ object ModuleAutoAnchor2 : ClientModule("AutoAnchor2", ModuleCategories.COMBAT) 
         remainingCharges = 0
         nextAnchorActionTick = 0
         cachedAnchorAim = null
-        renderAnchor = null
     }
 
     private fun isAnchorSequenceActive() = anchorStep != null && activeAnchorPos != null
 
-    private fun findBestPlacementHit(partialTick: Float): PlacementHit? {
-        val eye = player.getEyePosition(partialTick)
-        val target = findTarget(range) ?: return null
-        val blockRange = player.blockInteractionRange().toDouble()
+    private fun advanceToChargeStep() {
+        anchorStep = AnchorStep.CHARGE
+        nextAnchorActionTick = player.tickCount + rollTickDelay(chargeDelay)
+    }
+
+    private fun beginExplodeStepOrFinish() {
+        val anchorPos = activeAnchorPos
+        if (anchorPos == null || getAnchorCharge(anchorPos) <= 0) {
+            finishAnchorSequence()
+            return
+        }
+        anchorStep = AnchorStep.EXPLODE
+        nextAnchorActionTick = player.tickCount + rollTickDelay(explodeDelay)
+    }
+
+    // -- Step: PLACE_SAFETY --
+
+    private fun placeSafetyBlock() {
+        // Build the safety candidate list ONCE per tick instead of three times.
+        val ranked = rankedSafetyCandidates()
+
+        if (!shouldPlaceSafety(ranked)) {
+            advanceToChargeStep()
+            return
+        }
+
+        if (safetyTimeout > 0 && System.currentTimeMillis() - safetyStepStartMillis >= safetyTimeout) {
+            advanceToChargeStep()
+            return
+        }
+
+        val hitResult: BlockHitResult
+        if (autoAim) {
+            val placementHit = pickSafetyPlacement(ranked) ?: return
+            if (!isReadyToPlace(placementHit)) return
+            hitResult = placementHit.hitResult
+        } else {
+            val playerHit = currentBlockHit() ?: return
+            val lookedAt = playerHit.blockPos
+            if (lookedAt == activeAnchorPos) return
+
+            val placement = lookedAt.relative(playerHit.direction)
+            if (placement == activeAnchorPos) return
+            if (!Placement.isValidPlacement(placement)) return
+            if (Placement.collidesWithPlayer(placement)) return
+            if (Placement.hasBlockingEntity(AABB(placement))) return
+            hitResult = playerHit
+        }
+
+        val safetySlot = findSafetyBlockSlot() ?: run {
+            advanceToChargeStep()
+            return
+        }
+
+        if (!swapToIfNeeded(safetySlot)) return
+        if (placeCooldown > 0) return
+        if (player.mainHandItem.item !is BlockItem) return
+
+        val result = interactWithBlock(hitResult, true)
+        placeCooldown = VANILLA_PLACE_COOLDOWN_TICKS
+        if (result.consumesAction()) {
+            rotationTracker.markInteraction()
+            advanceToChargeStep()
+        }
+    }
+
+    private fun shouldPlaceSafety(ranked: List<BlockPos>): Boolean {
+        if (!safeAnchor) return false
+        val anchorPos = activeAnchorPos ?: return false
+
+        // Below the damage threshold the explosion isn't worth a glowstone.
+        if (minDamage > 0.0f && getAnchorSelfDamage(anchorPos) < minDamage) {
+            return false
+        }
+
+        // If the closest-to-anchor neighbor is already a solid block, we're already covered.
+        val ideal = ranked.firstOrNull()
+        return ideal == null || !hasExistingSafetyBlock(ideal)
+    }
+
+    /**
+     * Echo ExplosionUtils.getAnchorDamageTo: explosion at the anchor center, radius 5,
+     * exposure rays ignoring the anchor block itself (vanilla removes it before
+     * exploding), with vanilla armor absorption. LB's [getDamageFromExplosion]
+     * implements exactly this (vanilla exposure grid + effective damage).
+     */
+    private fun getAnchorSelfDamage(anchorPos: BlockPos): Float =
+        player.getDamageFromExplosion(
+            pos = Vec3.atCenterOf(anchorPos),
+            power = 5f,
+            exclude = listOf(anchorPos)
+        )
+
+    /**
+     * 8 horizontal neighbors of the player's feet, restricted to the half-plane
+     * toward the anchor, sorted by distance to the anchor center -- the spot that
+     * sits most directly between us and the anchor comes first.
+     */
+    private fun rankedSafetyCandidates(): List<BlockPos> {
+        val anchorPos = activeAnchorPos ?: return emptyList()
+
+        val feet = BlockPos.containing(player.getPosition(Placement.partialTick()))
+        val feetCenter = Vec3.atCenterOf(feet)
+        val anchorCenter = Vec3.atCenterOf(anchorPos)
+        val toAnchor = anchorCenter.subtract(feetCenter)
+
+        val ordered = ArrayList<BlockPos>(8)
+        for (dx in -1..1) {
+            for (dz in -1..1) {
+                if (dx == 0 && dz == 0) continue
+                val pos = feet.offset(dx, 0, dz)
+                val toCand = Vec3.atCenterOf(pos).subtract(feetCenter)
+                if (toCand.x * toAnchor.x + toCand.z * toAnchor.z <= 0.0) continue // behind / perpendicular
+                ordered.add(pos)
+            }
+        }
+        ordered.sortBy { Vec3.atCenterOf(it).distanceToSqr(anchorCenter) }
+        return ordered
+    }
+
+    private fun pickSafetyPlacement(ranked: List<BlockPos>): AnchorPlacementHit? {
+        for (pos in ranked) {
+            return trySafetyPlacementAt(pos) ?: continue
+        }
+        return null
+    }
+
+    private fun trySafetyPlacementAt(pos: BlockPos): AnchorPlacementHit? {
+        if (pos == activeAnchorPos) return null
+        if (!Placement.isValidPlacement(pos)) return null
+        if (!Placement.hasSupportingFace(pos)) return null
+        if (Placement.collidesWithPlayer(pos)) return null
+        if (Placement.hasBlockingEntity(AABB(pos))) return null
+
+        val hit = Placement.findPlacementHit(pos, canPlaceLegit) ?: return null
+
+        val eye = player.getEyePosition(Placement.partialTick())
+        val range = player.blockInteractionRange()
+        if (eye.distanceToSqr(hit.hitResult.location) > range * range) return null
+        return hit
+    }
+
+    private fun hasExistingSafetyBlock(pos: BlockPos): Boolean {
+        val state = pos.getState() ?: return false
+        return !state.isAir && !state.canBeReplaced()
+    }
+
+    private fun findSafetyBlockSlot(): Int? {
+        Slots.Hotbar.findSlot(Items.GLOWSTONE)?.hotbarIndex?.let { return it }
+        return Slots.Hotbar.findSlot {
+            it.item is BlockItem && it.item !== Items.RESPAWN_ANCHOR
+        }?.hotbarIndex
+    }
+
+    // -- Step: CHARGE --
+
+    private fun chargeActiveAnchor() {
+        val anchorPos = activeAnchorPos ?: return
+        val currentCharge = getAnchorCharge(anchorPos)
+        if (remainingCharges <= 0 || currentCharge >= MAX_ANCHOR_CHARGES) {
+            beginExplodeStepOrFinish()
+            return
+        }
+
+        val glowstoneSlot = Slots.Hotbar.findSlot(Items.GLOWSTONE)?.hotbarIndex
+        if (glowstoneSlot == null) {
+            remainingCharges = 0
+            beginExplodeStepOrFinish()
+            return
+        }
+
+        if (!swapToIfNeeded(glowstoneSlot)) return
+        if (player.mainHandItem.item !== Items.GLOWSTONE) return
+
+        val hitResult = getReadyAnchorHit(anchorPos) ?: return
+
+        val result = interactWithBlock(hitResult, true)
+        if (!result.consumesAction()) return
+
+        rotationTracker.markInteraction()
+        remainingCharges--
+        if (remainingCharges <= 0) {
+            anchorStep = AnchorStep.EXPLODE
+            nextAnchorActionTick = player.tickCount + rollTickDelay(explodeDelay)
+            return
+        }
+        nextAnchorActionTick = player.tickCount + rollTickDelay(chargeDelay)
+    }
+
+    // -- Step: EXPLODE --
+
+    private fun explodeActiveAnchor() {
+        val anchorPos = activeAnchorPos ?: return
+        val currentCharge = getAnchorCharge(anchorPos)
+        if (currentCharge <= 0) {
+            finishAnchorSequence()
+            return
+        }
+
+        val targetSlot = explodeSlot - 1
+        if (!swapToIfNeeded(targetSlot)) return
+
+        // Glowstone in the explode slot would just charge again; bail unless the anchor is already maxed.
+        val explodeStack = player.inventory.getItem(targetSlot)
+        if (explodeStack.item === Items.GLOWSTONE && currentCharge < MAX_ANCHOR_CHARGES) {
+            finishAnchorSequence()
+            return
+        }
+
+        val hitResult = getReadyAnchorHit(anchorPos) ?: return
+
+        val result = interactWithBlock(hitResult, true)
+        if (!result.consumesAction()) return
+
+        rotationTracker.markInteraction()
+        placeCooldown = VANILLA_PLACE_COOLDOWN_TICKS
+        finishAnchorSequence()
+    }
+
+    // -- Aim picking --
+
+    private fun findActiveAimPoint(): Vec3? {
+        val anchorPos = activeAnchorPos
+        if (isAnchorSequenceActive() && anchorPos != null) {
+            if (anchorStep == AnchorStep.PLACE_SAFETY) {
+                val ranked = rankedSafetyCandidates()
+                if (shouldPlaceSafety(ranked)) {
+                    pickSafetyPlacement(ranked)?.let { return it.hitResult.location }
+                }
+            }
+            return getAnchorAimPoint(anchorPos)
+        }
+
+        val anchorHit = currentBlockHit()
+        if (anchorHit != null && isRespawnAnchor(anchorHit.blockPos)) {
+            return anchorHit.location
+        }
+
+        findBestPlacementHit(Placement.partialTick())?.let { return it.hitResult.location }
+
+        return currentBlockHit()?.location
+    }
+
+    private fun getAnchorAimPoint(anchorPos: BlockPos): Vec3 {
+        val partialTick = Placement.partialTick()
+
+        // Reuse the cached aim if it still raycasts cleanly. A block placed
+        // since the sequence started (e.g. our safety glowstone) can occlude
+        // the original corner -- in that case re-pick.
+        val cached = cachedAnchorAim
+        if (cached != null && anchorPos == activeAnchorPos) {
+            val eye = player.getEyePosition(partialTick)
+            if (AnchorAimSearch.canHitAnchor(eye, cached, anchorPos)) return cached
+            return AnchorAimSearch.findClearAimPoint(anchorPos, partialTick).also { cachedAnchorAim = it }
+        }
+        return AnchorAimSearch.findClearAimPoint(anchorPos, partialTick)
+    }
+
+    private fun isReadyToPlace(placementHit: AnchorPlacementHit): Boolean {
+        // Grim's DuplicateRotPlace compares pitch delta against the previous
+        // place packet. Falling changes the needed pitch every tick, so allow
+        // those non-duplicate deltas instead of waiting until we land.
+        if (!rotationTracker.isDuplicateRotPlaceSafe(ROTATION_SETTLE_THRESHOLD)) return false
+
+        val serverRotation = RotationManager.serverRotation
+        if (!canPlaceLegit) {
+            return Placement.rayIntersectsBlock(serverRotation, placementHit.hitResult.blockPos)
+        }
+
+        val raycast = Placement.raycastFromRotation(serverRotation)
+        if (raycast.type != HitResult.Type.BLOCK) return false
+        if (raycast.blockPos != placementHit.hitResult.blockPos) return false
+        return raycast.direction == placementHit.hitResult.direction
+    }
+
+    private fun getReadyAnchorHit(anchorPos: BlockPos): BlockHitResult? {
+        if (!isAnchorWithinInteractionRange(anchorPos)) return null
+        if (!rotationTracker.isDuplicateRotPlaceSafe(ROTATION_SETTLE_THRESHOLD)) return null
+
+        val serverRotation = RotationManager.serverRotation
+        if (!canPlaceLegit) {
+            if (!Placement.rayIntersectsBlock(serverRotation, anchorPos)) return null
+            return BlockHitResult(getAnchorAimPoint(anchorPos), Direction.UP, anchorPos, false)
+        }
+
+        val currentHit = currentBlockHit()
+        if (currentHit != null && currentHit.blockPos == anchorPos) return currentHit
+
+        val raycast = Placement.raycastFromRotation(serverRotation)
+        if (raycast.type != HitResult.Type.BLOCK) return null
+        if (raycast.blockPos != anchorPos) return null
+        return raycast
+    }
+
+    // -- Best-placement search (anchor placement candidate) --
+
+    private fun findBestPlacementHit(partialTick: Float): AnchorPlacementHit? {
+        val playerEye = player.getEyePosition(partialTick)
+        val target = findClosestTarget(playerEye, partialTick) ?: return null
+
+        val blockRange = player.blockInteractionRange()
         val blockRangeSq = blockRange * blockRange
 
-        val targetPos = target.position()
-        val targetBox = target.boundingBox
+        val targetPos = target.getPosition(partialTick)
+        val targetBox = target.boundingBox.move(targetPos.subtract(target.position()))
         val targetFeet = Vec3(targetPos.x, targetBox.minY, targetPos.z)
 
-        val floorX = targetFeet.x.toInt()
-        val floorY = targetFeet.y.toInt()
-        val floorZ = targetFeet.z.toInt()
+        val floorX = Mth.floor(targetFeet.x)
+        val floorY = Mth.floor(targetFeet.y)
+        val floorZ = Mth.floor(targetFeet.z)
 
-        var bestHit: PlacementHit? = null
+        var bestHit: AnchorPlacementHit? = null
         var bestScore = Double.MAX_VALUE
 
         for (dx in -2..2) {
             for (dz in -2..2) {
                 for (dy in -1..2) {
                     val pos = BlockPos(floorX + dx, floorY + dy, floorZ + dz)
-                    if (!isValidPlacement(pos)) continue
-                    if (!hasSupportingFace(pos)) continue
-                    if (collidesWithPlayer(pos)) continue
-                    if (hasBlockingEntity(AABB(pos))) continue
 
-                    val hit = findPlacementHit(pos, canPlaceLegit) ?: continue
-                    if (eye.distanceToSqr(hit.hitResult.location) > blockRangeSq) continue
+                    if (!Placement.isValidPlacement(pos)) continue
+                    if (!Placement.hasSupportingFace(pos)) continue
+
+                    val hit = Placement.findPlacementHit(pos, canPlaceLegit) ?: continue
+                    if (Placement.collidesWithPlayer(pos)) continue
+                    if (Placement.hasBlockingEntity(AABB(pos))) continue
+                    if (playerEye.distanceToSqr(hit.hitResult.location) > blockRangeSq) continue
 
                     val blockCenter = Vec3.atCenterOf(pos)
-                    val exposure = getSeenPercent(blockCenter, targetBox, target)
+                    val exposure = Placement.exposureToTarget(blockCenter, targetBox, target)
                     val feetDistSq = targetFeet.distanceToSqr(blockCenter)
+                    // Prefer high-exposure hits; break ties by proximity to feet.
                     val score = (1.0 - exposure) * 100.0 + feetDistSq * 0.01
 
                     if (score < bestScore) {
@@ -545,167 +775,166 @@ object ModuleAutoAnchor2 : ClientModule("AutoAnchor2", ModuleCategories.COMBAT) 
         return bestHit
     }
 
-    private fun getReadyAnchorHit(anchorPos: BlockPos): BlockHitResult? {
-        if (!isAnchorWithinInteractionRange(anchorPos)) return null
+    /** Echo TargetUtils.findClosestResolvedTarget: closest allowed living entity. */
+    private fun findClosestTarget(origin: Vec3, partialTick: Float): LivingEntity? {
+        var best: LivingEntity? = null
+        var bestDistSq = Double.MAX_VALUE
+        for (entity in world.entitiesForRendering()) {
+            if (entity === player || entity !is LivingEntity) continue
+            if (!entity.shouldBeAttacked()) continue
 
-        val aimPoint = getAnchorAimPoint(anchorPos)
-        if (!isRotationSettled(aimPoint)) return null
-
-        return BlockHitResult(aimPoint, Direction.UP, anchorPos, false)
-    }
-
-    private fun getAnchorAimPoint(anchorPos: BlockPos): Vec3 {
-        val cached = cachedAnchorAim
-        val eye = player.getEyePosition(partialTick())
-        if (cached != null && anchorPos == activeAnchorPos && AnchorAimSearch.canHitAnchor(eye, cached, anchorPos)) {
-            return cached
+            val distSq = origin.distanceToSqr(entity.getPosition(partialTick))
+            if (distSq < bestDistSq) {
+                bestDistSq = distSq
+                best = entity
+            }
         }
-        val fresh = AnchorAimSearch.findClearAimPoint(anchorPos, partialTick())
-        return fresh ?: Vec3.atCenterOf(anchorPos)
+        return best
     }
 
-    private fun isReadyToPlace(placement: PlacementHit, partialTick: Float): Boolean {
-        val aimPoint = placement.hitResult.location
-        if (!isRotationSettled(aimPoint)) return false
-        return raytraceToBlock(placement, partialTick) != null
-    }
+    // -- Interaction --
 
-    private fun isRotationSettled(target: Vec3): Boolean {
-        val rotation = RotationManager.serverRotation ?: return false
-        val targetRotation = Rotation.lookingAt(point = target, from = player.eyePosition)
-        return rotation.angleTo(targetRotation) < ROTATION_SETTLE_THRESHOLD
-    }
-
-    private fun raytraceToBlock(placement: PlacementHit, partialTick: Float): BlockHitResult? {
-        val rotation = RotationManager.serverRotation ?: return null
-        val state = placement.placementPos.getState() ?: return null
-        return raytraceBlock(
-            range.toDouble().coerceAtLeast(wallsRange.toDouble()),
-            rotation,
-            placement.placementPos,
-            state
-        )?.takeIf { it.type == HitResult.Type.BLOCK && it.blockPos == placement.placementPos }
-    }
-
-    private fun setRotation(vec: Vec3) {
-        RotationManager.setRotationTarget(
-            Rotation.lookingAt(point = vec, from = player.eyePosition),
-            valueGroup = rotations,
-            priority = Priority.IMPORTANT_FOR_PLAYER_LIFE,
-            provider = this
-        )
-        wasAiming = true
-    }
-
-    private fun disengageRotations() {
-        // Rotation is released automatically when the request expires.
-        wasAiming = false
-    }
-
-    private fun clickBlock(hit: BlockHitResult, slot: HotbarItemSlot): Boolean {
-        val hand = if (slot.isOffHand) InteractionHand.OFF_HAND else InteractionHand.MAIN_HAND
-        val prevHotbarSlot = player.inventory.selectedSlot
-        val slotIndex = slot.inventorySlot
-
-        if (hand == InteractionHand.MAIN_HAND && slotIndex != prevHotbarSlot) {
-            player.inventory.selectedSlot = slotIndex
-            player.connection.sendHeldItemChange(slotIndex)
+    /** Echo BlockUtils.interactWithBlock: gameMode.useItemOn + swing on success. */
+    private fun interactWithBlock(blockHitResult: BlockHitResult, shouldSwingHand: Boolean): InteractionResult {
+        val result = interaction.useItemOn(player, InteractionHand.MAIN_HAND, blockHitResult)
+        if (result.consumesAction() && shouldSwingHand && result is InteractionResult.Success) {
+            val swingSource = result.swingSource
+            if (swingSource == InteractionResult.SwingSource.CLIENT ||
+                swingSource == InteractionResult.SwingSource.SERVER
+            ) {
+                player.swing(InteractionHand.MAIN_HAND)
+            }
         }
+        return result
+    }
 
-        interaction.startPrediction(world) { sequence ->
-            ServerboundUseItemOnPacket(hand, hit, sequence)
-        }
-        SwingMode.HIDE_BOTH.swing(hand)
+    // -- Slot-swap bookkeeping (echo SwapStateManager semantics) --
 
-        if (hand == InteractionHand.MAIN_HAND && slotIndex != prevHotbarSlot) {
-            player.connection.sendHeldItemChange(prevHotbarSlot)
-        }
-        player.inventory.selectedSlot = prevHotbarSlot
+    /**
+     * Real hotbar swap held until the sequence ends (no per-interaction swap-around).
+     * The first swap records the root slot; [scheduleSwapBack] restores it 1 tick
+     * after the sequence finishes. Vanilla `useItemOn` announces the carried item.
+     */
+    private fun swapToIfNeeded(hotbarSlot: Int?): Boolean {
+        if (hotbarSlot == null || hotbarSlot !in 0..8) return false
+        // A fresh swap cancels any pending restore (echo swapTo updates the stack entry).
+        swapBackAt = Int.MIN_VALUE
+
+        val current = player.inventory.selectedSlot
+        if (current == hotbarSlot) return true
+
+        if (originalSlot == -1) originalSlot = current
+        player.inventory.selectedSlot = hotbarSlot
         return true
     }
 
-    private fun findHotbarSlot(item: Item): HotbarItemSlot? =
-        Slots.OffhandWithHotbar.findClosestSlot(item)
-
-    private fun findSafetyBlockSlot(): HotbarItemSlot? {
-        findHotbarSlot(Items.GLOWSTONE)?.let { return it }
-        return Slots.OffhandWithHotbar.findClosestSlot { it.item is BlockItem && it.item != Items.RESPAWN_ANCHOR }
+    private fun scheduleSwapBack(delayTicks: Int) {
+        if (originalSlot == -1) return
+        if (swapBackAt == Int.MIN_VALUE) {
+            swapBackAt = player.tickCount + delayTicks
+        }
     }
 
-    private fun isRespawnAnchor(pos: BlockPos): Boolean {
-        val state = pos.getState() ?: return false
-        return state.block is RespawnAnchorBlock
+    /** Restore runs at handleKeybinds RETURN, like echo's EventHandleInput restore phases. */
+    @Suppress("unused")
+    private val inputHandleHandler = handler<InputHandleEvent> {
+        if (swapBackAt == Int.MIN_VALUE || player.tickCount < swapBackAt) return@handler
+
+        if (originalSlot in 0..8) {
+            player.inventory.selectedSlot = originalSlot
+        }
+        originalSlot = -1
+        swapBackAt = Int.MIN_VALUE
     }
+
+    private fun handleInactive() {
+        resetAnchorSequence()
+        if (originalSlot != -1 && swapBackAt == Int.MIN_VALUE) {
+            scheduleSwapBack(1)
+        }
+        // Rotations disengage by not submitting further targets.
+    }
+
+    // -- Render --
+
+    private fun updateRenderPreview() {
+        renderPos = if (renderPosition && (fillColor.a > 0 || outlineColor.a > 0)) {
+            findBestPlacementHit(Placement.partialTick())?.placementPos
+        } else {
+            null
+        }
+    }
+
+    @Suppress("unused")
+    private val renderHandler = handler<WorldRenderEvent> { event ->
+        if (!renderPosition) return@handler
+        val pos = renderPos ?: return@handler
+
+        val fill = fillColor.takeIf { it.a > 0 }
+        val outline = outlineColor.takeIf { it.a > 0 }
+        if (fill == null && outline == null) return@handler
+
+        renderEnvironmentForWorld(event.matrixStack) {
+            withPositionRelativeToCamera(Vec3.atLowerCornerOf(pos)) {
+                drawBox(AABB(0.0, 0.0, 0.0, 1.0, 1.0, 1.0), fill, outline)
+            }
+        }
+    }
+
+    // -- Misc helpers --
+
+    private fun isActionActive(): Boolean = if (mode == Mode.HOLD) {
+        isActivateKeyDown() && (repeat || !holdCycleCompleted || isAnchorSequenceActive())
+    } else {
+        clickQueued || isAnchorSequenceActive()
+    }
+
+    /** Echo InputHandler.isBindDown: raw GLFW state polling, supports mouse binds. */
+    private fun isActivateKeyDown(): Boolean {
+        val key = activateKey
+        if (key == InputConstants.UNKNOWN || key.value == GLFW.GLFW_KEY_UNKNOWN) return false
+
+        return if (key.type == InputConstants.Type.MOUSE) {
+            GLFW.glfwGetMouseButton(mc.window.handle(), key.value) == GLFW.GLFW_PRESS
+        } else {
+            key.isPressed
+        }
+    }
+
+    private fun isSameUseKey(): Boolean {
+        val key = activateKey
+        return key != InputConstants.UNKNOWN && key == mc.options.keyUse.key
+    }
+
+    private fun isHoldingRespawnAnchor(): Boolean =
+        mc.player?.mainHandItem?.item === Items.RESPAWN_ANCHOR
+
+    private fun currentBlockHit(): BlockHitResult? {
+        val blockHit = mc.hitResult as? BlockHitResult ?: return null
+        if (blockHit.type != HitResult.Type.BLOCK) return null
+        return blockHit
+    }
+
+    private fun isManualAnchorPlacementValid(pos: BlockPos?): Boolean {
+        if (pos == null) return false
+        if (!Placement.isValidPlacement(pos)) return false
+        if (Placement.collidesWithPlayer(pos)) return false
+        return !Placement.hasBlockingEntity(AABB(pos))
+    }
+
+    private fun isRespawnAnchor(pos: BlockPos): Boolean =
+        pos.getState()?.block === Blocks.RESPAWN_ANCHOR
 
     private fun getAnchorCharge(pos: BlockPos): Int {
         if (!isRespawnAnchor(pos)) return 0
-        val state = world.getBlockState(pos)
-        return state.getValue(RespawnAnchorBlock.CHARGE)
+        return world.getBlockState(pos).getValue(RespawnAnchorBlock.CHARGE)
     }
 
-    private fun isChargedAnchor(pos: BlockPos): Boolean {
-        val state = pos.getState() ?: return false
-        return (state.block as? RespawnAnchorBlock)?.isCharged(state) ?: false
-    }
+    private fun isAnchorWithinInteractionRange(anchorPos: BlockPos): Boolean =
+        mc.player?.isWithinBlockInteractionRange(anchorPos, 1.0) == true
 
-    private fun isAnchorWithinInteractionRange(pos: BlockPos): Boolean =
-        player.isWithinBlockInteractionRange(pos, 1.0)
-
-    private fun calculateDamage(explosionPos: Vec3, target: LivingEntity): Float =
-        target.getDamageFromExplosion(explosionPos, power = 5f)
-
+    // Random rolls -- echo RangeSetting.getRandom() equivalents.
     private fun rollChargeCount(): Int = charges.random().coerceIn(1, MAX_ANCHOR_CHARGES)
+
     private fun rollTickDelay(range: IntRange): Int = range.random().coerceAtLeast(0)
-    private fun partialTick(): Float = mc.getDeltaTracker().getGameTimeDeltaPartialTick(false)
-
-    private fun findTarget(range: Float): net.minecraft.world.entity.LivingEntity? {
-        val player = player ?: return null
-        val eye = player.eyePosition
-        return world.getEntities(player, player.boundingBox.inflate(range.toDouble())) { it is net.minecraft.world.entity.LivingEntity && it.shouldBeAttacked() }
-            .filterIsInstance<net.minecraft.world.entity.LivingEntity>()
-            .filter { eye.distanceToSqr(it.position()) <= (range * range).toDouble() }
-            .minByOrNull { eye.distanceToSqr(it.position()) }
-    }
-
-    private fun isValidPlacement(pos: BlockPos): Boolean {
-        val state = pos.getState() ?: return false
-        return state.isAir && world.getBlockState(pos.below()).isSolid
-    }
-
-    private fun hasSupportingFace(pos: BlockPos): Boolean =
-        world.getBlockState(pos.below()).isSolid
-
-    private fun collidesWithPlayer(pos: BlockPos): Boolean =
-        player.boundingBox.intersects(AABB(pos))
-
-    private fun hasBlockingEntity(box: AABB): Boolean {
-        val min = BlockPos.containing(box.minX, box.minY, box.minZ)
-        val max = BlockPos.containing(box.maxX, box.maxY, box.maxZ)
-        return BlockPos.betweenClosed(min, max).any { world.getBlockEntity(it) != null }
-    }
-
-    private fun findPlacementHit(pos: BlockPos, legit: Boolean): PlacementHit? {
-        val base = pos.below()
-        val hit = BlockHitResult(Vec3.atCenterOf(base).add(0.0, 0.5, 0.0), Direction.UP, base, false)
-        return PlacementHit(hit, pos)
-    }
-
-    private fun getSeenPercent(pos: Vec3, box: AABB, target: LivingEntity): Float {
-        return if (hasLineOfSight(pos, target)) 1.0f else 0.0f
-    }
-
-    private fun hasLineOfSight(pos: Vec3, from: LivingEntity): Boolean {
-        val result = world.clip(
-            ClipContext(
-                from.eyePosition,
-                pos.add(0.0, 0.5, 0.0),
-                ClipContext.Block.COLLIDER,
-                ClipContext.Fluid.NONE,
-                from
-            )
-        )
-        return result.type == HitResult.Type.MISS
-    }
-
-    private data class PlacementHit(val hitResult: BlockHitResult, val placementPos: BlockPos)
 }

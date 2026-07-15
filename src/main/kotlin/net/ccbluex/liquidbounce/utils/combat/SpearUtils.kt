@@ -18,35 +18,42 @@
  */
 package net.ccbluex.liquidbounce.utils.combat
 
-import net.ccbluex.liquidbounce.utils.aiming.utils.RotationUtil
-import net.ccbluex.liquidbounce.utils.client.player
-import net.ccbluex.liquidbounce.utils.client.world
+import net.ccbluex.liquidbounce.utils.client.mc
 import net.ccbluex.liquidbounce.utils.item.getEnchantment
-import net.minecraft.core.Holder
+import net.ccbluex.liquidbounce.utils.item.isSpear
+import net.minecraft.core.component.DataComponents
 import net.minecraft.util.Mth
-import net.minecraft.world.entity.Entity
+import net.minecraft.world.entity.EntitySelector
 import net.minecraft.world.entity.EquipmentSlot
 import net.minecraft.world.entity.LivingEntity
-import net.minecraft.world.entity.ai.attributes.Attribute
 import net.minecraft.world.entity.ai.attributes.AttributeModifier
 import net.minecraft.world.entity.ai.attributes.Attributes
+import net.minecraft.world.entity.player.Inventory
 import net.minecraft.world.entity.player.Player
 import net.minecraft.world.item.Item
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.Items
+import net.minecraft.world.item.component.AttackRange
 import net.minecraft.world.item.enchantment.Enchantments
-import net.minecraft.world.level.ClipContext
-import net.minecraft.world.phys.AABB
-import net.minecraft.world.phys.HitResult
-import net.minecraft.world.phys.Vec3
+import net.minecraft.world.phys.EntityHitResult
 
 /**
  * Spear utilities for cooldown prediction and spear-related targeting.
  *
- * Ported from Echo client.
+ * Ported from Echo client (SpearUtils.java + CombatUtils.java).
  */
 @Suppress("TooManyFunctions")
 object SpearUtils {
+
+    /**
+     * The spear attack range used for the "would a spear hit?" crosshair check.
+     * Echo resolves this from the WOODEN_SPEAR item's ATTACK_RANGE component and
+     * falls back to the vanilla spear values.
+     */
+    private val SPEAR_ATTACK_RANGE: AttackRange by lazy {
+        Items.WOODEN_SPEAR.defaultInstance.get(DataComponents.ATTACK_RANGE)
+            ?: AttackRange(2.0f, 4.5f, 2.0f, 6.5f, 0.125f, 0.5f)
+    }
 
     /**
      * Tracks the player's tickCount at the time of the last hand swing.
@@ -106,7 +113,6 @@ object SpearUtils {
         return Mth.clamp((ticker + partialTicks) / projectedDelay, 0.0f, 1.0f)
     }
 
-    @Suppress("MaxLineLength")
     private fun getRemainingCooldownSeconds(
         player: Player,
         spearStack: ItemStack,
@@ -118,39 +124,44 @@ object SpearUtils {
         return maxOf(0.0, (projectedDelay - (ticker + partialTicks)) / 20.0)
     }
 
+    /**
+     * Projects what the player's attack delay (in ticks) would be if [spearStack] was
+     * held in the main hand: takes the ATTACK_SPEED attribute base value, applies all
+     * non-item modifiers currently on the player (skipping the held item's
+     * BASE_ATTACK_SPEED_ID modifier) plus the spear's own MAINHAND modifiers,
+     * sanitizes and converts to ticks (20 / speed). Mirrors AttributeInstance.calculateValue().
+     */
     private fun getProjectedSpearAttackDelay(player: Player, spearStack: ItemStack): Float {
-        if (player.isRemoved || spearStack.isEmpty) return 0.0f
+        if (spearStack.isEmpty) return 0.0f
 
         val attackSpeedInstance = player.getAttribute(Attributes.ATTACK_SPEED)
-        val base = if (attackSpeedInstance == null) {
-            player.getCurrentItemAttackStrengthDelay().toDouble()
-        } else {
-            attackSpeedInstance.baseValue
-        }
+            ?: return player.currentItemAttackStrengthDelay
 
         var add = 0.0
         var addMultBase = 0.0
         var addMultTotal = 1.0
 
-        if (attackSpeedInstance != null) {
-            for (modifier in attackSpeedInstance.modifiers) {
-                if (modifier.id() == Item.BASE_ATTACK_SPEED_ID) continue
-                val (a, b, c) = applyModifier(modifier, add, addMultBase, addMultTotal)
-                add = a
-                addMultBase = b
-                addMultTotal = c
+        for (modifier in attackSpeedInstance.modifiers) {
+            if (modifier.id() == Item.BASE_ATTACK_SPEED_ID) continue
+
+            when (modifier.operation()) {
+                AttributeModifier.Operation.ADD_VALUE -> add += modifier.amount()
+                AttributeModifier.Operation.ADD_MULTIPLIED_BASE -> addMultBase += modifier.amount()
+                AttributeModifier.Operation.ADD_MULTIPLIED_TOTAL -> addMultTotal *= 1.0 + modifier.amount()
             }
         }
 
-        spearStack.forEachModifier(EquipmentSlot.MAINHAND) { holder: Holder<Attribute>, modifier: AttributeModifier ->
-            if (holder.`is`(Attributes.ATTACK_SPEED)) {
-                val (a, b, c) = applyModifier(modifier, add, addMultBase, addMultTotal)
-                add = a
-                addMultBase = b
-                addMultTotal = c
+        spearStack.forEachModifier(EquipmentSlot.MAINHAND) { holder, modifier ->
+            if (holder == Attributes.ATTACK_SPEED) {
+                when (modifier.operation()) {
+                    AttributeModifier.Operation.ADD_VALUE -> add += modifier.amount()
+                    AttributeModifier.Operation.ADD_MULTIPLIED_BASE -> addMultBase += modifier.amount()
+                    AttributeModifier.Operation.ADD_MULTIPLIED_TOTAL -> addMultTotal *= 1.0 + modifier.amount()
+                }
             }
         }
 
+        val base = attackSpeedInstance.baseValue
         val withAdds = base + add
         val withBaseMultiplier = withAdds + (withAdds * addMultBase)
         var projectedSpeed = withBaseMultiplier * addMultTotal
@@ -159,75 +170,62 @@ object SpearUtils {
         return if (projectedSpeed <= 0.0) 0.0f else (20.0 / projectedSpeed).toFloat()
     }
 
-    private fun applyModifier(
-        modifier: AttributeModifier,
-        add: Double,
-        addMultBase: Double,
-        addMultTotal: Double
-    ): Triple<Double, Double, Double> = when (modifier.operation()) {
-        AttributeModifier.Operation.ADD_VALUE -> Triple(add + modifier.amount(), addMultBase, addMultTotal)
-        AttributeModifier.Operation.ADD_MULTIPLIED_BASE -> Triple(add, addMultBase + modifier.amount(), addMultTotal)
-        AttributeModifier.Operation.ADD_MULTIPLIED_TOTAL -> {
-            val total = addMultTotal * (1.0 + modifier.amount())
-            Triple(add, addMultBase, total)
-        }
-    }
+    /**
+     * The living entity under the crosshair that a SPEAR could hit right now
+     * (raycast with the spear's ATTACK_RANGE component).
+     */
+    @JvmStatic
+    fun getSpearCrosshairTarget(player: Player?, tickDelta: Float): LivingEntity? =
+        getCrosshairTarget(player, SPEAR_ATTACK_RANGE, tickDelta)
 
     /**
-     * Finds the best living target under the crosshair for a given attack range.
-     *
-     * @param range  Max range to look for entities (blocks).
-     * @param partialTick interpolation fraction.
-     * @return The best living target, or null if none was found.
+     * The living entity under the crosshair that the CURRENTLY HELD item can hit
+     * (raycast with the held item's ATTACK_RANGE component, or the player default).
      */
-    @Suppress("MaxLineLength", "UnusedParameter")
-    @JvmOverloads
-    fun getSpearCrosshairTarget(
-        range: Double = player.entityInteractionRange() + 2.0,
-        partialTick: Float = 0f
-    ): LivingEntity? {
-        val player = player ?: return null
-        val world = world ?: return null
-
-        val eye = player.eyePosition
-        val view = player.lookAngle
-        val end = eye.add(view.scale(range))
-
-        val box = AABB(player.eyePosition, player.eyePosition).inflate(range)
-        val candidates = world.getEntities(player, box) { it is LivingEntity && it.shouldBeAttacked() }
-
-        val hitResult = world.clip(
-            ClipContext(eye, end, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player)
-        )
-
-        var best: LivingEntity? = null
-        var bestScore = Double.MAX_VALUE
-
-        for (entity in candidates.filterIsInstance<LivingEntity>()) {
-            val entityBox = entity.boundingBox
-            val hit = entityBox.clip(eye, end).orElse(null) ?: continue
-            val dist = eye.distanceToSqr(hit)
-            if (dist > range * range) continue
-            if (hitResult.type != HitResult.Type.MISS && eye.distanceToSqr(hitResult.location) < dist) continue
-
-            val score = dist + RotationUtil.crosshairAngleToEntity(entity) * 0.1
-            if (score < bestScore) {
-                bestScore = score
-                best = entity
-            }
+    @JvmStatic
+    fun getCurrentItemCrosshairTarget(player: Player?, tickDelta: Float): LivingEntity? {
+        if (player == null || !player.isAlive) {
+            return null
         }
 
-        return best
+        val held = player.mainHandItem
+        val range = (if (held.isEmpty) null else held.get(DataComponents.ATTACK_RANGE))
+            ?: AttackRange.defaultFor(player)
+
+        return getCrosshairTarget(player, range, tickDelta)
+    }
+
+    @JvmStatic
+    fun hasCurrentItemCrosshairTarget(player: Player?, tickDelta: Float): Boolean =
+        getCurrentItemCrosshairTarget(player, tickDelta) != null
+
+    private fun getCrosshairTarget(player: Player?, range: AttackRange?, tickDelta: Float): LivingEntity? {
+        if (player == null || range == null || !player.isAlive) {
+            return null
+        }
+
+        val hitResult = range.getClosesetHit(player, tickDelta, EntitySelector.CAN_BE_PICKED)
+        val entityHitResult = hitResult as? EntityHitResult ?: return null
+        if (!range.isInRange(player, entityHitResult.location)) {
+            return null
+        }
+
+        val livingEntity = entityHitResult.entity as? LivingEntity ?: return null
+        if (!livingEntity.isAlive || livingEntity.isRemoved) {
+            return null
+        }
+
+        return livingEntity
     }
 
     @JvmStatic
     fun findSpearSlotWithoutLunge(): Int {
-        val player = player ?: return -1
+        val player = mc.player ?: return -1
         val inventory = player.inventory
 
-        for (i in 0 until net.minecraft.world.entity.player.Inventory.getSelectionSize()) {
+        for (i in 0 until Inventory.getSelectionSize()) {
             val stack = inventory.getItem(i)
-            if (stack.isSpear() && stack.getEnchantment(Enchantments.LUNGE) == 0) {
+            if (!stack.isEmpty && stack.isSpear && stack.getEnchantment(Enchantments.LUNGE) == 0) {
                 return i
             }
         }
@@ -237,12 +235,12 @@ object SpearUtils {
 
     @JvmStatic
     fun findSpearSlotWithLunge(): Int {
-        val player = player ?: return -1
+        val player = mc.player ?: return -1
         val inventory = player.inventory
 
-        for (i in 0 until net.minecraft.world.entity.player.Inventory.getSelectionSize()) {
+        for (i in 0 until Inventory.getSelectionSize()) {
             val stack = inventory.getItem(i)
-            if (stack.isSpear() && stack.getEnchantment(Enchantments.LUNGE) > 0) {
+            if (!stack.isEmpty && stack.isSpear && stack.getEnchantment(Enchantments.LUNGE) > 0) {
                 return i
             }
         }
@@ -251,12 +249,5 @@ object SpearUtils {
     }
 
     @JvmStatic
-    fun Player.isHoldingSpear(): Boolean = !mainHandItem.isEmpty && mainHandItem.isSpear()
-
-    private fun ItemStack.isSpear(): Boolean = !isEmpty && (item == Items.TRIDENT || item == Items.MACE)
+    fun Player.isHoldingSpear(): Boolean = !mainHandItem.isEmpty && mainHandItem.isSpear
 }
-
-private fun Player.entityInteractionRange(): Double = attributeValue(Attributes.ENTITY_INTERACTION_RANGE).toDouble()
-
-private fun Entity.attributeValue(attribute: Holder<Attribute>): Double =
-    ((this as? LivingEntity)?.getAttribute(attribute))?.value ?: attribute.value().defaultValue

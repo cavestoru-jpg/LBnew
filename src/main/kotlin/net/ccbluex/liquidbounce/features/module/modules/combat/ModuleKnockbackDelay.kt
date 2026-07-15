@@ -19,62 +19,83 @@
 package net.ccbluex.liquidbounce.features.module.modules.combat
 
 import net.ccbluex.liquidbounce.event.events.AttackEntityEvent
-import net.ccbluex.liquidbounce.event.events.GameTickEvent
-import net.ccbluex.liquidbounce.event.events.PacketEvent
+import net.ccbluex.liquidbounce.event.events.BlinkPacketEvent
 import net.ccbluex.liquidbounce.event.events.TransferOrigin
 import net.ccbluex.liquidbounce.event.handler
+import net.ccbluex.liquidbounce.features.blink.BlinkManager
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.utils.combat.shouldBeAttacked
-import net.ccbluex.liquidbounce.utils.kotlin.random
 import net.ccbluex.liquidbounce.utils.network.isLocalPlayerVelocity
 import net.minecraft.network.protocol.Packet
 import net.minecraft.network.protocol.common.ClientboundDisconnectPacket
-import net.minecraft.network.protocol.game.ClientGamePacketListener
+import net.minecraft.network.protocol.game.ClientboundLoginPacket
 import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket
 import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket
+import net.minecraft.network.protocol.game.ClientboundRespawnPacket
 import net.minecraft.network.protocol.game.ClientboundSetHealthPacket
 import net.minecraft.network.protocol.game.ClientboundSystemChatPacket
 import net.minecraft.network.protocol.game.ServerboundChatCommandPacket
 import net.minecraft.network.protocol.game.ServerboundChatPacket
 import net.minecraft.world.entity.LivingEntity
-import java.util.Queue
-import java.util.concurrent.ConcurrentLinkedDeque
-import kotlin.random.Random
 
 /**
  * KnockbackDelay module
  *
- * Delays incoming knockback packets to reduce the amount of knockback taken
- * while attacking an entity.
+ * Receive-side blink: once a self-knockback packet arrives (entity motion for the local player
+ * or an explosion with player knockback), every incoming packet is held back for a random,
+ * ground/air dependent delay, so the knockback applies late while you keep fighting.
+ *
+ * Ported from the Echo client. Instead of re-handling packets by hand (which would run on the
+ * netty thread), this port queues and flushes through [BlinkManager]: while holding, it answers
+ * every incoming [BlinkPacketEvent] with [BlinkManager.Action.QUEUE]; to flush it simply stops
+ * doing so, which makes the manager release the queue in order on the main client thread.
+ * BlinkManager also natively implements echo's packet exceptions (chat is never touched;
+ * position/disconnect/death flush the queue and are handled normally).
  */
 object ModuleKnockbackDelay : ClientModule("KnockbackDelay", ModuleCategories.COMBAT) {
 
-    private val chance by float("Chance", 100f, 0f..100f, "%")
+    private val chance by int("Chance", 100, 0..100, "%")
     private val airDelay by intRange("AirDelay", 100..250, 0..5000, "ms")
     private val groundDelay by intRange("GroundDelay", 50..150, 0..5000, "ms")
 
-    private data class QueuedPacket(val packet: Packet<*>, val timeStamp: Long)
-
-    private val delayedPackets: Queue<QueuedPacket> = ConcurrentLinkedDeque()
+    @Volatile
     private var active = false
+
+    @Volatile
     private var activeDelayMs = 0L
+
+    @Volatile
     private var lastTargetId = -1
+
+    override val tag: String
+        get() = if (active) {
+            "Holding"
+        } else {
+            val range = if (mc.player?.onGround() == false) airDelay else groundDelay
+            "${range.first}-${range.last}ms"
+        }
 
     override fun onEnabled() {
         resetState()
     }
 
     override fun onDisabled() {
-        flushAll()
+        // Echo flushes its queue on disable; release everything we are currently holding.
+        if (active) {
+            BlinkManager.flush(TransferOrigin.INCOMING)
+        }
         resetState()
     }
 
     private fun resetState() {
-        delayedPackets.clear()
+        deactivate()
+        lastTargetId = -1
+    }
+
+    private fun deactivate() {
         active = false
         activeDelayMs = 0L
-        lastTargetId = -1
     }
 
     @Suppress("unused")
@@ -83,130 +104,140 @@ object ModuleKnockbackDelay : ClientModule("KnockbackDelay", ModuleCategories.CO
     }
 
     @Suppress("unused")
-    private val tickHandler = handler<GameTickEvent> {
-        if (!active) {
+    private val blinkPacketHandler = handler<BlinkPacketEvent> { event ->
+        if (event.origin != TransferOrigin.INCOMING || mc.hasSingleplayerServer()) {
             return@handler
+        }
+
+        when (val packet = event.packet) {
+            // Null packet = BlinkManager's periodic flush poll, fired on the main thread
+            // every frame before packet tasks are processed. This replaces echo's tick handler.
+            null -> onFlushPoll(event)
+            else -> onIncomingPacket(event, packet)
+        }
+    }
+
+    /**
+     * Echo's onTick: flush when the last attacked target became unavailable or the oldest
+     * held packet exceeded the picked delay. Leaving [BlinkPacketEvent.action] at its
+     * default ([BlinkManager.Action.FLUSH]) makes BlinkManager release the queue.
+     */
+    private fun onFlushPoll(event: BlinkPacketEvent) {
+        if (!active) {
+            return
         }
 
         if (isLastTargetUnavailable()) {
-            flushAll()
+            deactivate()
             lastTargetId = -1
-            return@handler
+            return
         }
 
-        val oldest = delayedPackets.peek()
+        val oldest = oldestHeldTimestamp()
         if (oldest == null) {
-            active = false
-            activeDelayMs = 0L
-            return@handler
+            // Nothing is held anymore (e.g. flushed externally) - just deactivate.
+            deactivate()
+            return
         }
 
-        if (System.currentTimeMillis() - oldest.timeStamp >= activeDelayMs) {
-            flushAll()
+        if (System.currentTimeMillis() - oldest >= activeDelayMs) {
+            deactivate()
+            return
         }
+
+        event.action = BlinkManager.Action.QUEUE
     }
+
+    @Suppress("ReturnCount")
+    private fun onIncomingPacket(event: BlinkPacketEvent, packet: Packet<*>) {
+        // Echo never touches chat packets (the serverbound checks are dead conditions on the
+        // receive path, kept for fidelity). With QUEUE set, BlinkManager still passes chat
+        // packets through without queueing them - so the hold is kept while chat flows.
+        if (packet is ServerboundChatPacket ||
+            packet is ClientboundSystemChatPacket ||
+            packet is ServerboundChatCommandPacket
+        ) {
+            if (active) {
+                event.action = BlinkManager.Action.QUEUE
+            }
+            return
+        }
+
+        // Forced flush conditions: BlinkManager itself flushes the queue on these packets and
+        // handles them normally (echo: flushAll() + vanilla handling). We only reset our state.
+        // Respawn/Login are BlinkManager extras beyond echo's list; deactivate on them too so
+        // we never keep "holding" over a manager-forced flush.
+        if (packet is ClientboundPlayerPositionPacket ||
+            packet is ClientboundDisconnectPacket ||
+            packet is ClientboundRespawnPacket ||
+            packet is ClientboundLoginPacket ||
+            (packet is ClientboundSetHealthPacket && packet.health <= 0f)
+        ) {
+            deactivate()
+            return
+        }
+
+        // The last attacked target is being removed: forget it and, if holding, flush.
+        var removingLastTarget = false
+        if (packet is ClientboundRemoveEntitiesPacket && lastTargetId != -1 &&
+            packet.entityIds.contains(lastTargetId)
+        ) {
+            lastTargetId = -1
+            removingLastTarget = true
+        }
+
+        // Trigger: self knockback (set entity motion with our id / explosion player knockback).
+        if (!active && packet.isLocalPlayerVelocity() && rollChance()) {
+            active = true
+            activeDelayMs = pickDelay()
+        }
+
+        if (!active) {
+            return
+        }
+
+        if (removingLastTarget) {
+            // Echo queues the removal packet and immediately flushes everything. Leaving the
+            // action at FLUSH releases the held packets first and lets this packet through
+            // right behind them - the same order queue-then-flushAll produces.
+            deactivate()
+            return
+        }
+
+        // Echo flushes as soon as the oldest held packet exceeds the delay.
+        val oldest = oldestHeldTimestamp()
+        if (oldest != null && System.currentTimeMillis() - oldest >= activeDelayMs) {
+            deactivate()
+            return
+        }
+
+        event.action = BlinkManager.Action.QUEUE
+    }
+
+    private fun oldestHeldTimestamp(): Long? =
+        BlinkManager.packetQueue.firstOrNull { it.origin == TransferOrigin.INCOMING }?.timestamp
 
     private fun isLastTargetUnavailable(): Boolean {
         if (lastTargetId == -1) {
             return false
         }
 
-        val entity = world.getEntity(lastTargetId) ?: return true
-        if (!entity.isAlive) return true
-        if (entity.isRemoved) return true
+        val level = mc.level ?: return true
+        val entity = level.getEntity(lastTargetId) ?: return true
+        if (!entity.isAlive || entity.isRemoved) {
+            return true
+        }
 
-        return entity is LivingEntity && !entity.shouldBeAttacked()
+        return entity is LivingEntity && (entity.health <= 0f || !entity.shouldBeAttacked())
     }
 
-    @Suppress("unused")
-    private val packetHandler = handler<PacketEvent> { event ->
-        if (event.origin != TransferOrigin.INCOMING) {
-            return@handler
-        }
-
-        val packet = event.packet
-
-        if (packet is ServerboundChatPacket
-            || packet is ClientboundSystemChatPacket
-            || packet is ServerboundChatCommandPacket
-        ) {
-            return@handler
-        }
-
-        if (packet is ClientboundPlayerPositionPacket || packet is ClientboundDisconnectPacket) {
-            flushAll()
-            return@handler
-        }
-
-        if (packet is ClientboundSetHealthPacket && packet.health <= 0f) {
-            flushAll()
-            return@handler
-        }
-
-        var removingLastTarget = false
-        if (packet is ClientboundRemoveEntitiesPacket && lastTargetId != -1
-            && packet.entityIds.contains(lastTargetId)
-        ) {
-            lastTargetId = -1
-            removingLastTarget = true
-        }
-
-        if (!active && packet.isLocalPlayerVelocity()) {
-            if (rollChance()) {
-                active = true
-                activeDelayMs = pickDelay().toLong()
-            }
-        }
-
-        if (!active) {
-            return@handler
-        }
-
-        delayedPackets.add(QueuedPacket(packet, System.currentTimeMillis()))
-        event.cancelEvent()
-
-        if (removingLastTarget) {
-            flushAll()
-            return@handler
-        }
-
-        val oldest = delayedPackets.peek()
-        if (oldest != null && System.currentTimeMillis() - oldest.timeStamp >= activeDelayMs) {
-            flushAll()
-        }
+    private fun rollChance(): Boolean = when {
+        chance >= 100 -> true
+        chance <= 0 -> false
+        else -> Math.random() * 100.0 < chance
     }
 
-    private fun rollChance(): Boolean {
-        val value = chance.toInt()
-        if (value >= 100) return true
-        if (value <= 0) return false
-        return Random.nextFloat() * 100f < value
-    }
-
-    private fun pickDelay(): Int {
-        return (if (!player.onGround()) airDelay.random() else groundDelay.random())
-    }
-
-    @Suppress("UNCHECKED_CAST")
-    private fun flushAll() {
-        val connection = mc.connection
-        if (connection == null) {
-            delayedPackets.clear()
-            active = false
-            activeDelayMs = 0L
-            return
-        }
-
-        while (true) {
-            val queued = delayedPackets.poll() ?: break
-            try {
-                (queued.packet as Packet<ClientGamePacketListener>).handle(connection)
-            } catch (_: Throwable) {
-            }
-        }
-
-        active = false
-        activeDelayMs = 0L
-    }
+    private fun pickDelay(): Long =
+        (if (mc.player?.onGround() == false) airDelay else groundDelay).random().toLong()
 
 }

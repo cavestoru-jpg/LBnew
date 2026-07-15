@@ -21,10 +21,10 @@ package net.ccbluex.liquidbounce.features.module.modules.combat
 import net.ccbluex.liquidbounce.event.tickHandler
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
-import net.ccbluex.liquidbounce.utils.client.player
-import net.ccbluex.liquidbounce.utils.entity.interactBlock
+import net.ccbluex.liquidbounce.injection.mixins.minecraft.client.MinecraftAccessor
+import net.ccbluex.liquidbounce.utils.client.Chronometer
 import net.ccbluex.liquidbounce.utils.item.getEnchantment
-import net.minecraft.world.InteractionHand
+import net.minecraft.core.BlockPos
 import net.minecraft.world.item.Item
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.Items
@@ -35,8 +35,10 @@ import net.minecraft.world.phys.HitResult
 /**
  * AutoCart module
  *
- * Detects when the player is drawing a bow with Flame and, on tick, places a rail
- * followed by a TNT minecart on the crosshair target, then restores the selected slot.
+ * While the player is drawing a Flame-enchanted bow and aiming at a block, runs a
+ * 3-tick sequence: swap to a rail and right-click (full vanilla use pipeline), swap
+ * to a TNT minecart and right-click, then restore the original slot (1s cooldown).
+ * Each right-click uses the live crosshair target, exactly like vanilla.
  *
  * Ported from Echo client.
  */
@@ -47,20 +49,23 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
     private var oldSlot = -1
     private var railPlaced = false
     private var tntPlaced = false
-    private var targetHitResult: BlockHitResult? = null
-    private var lastActivationTime = 0L
+    private val timer = Chronometer()
 
     @Suppress("unused")
     private val tickHandler = tickHandler {
         if (!active && player.isUsingItem && player.useItem.`is`(Items.BOW)) {
-            // Require Flame enchantment on the drawn bow
+            // Trigger requires the drawn bow to have the Flame enchantment
             if (player.useItem.getEnchantment(Enchantments.FLAME) == 0) {
                 return@tickHandler
             }
 
-            targetHitResult = getTarget() ?: return@tickHandler
+            // The crosshair target is only used as a trigger validity check;
+            // the placements themselves use the live hit result via startUseItem
+            if (getTarget() == null) {
+                return@tickHandler
+            }
 
-            if (System.currentTimeMillis() - lastActivationTime < 1000L) {
+            if (!timer.hasElapsed(1000)) {
                 return@tickHandler
             }
 
@@ -72,11 +77,6 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
         }
 
         if (!active) {
-            return@tickHandler
-        }
-
-        if (step > 2) {
-            reset()
             return@tickHandler
         }
 
@@ -94,14 +94,13 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
             return
         }
 
-        val hit = targetHitResult ?: return
         val slot = findRailSlot()
         if (slot == -1) {
             return
         }
 
         player.inventory.selectedSlot = slot
-        interactBlock(hit, InteractionHand.MAIN_HAND)
+        (mc as MinecraftAccessor).callStartUseItem()
         railPlaced = true
     }
 
@@ -110,28 +109,26 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
             return
         }
 
-        val hit = targetHitResult ?: return
         val slot = findItemSlot(Items.TNT_MINECART)
         if (slot == -1) {
             return
         }
 
         player.inventory.selectedSlot = slot
-        interactBlock(hit, InteractionHand.MAIN_HAND)
+        (mc as MinecraftAccessor).callStartUseItem()
         tntPlaced = true
     }
 
     private fun reset() {
         if (oldSlot != -1) {
-            player.inventory.selectedSlot = oldSlot
+            mc.player?.inventory?.setSelectedSlot(oldSlot)
         }
 
         active = false
         step = 0
-        targetHitResult = null
         railPlaced = false
         tntPlaced = false
-        lastActivationTime = System.currentTimeMillis()
+        timer.reset()
     }
 
     override fun onEnabled() {
@@ -144,14 +141,14 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
         }
     }
 
-    private fun getTarget(): BlockHitResult? {
+    private fun getTarget(): BlockPos? {
         val hitResult = mc.hitResult ?: return null
 
-        return if (hitResult.type == HitResult.Type.BLOCK) {
-            hitResult as BlockHitResult
-        } else {
-            null
+        if (hitResult.type == HitResult.Type.BLOCK && hitResult is BlockHitResult) {
+            return hitResult.blockPos.relative(hitResult.direction)
         }
+
+        return null
     }
 
     private fun findItemSlot(item: Item): Int {

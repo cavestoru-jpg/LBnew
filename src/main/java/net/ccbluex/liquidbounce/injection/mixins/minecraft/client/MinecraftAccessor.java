@@ -27,4 +27,7 @@ import org.spongepowered.asm.mixin.gen.Invoker;
 public interface MinecraftAccessor {
     @Invoker("startUseItem")
     void callStartUseItem();
+
+    @Invoker("startAttack")
+    boolean callStartAttack();
 }
