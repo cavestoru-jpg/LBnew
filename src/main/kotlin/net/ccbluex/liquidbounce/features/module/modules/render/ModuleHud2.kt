@@ -89,20 +89,51 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
     // --- Shared style ------------------------------------------------------------------------
 
     private val fontSize by float("FontSize", 12f, 6f..20f)
-    private val radius by float("Radius", 4.5f, 0f..12f)
 
-    private val backgroundTop by color("BackgroundTop", Color4b(18, 20, 28, 150))
-    private val backgroundBottom by color("BackgroundBottom", Color4b(10, 11, 16, 175))
-    private val accentFrom by color("AccentFrom", Color4b(216, 221, 244, 255))
-    private val accentTo by color("AccentTo", Color4b(134, 144, 214, 255))
+    private val style by enumChoice("Style", Style.CLASSIC)
+
+    private val radiusSetting by float("Radius", 4.5f, 0f..12f)
+
+    private val backgroundTopSetting by color("BackgroundTop", Color4b(18, 20, 28, 150))
+    private val backgroundBottomSetting by color("BackgroundBottom", Color4b(10, 11, 16, 175))
+    private val accentFromSetting by color("AccentFrom", Color4b(216, 221, 244, 255))
+    private val accentToSetting by color("AccentTo", Color4b(134, 144, 214, 255))
     private val gradientSpeed by float("GradientSpeed", 0.4f, 0f..5f)
-    private val infoColor by color("InfoColor", Color4b(152, 158, 182, 255))
+    private val infoColorSetting by color("InfoColor", Color4b(152, 158, 182, 255))
 
     private val language by enumChoice("Language", HudLanguage.ENGLISH)
 
     private val blur by boolean("Blur", true)
     private val blurStrength by int("BlurStrength", 7, 1..10)
     private val shadowOpacity by float("ShadowOpacity", 0.35f, 0f..1f)
+
+    /**
+     * Visual style presets.
+     *
+     * [LEET] — Leet design language: near-opaque dark cards (#131316), static lavender
+     * accent (#a8a3f5), dim gray secondary text (#8f8f97), larger corner radius.
+     * Overrides the palette at read time; the user's Classic color settings are preserved.
+     */
+    @Suppress("unused")
+    enum class Style(override val tag: String) : Tagged {
+        CLASSIC("Classic"),
+        LEET("Leet"),
+    }
+
+    private val leetBackgroundTop = Color4b(19, 19, 22, 216)
+    private val leetBackgroundBottom = Color4b(16, 16, 19, 228)
+    private val leetAccent = Color4b(168, 163, 245, 255)
+    private val leetInfo = Color4b(143, 143, 151, 255)
+
+    private val isLeet: Boolean get() = style == Style.LEET
+
+    // Style-resolved palette: every render site reads these instead of the raw settings.
+    private val radius: Float get() = if (isLeet) 8f else radiusSetting
+    private val backgroundTop: Color4b get() = if (isLeet) leetBackgroundTop else backgroundTopSetting
+    private val backgroundBottom: Color4b get() = if (isLeet) leetBackgroundBottom else backgroundBottomSetting
+    private val accentFrom: Color4b get() = if (isLeet) leetAccent else accentFromSetting
+    private val accentTo: Color4b get() = if (isLeet) leetAccent else accentToSetting
+    private val infoColor: Color4b get() = if (isLeet) leetInfo else infoColorSetting
 
     @Suppress("unused")
     enum class HudLanguage(override val tag: String) : Tagged {
