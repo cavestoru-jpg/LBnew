@@ -20,6 +20,7 @@ package net.ccbluex.liquidbounce.features.module.modules.render
 
 import net.ccbluex.liquidbounce.LiquidBounce
 import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
+import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.EventManager
 import net.ccbluex.liquidbounce.event.events.BrowserReadyEvent
 import net.ccbluex.liquidbounce.event.events.ClickGuiScaleChangeEvent
@@ -32,6 +33,7 @@ import net.ccbluex.liquidbounce.event.sequenceHandler
 import net.ccbluex.liquidbounce.event.waitSeconds
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
+import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.LeetClickGuiScreen
 import net.ccbluex.liquidbounce.integration.interop.protocol.rest.v1.game.isTyping
 import net.ccbluex.liquidbounce.integration.screen.CustomScreenType
 import net.ccbluex.liquidbounce.integration.screen.ScreenManager
@@ -52,6 +54,19 @@ object ModuleClickGui :
     ClientModule("ClickGUI", ModuleCategories.RENDER, bind = GLFW.GLFW_KEY_RIGHT_SHIFT, disableActivation = true) {
 
     override val running get() = true
+
+    /**
+     * Which renderer to use for the ClickGUI:
+     * [Renderer.NATIVE] — Leet-style screen drawn with the client's own GL stack (instant open),
+     * [Renderer.BROWSER] — the classic JCEF web theme.
+     */
+    @Suppress("unused")
+    enum class Renderer(override val tag: String) : Tagged {
+        NATIVE("Native"),
+        BROWSER("Browser"),
+    }
+
+    private val renderer by enumChoice("Renderer", Renderer.NATIVE)
 
     @Suppress("UnusedPrivateProperty")
     private val scale by float("Scale", 1f, 0.5f..2f).onChanged {
@@ -108,6 +123,14 @@ object ModuleClickGui :
 
     override fun onEnabled() {
         if (!LiquidBounce.isInitialized || !inGame) {
+            return
+        }
+
+        if (renderer == Renderer.NATIVE) {
+            mc.execute {
+                mc.setScreen(LeetClickGuiScreen())
+            }
+            super.onEnabled()
             return
         }
 
