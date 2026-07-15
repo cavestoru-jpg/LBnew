@@ -362,6 +362,9 @@ kotlin {
         jvmToolchain(libs.versions.jdk.get().toInt())
         freeCompilerArgs.add("-Xexplicit-backing-fields")
         freeCompilerArgs.add("-Xcontext-parameters")
+        // Kotlin mangles internal members with the module name (Java mixins call
+        // ...$liquidbounce accessors). Keep it stable regardless of archives_base_name.
+        moduleName = "liquidbounce"
     }
 }
 
