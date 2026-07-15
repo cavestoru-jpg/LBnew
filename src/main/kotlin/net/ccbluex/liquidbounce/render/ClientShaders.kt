@@ -127,6 +127,9 @@ sealed class ClientShaders(val type: ShaderType) : ShaderSource {
         @JvmField
         val HawenKawaseUp = "hawen_kawase_up"("shaders/hawenesp/kawase_up.fsh")
 
+        @JvmField
+        val HawenOutline = "hawen_outline"("shaders/hawenesp/outline.fsh")
+
     }
 
     private fun newShader(id: String, path: String): Identifier {

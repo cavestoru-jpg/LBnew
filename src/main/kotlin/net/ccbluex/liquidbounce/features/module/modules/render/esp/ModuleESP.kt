@@ -28,6 +28,7 @@ import net.ccbluex.liquidbounce.features.module.modules.render.esp.modes.EspBoxM
 import net.ccbluex.liquidbounce.features.module.modules.render.esp.modes.EspGlowMode
 import net.ccbluex.liquidbounce.features.module.modules.render.esp.modes.EspLegacy2DMode
 import net.ccbluex.liquidbounce.features.module.modules.render.esp.modes.EspShaderMode
+import net.ccbluex.liquidbounce.features.module.modules.render.esp.modes.EspShaderOutlineMode
 import net.ccbluex.liquidbounce.render.GenericDistanceHSBColorMode
 import net.ccbluex.liquidbounce.render.GenericEntityHealthColorMode
 import net.ccbluex.liquidbounce.render.GenericRainbowColorMode
@@ -53,9 +54,9 @@ object ModuleESP : ClientModule("ESP", ModuleCategories.RENDER) {
         EspBoxMode,
         EspBloomMode,
         EspShaderMode,
+        EspShaderOutlineMode,
         Esp2DMode,
         EspLegacy2DMode,
-//        EspOutlineMode,
         EspGlowMode
     ))
 

@@ -475,6 +475,7 @@ object ClientRenderPipelines {
         screenQuadSnippet()
         withFragmentShader(ClientShaders.Fragment.HawenComposite)
         withSampler("texture0")
+        withSampler("texture1")
         withUniformBuffer(ClientUniformDefine.HAWEN_COMPOSITE)
         // Premultiplied additive — composite outputs `vec4(rgb, 0)` for the halo
         // (additive: dst = src + bg) and `vec4(rgb*a, a)` for the chams overlay.
@@ -499,6 +500,17 @@ object ClientRenderPipelines {
         withSampler("texture0")
         withUniformBuffer(ClientUniformDefine.HAWEN_KAWASE)
         withColorTargetState(ColorTargetState.DEFAULT)
+        withDepthStencilState(optional())
+    }
+
+    @JvmField
+    val HawenOutline = newPipeline("hawen_outline") {
+        screenQuadSnippet()
+        withFragmentShader(ClientShaders.Fragment.HawenOutline)
+        withSampler("texture0")
+        withUniformBuffer(ClientUniformDefine.HAWEN_OUTLINE)
+        // Straight (non-premultiplied) alpha: the shader emits vec4(rgb, a).
+        withColorTargetState(ColorTargetState(BlendFunction.TRANSLUCENT))
         withDepthStencilState(optional())
     }
 

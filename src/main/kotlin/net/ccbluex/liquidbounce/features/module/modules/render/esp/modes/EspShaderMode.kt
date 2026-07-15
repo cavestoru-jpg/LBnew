@@ -199,6 +199,7 @@ object EspShaderMode : EspMode.BoxBased("Shader") {
         mc.mainRenderTarget.createRenderPass({ "ShaderESP Composite" }).use { pass ->
             pass.setPipeline(ClientRenderPipelines.HawenComposite)
             pass.bindTexture("texture0", blurredView, linearSampler)
+            pass.bindTexture("texture1", silhouetteRt.colorTextureView, linearSampler)
             pass.setUniform(ClientUniformDefine.HAWEN_COMPOSITE.uboName, compositeUbo)
             pass.draw(0, 3)
         }
