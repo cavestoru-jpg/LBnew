@@ -24,7 +24,8 @@ support `&&`; chain with `;` or `if ($?) { ... }`.
   `.\gradlew.bat compileKotlin --console=plain`
 - **Produce the deployable jar:**
   `.\gradlew.bat build -x detekt -x test --console=plain`
-  - Output: `build\libs\liquidbounce-0.38.1.jar` (~52 MB fat jar).
+  - Output: `build\libs\LBnew-0.38.1.jar` (~52 MB fat jar;
+    `archives_base_name=LBnew` in `gradle.properties`).
   - There is **no** `remapJar` task; the `jar` task produces the final jar.
 
 ### IMPORTANT caveats
@@ -46,11 +47,13 @@ mods folder (NOT via `runClient`):
 C:/Users/caves/AppData/Roaming/PrismLauncher/instances/LB/minecraft/mods
 ```
 
-Copy after building:
+Copy after building (the jar was previously named `liquidbounce-0.38.1.jar` —
+if that old file is still in `mods`, DELETE it, otherwise Fabric sees a
+duplicate mod id and crashes):
 
 ```powershell
-Copy-Item "build\libs\liquidbounce-0.38.1.jar" `
-  "C:/Users/caves/AppData/Roaming/PrismLauncher/instances/LB/minecraft/mods/liquidbounce-0.38.1.jar" -Force
+Copy-Item "build\libs\LBnew-0.38.1.jar" `
+  "C:/Users/caves/AppData/Roaming/PrismLauncher/instances/LB/minecraft/mods/LBnew-0.38.1.jar" -Force
 ```
 
 Then relaunch the Minecraft instance in Prism. If nothing changed in game,
@@ -62,7 +65,7 @@ newer than your build.
 Confirm your shader/class edits actually made it into the jar:
 
 ```powershell
-$jar="build\libs\liquidbounce-0.38.1.jar"
+$jar="build\libs\LBnew-0.38.1.jar"
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $z=[System.IO.Compression.ZipFile]::OpenRead($jar)
 $z.Entries | Where-Object { $_.FullName -like "*hawenesp*" } | ForEach-Object { $_.FullName }
