@@ -29,6 +29,7 @@ import net.minecraft.util.Mth
 import net.minecraft.world.phys.Vec3
 import org.joml.Quaternionf
 import java.lang.Math.fma
+import java.util.concurrent.ThreadLocalRandom
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.hypot
@@ -44,6 +45,22 @@ data class Rotation @JvmOverloads constructor(
     companion object {
         @JvmField
         val ZERO = Rotation(0f, 0f)
+
+        /**
+         * Adds triangular sub-quantum noise (±5–40% of [gcd]) to a non-zero grid-quantized delta.
+         * Zero deltas are kept exact so a still player stays still on the wire (no spurious
+         * rotation packets, no AimDuplicateLook-style duplicates).
+         */
+        private fun dither(quantizedDelta: Double, gcd: Double): Double {
+            if (quantizedDelta == 0.0) {
+                return 0.0
+            }
+
+            val random = ThreadLocalRandom.current()
+            val amplitude = gcd * (0.05 + 0.35 * random.nextDouble())
+            val noise = (random.nextDouble() - random.nextDouble()) * amplitude
+            return quantizedDelta + noise
+        }
 
         @JvmStatic
         fun lookingAt(point: Vec3, from: Vec3): Rotation {
@@ -74,9 +91,18 @@ data class Rotation @JvmOverloads constructor(
         dest.rotationYXZ(Mth.PI - yRot.toRadians(), -xRot.toRadians(), 0f)
 
     /**
-     * Fixes GCD and Modulo 360° at yaw
+     * Quantizes the rotation delta onto the mouse-sensitivity grid and then dithers it with
+     * sub-quantum noise.
      *
-     * @return [Rotation] with fixed yaw and pitch
+     * Historically this snapped the delta to EXACT multiples of the sensitivity GCD, which makes
+     * every rotation delta on the wire a perfect integer multiple of one constant — anticheats
+     * (e.g. Grim's AimProcessor) derive the sensitivity from the GCD of consecutive deltas and
+     * flag the unnaturally exact grid. The dither keeps deltas near the grid (human-looking)
+     * without the exact-multiple signature. Settled rotations (zero delta) stay exactly zero.
+     *
+     * Also clamps pitch at ±90°.
+     *
+     * @return [Rotation] with dithered yaw and pitch
      */
     fun normalize(): Rotation {
         if (isNormalized) return this
@@ -90,13 +116,13 @@ data class Rotation @JvmOverloads constructor(
         // get rotation differences
         val diff = currentRotation.rotationDeltaTo(this)
 
-        // proper rounding
+        // round onto the sensitivity grid
         val g1 = (diff.deltaYaw / gcd).roundToInt() * gcd
         val g2 = (diff.deltaPitch / gcd).roundToInt() * gcd
 
-        // fix rotation
-        val yaw = currentRotation.yaw + g1.toFloat()
-        val pitch = currentRotation.pitch + g2.toFloat()
+        // fix rotation, dithering the quantized delta off the exact grid
+        val yaw = currentRotation.yaw + dither(g1, gcd).toFloat()
+        val pitch = currentRotation.pitch + dither(g2, gcd).toFloat()
 
         return Rotation(yaw, pitch.coerceIn(-90f, 90f), isNormalized = true)
     }
