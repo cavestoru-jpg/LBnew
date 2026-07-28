@@ -60,6 +60,40 @@ Then relaunch the Minecraft instance in Prism. If nothing changed in game,
 first suspect: the mods-folder jar is stale — verify its `LastWriteTime` is
 newer than your build.
 
+## Git
+
+- Remotes: `origin` = GitHub (`cavestoru-jpg/LBnew`), `gitlab` = GitLab
+  (`cavestoru-jpg/lb`). Push to `origin main` when the user asks to push;
+  push to `gitlab` only when explicitly requested.
+- Commit style (match history): conventional, scoped — `feat(ModuleName): ...`,
+  `fix(ModuleName): ...`, `docs(AGENTS): ...`, `chore: ...`. One commit per
+  logical change (e.g. module port, hardening pass, docs) — do not bundle
+  unrelated modules into one commit.
+- The user expects finished work to end committed and pushed — but ask
+  before every `git commit`/`git push` (rule of this workspace), even if
+  they approved it for a previous task.
+
+## Splitting large modules for parallel agent work
+
+Modules growing past ~1000 lines should be split into a per-module package
+so multiple agents can edit different concerns in parallel without file
+conflicts. Reference pattern — `modules/combat/autocrystal/`:
+
+- One hub file (`ModuleAutoCrystal.kt`): the `object` declaration, ALL
+  settings/value groups, public hooks, ALL state fields (single source of
+  truth), event handlers, small shared helpers, KDoc documenting which file
+  owns what.
+- Sibling files per concern (`AutoCrystalPlace.kt`, `AutoCrystalBreak.kt`,
+  `AutoCrystalDig.kt`, `AutoCrystalDamage.kt`, `AutoCrystalSwap.kt`): logic
+  as `internal fun ModuleAutoCrystal.<name>(...)` extension functions
+  (Kotlin objects can't span files). Widen `private` → `internal` on
+  settings/state the extensions touch; keep `private set` unless an
+  extension must write the field.
+- Update the `ModuleManager` import and every cross-module import after the
+  move (grep the old fully-qualified name).
+- Such splits must be PURE moves (plus visibility/import adjustments) —
+  no logic edits, no renames; verify with `compileKotlin`.
+
 ## Verifying jar contents (sanity check)
 
 Confirm your shader/class edits actually made it into the jar:
