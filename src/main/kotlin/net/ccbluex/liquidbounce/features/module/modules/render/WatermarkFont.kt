@@ -65,8 +65,12 @@ internal class WatermarkFont(private val resourcePath: String) {
         /** Baked character ranges: ASCII + the Cyrillic block (Ѐ..џ covers Russian/Ukrainian). */
         private val CHAR_RANGES = listOf(32..126, 0x400..0x45F)
 
-        /** Max simultaneously cached atlas sizes per face (HUD elements may use different scales). */
-        private const val MAX_ATLASES = 6
+        /**
+         * Max simultaneously cached atlas sizes per face. Ctrl+wheel ClickGUI zoom bakes one
+         * atlas per device-pixel size; the zoom range (0.5-1.6 x guiScale) is finite, so the
+         * cap is generous enough to keep them all cached instead of re-baking mid-zoom.
+         */
+        private const val MAX_ATLASES = 24
     }
 
     private class Glyph(

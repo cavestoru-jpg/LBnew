@@ -64,6 +64,10 @@ import org.lwjgl.glfw.GLFW
 import java.awt.Color
 import java.util.Collections
 import java.util.IdentityHashMap
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.exp
+import kotlin.math.floor
 import kotlin.math.roundToInt
 
 /**
@@ -144,6 +148,21 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         const val EXPAND_SEC = 0.2f
         const val COLLAPSE_SEC = 0.2f
 
+        // Widget animation timings (ALL eased with easeInOutCubic): height reveals
+        // 150-200 ms, micro-interactions (hover, checkbox, borders, icons) 100-150 ms
+        const val REVEAL_SEC = 0.15f    // dropdown open/close
+        const val PICKER_SEC = 0.18f    // color picker open/close
+        const val GROUP_SEC = 0.15f     // ToggleableValueGroup box reveal
+        const val CHECK_SEC = 0.12f     // checkbox toggle
+        const val PICK_SEC = 0.12f      // multi-choice selection feedback
+        const val HOVER_SEC = 0.10f     // dropdown item hover
+        const val CAT_ICON_SEC = 0.12f  // category icon color + cell highlight
+        const val FOCUS_SEC = 0.12f     // search focus border
+        const val BIND_SEC = 0.12f      // bind-capture badge
+        const val COLOR_LERP_MS = 150f  // resolved-color watcher (card fill, name/desc text)
+        const val INTRO_MS = 150f       // category switch content intro
+        const val SCROLL_TAU = 0.03f    // smooth scroll time constant (~150 ms settle)
+
         /** One uniform vertical gap: between settings, above/below setting blocks, etc. */
         const val SET_GAP = 6f
 
@@ -169,7 +188,24 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         var searchQuery = ""
         var searchFocused = false
         var uiScale = 1f
+
+        // - Persistent animation state (advanced ONCE per frame, never in measure/draw) -
+        val dropdownProgress = IdentityHashMap<Value<*>, Float>()
+        val pickerProgress = IdentityHashMap<Value<*>, Float>()
+        val groupProgress = IdentityHashMap<Value<*>, Float>()
+        val checkboxProgress = IdentityHashMap<Value<*>, Float>()
+        val listHoverProgress = HashMap<String, Float>()   // key: "identityHash(value):tag"
+        val listPickProgress = HashMap<String, Float>()    // key: "identityHash(value):tag"
+        val categoryIconProgress = HashMap<ModuleCategory, Float>()
+        val colorLerps = HashMap<String, ColorLerp>()      // resolved-color watchers
+        var searchFocusT = 0f
+        var bindCaptureT = 0f
+        var scrollTarget = 0f
+        var categorySwitchedAt = 0L
     }
+
+    /** Resolved-color watcher state: lerps from the on-screen color to the new target. */
+    private class ColorLerp(var from: Color4b, var to: Color4b, var startMs: Long)
 
     /**
      * Solar icon set (CC BY 4.0, 480 Design) rasterized to white 64px PNGs at build time.
@@ -225,16 +261,40 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         val inScroll: Boolean,
         val onClick: (button: Int) -> Boolean,
     ) {
+        /** Virtual-Y cutoff while the collapse animation scissors the card (see bug fix 4). */
+        var clipBottom: Float = Float.MAX_VALUE
+
         fun contains(mx: Float, my: Float) = mx >= x0 && mx <= x1 && my >= y0 && my <= y1
     }
 
-    private class SliderDrag(val trackX: Float, val trackW: Float, val apply: (frac: Float) -> Unit)
+    private class SliderDrag(val trackX: Float, val trackW: Float, val apply: (frac: Float) -> Unit) {
+        /** Last fraction actually applied - repeat frames with an unchanged fraction are skipped. */
+        var lastFrac = Float.NaN
+
+        fun update(frac: Float) {
+            if (frac == lastFrac) return
+            lastFrac = frac
+            apply(frac)
+        }
+    }
+
+    /** Generic pointer capture (color picker areas): receives virtual mouse coords while held. */
+    private class PointerDrag(val apply: (x: Float, y: Float) -> Unit) {
+        /** Last coords actually applied - repeat frames with an unchanged position are skipped. */
+        var lastX = Float.NaN
+        var lastY = Float.NaN
+
+        fun update(x: Float, y: Float) {
+            if (x == lastX && y == lastY) return
+            lastX = x
+            lastY = y
+            apply(x, y)
+        }
+    }
 
     private val hits = ArrayList<Hit>(256)
     private var activeSlider: SliderDrag? = null
-
-    /** Generic pointer capture (color picker areas): receives virtual mouse coords while held. */
-    private var pointerDrag: ((Float, Float) -> Unit)? = null
+    private var pointerDrag: PointerDrag? = null
     /** Bind capture target: a module's `Bind` value or any [BindValue] setting. */
     private var pendingBind: Value<InputBind>? = null
     private var pendingKey: Value<InputConstants.Key>? = null
@@ -246,6 +306,15 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
     private var viewTop = 0f
     private var viewBottom = 0f
     private var contentHeight = 0f
+
+    // - Per-frame animation feed (collected during the passes, consumed by the next
+    //   frame's advanceUiAnimations - progress maps themselves are never touched there) -
+    private val groupTargets = Collections.newSetFromMap(IdentityHashMap<Value<*>, Boolean>())
+    private val checkboxTargets = Collections.newSetFromMap(IdentityHashMap<Value<*>, Boolean>())
+    private var hoveredListKey: String? = null
+    private var hoveredCategory: ModuleCategory? = null
+    private var frameDt = 1f / 60f
+    private var introE = 1f
 
     // - Open/close + expand animation state -
     private val openedAt = System.currentTimeMillis()
@@ -278,6 +347,40 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         }
     }
 
+    /** Channel-wise color lerp - THE color interpolation used by every animated widget. */
+    private fun lerpColor(a: Color4b, b: Color4b, t: Float): Color4b {
+        val f = t.coerceIn(0f, 1f)
+        fun ch(x: Int, y: Int) = (x + (y - x) * f).roundToInt().coerceIn(0, 255)
+        return Color4b(ch(a.r, b.r), ch(a.g, b.g), ch(a.b, b.b), ch(a.a, b.a))
+    }
+
+    /** Premultiplies the alpha channel (category intro fade, hover/dot fades). */
+    private fun Color4b.alphaMul(f: Float): Color4b = with(a = (a * f).roundToInt().coerceIn(0, 255))
+
+    /**
+     * Resolved-color watcher: widgets resolve their target color from state every frame;
+     * when it changes, the color currently on screen is captured and lerped to the new
+     * target over COLOR_LERP_MS. Covers every state combination with one mechanism.
+     */
+    private fun watchColor(key: String, target: Color4b): Color4b {
+        val now = System.currentTimeMillis()
+        val lerp = colorLerps.getOrPut(key) { ColorLerp(target, target, now) }
+        var shown = lerpColor(lerp.from, lerp.to, easeInOutCubic((now - lerp.startMs) / COLOR_LERP_MS))
+        if (lerp.to.argb != target.argb) {
+            lerp.from = shown
+            lerp.to = target
+            lerp.startMs = now
+            shown = lerp.from
+        }
+        return shown
+    }
+
+    private fun moveToward(cur: Float, target: Float, step: Float): Float = when {
+        cur < target -> (cur + step).coerceAtMost(target)
+        cur > target -> (cur - step).coerceAtLeast(target)
+        else -> cur
+    }
+
     val isClosing: Boolean get() = closingAt != 0L
 
     private fun startClose() {
@@ -300,13 +403,47 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         startClose()
     }
 
+    private var prunedOnOpen = false
+
+    override fun init() {
+        super.init()
+        if (!prunedOnOpen) {
+            prunedOnOpen = true // init() also runs on resize; prune only once per open
+            pruneStaleState()
+        }
+    }
+
+    /**
+     * The companion object keeps UI state across openings - drop entries whose module or
+     * Value no longer exists. Module-keyed maps are pruned precisely; the Value-identity
+     * maps are cleared wholesale (cheap, and a closed dropdown/picker is harmless).
+     */
+    private fun pruneStaleState() {
+        val names = ModuleManager.mapTo(HashSet()) { it.name }
+        expandedModules.retainAll(names)
+        expandProgress.keys.retainAll(names)
+        // watcher keys carry a "kind:ModuleName" prefix - prune by the module part
+        colorLerps.keys.retainAll { it.substringAfter(':') in names }
+        openDropdowns.clear()
+        openPickers.clear()
+        pickerState.clear()
+        // these pair with the cleared sets above - a reopened widget must re-animate
+        dropdownProgress.clear()
+        pickerProgress.clear()
+        listHoverProgress.clear()
+        listPickProgress.clear()
+        bindCaptureT = 0f
+    }
+
     override fun extractRenderState(ctx: GuiGraphicsExtractor, mouseX: Int, mouseY: Int, partialTick: Float) {
         hits.clear()
 
         val now = System.currentTimeMillis()
         val dtSec = (if (lastFrameMs == 0L) 16L else (now - lastFrameMs).coerceIn(0L, 50L)) / 1000f
         lastFrameMs = now
+        frameDt = dtSec
         advanceExpandAnimations(dtSec)
+        advanceUiAnimations(dtSec)
 
         // open/close motion: 0 = hidden, 1 = fully open
         val openT = ((now - openedAt) / OPEN_MS).coerceIn(0f, 1f)
@@ -341,8 +478,8 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             activeSlider = null
             pointerDrag = null
         } else {
-            activeSlider?.let { it.apply(((vMouseX - it.trackX) / it.trackW).coerceIn(0f, 1f)) }
-            pointerDrag?.invoke(vMouseX, vMouseY)
+            activeSlider?.let { it.update(((vMouseX - it.trackX) / it.trackW).coerceIn(0f, 1f)) }
+            pointerDrag?.update(vMouseX, vMouseY)
         }
 
         ctx.pose().pushMatrix()
@@ -370,20 +507,99 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             }
             if (!expanding && next <= 0f) {
                 iterator.remove()
-            } else {
+            } else if (next != entry.value) {
+                // skip the write once settled (expanded at 1f) - nothing changes per frame
                 entry.setValue(next)
             }
         }
     }
 
+    /**
+     * Generic progress-map driver: seeds [activeKeys] at 0 and advances every entry
+     * toward its target (1 for active keys, 0 otherwise) at [durSec] full-range speed.
+     * Entries settled back at 0 are dropped. Called ONCE per frame - the measure/draw
+     * passes only read the maps, so both passes always see identical progress.
+     */
+    private fun <K> advanceSetProgress(
+        map: MutableMap<K, Float>, activeKeys: Set<K>, dtSec: Float, durSec: Float,
+    ) {
+        for (key in activeKeys) map.putIfAbsent(key, 0f)
+        val iterator = map.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            val next = moveToward(entry.value, if (entry.key in activeKeys) 1f else 0f, dtSec / durSec)
+            if (entry.key !in activeKeys && next <= 0f) {
+                iterator.remove()
+            } else if (next != entry.value) {
+                entry.setValue(next)
+            }
+        }
+    }
+
+    /** Category strip icon target: active = 1, hovered = 0.5, else 0. */
+    private fun catIconTarget(category: ModuleCategory): Float = when {
+        category == selectedCategory && searchQuery.isBlank() -> 1f
+        category == hoveredCategory -> 0.5f
+        else -> 0f
+    }
+
+    /** One per-frame advance for every widget animation (except the timestamp-based ones). */
+    private fun advanceUiAnimations(dtSec: Float) {
+        // height reveals: dropdown lists, color pickers, group boxes
+        advanceSetProgress(dropdownProgress, openDropdowns, dtSec, REVEAL_SEC)
+        advanceSetProgress(pickerProgress, openPickers, dtSec, PICKER_SEC)
+        advanceSetProgress(groupProgress, groupTargets, dtSec, GROUP_SEC)
+        advanceSetProgress(checkboxProgress, checkboxTargets, dtSec, CHECK_SEC)
+
+        // multi-choice selection feedback, keyed by "identityHash(value):tag"
+        val pickTargets = HashSet<String>()
+        for (v in openDropdowns) {
+            if (v is MultiChoiceListValue<*>) {
+                val prefix = System.identityHashCode(v).toString() + ":"
+                for (tagged in v.get()) pickTargets += prefix + tagged.tag
+            }
+        }
+        advanceSetProgress(listPickProgress, pickTargets, dtSec, PICK_SEC)
+
+        // dropdown item hover (only one item can be hovered at a time)
+        val hoverKey = hoveredListKey
+        advanceSetProgress(listHoverProgress, if (hoverKey == null) emptySet() else setOf(hoverKey),
+            dtSec, HOVER_SEC)
+
+        // category strip icons: seeded AT their target (no intro flash), never dropped
+        for (category in ModuleCategories.entries) {
+            categoryIconProgress.putIfAbsent(category, catIconTarget(category))
+        }
+        for (entry in categoryIconProgress) {
+            val next = moveToward(entry.value, catIconTarget(entry.key), dtSec / CAT_ICON_SEC)
+            if (next != entry.value) entry.setValue(next)
+        }
+
+        // scalar micro-lerps
+        searchFocusT = moveToward(searchFocusT, if (searchFocused) 1f else 0f, dtSec / FOCUS_SEC)
+        bindCaptureT = moveToward(bindCaptureT, if (pendingBind != null) 1f else 0f, dtSec / BIND_SEC)
+    }
+
     private fun drawGui(ctx: GuiGraphicsExtractor, mouseX: Float, mouseY: Float) {
+        // per-frame animation feed is rebuilt here (consumed by the NEXT frame's advance)
+        groupTargets.clear()
+        checkboxTargets.clear()
+        hoveredListKey = null
+
+        // category switch content intro: colors fade + cards rise 6 units (no crossfade)
+        introE = easeInOutCubic((System.currentTimeMillis() - categorySwitchedAt) / INTRO_MS)
+
         // Fixed centered window - Leet look: the GUI is a rectangle, not fullscreen.
-        val windowW = minOf(WINDOW_W, width - 16f)
-        val windowH = minOf(WINDOW_H, height - 16f)
+        // Clamped: on a tiny window the size must never go negative.
+        val windowW = minOf(WINDOW_W, width - 16f).coerceAtLeast(1f)
+        val windowH = minOf(WINDOW_H, height - 16f).coerceAtLeast(1f)
         val guiX = (width - windowW) / 2f
         val guiY = (height - windowH) / 2f
         val mainX = guiX + RAIL + GAP
         val mainW = windowW - RAIL - GAP
+
+        // computed once per frame, shared by the header ("N modules found") and the cards
+        val modules = visibleModules()
 
         // neutral backdrop panel under the whole GUI window
         val pad = 9f
@@ -395,7 +611,7 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
 
         // Dedicated logo slot above the category strip (not part of it), beside the header.
         drawLogoSlot(ctx, guiX, guiY)
-        drawHeader(ctx, mainX, guiY, mainW)
+        drawHeader(ctx, mainX, guiY, mainW, modules.size)
 
         // The vertical category strip starts below the header line.
         val railTop = guiY + HEADER_H + GAP
@@ -407,36 +623,57 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         val viewH = viewBottom - viewTop
         val colW = (mainW - COL_GAP) / 2f
 
-        val modules = visibleModules()
-
         // Stable columns: even index - left, odd index - right. Expanding a card only
         // pushes the cards below it inside the same column.
-        val heights = modules.map { measureCard(it, colW) }
+        val count = modules.size
+        val heights = FloatArray(count) { measureCard(modules[it], colW) }
+        val placeX = FloatArray(count)
+        val placeY = FloatArray(count)
         var leftY = 0f
         var rightY = 0f
-        val placements = modules.mapIndexed { i, m ->
+        for (i in 0 until count) {
             if (i % 2 == 0) {
-                val p = Triple(m, mainX, leftY); leftY += heights[i] + COL_GAP; p
+                placeX[i] = mainX
+                placeY[i] = leftY
+                leftY += heights[i] + COL_GAP
             } else {
-                val p = Triple(m, mainX + colW + COL_GAP, rightY); rightY += heights[i] + COL_GAP; p
+                placeX[i] = mainX + colW + COL_GAP
+                placeY[i] = rightY
+                rightY += heights[i] + COL_GAP
             }
         }
         contentHeight = maxOf(leftY, rightY)
-        scrollY = scrollY.coerceIn(0f, (contentHeight - viewH).coerceAtLeast(0f))
+        val maxScroll = (contentHeight - viewH).coerceAtLeast(0f)
+        scrollTarget = scrollTarget.coerceIn(0f, maxScroll)
+        // Smooth scroll: exponential approach (~150 ms settle). Within one device pixel of
+        // the target, scrollY snaps to the device-pixel grid so resting text stays crisp
+        // (same atRest/1/dpr idea as the zoom translation snap above).
+        scrollY = scrollY.coerceIn(0f, maxScroll)
+        val scrollDiff = scrollTarget - scrollY
+        val scrollGrid = dpr * curScale
+        scrollY = if (abs(scrollDiff) * scrollGrid <= 1f) {
+            if (scrollGrid > 0f) Math.round(scrollTarget * scrollGrid) / scrollGrid else scrollTarget
+        } else {
+            scrollY + scrollDiff * (1f - exp(-frameDt / SCROLL_TAU))
+        }
 
-        // Scissor operates in real (untransformed) screen coordinates.
+        // Scissor operates in real (untransformed) screen coordinates. floor(origin) /
+        // ceil(end) so no pixel row is lost to truncation at fractional boundaries.
+        val sx0 = floor(toRealX(mainX).toDouble())
+        val sy0 = floor(toRealY(viewTop).toDouble())
         val viewRect = ScreenRectangle(
-            toRealX(mainX).toInt(), toRealY(viewTop).toInt(),
-            ((mainW + 1f) * curScale).toInt(), (viewH * curScale).toInt(),
+            sx0.toInt(), sy0.toInt(),
+            (ceil(toRealX(mainX + mainW).toDouble()) - sx0).toInt(),
+            (ceil(toRealY(viewBottom).toDouble()) - sy0).toInt(),
         )
         ctx.scissorStack.push(viewRect)
         try {
-            for ((i, place) in placements.withIndex()) {
-                val (module, x, yRel) = place
-                val y = viewTop + yRel - scrollY
+            val introOff = (1f - introE) * 6f
+            for (i in 0 until count) {
+                val y = viewTop + placeY[i] - scrollY
                 val h = heights[i]
-                if (y + h < viewTop - 4f || y > viewBottom + 4f) continue
-                drawCard(ctx, module, x, y, colW, mouseX, mouseY)
+                if (y + h < viewTop - 8f || y > viewBottom + 8f) continue
+                drawCard(ctx, modules[i], placeX[i], y + introOff, colW, h, mouseX, mouseY)
             }
         } finally {
             ctx.scissorStack.pop()
@@ -473,16 +710,25 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         val stripH = entries.size * RAIL_CELL
         ctx.drawRoundedRect(x, y, x + RAIL, y + stripH, RAIL_RADIUS, Theme.card, null)
 
+        hoveredCategory = null
         var cy = y
         for (category in entries) {
-            val active = category == selectedCategory && searchQuery.isBlank()
             val hovered = mx >= x && mx <= x + RAIL && my >= cy && my <= cy + RAIL_CELL
+            if (hovered) hoveredCategory = category
 
-            // barely visible cell highlight; the icon itself is filled with the accent color
-            if (active) {
-                ctx.drawRoundedRect(x + 3f, cy + 3f, x + RAIL - 3f, cy + RAIL_CELL - 3f, 6f, Theme.stripActive, null)
+            // icon color + cell highlight lerp: dim -> white (hover, 0.5) -> lav (active, 1)
+            val e = easeInOutCubic(categoryIconProgress[category] ?: catIconTarget(category))
+            if (e > 0.01f) {
+                ctx.drawRoundedRect(
+                    x + 3f, cy + 3f, x + RAIL - 3f, cy + RAIL_CELL - 3f,
+                    6f, Theme.stripActive.alphaMul(e), null,
+                )
             }
-            val iconColor = if (active) Theme.lav else if (hovered) Theme.white else Theme.dim
+            val iconColor = if (e <= 0.5f) {
+                lerpColor(Theme.dim, Theme.white, e * 2f)
+            } else {
+                lerpColor(Theme.white, Theme.lav, (e - 0.5f) * 2f)
+            }
             drawIcon(ctx, category.tag.lowercase(), x + RAIL / 2f, cy + RAIL_CELL / 2f, 16f, iconColor)
 
             val hitTop = cy
@@ -492,6 +738,8 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
                     searchQuery = ""
                     searchFocused = false
                     scrollY = 0f
+                    scrollTarget = 0f
+                    categorySwitchedAt = System.currentTimeMillis()
                     true
                 } else false
             }
@@ -535,30 +783,33 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
     }
 
     // - Top bar: category + search -
-    private fun drawHeader(ctx: GuiGraphicsExtractor, x: Float, y: Float, w: Float) {
+    private fun drawHeader(ctx: GuiGraphicsExtractor, x: Float, y: Float, w: Float, resultCount: Int) {
         val catW = w - SEARCH_W - GAP
 
         // category bar
         ctx.drawRoundedRect(x, y, x + catW, y + HEADER_H, RAIL_RADIUS, Theme.card, null)
         val name = if (searchQuery.isNotBlank()) "Search" else selectedCategory.tag
         val desc = if (searchQuery.isNotBlank()) {
-            "${visibleModules().size} modules found."
+            "$resultCount modules found."
         } else {
             CATEGORY_DESC[selectedCategory.tag] ?: ""
         }
         val nameH = lineHeight(WatermarkFont.BRAND, FONT_TITLE)
-        drawText(ctx, WatermarkFont.BRAND, name, x + 12f, y + (HEADER_H - nameH) / 2f, FONT_TITLE, Theme.white)
+        drawText(
+            ctx, WatermarkFont.BRAND, name,
+            x + 12f, y + (HEADER_H - nameH) / 2f, FONT_TITLE, Theme.white.alphaMul(introE),
+        )
 
         val descW = textWidth(WatermarkFont.TEXT, desc, FONT_DESC)
         val descH = lineHeight(WatermarkFont.TEXT, FONT_DESC)
         drawText(
             ctx, WatermarkFont.TEXT, desc,
-            x + catW - 12f - descW, y + (HEADER_H - descH) / 2f, FONT_DESC, Theme.dim,
+            x + catW - 12f - descW, y + (HEADER_H - descH) / 2f, FONT_DESC, Theme.dim.alphaMul(introE),
         )
 
-        // search bar
+        // search bar (focus border lerps rowBorder -> lav)
         val sx = x + catW + GAP
-        val outline = if (searchFocused) Theme.lav else null
+        val outline = lerpColor(Theme.rowBorder, Theme.lav, easeInOutCubic(searchFocusT))
         ctx.drawRoundedRect(sx, y, sx + SEARCH_W, y + HEADER_H, RAIL_RADIUS, Theme.card, outline, 1f)
 
         val caret = if (searchFocused && System.currentTimeMillis() / 500 % 2 == 0L) "_" else ""
@@ -584,9 +835,9 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
 
     private fun drawCard(
         ctx: GuiGraphicsExtractor, module: ClientModule,
-        x: Float, y: Float, w: Float, mx: Float, my: Float,
+        x: Float, y: Float, w: Float, h: Float, mx: Float, my: Float,
     ) {
-        val h = layoutCard(null, module, x, y, w, mx, my)
+        // h comes from drawGui's measure pass - no second measure walk here (P1)
         val expanded = module.name in expandedModules
         val hovered = mx >= x && mx <= x + w && my >= y && my <= y + h &&
             my >= viewTop && my <= viewBottom
@@ -597,8 +848,11 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             expanded -> if (hovered) Theme.cardOpenHover else Theme.cardOpen
             else -> if (hovered) Theme.cardHover else Theme.card
         }
-        val border = if (expanded) Theme.rowBorder else null
-        ctx.drawRoundedRect(x, y, x + w, y + h, CARD_RADIUS, fill, border, 1f)
+        // universal fill lerp: whatever state change altered the resolved color (hover,
+        // enable/disable, expand variants) is lerped channel-wise by the watcher
+        val animatedFill = watchColor("fill:" + module.name, fill).alphaMul(introE)
+        val border = if (expanded) Theme.rowBorder.alphaMul(introE) else null
+        ctx.drawRoundedRect(x, y, x + w, y + h, CARD_RADIUS, animatedFill, border, 1f)
 
         // collapsed card: the WHOLE card is clickable - LMB toggle, RMB expand, MMB bind.
         // Added before the head hits so more specific areas (expand icon) still win.
@@ -643,23 +897,25 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         val nameH = lineHeight(WatermarkFont.BRAND, FONT_NAME)
         val headH = maxOf(nameH, 10f)
         if (ctx != null) {
-            val nameColor = if (module.enabled || expanded) Theme.white else Theme.dim
+            // enable/disable text lerp (dim <-> white), driven by the resolved-color watcher
+            val nameColor = watchColor(
+                "name:" + module.name,
+                if (module.enabled || expanded) Theme.white else Theme.dim,
+            )
             drawText(
                 ctx, WatermarkFont.BRAND, module.name,
                 x + CARD_PAD, cy + (headH - nameH) / 2f, FONT_NAME, nameColor,
             )
 
-            // expand icon: three bars when expanded, one bar when collapsed
+            // expand icon morph: 1 bar <-> 3 bars, driven by the card's eased expand
+            // progress (middle bar fades in, outer bars spread +-2.5 from center)
             val ix = x + w - CARD_PAD - 8f
             val iy = cy + headH / 2f
             val ic = Theme.desc
-            if (expanded) {
-                ctx.drawRoundedRect(ix, iy - 3f, ix + 8f, iy - 2f, 0.5f, ic, null)
-                ctx.drawRoundedRect(ix + 1f, iy - 0.5f, ix + 8f, iy + 0.5f, 0.5f, ic, null)
-                ctx.drawRoundedRect(ix, iy + 2f, ix + 8f, iy + 3f, 0.5f, ic, null)
-            } else {
-                ctx.drawRoundedRect(ix, iy - 0.5f, ix + 8f, iy + 0.5f, 0.5f, ic, null)
-            }
+            val spread = 2.5f * progress
+            ctx.drawRoundedRect(ix, iy - spread - 0.5f, ix + 8f, iy - spread + 0.5f, 0.5f, ic, null)
+            ctx.drawRoundedRect(ix + 1f, iy - 0.5f, ix + 8f, iy + 0.5f, 0.5f, ic.alphaMul(progress), null)
+            ctx.drawRoundedRect(ix, iy + spread - 0.5f, ix + 8f, iy + spread + 0.5f, 0.5f, ic, null)
 
             // bind badge right before the expand icon ("..." while capturing a new bind)
             val bind = module.bind
@@ -671,8 +927,10 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
                 val badgeH = 11f
                 val bdx = ix - 8f - badgeW
                 val bdy = iy - badgeH / 2f
-                val bg = if (capturing) Theme.lav else Theme.lavDark
-                val fg = if (capturing) Theme.lavDark else Theme.lav
+                // capture feedback: badge bg/fg lerp lavDark <-> lav
+                val bindE = easeInOutCubic(bindCaptureT)
+                val bg = lerpColor(Theme.lavDark, Theme.lav, bindE)
+                val fg = lerpColor(Theme.lav, Theme.lavDark, bindE)
                 ctx.drawRoundedRect(bdx, bdy, bdx + badgeW, bdy + badgeH, 3.5f, bg, null)
                 val ktH = lineHeight(WatermarkFont.TEXT, FONT_CTRL - 0.5f)
                 drawText(
@@ -696,9 +954,13 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         if (!desc.isNullOrBlank()) {
             cy += SET_GAP
             val lineH = lineHeight(WatermarkFont.TEXT, FONT_DESC) + 1.5f
-            val descColor = if (module.enabled || expanded) Theme.desc else Theme.dim
             for (line in wrapText(desc, FONT_DESC, w - CARD_PAD * 2)) {
                 if (ctx != null) {
+                    // enable/disable text lerp (dim <-> desc), same watcher as the name
+                    val descColor = watchColor(
+                        "desc:" + module.name,
+                        if (module.enabled || expanded) Theme.desc else Theme.dim,
+                    )
                     drawText(ctx, WatermarkFont.TEXT, line, x + CARD_PAD, cy, FONT_DESC, descColor)
                 }
                 cy += lineH
@@ -714,13 +976,25 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             val shownH = fullH * progress
 
             if (ctx != null && shownH > 1f) {
+                // floor(origin) / ceil(end): no pixel row lost to truncation
+                val cx0 = floor(toRealX(x).toDouble())
+                val cy0 = floor(toRealY(cy).toDouble())
                 val clip = ScreenRectangle(
-                    toRealX(x).toInt(), toRealY(cy).toInt(),
-                    (w * curScale).toInt() + 1, (shownH * curScale).toInt().coerceAtLeast(1),
+                    cx0.toInt(), cy0.toInt(),
+                    (ceil(toRealX(x + w).toDouble()) - cx0).toInt(),
+                    (ceil(toRealY(cy + shownH).toDouble()) - cy0).toInt().coerceAtLeast(1),
                 )
                 ctx.scissorStack.push(clip)
                 try {
+                    // hits registered while the animation still scissors the card are only
+                    // clickable above the animated clip bottom (mouseClicked filters on it)
+                    val hitMark = hits.size
                     layoutSettings(ctx, module, x + CARD_PAD, cy + SET_GAP, w - CARD_PAD * 2, mx, my)
+                    if (progress < 1f) {
+                        for (i in hitMark until hits.size) {
+                            hits[i].clipBottom = cy + shownH
+                        }
+                    }
                 } finally {
                     ctx.scissorStack.pop()
                 }
@@ -763,10 +1037,10 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         when (value) {
             is ModeValueGroup<*> -> {
                 val activeTag = value.activeMode.tag
+                val t = easeInOutCubic(dropdownProgress[value] ?: 0f)
                 y = drawDropdownRow(
-                    ctx, value.name, activeTag,
-                    open = value in openDropdowns, x, y, w,
-                    items = value.modes.map { it.tag },
+                    ctx, value.name, activeTag, t, x, y, w, mx, my, value,
+                    items = value.modes.map { it.tag }, multi = false,
                     isActive = { it == activeTag },
                     onToggle = { if (!openDropdowns.add(value)) openDropdowns.remove(value) },
                     onPick = { value.setByString(it); openDropdowns.remove(value) },
@@ -782,17 +1056,48 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             }
 
             is ToggleableValueGroup -> {
+                // group-box reveal: children are measured once, then drawn under a
+                // scissor of shownH = fullH * ease(t); the border rect rides the reveal
+                val reveal = easeInOutCubic(groupProgress[value] ?: 0f)
+                if (value.enabled && hasVisibleSettings(value)) groupTargets += value
                 y = drawCheckboxRow(
                     ctx, value.name, value.enabled, x, y, w,
-                    boxed = true,
+                    boxed = true, checkKey = value,
                 ) {
                     value.enabled = !value.enabled
                 }
-                if (value.enabled && hasVisibleSettings(value)) {
-                    y += 2f
-                    y = layoutGroupBox(ctx, x, y, w) { c, cx, cy, cw ->
+                if (reveal > 0.001f && hasVisibleSettings(value)) {
+                    val boxTop = y + 2f * reveal
+                    val innerEnd = layoutGroupBox(null, x, boxTop, w) { c, cx, cy, cw ->
                         layoutSettings(c, value, cx, cy, cw, mx, my, depth + 1)
                     }
+                    val shownH = (innerEnd - boxTop) * reveal
+                    if (ctx != null && shownH > 1f) {
+                        ctx.drawRoundedRect(
+                            x - 4f, boxTop, x + w + 4f, boxTop + shownH,
+                            5f, Theme.group, Theme.rowBorder, 1f,
+                        )
+                        val cx0 = floor(toRealX(x - 4f).toDouble())
+                        val cy0 = floor(toRealY(boxTop).toDouble())
+                        val clip = ScreenRectangle(
+                            cx0.toInt(), cy0.toInt(),
+                            (ceil(toRealX(x + w + 4f).toDouble()) - cx0).toInt(),
+                            (ceil(toRealY(boxTop + shownH).toDouble()) - cy0).toInt().coerceAtLeast(1),
+                        )
+                        ctx.scissorStack.push(clip)
+                        try {
+                            val hitMark = hits.size
+                            layoutSettings(ctx, value, x + 4f, boxTop + SET_GAP, w - 8f, mx, my, depth + 1)
+                            if (reveal < 1f) {
+                                for (i in hitMark until hits.size) {
+                                    hits[i].clipBottom = boxTop + shownH
+                                }
+                            }
+                        } finally {
+                            ctx.scissorStack.pop()
+                        }
+                    }
+                    y = boxTop + shownH
                 }
             }
 
@@ -809,11 +1114,12 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
 
             is MultiChoiceListValue<*> -> {
                 val selected = value.get()
+                val t = easeInOutCubic(dropdownProgress[value] ?: 0f)
                 y = drawDropdownRow(
                     ctx, value.name,
                     label = "${selected.size}/${value.choices.size}",
-                    open = value in openDropdowns, x, y, w,
-                    items = value.choices.map { it.tag },
+                    t, x, y, w, mx, my, value,
+                    items = value.choices.map { it.tag }, multi = true,
                     isActive = { tag -> selected.any { it.tag == tag } },
                     onToggle = { if (!openDropdowns.add(value)) openDropdowns.remove(value) },
                     // multi-select: keep the list open so several options can be toggled
@@ -827,10 +1133,10 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
 
             is ChoiceListValue<*> -> {
                 val currentTag = value.get().tag
+                val t = easeInOutCubic(dropdownProgress[value] ?: 0f)
                 y = drawDropdownRow(
-                    ctx, value.name, currentTag,
-                    open = value in openDropdowns, x, y, w,
-                    items = value.choices.map { it.tag },
+                    ctx, value.name, currentTag, t, x, y, w, mx, my, value,
+                    items = value.choices.map { it.tag }, multi = false,
                     isActive = { it == currentTag },
                     onToggle = { if (!openDropdowns.add(value)) openDropdowns.remove(value) },
                     onPick = { value.setByString(it); openDropdowns.remove(value) },
@@ -852,7 +1158,7 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
                 ValueType.BOOLEAN -> {
                     @Suppress("UNCHECKED_CAST")
                     val v = value as Value<Boolean>
-                    y = drawCheckboxRow(ctx, value.name, v.get(), x, y, w) {
+                    y = drawCheckboxRow(ctx, value.name, v.get(), x, y, w, checkKey = value) {
                         v.set(!v.get())
                     }
                 }
@@ -938,11 +1244,21 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         ctx: GuiGraphicsExtractor?, name: String, checked: Boolean,
         x: Float, y: Float, w: Float,
         boxed: Boolean = false,
+        checkKey: Value<*>? = null,
         onToggle: () -> Unit,
     ): Float {
         val boxSize = 11f
         val nameH = lineHeight(WatermarkFont.TEXT, FONT_SET)
         val rowH = maxOf(nameH, boxSize)
+
+        // checkbox toggle lerp (fill badge -> lav, border rowBorder -> lav); the target
+        // feed is collected in BOTH passes (identical), the progress advances per frame
+        if (checkKey != null && checked) checkboxTargets += checkKey
+        val checkT = if (checkKey != null) {
+            easeInOutCubic(checkboxProgress[checkKey] ?: 0f)
+        } else {
+            if (checked) 1f else 0f
+        }
 
         if (ctx != null) {
             // the toggle that gates sub-settings gets its own soft rectangle,
@@ -956,11 +1272,9 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             // checkbox: solid filled square when checked, hollow when not
             val bx = x + w - boxSize
             val byy = y + (rowH - boxSize) / 2f
-            if (checked) {
-                ctx.drawRoundedRect(bx, byy, bx + boxSize, byy + boxSize, 3f, Theme.lav, null)
-            } else {
-                ctx.drawRoundedRect(bx, byy, bx + boxSize, byy + boxSize, 3f, Theme.badge, Theme.rowBorder, 1f)
-            }
+            val boxFill = lerpColor(Theme.badge, Theme.lav, checkT)
+            val boxBorder = lerpColor(Theme.rowBorder, Theme.lav, checkT)
+            ctx.drawRoundedRect(bx, byy, bx + boxSize, byy + boxSize, 3f, boxFill, boxBorder, 1f)
 
             hits += Hit(x, y, x + w, y + rowH, inScroll = true) { button ->
                 if (button == 0) { onToggle(); true } else false
@@ -975,38 +1289,31 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         val trackW = minOf(CTRL_W, w * 0.5f)
         val trackX = x + w - trackW
 
-        // current fractions + display text
+        // current fractions (the display text is only built when drawing - see below)
         var frac0 = 0f
         var frac1: Float? = null
-        val text: String
         when (value.valueType) {
             ValueType.FLOAT -> {
                 val range = value.range as ClosedFloatingPointRange<Float>
-                val v = value.get() as Float
-                frac0 = fracOf(v, range.start, range.endInclusive)
-                text = "%.1f%s".format(v, value.suffix.suffixText())
+                frac0 = fracOf(value.get() as Float, range.start, range.endInclusive)
             }
             ValueType.INT -> {
                 val range = value.range as IntRange
-                val v = value.get() as Int
-                frac0 = fracOf(v.toFloat(), range.first.toFloat(), range.last.toFloat())
-                text = "%d%s".format(v, value.suffix.suffixText())
+                frac0 = fracOf((value.get() as Int).toFloat(), range.first.toFloat(), range.last.toFloat())
             }
             ValueType.FLOAT_RANGE -> {
                 val range = value.range as ClosedFloatingPointRange<Float>
                 val v = value.get() as ClosedFloatingPointRange<Float>
                 frac0 = fracOf(v.start, range.start, range.endInclusive)
                 frac1 = fracOf(v.endInclusive, range.start, range.endInclusive)
-                text = "%.1f - %.1f%s".format(v.start, v.endInclusive, value.suffix.suffixText())
             }
             ValueType.INT_RANGE -> {
                 val range = value.range as IntRange
                 val v = value.get() as IntRange
                 frac0 = fracOf(v.first.toFloat(), range.first.toFloat(), range.last.toFloat())
                 frac1 = fracOf(v.last.toFloat(), range.first.toFloat(), range.last.toFloat())
-                text = "%d - %d%s".format(v.first, v.last, value.suffix.suffixText())
             }
-            else -> text = value.get().toString()
+            else -> Unit
         }
 
         // The value text + track pair is centered around the row middle: the text sits half
@@ -1018,6 +1325,20 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         val blockH = valH + innerGap + knobR * 2f
         val rowH = maxOf(nameH, blockH)
         if (ctx != null) {
+            // display text: formatting only happens on the draw pass, never when measuring
+            val text = when (value.valueType) {
+                ValueType.FLOAT -> "%.1f%s".format(value.get() as Float, value.suffix.suffixText())
+                ValueType.INT -> "%d%s".format(value.get() as Int, value.suffix.suffixText())
+                ValueType.FLOAT_RANGE -> {
+                    val v = value.get() as ClosedFloatingPointRange<Float>
+                    "%.1f - %.1f%s".format(v.start, v.endInclusive, value.suffix.suffixText())
+                }
+                ValueType.INT_RANGE -> {
+                    val v = value.get() as IntRange
+                    "%d - %d%s".format(v.first, v.last, value.suffix.suffixText())
+                }
+                else -> value.get().toString()
+            }
             drawText(ctx, WatermarkFont.TEXT, value.name, x, y + (rowH - nameH) / 2f, FONT_SET, Theme.white)
 
             val blockTop = y + (rowH - blockH) / 2f
@@ -1037,7 +1358,20 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
 
             // drag hit: the press CAPTURES this slider until the button is released,
             // so passing over another slider can never steal the drag.
-            val applyFrac: (Float) -> Unit = { rawFrac -> applySliderFrac(value, rawFrac.coerceIn(0f, 1f)) }
+            // Range sliders: the active handle (0 = min, 1 = max) is locked on the FIRST
+            // application (which is the press position) and never re-picked mid-drag,
+            // so crossing the other handle cannot flip the drag target.
+            val applyFrac: (Float) -> Unit = when (value.valueType) {
+                ValueType.FLOAT_RANGE, ValueType.INT_RANGE -> {
+                    var handle = -1
+                    { rawFrac ->
+                        val frac = rawFrac.coerceIn(0f, 1f)
+                        if (handle < 0) handle = pickRangeHandle(value, frac)
+                        applyRangeFrac(value, frac, handle)
+                    }
+                }
+                else -> { rawFrac -> applySliderFrac(value, rawFrac.coerceIn(0f, 1f)) }
+            }
             hits += Hit(trackX - 4f, y, trackX + trackW + 4f, y + rowH, inScroll = true) { button ->
                 if (button == 0) {
                     activeSlider = SliderDrag(trackX, trackW, applyFrac)
@@ -1054,47 +1388,87 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             ValueType.FLOAT -> {
                 val range = value.range as ClosedFloatingPointRange<Float>
                 val raw = range.start + frac * (range.endInclusive - range.start)
-                (value as RangedValue<Float>).set((raw * 100).roundToInt() / 100f)
+                val v = (raw * 100).roundToInt() / 100f
+                // skip no-op sets: change listeners / autosave must not fire 60/s for nothing
+                if (v != value.get()) (value as RangedValue<Float>).set(v)
             }
             ValueType.INT -> {
                 val range = value.range as IntRange
                 val raw = range.first + frac * (range.last - range.first)
-                (value as RangedValue<Int>).set(raw.roundToInt().coerceIn(range))
-            }
-            ValueType.FLOAT_RANGE -> {
-                val range = value.range as ClosedFloatingPointRange<Float>
-                val cur = value.get() as ClosedFloatingPointRange<Float>
-                val raw = range.start + frac * (range.endInclusive - range.start)
-                val v = (raw * 100).roundToInt() / 100f
-                val distStart = kotlin.math.abs(v - cur.start)
-                val distEnd = kotlin.math.abs(v - cur.endInclusive)
-                val newRange = if (distStart <= distEnd) {
-                    v.coerceAtMost(cur.endInclusive)..cur.endInclusive
-                } else {
-                    cur.start..v.coerceAtLeast(cur.start)
-                }
-                (value as RangedValue<ClosedFloatingPointRange<Float>>).set(newRange)
-            }
-            ValueType.INT_RANGE -> {
-                val range = value.range as IntRange
-                val cur = value.get() as IntRange
-                val v = (range.first + frac * (range.last - range.first)).roundToInt()
-                val distStart = kotlin.math.abs(v - cur.first)
-                val distEnd = kotlin.math.abs(v - cur.last)
-                val newRange = if (distStart <= distEnd) {
-                    v.coerceAtMost(cur.last)..cur.last
-                } else {
-                    cur.first..v.coerceAtLeast(cur.first)
-                }
-                (value as RangedValue<IntRange>).set(newRange)
+                val v = raw.roundToInt().coerceIn(range)
+                if (v != value.get()) (value as RangedValue<Int>).set(v)
             }
             else -> Unit
         }
     }
 
+    /** Which handle a range drag grabs: the nearer one in fraction space (min wins ties). */
+    @Suppress("UNCHECKED_CAST")
+    private fun pickRangeHandle(value: RangedValue<*>, frac: Float): Int = when (value.valueType) {
+        ValueType.FLOAT_RANGE -> {
+            val range = value.range as ClosedFloatingPointRange<Float>
+            val cur = value.get() as ClosedFloatingPointRange<Float>
+            val f0 = fracOf(cur.start, range.start, range.endInclusive)
+            val f1 = fracOf(cur.endInclusive, range.start, range.endInclusive)
+            if (abs(frac - f0) <= abs(frac - f1)) 0 else 1
+        }
+        ValueType.INT_RANGE -> {
+            val range = value.range as IntRange
+            val cur = value.get() as IntRange
+            val f0 = fracOf(cur.first.toFloat(), range.first.toFloat(), range.last.toFloat())
+            val f1 = fracOf(cur.last.toFloat(), range.first.toFloat(), range.last.toFloat())
+            if (abs(frac - f0) <= abs(frac - f1)) 0 else 1
+        }
+        else -> 0
+    }
+
+    /** Applies [frac] to the drag-locked [handle] (0 = min, 1 = max) of a range slider. */
+    @Suppress("UNCHECKED_CAST")
+    private fun applyRangeFrac(value: RangedValue<*>, frac: Float, handle: Int) {
+        when (value.valueType) {
+            ValueType.FLOAT_RANGE -> {
+                val range = value.range as ClosedFloatingPointRange<Float>
+                val cur = value.get() as ClosedFloatingPointRange<Float>
+                val raw = range.start + frac * (range.endInclusive - range.start)
+                val v = (raw * 100).roundToInt() / 100f
+                val newRange = if (handle == 0) {
+                    v.coerceAtMost(cur.endInclusive)..cur.endInclusive
+                } else {
+                    cur.start..v.coerceAtLeast(cur.start)
+                }
+                // ranges have no value equality - compare the endpoints before setting
+                if (newRange.start != cur.start || newRange.endInclusive != cur.endInclusive) {
+                    (value as RangedValue<ClosedFloatingPointRange<Float>>).set(newRange)
+                }
+            }
+            ValueType.INT_RANGE -> {
+                val range = value.range as IntRange
+                val cur = value.get() as IntRange
+                val v = (range.first + frac * (range.last - range.first)).roundToInt()
+                val newRange = if (handle == 0) {
+                    v.coerceAtMost(cur.last)..cur.last
+                } else {
+                    cur.first..v.coerceAtLeast(cur.first)
+                }
+                if (newRange.first != cur.first || newRange.last != cur.last) {
+                    (value as RangedValue<IntRange>).set(newRange)
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    /**
+     * The option list under a dropdown field. Drawn at FULL height; the caller scissors
+     * it to the animated reveal height. [borderT] lerps the list border rowBorder -> lav.
+     * Rows get a subtle hover background (100 ms) and - for multi-choice lists - the
+     * active background + selected dot lerp over PICK_SEC, keyed by "identityHash:tag".
+     */
+    @Suppress("LongParameterList")
     private fun drawSelectList(
-        ctx: GuiGraphicsExtractor?, x: Float, y: Float, w: Float,
+        ctx: GuiGraphicsExtractor?, x: Float, y: Float, w: Float, mx: Float, my: Float,
         items: List<String>, isActive: (String) -> Boolean, onPick: (String) -> Unit,
+        borderT: Float, keyPrefix: String, multi: Boolean,
     ): Float {
         val listW = minOf(CTRL_W + 20f, w)
         val listX = x + w - listW
@@ -1103,19 +1477,43 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         val listH = items.size * rowH + pad * 2
 
         if (ctx != null) {
-            ctx.drawRoundedRect(listX, y, listX + listW, y + listH, 6f, Theme.listBg, Theme.rowBorder, 1f)
+            ctx.drawRoundedRect(
+                listX, y, listX + listW, y + listH,
+                6f, Theme.listBg, lerpColor(Theme.rowBorder, Theme.lav, borderT), 1f,
+            )
             var ry = y + pad
             for (item in items) {
+                val key = keyPrefix + item
                 val active = isActive(item)
-                if (active) {
-                    ctx.drawRoundedRect(listX + pad, ry, listX + listW - pad, ry + rowH, 4f, Theme.listActive, null)
+                // single-choice rows keep the binary look (the list closes on pick);
+                // multi-choice rows lerp their selection feedback
+                val pickT = if (multi) {
+                    easeInOutCubic(listPickProgress[key] ?: 0f)
+                } else {
+                    if (active) 1f else 0f
+                }
+                val hovered = mx >= listX && mx <= listX + listW && my >= ry && my <= ry + rowH
+                if (hovered) hoveredListKey = key
+                val hoverT = easeInOutCubic(listHoverProgress[key] ?: 0f)
+
+                val bgT = maxOf(pickT, hoverT * 0.55f)
+                if (bgT > 0.01f) {
+                    ctx.drawRoundedRect(
+                        listX + pad, ry, listX + listW - pad, ry + rowH,
+                        4f, Theme.listActive.alphaMul(bgT), null,
+                    )
                 }
                 val textH = lineHeight(WatermarkFont.TEXT, FONT_CTRL)
-                val color = if (active) Theme.white else Theme.desc
-                drawText(ctx, WatermarkFont.TEXT, item, listX + pad + 6f, ry + (rowH - textH) / 2f, FONT_CTRL, color)
-                if (active) {
+                drawText(
+                    ctx, WatermarkFont.TEXT, item,
+                    listX + pad + 6f, ry + (rowH - textH) / 2f, FONT_CTRL,
+                    lerpColor(Theme.desc, Theme.white, pickT),
+                )
+                if (pickT > 0.01f) {
                     // small lavender dot marker on the right
-                    ctx.drawCircle(listX + listW - pad - 6f, ry + rowH / 2f, 1.8f) { Theme.lav.argb }
+                    ctx.drawCircle(listX + listW - pad - 6f, ry + rowH / 2f, 1.8f) {
+                        Theme.lav.alphaMul(pickT).argb
+                    }
                 }
 
                 hits += Hit(listX, ry, listX + listW, ry + rowH, inScroll = true) { button ->
@@ -1130,12 +1528,15 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
     /**
      * Choice setting: a collapsed field showing the current value (or `k/n` for multi-choice).
      * RMB on the field expands/collapses the option list (LMB picks/toggles inside the list).
+     * [t] is the eased open progress: the list renders under a scissor of fullH * t and the
+     * returned height follows the same value in BOTH passes; the chevron morphs with t.
      */
     @Suppress("LongParameterList")
     private fun drawDropdownRow(
-        ctx: GuiGraphicsExtractor?, name: String, label: String, open: Boolean,
-        x: Float, y: Float, w: Float,
-        items: List<String>, isActive: (String) -> Boolean,
+        ctx: GuiGraphicsExtractor?, name: String, label: String, t: Float,
+        x: Float, y: Float, w: Float, mx: Float, my: Float,
+        value: Value<*>, items: List<String>, multi: Boolean,
+        isActive: (String) -> Boolean,
         onToggle: () -> Unit, onPick: (String) -> Unit,
     ): Float {
         val nameH = lineHeight(WatermarkFont.TEXT, FONT_SET)
@@ -1148,20 +1549,18 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             drawText(ctx, WatermarkFont.TEXT, name, x, y + (rowH - nameH) / 2f, FONT_SET, Theme.white)
 
             val fy = y + (rowH - fieldH) / 2f
-            val outline = if (open) Theme.lav else Theme.rowBorder
+            val outline = lerpColor(Theme.rowBorder, Theme.lav, t)
             ctx.drawRoundedRect(fx, fy, fx + fieldW, fy + fieldH, 4f, Theme.listBg, outline, 1f)
 
             val textH = lineHeight(WatermarkFont.TEXT, FONT_CTRL)
             drawText(ctx, WatermarkFont.TEXT, label, fx + 6f, fy + (fieldH - textH) / 2f, FONT_CTRL, Theme.white)
 
-            // chevron
+            // chevron morph: vertex-lerp between the down (t=0) and up (t=1) triangle
             val chx = fx + fieldW - 9f
             val chy = fy + fieldH / 2f
-            if (open) {
-                ctx.drawTriangle(chx - 3f, chy + 1.5f, chx + 3f, chy + 1.5f, chx, chy - 2f, Theme.desc)
-            } else {
-                ctx.drawTriangle(chx - 3f, chy - 1.5f, chx + 3f, chy - 1.5f, chx, chy + 2f, Theme.desc)
-            }
+            val sideY = chy - 1.5f + 3f * t
+            val tipY = chy + 2f - 4f * t
+            ctx.drawTriangle(chx - 3f, sideY, chx + 3f, sideY, chx, tipY, Theme.desc)
 
             hits += Hit(fx, fy, fx + fieldW, fy + fieldH, inScroll = true) { button ->
                 if (button == 1) { onToggle(); true } else false
@@ -1169,9 +1568,38 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         }
 
         var cy = y + rowH
-        if (open) {
-            cy += 3f
-            cy = drawSelectList(ctx, x, cy, w, items, isActive, onPick)
+        if (t > 0.001f) {
+            val listTop = cy + 3f * t
+            val fullH = items.size * 12f + 6f // select list: rows + 2 * pad
+            val shownH = fullH * t
+            if (ctx != null && shownH > 1f) {
+                // floor(origin) / ceil(end): no pixel row lost to truncation
+                val cx0 = floor(toRealX(x).toDouble())
+                val cy0 = floor(toRealY(listTop).toDouble())
+                val clip = ScreenRectangle(
+                    cx0.toInt(), cy0.toInt(),
+                    (ceil(toRealX(x + w).toDouble()) - cx0).toInt(),
+                    (ceil(toRealY(listTop + shownH).toDouble()) - cy0).toInt().coerceAtLeast(1),
+                )
+                ctx.scissorStack.push(clip)
+                try {
+                    // hits below the animated scissor bottom are not clickable yet
+                    val hitMark = hits.size
+                    drawSelectList(
+                        ctx, x, listTop, w, mx, my, items, isActive, onPick,
+                        borderT = t, keyPrefix = System.identityHashCode(value).toString() + ":",
+                        multi = multi,
+                    )
+                    if (t < 1f) {
+                        for (i in hitMark until hits.size) {
+                            hits[i].clipBottom = listTop + shownH
+                        }
+                    }
+                } finally {
+                    ctx.scissorStack.pop()
+                }
+            }
+            cy = listTop + shownH
         }
         return cy
     }
@@ -1222,9 +1650,21 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
 
             val caret = if (focused && System.currentTimeMillis() / 500 % 2 == 0L) "_" else ""
             var display = current + caret
-            // clip from the left so the caret stays visible
-            while (display.length > 1 && textWidth(WatermarkFont.TEXT, display, FONT_CTRL) > fieldW - 8f) {
-                display = display.substring(1)
+            // clip from the left so the caret stays visible. Font width is additive per
+            // glyph, so walk ONCE from the end accumulating widths, then one substring
+            // (the old substring-per-char loop was O(n^2) allocs + width lookups).
+            val maxTextW = fieldW - 8f
+            if (display.length > 1 && textWidth(WatermarkFont.TEXT, display, FONT_CTRL) > maxTextW) {
+                var start = display.length
+                var acc = 0f
+                while (start > 1) {
+                    val cw = textWidth(WatermarkFont.TEXT, display[start - 1].toString(), FONT_CTRL)
+                    if (acc + cw > maxTextW) break
+                    acc += cw
+                    start--
+                }
+                if (start == display.length) start = display.length - 1 // keep at least one char
+                display = display.substring(start)
             }
             val textH = lineHeight(WatermarkFont.TEXT, FONT_CTRL)
             val color = if (current.isEmpty() && !focused) Theme.dim else Theme.white
@@ -1262,9 +1702,10 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         val value = focusedField ?: return
         focusedField = null
         try {
-            when (value.get()) {
-                is String -> (value as Value<String>).set(editBuffer)
-                is Regex -> (value as Value<Regex>).set(Regex(editBuffer))
+            // skip the set() when nothing changed - listeners/autosave would fire for nothing
+            when (val cur = value.get()) {
+                is String -> if (editBuffer != cur) (value as Value<String>).set(editBuffer)
+                is Regex -> if (editBuffer != cur.pattern) (value as Value<Regex>).set(Regex(editBuffer))
                 else -> Unit
             }
         } catch (e: Throwable) {
@@ -1287,7 +1728,7 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
     @Suppress("LongMethod")
     private fun drawColorSetting(ctx: GuiGraphicsExtractor?, value: Value<Color4b>, x: Float, y: Float, w: Float): Float {
         val color = value.get()
-        val open = value in openPickers
+        val t = easeInOutCubic(pickerProgress[value] ?: 0f)
         val nameH = lineHeight(WatermarkFont.TEXT, FONT_SET)
         val rowH = maxOf(nameH, 10f)
 
@@ -1316,72 +1757,106 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
                 } else false
             }
         }
-        if (!open) return y + rowH
+        // picker open/close reveal: the body renders under a scissor of fullH * ease(t)
+        // and the returned height follows the same value in BOTH passes
+        if (t <= 0.001f) return y + rowH
 
         // picker body (uniform SET_GAP offsets between all picker elements)
         val state = pickerStateOf(value)
         val svH = 46f
         val barH = 8f
+        val bodyTop = y + rowH
         val svTop = y + rowH + SET_GAP
         val hueTop = svTop + svH + SET_GAP
         val alphaTop = hueTop + barH + SET_GAP
+        val fullH = (alphaTop + barH) - bodyTop
+        val shownH = fullH * t
 
-        if (ctx != null) {
-            // saturation/value area (grid of smoothly interpolated quads)
-            drawSvArea(ctx, x, svTop, w, svH, state[0])
-            val knobX = x + state[1] * w
-            val knobY = svTop + (1f - state[2]) * svH
-            ctx.drawCircle(knobX, knobY, 3.4f) { Theme.white.argb }
-            ctx.drawCircle(knobX, knobY, 2.1f) { Color4b(color.r, color.g, color.b, 255).argb }
+        if (ctx != null && shownH > 1f) {
+            // floor(origin) / ceil(end): no pixel row lost to truncation
+            val cx0 = floor(toRealX(x).toDouble())
+            val cy0 = floor(toRealY(bodyTop).toDouble())
+            val clip = ScreenRectangle(
+                cx0.toInt(), cy0.toInt(),
+                (ceil(toRealX(x + w).toDouble()) - cx0).toInt(),
+                (ceil(toRealY(bodyTop + shownH).toDouble()) - cy0).toInt().coerceAtLeast(1),
+            )
+            ctx.scissorStack.push(clip)
+            try {
+                // hits below the animated scissor bottom are not clickable yet
+                val hitMark = hits.size
+                // saturation/value area (grid of smoothly interpolated quads)
+                drawSvArea(ctx, x, svTop, w, svH, state[0])
+                val knobX = x + state[1] * w
+                val knobY = svTop + (1f - state[2]) * svH
+                ctx.drawCircle(knobX, knobY, 3.4f) { Theme.white.argb }
+                ctx.drawCircle(knobX, knobY, 2.1f) { Color4b(color.r, color.g, color.b, 255).argb }
 
-            hits += Hit(x, svTop, x + w, svTop + svH, inScroll = true) { button ->
-                if (button == 0) {
-                    pointerDrag = { px, py ->
-                        val st = pickerStateOf(value)
-                        st[1] = ((px - x) / w).coerceIn(0f, 1f)
-                        st[2] = (1f - (py - svTop) / svH).coerceIn(0f, 1f)
-                        value.set(Color4b.ofHSB(st[0], st[1], st[2], value.get().a / 255f))
+                hits += Hit(x, svTop, x + w, svTop + svH, inScroll = true) { button ->
+                    if (button == 0) {
+                        pointerDrag = PointerDrag { px, py ->
+                            val st = pickerStateOf(value)
+                            val s = ((px - x) / w).coerceIn(0f, 1f)
+                            val v = (1f - (py - svTop) / svH).coerceIn(0f, 1f)
+                            if (s != st[1] || v != st[2]) { // apply only on real change
+                                st[1] = s
+                                st[2] = v
+                                value.set(Color4b.ofHSB(st[0], st[1], st[2], value.get().a / 255f))
+                            }
+                        }
+                        true
+                    } else false
+                }
+
+                // hue bar (rounded: the knob is set at the bar center line, so corner
+                // rounding never affects the selectable range)
+                drawHueBar(ctx, x, hueTop, w, barH)
+                val hueX = x + state[0] * w
+                ctx.drawCircle(hueX, hueTop + barH / 2f, 3.2f) { Theme.white.argb }
+                ctx.drawCircle(hueX, hueTop + barH / 2f, 2f) { Color4b.ofHSB(state[0], 1f, 1f).argb }
+
+                hits += Hit(x, hueTop, x + w, hueTop + barH, inScroll = true) { button ->
+                    if (button == 0) {
+                        pointerDrag = PointerDrag { px, _ ->
+                            val st = pickerStateOf(value)
+                            val h = ((px - x) / w).coerceIn(0f, 0.9999f)
+                            if (h != st[0]) { // apply only on real change
+                                st[0] = h
+                                value.set(Color4b.ofHSB(st[0], st[1], st[2], value.get().a / 255f))
+                            }
+                        }
+                        true
+                    } else false
+                }
+
+                // alpha bar (rounded, same as the hue bar)
+                ctx.drawRoundedRect(x, alphaTop, x + w, alphaTop + barH, 3f, Theme.field, Theme.rowBorder, 1f)
+                drawAlphaGradient(ctx, x + 1f, alphaTop + 1f, w - 2f, barH - 2f, color)
+                val aX = x + (color.a / 255f) * w
+                ctx.drawCircle(aX.coerceIn(x + 2f, x + w - 2f), alphaTop + barH / 2f, 3.2f) { Theme.white.argb }
+                ctx.drawCircle(aX.coerceIn(x + 2f, x + w - 2f), alphaTop + barH / 2f, 2f) { color.argb }
+
+                hits += Hit(x, alphaTop, x + w, alphaTop + barH, inScroll = true) { button ->
+                    if (button == 0) {
+                        pointerDrag = PointerDrag { px, _ ->
+                            val a = (((px - x) / w).coerceIn(0f, 1f) * 255f).roundToInt()
+                            if (a != value.get().a) { // apply only on real change
+                                value.set(value.get().with(a = a))
+                            }
+                        }
+                        true
+                    } else false
+                }
+                if (t < 1f) {
+                    for (i in hitMark until hits.size) {
+                        hits[i].clipBottom = bodyTop + shownH
                     }
-                    true
-                } else false
-            }
-
-            // hue bar (rounded: the knob is set at the bar center line, so corner
-            // rounding never affects the selectable range)
-            drawHueBar(ctx, x, hueTop, w, barH)
-            val hueX = x + state[0] * w
-            ctx.drawCircle(hueX, hueTop + barH / 2f, 3.2f) { Theme.white.argb }
-            ctx.drawCircle(hueX, hueTop + barH / 2f, 2f) { Color4b.ofHSB(state[0], 1f, 1f).argb }
-
-            hits += Hit(x, hueTop, x + w, hueTop + barH, inScroll = true) { button ->
-                if (button == 0) {
-                    pointerDrag = { px, _ ->
-                        val st = pickerStateOf(value)
-                        st[0] = ((px - x) / w).coerceIn(0f, 0.9999f)
-                        value.set(Color4b.ofHSB(st[0], st[1], st[2], value.get().a / 255f))
-                    }
-                    true
-                } else false
-            }
-
-            // alpha bar (rounded, same as the hue bar)
-            ctx.drawRoundedRect(x, alphaTop, x + w, alphaTop + barH, 3f, Theme.field, Theme.rowBorder, 1f)
-            drawAlphaGradient(ctx, x + 1f, alphaTop + 1f, w - 2f, barH - 2f, color)
-            val aX = x + (color.a / 255f) * w
-            ctx.drawCircle(aX.coerceIn(x + 2f, x + w - 2f), alphaTop + barH / 2f, 3.2f) { Theme.white.argb }
-            ctx.drawCircle(aX.coerceIn(x + 2f, x + w - 2f), alphaTop + barH / 2f, 2f) { color.argb }
-
-            hits += Hit(x, alphaTop, x + w, alphaTop + barH, inScroll = true) { button ->
-                if (button == 0) {
-                    pointerDrag = { px, _ ->
-                        val a = (((px - x) / w).coerceIn(0f, 1f) * 255f).roundToInt()
-                        value.set(value.get().with(a = a))
-                    }
-                    true
-                } else false
+                }
+            } finally {
+                ctx.scissorStack.pop()
             }
         }
-        return alphaTop + barH
+        return bodyTop + shownH
     }
 
     /** Smooth saturation (x) / brightness (y) gradient at [hue], tessellated for fidelity. */
@@ -1433,12 +1908,15 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
 
     private fun String.suffixText(): String = if (isBlank()) "" else " $this"
 
-    private fun keyDisplayName(key: InputConstants.Key): String =
+    private val keyNameCache = HashMap<InputConstants.Key, String>()
+
+    private fun keyDisplayName(key: InputConstants.Key): String = keyNameCache.getOrPut(key) {
         if (key == InputConstants.UNKNOWN) {
             "None"
         } else {
             key.name.split('.').drop(2).joinToString("_").uppercase().ifEmpty { key.name }
         }
+    }
 
     private val wrapCache = HashMap<Long, List<String>>()
     private var wrapCacheDensity = 0f
@@ -1478,6 +1956,16 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         // a new press must never re-target an active drag
         if (activeSlider != null || pointerDrag != null) return true
 
+        // bind capture swallows the click: the clicked mouse button becomes the new bind
+        // (action + modifiers preserved) instead of firing the widget under the cursor
+        pendingBind?.let { bind ->
+            bind.set(bind.get().copy(boundKey = InputConstants.Type.MOUSE.getOrCreate(click.button())))
+            pendingBind = null
+            return true
+        }
+        // key capture is keyboard-only; clicks during it must not fire widgets either
+        if (pendingKey != null) return true
+
         val mx = toVirtualX(click.x.toFloat())
         val my = toVirtualY(click.y.toFloat())
         val button = click.button()
@@ -1489,10 +1977,11 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         for (hit in hits.asReversed()) {
             if (!hit.contains(mx, my)) continue
             if (hit.inScroll && (my < viewTop || my > viewBottom)) continue
+            if (my > hit.clipBottom) continue // scissored away by the collapse animation
             if (hit.onClick(button)) {
                 // seed captured drags with the press position immediately
-                activeSlider?.let { it.apply(((mx - it.trackX) / it.trackW).coerceIn(0f, 1f)) }
-                pointerDrag?.invoke(mx, my)
+                activeSlider?.let { it.update(((mx - it.trackX) / it.trackW).coerceIn(0f, 1f)) }
+                pointerDrag?.update(mx, my)
                 return true
             }
         }
@@ -1500,8 +1989,11 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
     }
 
     override fun mouseReleased(click: MouseButtonEvent): Boolean {
-        activeSlider = null
-        pointerDrag = null
+        // only the button that started the capture (LMB) ends it
+        if (click.button() == 0) {
+            activeSlider = null
+            pointerDrag = null
+        }
         return super.mouseReleased(click)
     }
 
@@ -1509,11 +2001,11 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         if (click.button() == 0) {
             activeSlider?.let { slider ->
                 val vx = toVirtualX(click.x.toFloat())
-                slider.apply(((vx - slider.trackX) / slider.trackW).coerceIn(0f, 1f))
+                slider.update(((vx - slider.trackX) / slider.trackW).coerceIn(0f, 1f))
                 return true
             }
             pointerDrag?.let { drag ->
-                drag(toVirtualX(click.x.toFloat()), toVirtualY(click.y.toFloat()))
+                drag.update(toVirtualX(click.x.toFloat()), toVirtualY(click.y.toFloat()))
                 return true
             }
         }
@@ -1535,21 +2027,27 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             return true
         }
 
-        scrollY -= verticalAmount.toFloat() * 24f
+        // smooth scroll: the wheel moves the TARGET; drawGui eases scrollY towards it
+        scrollTarget = (scrollTarget - verticalAmount.toFloat() * 24f).coerceIn(0f, maxScroll())
         return true
     }
+
+    private fun maxScroll(): Float = (contentHeight - (viewBottom - viewTop)).coerceAtLeast(0f)
 
     override fun keyPressed(input: KeyEvent): Boolean {
         if (isClosing) return true
         val key = input.key
 
-        // key binding capture
+        // key binding capture (copy() keeps the existing action + modifiers)
         pendingBind?.let { bind ->
             val old = bind.get()
-            if (key == GLFW.GLFW_KEY_ESCAPE) {
-                bind.set(InputBind(InputConstants.UNKNOWN, old.action, emptySet()))
-            } else {
-                bind.set(InputBind(InputConstants.Type.KEYSYM, key, old.action))
+            when (key) {
+                // ESC cancels the capture, the old bind stays
+                GLFW.GLFW_KEY_ESCAPE -> Unit
+                // Delete/Backspace unbinds
+                GLFW.GLFW_KEY_DELETE, GLFW.GLFW_KEY_BACKSPACE ->
+                    bind.set(old.copy(boundKey = InputConstants.UNKNOWN))
+                else -> bind.set(old.copy(boundKey = InputConstants.Type.KEYSYM.getOrCreate(key)))
             }
             pendingBind = null
             return true
@@ -1584,6 +2082,8 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
                 GLFW.GLFW_KEY_ESCAPE -> {
                     searchQuery = ""
                     searchFocused = false
+                    // clearing the search replays the category content intro
+                    categorySwitchedAt = System.currentTimeMillis()
                     return true
                 }
                 GLFW.GLFW_KEY_ENTER -> {
@@ -1604,7 +2104,11 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
 
     override fun charTyped(input: CharacterEvent): Boolean {
         if (isClosing) return true
-        val ch = input.codepoint().toChar()
+        val codepoint = input.codepoint()
+        // skip non-BMP codepoints: the font atlas only bakes ASCII + Cyrillic anyway, and
+        // toChar() would truncate a surrogate pair into a corrupt lone half
+        if (codepoint > 0xFFFF) return false
+        val ch = codepoint.toChar()
         if (ch.isISOControl()) return false
 
         focusedField?.let {
