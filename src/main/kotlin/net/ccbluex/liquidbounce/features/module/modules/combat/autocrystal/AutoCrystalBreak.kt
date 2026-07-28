@@ -1,0 +1,267 @@
+/*
+ * This file is part of LiquidBounce (https://github.com/CCBlueX/LiquidBounce)
+ *
+ * Copyright (c) 2015 - 2026 CCBlueX
+ *
+ * LiquidBounce is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * LiquidBounce is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with LiquidBounce. If not, see <https://www.gnu.org/licenses/>.
+ */
+package net.ccbluex.liquidbounce.features.module.modules.combat.autocrystal
+
+import net.ccbluex.liquidbounce.features.module.modules.combat.autocrystal.ModuleAutoCrystal.HitFactor
+import net.ccbluex.liquidbounce.features.module.modules.combat.autocrystal.ModuleAutoCrystal.InstantMode
+import net.ccbluex.liquidbounce.features.module.modules.combat.autocrystal.ModuleAutoCrystal.SequentialMode
+import net.ccbluex.liquidbounce.features.module.modules.world.speedmine.ModuleSpeedMine
+import net.ccbluex.liquidbounce.utils.block.SwingMode
+import net.ccbluex.liquidbounce.utils.combat.attackEntity
+import net.minecraft.core.BlockPos
+import net.minecraft.network.protocol.game.ServerboundAttackPacket
+import net.minecraft.world.InteractionHand
+import net.minecraft.world.entity.boss.enderdragon.EndCrystal
+import net.minecraft.world.entity.player.Player
+import net.minecraft.world.level.block.Blocks
+import net.minecraft.world.phys.AABB
+
+// Vanilla/Grim entity reach is 3.0 to the bounding box; keep 2.95 for margin (Grim Reach).
+private const val MAX_ATTACK_REACH_SQ = 2.95 * 2.95
+
+// ── Sequential / Instant (spawn-packet discipline) ───────────────────────
+
+/**
+ * Drains [pendingSpawns]: instantly re-breaks freshly spawned crystals ([instant]) and
+ * sequentially re-places on the freed base ([sequential]). Port of OpenMio's
+ * EntitySpawnS2CPacket handler.
+ */
+internal fun ModuleAutoCrystal.processPendingSpawns(target: Player) {
+    if (instant == InstantMode.NONE && sequential == SequentialMode.NONE) {
+        pendingSpawns.clear()
+        return
+    }
+
+    val now = System.currentTimeMillis()
+
+    while (true) {
+        val spawn = pendingSpawns.poll() ?: return
+        if (!autoBreak && !autoPlace) continue
+
+        val basePos = BlockPos.containing(spawn.pos).below()
+
+        // Await gate: SpeedMine just broke the base — the crystal pops from the block
+        // update on its own, so attacking it would only waste the action-rate budget.
+        if (await &&
+            (awaitingDrop.containsKey(basePos) || awaitingDrop.containsKey(BlockPos.containing(spawn.pos)))
+        ) {
+            continue
+        }
+
+        val visible = hasLineOfSight(player.eyePosition, spawn.pos)
+        if (player.eyePosition.distanceTo(spawn.pos) > (if (visible) range else wallRange)) continue
+
+        // Grim Reach: attack distance is measured eye→bounding-box (Grim's crystal box is
+        // pos±(1,0,1)→(1,2,1)); beyond ~3.0 to the box the attack is flagged and cancelled,
+        // so wall range may never extend the attack reach past it.
+        val spawnBox = AABB(
+            spawn.pos.x - 1.0, spawn.pos.y, spawn.pos.z - 1.0,
+            spawn.pos.x + 1.0, spawn.pos.y + 2.0, spawn.pos.z + 1.0
+        )
+        if (spawnBox.distanceToSqr(player.eyePosition) > MAX_ATTACK_REACH_SQ) continue
+
+        val targetDamage = calculateDamage(spawn.pos, target)
+        val selfDamage = calculateDamage(spawn.pos, player)
+        if (rejectsByDamage(target, selfDamage, targetDamage, isPlace = false)) continue
+        if (balance && targetDamage <= selfDamage && targetDamage < totalHealth(target)) continue
+
+        // STRICT: never instantly re-break the same spot twice in a row; the regular tick
+        // scan still handles that crystal.
+        if (instant == InstantMode.STRICT && basePos == lastInstantPos) continue
+
+        // Settled-rotation gate (Grim RotationBreak): the aim only reaches the wire with
+        // the NEXT move packet, and Grim raytraces the attack with the previous rotation —
+        // attacking before the rotation has settled guarantees a raytrace miss.
+        if (instant != InstantMode.NONE && autoBreak && rotateBreak && !rotationSettledAt(spawn.pos)) {
+            aimAt(spawn.pos)
+            continue
+        }
+
+        // Grim MultiInteractA / PacketOrderJ (experimental): an action already went out in
+        // this tick-window, so the instant re-break waits for the next tick.
+        if (experimentalChecks && actedThisTick) continue
+
+        // Grim PacketOrderI / MultiActionsF (experimental): SpeedMine's dig packets share
+        // this tick-window — timestamp-based, because the two modules' handler order is
+        // undefined (< 40 ms = same window; adjacent ticks are 50 ms apart).
+        if (experimentalChecks && System.currentTimeMillis() - ModuleSpeedMine.lastBlockActionMs < 40L) {
+            continue
+        }
+
+        var attacked = false
+        if (instant != InstantMode.NONE && autoBreak && rateLimit()) {
+            if (rotateBreak) {
+                // Refresh the rotation target so it cannot expire mid-work
+                // (RotationsValueGroup drops targets after 5 ticks).
+                aimAt(spawn.pos)
+            }
+
+            // The spawn packet was already processed during the previous packet pump, so
+            // the crystal normally exists client-side and goes through the vanilla attack
+            // path; otherwise fall back to a raw id attack (same approach as the
+            // crystalaura SubmoduleIdPredict).
+            val entity = world.getEntity(spawn.id)
+            if (entity is EndCrystal && entity.isAlive) {
+                attackEntity(entity, SwingMode.HIDE_CLIENT)
+                renderCrystal = entity
+            } else if (experimentalChecks) {
+                // Grim BadPacketsW (experimental): if the crystal was spawned and removed
+                // within the same server tick (another player detonated it), Grim already
+                // dropped the id from its entity map — a raw id attack would be flagged AND
+                // cancelled, so the fallback stays off.
+                continue
+            } else {
+                network.send(ServerboundAttackPacket(spawn.id))
+                SwingMode.HIDE_CLIENT.swing(InteractionHand.MAIN_HAND)
+            }
+
+            lastInstantPos = basePos
+            awaitPlacePos = basePos
+            awaitPlaceTime = now
+            attacked = true
+            actedThisTick = true // one action per tick-window (Grim PacketOrderJ)
+        }
+
+        // Sequential: immediately re-place on the base of the crystal we just broke.
+        // OpenMio additionally requires us to hold crystals or be healthy enough.
+        if (attacked && sequential != SequentialMode.NONE && autoPlace &&
+            !sequentialPlacedThisTick && !bilateralLock.get() && canSequentialPlace()
+        ) {
+            if (world.getBlockState(basePos.above()).`is`(Blocks.FIRE)) {
+                mineBlock(basePos.above())
+            } else if (canPlaceCrystal(basePos) &&
+                !rejectsByDamage(
+                    target, selfDamage, calculateDamage(crystalPos(basePos), target), isPlace = true
+                ) &&
+                placeCrystal(basePos)
+            ) {
+                lastPlacedPos = basePos
+                lastPlaceTime = now
+                if (sequential == SequentialMode.STRICT) {
+                    sequentialPlacedThisTick = true
+                }
+            }
+        }
+    }
+}
+
+/** OpenMio's sequential gate: holding crystals, or healthy enough to trade (>= 8 hp). */
+internal fun ModuleAutoCrystal.canSequentialPlace(): Boolean =
+    getCrystalHand() != null || totalHealth(player) >= 8.0f
+
+// ── Break scan ───────────────────────────────────────────────────────────
+
+/**
+ * Best crystal to detonate for [target] (OpenMio method_1130): age, range/wall-range by
+ * line of sight, damage gates, Balance rule and AntiSuicide. Crystals sitting on our own
+ * last placement act as a fallback so we always re-break what we placed.
+ */
+internal fun ModuleAutoCrystal.findBestCrystal(target: Player): EndCrystal? {
+    var bestCrystal: EndCrystal? = null
+    var bestDamage = Float.NEGATIVE_INFINITY
+    var priorityCrystal: EndCrystal? = null
+
+    val placedBox = lastPlacedPos?.let { AABB(it.above()).inflate(0.0, 1.0, 0.0) }
+
+    for (entity in world.entitiesForRendering()) {
+        if (entity !is EndCrystal || !entity.isAlive) continue
+        if (entity.tickCount < crystalAge) continue
+
+        val visible = hasLineOfSight(player.eyePosition, entity.boundingBox.center)
+        val maxDist = if (visible) range else wallRange
+        if (player.eyePosition.distanceTo(entity.position()) > maxDist) continue
+
+        // Grim Reach: the attack is checked as eye→bounding-box distance (~3.0 + threshold)
+        // and cancelled past it. Vanilla/Grim entity reach is 3.0 to the box; we keep 2.95
+        // for margin. The damage scan may still score by [range], but only in-reach
+        // crystals are attackable — out-of-reach ones are skipped before the damage eval.
+        if (entity.boundingBox.distanceToSqr(player.eyePosition) > MAX_ATTACK_REACH_SQ) continue
+
+        val targetDamage = calculateDamage(entity.position(), target)
+        val selfDamage = calculateDamage(entity.position(), player)
+        if (rejectsByDamage(target, selfDamage, targetDamage, isPlace = false)) continue
+        if (balance && targetDamage <= selfDamage && targetDamage < totalHealth(target)) continue
+
+        if (priorityCrystal == null && placedBox != null && entity.boundingBox.intersects(placedBox)) {
+            priorityCrystal = entity
+        }
+        if (targetDamage > bestDamage) {
+            bestDamage = targetDamage
+            bestCrystal = entity
+        }
+    }
+
+    return bestCrystal ?: priorityCrystal
+}
+
+// ── Actions ──────────────────────────────────────────────────────────────
+
+internal fun ModuleAutoCrystal.attackCrystal(crystal: EndCrystal): Boolean {
+    // Grim PacketOrderJ / MultiInteractA (experimental): one action per tick-window.
+    if (experimentalChecks && actedThisTick) return false
+
+    // Grim PacketOrderI / MultiActionsF (experimental): SpeedMine's dig packets share
+    // this tick-window — timestamp-based, because the two modules' handler order is
+    // undefined (< 40 ms = same window; adjacent ticks are 50 ms apart).
+    if (experimentalChecks && System.currentTimeMillis() - ModuleSpeedMine.lastBlockActionMs < 40L) {
+        return false
+    }
+
+    // Settled-rotation gate (Grim RotationBreak / Hitboxes): a rotation requested this tick
+    // only reaches the wire with the NEXT move packet, and Grim evaluates the attack with
+    // the previous rotation — attacking before the aim has settled would raytrace-miss.
+    if (rotateBreak && !rotationSettledAt(crystal.boundingBox.center)) {
+        aimAt(crystal.boundingBox.center)
+        return false
+    }
+    if (!rateLimit()) return false
+
+    if (rotateBreak) {
+        // Refresh the rotation target so it cannot expire mid-work (RotationsValueGroup
+        // drops targets after 5 ticks).
+        aimAt(crystal.boundingBox.center)
+    }
+    attackEntity(crystal, SwingMode.HIDE_CLIENT)
+    actedThisTick = true // one action per tick-window (Grim PacketOrderJ / MultiInteractA)
+
+    awaitPlacePos = BlockPos.containing(crystal.position()).below()
+    awaitPlaceTime = System.currentTimeMillis()
+    return true
+}
+
+/**
+ * HitFactor id prediction (OpenMio method_176): attacks the entity ids the server is
+ * expected to assign to the crystal we just placed. Never attacks ids that already belong
+ * to a real non-crystal entity. Grim BadPacketsW certainly flags AND cancels attacks on
+ * entity ids Grim has never spawned, so this cannot work on Grim — it stays for non-Grim
+ * servers and defaults OFF.
+ */
+internal fun ModuleAutoCrystal.hitFactorAttacks() {
+    repeat(HitFactor.attacks.coerceAtMost(2)) { i ->
+        val id = highestEntityId + i + 1
+        val entity = world.getEntity(id)
+        if (entity != null && entity !is EndCrystal) {
+            return@repeat
+        }
+        network.send(ServerboundAttackPacket(id))
+        // Grim PacketOrderB (not experimental): every ATTACK needs its own ANIMATION, so
+        // the swing goes out after EACH attack packet, not once at the end.
+        SwingMode.HIDE_CLIENT.swing(InteractionHand.MAIN_HAND)
+    }
+}

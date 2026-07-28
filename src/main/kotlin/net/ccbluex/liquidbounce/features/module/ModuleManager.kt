@@ -37,7 +37,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoAnchor
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoAnchor2
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoCart
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoClicker
-import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoCrystal
+import net.ccbluex.liquidbounce.features.module.modules.combat.autocrystal.ModuleAutoCrystal
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoLeave
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoRod
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoShoot
