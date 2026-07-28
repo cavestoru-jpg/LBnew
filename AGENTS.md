@@ -382,6 +382,23 @@ Opened by `ModuleClickGui.kt` when its `Renderer` value is `Native` (default);
   pickers, scroll, search, zoom) persists across GUI reopenings in the
   `private companion object`.
 
+### Virtual GUI category (native-only settings)
+
+- An UNREGISTERED `ModuleCategory("gui")` sentinel is pinned to the bottom of
+  the rail (gear icon, asset tag `settings`). Its content pane renders settings
+  of the native GUI itself as a `List<GuiSettingEntry>` (a new setting = one
+  list entry). Because the sentinel is never registered in `ModuleCategories`,
+  the browser GUI (which learns categories from module serialization) never
+  sees it — do NOT register it.
+- Pane persistence lives in `LeetClickGuiSettings.kt` (same package), stored
+  as `clickgui-native.json` in the config root via `fileGson`, lazy-loaded,
+  saved on change. Native-only: no ConfigSystem values, nothing leaks to the
+  browser GUI. First setting: per-category Solar icon style (bold, linear,
+  outline, line-duotone, bold-duotone, broken).
+- Styled icons resolve to `textures/clickgui/<tag>/<style>.png` with the flat
+  `<tag>.png` (bold) as fallback; existence is probed once per styled name via
+  `Icons.has` (separate cache — the texture cache negative-caches permanently).
+
 ### Gotchas
 
 - Fonts: `WatermarkFont.BRAND`/`TEXT` (bundled Inter) only bake ASCII +
