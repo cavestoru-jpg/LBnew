@@ -89,6 +89,9 @@ import kotlin.math.roundToInt
  * A virtual, UNREGISTERED "gui" category is pinned to the bottom of the category rail; its
  * content pane hosts settings of the native GUI itself (see [LeetClickGuiSettings], e.g. the
  * per-category Solar icon style). Being unregistered, it never leaks into the browser GUI.
+ * Pane settings render as full-width cards in the module-card design language (see
+ * [guiSettingCard]): the icon-style rows pair a plated live icon + category name with a
+ * fixed-width style dropdown whose option list previews every style's icon.
  */
 class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
 
@@ -138,6 +141,10 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         const val CARD_PAD = 10f
         const val COL_GAP = 8f
         const val CTRL_W = 110f
+
+        /** Virtual GUI pane: setting-card height and the FIXED width of its dropdown fields. */
+        const val GUI_ROW_H = 28f
+        const val GUI_FIELD_W = 124f
 
         const val FONT_TITLE = 10.5f
         const val FONT_SEARCH = 7.5f
@@ -264,8 +271,12 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
      * chosen under [styleKey] in [LeetClickGuiSettings]: `<assetTag>/<style>` when that file
      * exists, the flat `<assetTag>` (bold) otherwise.
      */
-    private fun styledIconName(assetTag: String, styleKey: String): String {
-        val styled = "$assetTag/${LeetClickGuiSettings.styleFor(styleKey)}"
+    private fun styledIconName(assetTag: String, styleKey: String): String =
+        styledIconNameFor(assetTag, LeetClickGuiSettings.styleFor(styleKey))
+
+    /** Icon name for [assetTag] in a specific [styleId] (flat `<assetTag>` fallback). */
+    private fun styledIconNameFor(assetTag: String, styleId: String): String {
+        val styled = "$assetTag/$styleId"
         return if (Icons.has(styled)) styled else assetTag
     }
 
@@ -1113,7 +1124,8 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
     ) {
         fun layout(ctx: GuiGraphicsExtractor?, x: Float, y: Float, w: Float, mx: Float, my: Float): Float {
             val headEnd = drawLabel(ctx, title, x, y, w)
-            return body(ctx, x, headEnd + 2f, w, mx, my)
+            // drawLabel leaves 3 under the text; top the gap up to the uniform SET_GAP rhythm
+            return body(ctx, x, headEnd + SET_GAP - 3f, w, mx, my)
         }
     }
 
@@ -1132,10 +1144,34 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
     }
 
     /**
-     * Icon-style selector row: live styled icon preview + category name on the left, a
-     * collapsed style field on the right (RMB expands the style list, LMB picks, list
-     * closes). Mirrors [drawDropdownRow], but the open state is keyed by the row's stable
-     * string key instead of a Value identity (these rows own no Value objects).
+     * The plate every virtual-pane setting sits on: a full-width rounded card in the
+     * disabled-module-card fill (radius [CARD_RADIUS], [CARD_PAD] side padding), with the
+     * hover fill lerp done by the resolved-color watcher exactly like module cards.
+     * [contentH] must be identical in both passes (measure/draw contract); the body runs
+     * in the draw pass only and receives the inner X, the vertical center, the inner width.
+     */
+    @Suppress("LongParameterList")
+    private fun guiSettingCard(
+        ctx: GuiGraphicsExtractor?, cardKey: String,
+        x: Float, y: Float, w: Float, mx: Float, my: Float, contentH: Float,
+        body: (ctx: GuiGraphicsExtractor, innerX: Float, centerY: Float, innerW: Float) -> Unit,
+    ): Float {
+        if (ctx != null) {
+            val hovered = mx >= x && mx <= x + w && my >= y && my <= y + contentH &&
+                my >= viewTop && my <= viewBottom
+            val fill = watchColor("gui-card:$cardKey", if (hovered) Theme.cardHover else Theme.card)
+            ctx.drawRoundedRect(x, y, x + w, y + contentH, CARD_RADIUS, fill, null)
+            body(ctx, x + CARD_PAD, y + contentH / 2f, w - CARD_PAD * 2)
+        }
+        return y + contentH
+    }
+
+    /**
+     * Icon-style selector card: the category icon on a subtle plate + the category name on
+     * the left, a FIXED-width style field on the right (RMB expands the style list under
+     * the field, LMB picks, list closes). Mirrors [drawDropdownRow], but the open state is
+     * keyed by the row's stable string key instead of a Value identity (these rows own no
+     * Value objects). Every list item previews the row's category icon in that item's style.
      */
     @Suppress("LongMethod")
     private fun drawIconStyleRow(
@@ -1146,29 +1182,33 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         val t = easeInOutCubic(dropdownProgress[row.rowKey] ?: 0f)
 
         val nameH = lineHeight(WatermarkFont.TEXT, FONT_SET)
+        val plate = 22f
         val fieldH = 14f
-        val rowH = maxOf(nameH, fieldH)
-        val fieldW = minOf(CTRL_W + 20f, w * 0.6f)
-        val fx = x + w - fieldW
+        val fieldW = minOf(GUI_FIELD_W, (w - CARD_PAD * 2) * 0.6f)
 
-        if (ctx != null) {
-            // live preview: exactly the icon the rail shows for this category
-            drawIcon(ctx, styledIconName(row.assetTag, row.styleKey), x + 6f, y + rowH / 2f, 12f, Theme.white)
-            drawText(ctx, WatermarkFont.TEXT, row.label, x + 16f, y + (rowH - nameH) / 2f, FONT_SET, Theme.white)
+        var cy = guiSettingCard(ctx, row.rowKey, x, y, w, mx, my, GUI_ROW_H) { c, innerX, centerY, innerW ->
+            // icon plate (a shade lighter than the card fill) + the live styled icon:
+            // exactly the icon the rail shows for this category
+            val plateY = centerY - plate / 2f
+            c.drawRoundedRect(innerX, plateY, innerX + plate, plateY + plate, 4f, Theme.groupHead, null)
+            drawIcon(c, styledIconName(row.assetTag, row.styleKey), innerX + plate / 2f, centerY, 14f, Theme.white)
+            drawText(c, WatermarkFont.TEXT, row.label, innerX + plate + SET_GAP, centerY - nameH / 2f,
+                FONT_SET, Theme.white)
 
-            val fy = y + (rowH - fieldH) / 2f
+            // compact style field, right-aligned and vertically centered in the card
+            val fx = innerX + innerW - fieldW
+            val fy = centerY - fieldH / 2f
             val outline = lerpColor(Theme.rowBorder, Theme.lav, t)
-            ctx.drawRoundedRect(fx, fy, fx + fieldW, fy + fieldH, 4f, Theme.listBg, outline, 1f)
+            c.drawRoundedRect(fx, fy, fx + fieldW, fy + fieldH, 4f, Theme.listBg, outline, 1f)
 
             val textH = lineHeight(WatermarkFont.TEXT, FONT_CTRL)
-            drawText(ctx, WatermarkFont.TEXT, currentName, fx + 6f, fy + (fieldH - textH) / 2f, FONT_CTRL, Theme.white)
+            drawText(c, WatermarkFont.TEXT, currentName, fx + 6f, fy + (fieldH - textH) / 2f, FONT_CTRL, Theme.white)
 
             // chevron morph: vertex-lerp between the down (t=0) and up (t=1) triangle
             val chx = fx + fieldW - 9f
-            val chy = fy + fieldH / 2f
-            val sideY = chy - 1.5f + 3f * t
-            val tipY = chy + 2f - 4f * t
-            ctx.drawTriangle(chx - 3f, sideY, chx + 3f, sideY, chx, tipY, Theme.desc)
+            val sideY = centerY - 1.5f + 3f * t
+            val tipY = centerY + 2f - 4f * t
+            c.drawTriangle(chx - 3f, sideY, chx + 3f, sideY, chx, tipY, Theme.desc)
 
             hits += Hit(fx, fy, fx + fieldW, fy + fieldH, inScroll = true) { button ->
                 if (button == 1) {
@@ -1178,7 +1218,6 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             }
         }
 
-        var cy = y + rowH
         if (t > 0.001f) {
             val listTop = cy + 3f * t
             val fullH = iconStyleNames.size * 12f + 6f // select list: rows + 2 * pad
@@ -1196,14 +1235,21 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
                 try {
                     // hits below the animated scissor bottom are not clickable yet
                     val hitMark = hits.size
+                    // w - CARD_PAD right-aligns the list with the field inside the card
                     drawSelectList(
-                        ctx, x, listTop, w, mx, my, iconStyleNames,
+                        ctx, x, listTop, w - CARD_PAD, mx, my, iconStyleNames,
                         isActive = { it == currentName },
                         onPick = {
                             LeetClickGuiSettings.setStyle(row.styleKey, LeetClickGuiSettings.styleId(it))
                             openDropdowns.remove(row.rowKey)
                         },
                         borderT = t, keyPrefix = row.rowKey + ":", multi = false,
+                        listWidth = fieldW,
+                        // live preview: the row's category icon rendered in that item's style
+                        itemIcon = { c, item, icx, icy ->
+                            val styleId = LeetClickGuiSettings.styleId(item)
+                            drawIcon(c, styledIconNameFor(row.assetTag, styleId), icx, icy, 10f, Theme.white)
+                        },
                     )
                     if (t < 1f) {
                         for (i in hitMark until hits.size) {
@@ -1673,14 +1719,18 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
      * it to the animated reveal height. [borderT] lerps the list border rowBorder -> lav.
      * Rows get a subtle hover background (100 ms) and - for multi-choice lists - the
      * active background + selected dot lerp over PICK_SEC, keyed by "identityHash:tag".
+     * [listWidth] > 0 pins the list to that width (right-aligned within [w]); [itemIcon]
+     * draws a small preview to the left of each item's text (text shifts right for it).
      */
     @Suppress("LongParameterList")
     private fun drawSelectList(
         ctx: GuiGraphicsExtractor?, x: Float, y: Float, w: Float, mx: Float, my: Float,
         items: List<String>, isActive: (String) -> Boolean, onPick: (String) -> Unit,
         borderT: Float, keyPrefix: String, multi: Boolean,
+        listWidth: Float = 0f,
+        itemIcon: ((ctx: GuiGraphicsExtractor, item: String, cx: Float, cy: Float) -> Unit)? = null,
     ): Float {
-        val listW = minOf(CTRL_W + 20f, w)
+        val listW = if (listWidth > 0f) minOf(listWidth, w) else minOf(CTRL_W + 20f, w)
         val listX = x + w - listW
         val rowH = 12f
         val pad = 3f
@@ -1713,10 +1763,15 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
                         4f, Theme.listActive.alphaMul(bgT), null,
                     )
                 }
+                var textX = listX + pad + 6f
+                if (itemIcon != null) {
+                    itemIcon(ctx, item, listX + pad + 6f + 5f, ry + rowH / 2f)
+                    textX += 14f
+                }
                 val textH = lineHeight(WatermarkFont.TEXT, FONT_CTRL)
                 drawText(
                     ctx, WatermarkFont.TEXT, item,
-                    listX + pad + 6f, ry + (rowH - textH) / 2f, FONT_CTRL,
+                    textX, ry + (rowH - textH) / 2f, FONT_CTRL,
                     lerpColor(Theme.desc, Theme.white, pickT),
                 )
                 if (pickT > 0.01f) {
