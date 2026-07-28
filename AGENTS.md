@@ -27,7 +27,7 @@ build/deploy workflow changes.
   `ModuleAutoCrystal.kt`). Grim invariants: Porting section.
 - `world/speedmine/ModuleSpeedMine.kt` — HellHit SpeedMine port; cross-module
   arbitration with AutoCrystal (invariants: Porting section).
-- `combat/ModuleCrystalOptimizer.kt` — use-key crystal spammer (wyvern port),
+- `misc/ModuleCrystalOptimizer.kt` — use-key crystal spammer (wyvern port),
   Raytrace/Rotate explode modes.
 - `combat/crystalaura/` — upstream CrystalAura. DO NOT MODIFY (user's rule);
   may be used as read-only reference/imports.
@@ -39,6 +39,10 @@ build/deploy workflow changes.
   movement in GUI only via `shouldHandleInputs` (MixinKeyboardInput).
 - Echo-module ports in `combat/` — see commit "faithfully re-port the seven
   echo modules" for the list.
+- `utils/aiming/features/processors/anglesmooth/impl/MultipointAngleSmooth.kt` —
+  custom spring-damper multipoint rotation mode (edge-diverted hitbox anchors,
+  motion lead, snap-on-arrival); registered in `RotationsValueGroup`, shows up
+  in KillAura's AngleSmooth choices as "Multipoint".
 
 ## Project
 
@@ -148,6 +152,12 @@ conflicts. Reference pattern — `modules/combat/autocrystal/`:
 
 ## Cross-cutting gotchas
 
+- `Rotation.normalize()` does NOT snap to the exact sensitivity-GCD grid
+  anymore (that got detected): deltas are grid-rounded and then dithered with
+  ±5–40% sub-quantum triangular noise; zero deltas stay zero (no spurious rot
+  packets). The reset hand-off still lands exactly on the real rotation via
+  `isNormalized = true` (`realRotationContinuousWith`) — keep that bypass
+  intact when touching the reset path.
 - `PacketEvent` can fire on the NETTY thread (both directions): never touch
   the world or send game packets there — enqueue to a
   `ConcurrentLinkedQueue` and drain on the tick handler (pattern:
@@ -309,7 +319,8 @@ Opened by `ModuleClickGui.kt` when its `Renderer` value is `Native` (default);
   enabled+expanded, each with a hover variant; expanded cards also get a
   `rowBorder` outline. NO checkbox — enabled = lighter card.
 - Collapsed card: whole card is a hitbox — LMB toggle, RMB expand, MMB bind
-  capture (badge shows `...`, next key binds, ESC unbinds). Expanded card:
+  capture (badge shows `...`; next key OR MOUSE BUTTON binds, ESC cancels the
+  capture, Delete/Backspace unbinds). Expanded card:
   same on the head row only; right icon (1/3 bars) collapses.
 - Bind badge (key name) sits before the expand icon.
 
@@ -347,10 +358,20 @@ Opened by `ModuleClickGui.kt` when its `Renderer` value is `Native` (default);
   captured `activeSlider`/`pointerDrag` is applied from the current mouse
   position and released the moment the button is up. New presses while a drag
   is captured are ignored (no capture stealing between sliders).
-- All animations share ONE easing (`easeInOutCubic`) and ONE duration
-  (200 ms): GUI open, GUI close (ESC starts it; `tick()` really closes after
-  `CLOSE_MS`), module expand/collapse (per-module progress map, height
-  scissored while animating).
+- All animations share ONE easing (`easeInOutCubic`); durations are 100–200 ms
+  (micro-interactions 100–150, reveals 150–200). Animated: GUI open/close
+  (ESC starts close; `tick()` really closes after `CLOSE_MS`), module
+  expand/collapse (progress map, height scissored), card fill + name/desc
+  color lerps (universal `watchColor` resolved-color watcher — covers
+  hover/enable/expand variants), dropdown/color-picker/group-box reveals
+  (height scissor, per-Value progress maps), checkbox toggle, category
+  switch content intro + category icon lerp, search focus border,
+  bind-capture badge, dropdown item hover, MultiChoice pick feedback,
+  expand-icon morph (driven by the card's own eased progress).
+  Hits below an animated scissor bottom are NOT clickable (`Hit.clipBottom`).
+- Scroll is smoothed (`scrollTarget` + exponential settle ~150 ms) and snaps
+  to the device-pixel grid at rest — the ONLY non-easeInOutCubic motion;
+  the snap is mandatory so resting text stays pixel-crisp.
 - Ctrl+wheel zoom (`uiScale` 0.5–1.6) stays PIXEL-CRISP because the zoom is a
   translate+scale whose translation is snapped to the device pixel grid at
   rest (`curTx/curTy` rounded by `dpr`); `WatermarkFont` glyph quads then land
