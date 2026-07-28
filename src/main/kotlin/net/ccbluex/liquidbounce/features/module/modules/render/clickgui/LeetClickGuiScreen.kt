@@ -85,6 +85,10 @@ import kotlin.math.roundToInt
  * Text uses the bundled Inter faces ([WatermarkFont.BRAND]/[WatermarkFont.TEXT]) drawn
  * 1:1 device-pixel-snapped. Ctrl+wheel zoom keeps text crisp because the zoom translation
  * is snapped to the device pixel grid (glyph quads then land exactly on device pixels).
+ *
+ * A virtual, UNREGISTERED "gui" category is pinned to the bottom of the category rail; its
+ * content pane hosts settings of the native GUI itself (see [LeetClickGuiSettings], e.g. the
+ * per-category Solar icon style). Being unregistered, it never leaks into the browser GUI.
  */
 class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
 
@@ -175,13 +179,24 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             "Misc" to "Everything that fits nowhere else.",
             "Exploit" to "Abuse server-side quirks and bugs.",
             "Fun" to "Just for fun.",
+            "gui" to "Native GUI settings.",
         )
+
+        /**
+         * Virtual category pinned to the bottom of the rail: the native GUI's own settings.
+         * Deliberately UNREGISTERED (not in [ModuleCategories.entries]) - the browser GUI
+         * only learns categories from module serialization, so this sentinel can never
+         * appear there.
+         */
+        val GUI_CATEGORY = ModuleCategory("gui")
 
         // UI state persisted between openings (in-memory)
         var selectedCategory: ModuleCategory = ModuleCategories.COMBAT
         val expandedModules = mutableSetOf<String>()
         val expandProgress = HashMap<String, Float>()
-        val openDropdowns: MutableSet<Value<*>> = Collections.newSetFromMap(IdentityHashMap())
+        // keyed by Value identity for module settings, by stable row-key strings for the
+        // virtual GUI pane (it has no owning Value objects)
+        val openDropdowns: MutableSet<Any> = Collections.newSetFromMap(IdentityHashMap())
         val openPickers: MutableSet<Value<*>> = Collections.newSetFromMap(IdentityHashMap())
         val pickerState = IdentityHashMap<Value<*>, FloatArray>()
         var scrollY = 0f
@@ -190,7 +205,7 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         var uiScale = 1f
 
         // - Persistent animation state (advanced ONCE per frame, never in measure/draw) -
-        val dropdownProgress = IdentityHashMap<Value<*>, Float>()
+        val dropdownProgress = IdentityHashMap<Any, Float>()
         val pickerProgress = IdentityHashMap<Value<*>, Float>()
         val groupProgress = IdentityHashMap<Value<*>, Float>()
         val checkboxProgress = IdentityHashMap<Value<*>, Float>()
@@ -214,6 +229,9 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
     private object Icons {
         private val setups = HashMap<String, TextureSetup?>()
 
+        /** Resource-existence probe results, kept SEPARATE from [setups] (which negative-caches permanently). */
+        private val existence = HashMap<String, Boolean>()
+
         fun get(name: String): TextureSetup? {
             if (name in setups) return setups[name]
             val setup = try {
@@ -230,6 +248,25 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             setups[name] = setup
             return setup
         }
+
+        /**
+         * Whether `textures/clickgui/$name.png` exists on the classpath. Probed once per
+         * name via the same resource lookup as [get] and cached separately, so a missing
+         * styled variant never poisons the texture cache with a load attempt.
+         */
+        fun has(name: String): Boolean = existence.getOrPut(name) {
+            runCatching { LiquidBounce.resource("textures/clickgui/$name.png").close() }.isSuccess
+        }
+    }
+
+    /**
+     * Icon name for [assetTag] (e.g. "combat", "settings") honoring the per-category style
+     * chosen under [styleKey] in [LeetClickGuiSettings]: `<assetTag>/<style>` when that file
+     * exists, the flat `<assetTag>` (bold) otherwise.
+     */
+    private fun styledIconName(assetTag: String, styleKey: String): String {
+        val styled = "$assetTag/${LeetClickGuiSettings.styleFor(styleKey)}"
+        return if (Icons.has(styled)) styled else assetTag
     }
 
     private fun drawIcon(ctx: GuiGraphicsExtractor, name: String, cx: Float, cy: Float, size: Float, color: Color4b) {
@@ -570,6 +607,7 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         for (category in ModuleCategories.entries) {
             categoryIconProgress.putIfAbsent(category, catIconTarget(category))
         }
+        categoryIconProgress.putIfAbsent(GUI_CATEGORY, catIconTarget(GUI_CATEGORY))
         for (entry in categoryIconProgress) {
             val next = moveToward(entry.value, catIconTarget(entry.key), dtSec / CAT_ICON_SEC)
             if (next != entry.value) entry.setValue(next)
@@ -600,6 +638,8 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
 
         // computed once per frame, shared by the header ("N modules found") and the cards
         val modules = visibleModules()
+        // virtual GUI category: the content pane shows native GUI settings, not module cards
+        val guiPane = selectedCategory === GUI_CATEGORY && searchQuery.isBlank()
 
         // neutral backdrop panel under the whole GUI window
         val pad = 9f
@@ -642,7 +682,12 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
                 rightY += heights[i] + COL_GAP
             }
         }
-        contentHeight = maxOf(leftY, rightY)
+        contentHeight = if (guiPane) {
+            // measured at y=0; the draw pass re-lays the pane at its scrolled position
+            layoutGuiPane(null, mainX, 0f, mainW, mouseX, mouseY)
+        } else {
+            maxOf(leftY, rightY)
+        }
         val maxScroll = (contentHeight - viewH).coerceAtLeast(0f)
         scrollTarget = scrollTarget.coerceIn(0f, maxScroll)
         // Smooth scroll: exponential approach (~150 ms settle). Within one device pixel of
@@ -669,11 +714,15 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         ctx.scissorStack.push(viewRect)
         try {
             val introOff = (1f - introE) * 6f
-            for (i in 0 until count) {
-                val y = viewTop + placeY[i] - scrollY
-                val h = heights[i]
-                if (y + h < viewTop - 8f || y > viewBottom + 8f) continue
-                drawCard(ctx, modules[i], placeX[i], y + introOff, colW, h, mouseX, mouseY)
+            if (guiPane) {
+                layoutGuiPane(ctx, mainX, viewTop - scrollY + introOff, mainW, mouseX, mouseY)
+            } else {
+                for (i in 0 until count) {
+                    val y = viewTop + placeY[i] - scrollY
+                    val h = heights[i]
+                    if (y + h < viewTop - 8f || y > viewBottom + 8f) continue
+                    drawCard(ctx, modules[i], placeX[i], y + introOff, colW, h, mouseX, mouseY)
+                }
             }
         } finally {
             ctx.scissorStack.pop()
@@ -707,43 +756,53 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
     /** All category icons merged into ONE vertical strip; the icon (not the cell) carries the accent. */
     private fun drawCategoryStrip(ctx: GuiGraphicsExtractor, x: Float, y: Float, mx: Float, my: Float) {
         val entries = ModuleCategories.entries
-        val stripH = entries.size * RAIL_CELL
+        // +1: the virtual GUI category pinned to the bottom of the strip
+        val stripH = (entries.size + 1) * RAIL_CELL
         ctx.drawRoundedRect(x, y, x + RAIL, y + stripH, RAIL_RADIUS, Theme.card, null)
 
         hoveredCategory = null
         var cy = y
         for (category in entries) {
-            val hovered = mx >= x && mx <= x + RAIL && my >= cy && my <= cy + RAIL_CELL
-            if (hovered) hoveredCategory = category
-
-            // icon color + cell highlight lerp: dim -> white (hover, 0.5) -> lav (active, 1)
-            val e = easeInOutCubic(categoryIconProgress[category] ?: catIconTarget(category))
-            if (e > 0.01f) {
-                ctx.drawRoundedRect(
-                    x + 3f, cy + 3f, x + RAIL - 3f, cy + RAIL_CELL - 3f,
-                    6f, Theme.stripActive.alphaMul(e), null,
-                )
-            }
-            val iconColor = if (e <= 0.5f) {
-                lerpColor(Theme.dim, Theme.white, e * 2f)
-            } else {
-                lerpColor(Theme.white, Theme.lav, (e - 0.5f) * 2f)
-            }
-            drawIcon(ctx, category.tag.lowercase(), x + RAIL / 2f, cy + RAIL_CELL / 2f, 16f, iconColor)
-
-            val hitTop = cy
-            hits += Hit(x, hitTop, x + RAIL, hitTop + RAIL_CELL, inScroll = false) { button ->
-                if (button == 0) {
-                    selectedCategory = category
-                    searchQuery = ""
-                    searchFocused = false
-                    scrollY = 0f
-                    scrollTarget = 0f
-                    categorySwitchedAt = System.currentTimeMillis()
-                    true
-                } else false
-            }
+            drawRailCell(ctx, category, styledIconName(category.tag.lowercase(), category.tag), x, cy, mx, my)
             cy += RAIL_CELL
+        }
+        // the gear follows the "gui" entry of the icon-style map (asset tag "settings")
+        drawRailCell(ctx, GUI_CATEGORY, styledIconName("settings", GUI_CATEGORY.tag), x, cy, mx, my)
+    }
+
+    /** One rail cell: hover feed, animated highlight + icon tint, and the select hitbox. */
+    private fun drawRailCell(
+        ctx: GuiGraphicsExtractor, category: ModuleCategory, iconName: String,
+        x: Float, cy: Float, mx: Float, my: Float,
+    ) {
+        val hovered = mx >= x && mx <= x + RAIL && my >= cy && my <= cy + RAIL_CELL
+        if (hovered) hoveredCategory = category
+
+        // icon color + cell highlight lerp: dim -> white (hover, 0.5) -> lav (active, 1)
+        val e = easeInOutCubic(categoryIconProgress[category] ?: catIconTarget(category))
+        if (e > 0.01f) {
+            ctx.drawRoundedRect(
+                x + 3f, cy + 3f, x + RAIL - 3f, cy + RAIL_CELL - 3f,
+                6f, Theme.stripActive.alphaMul(e), null,
+            )
+        }
+        val iconColor = if (e <= 0.5f) {
+            lerpColor(Theme.dim, Theme.white, e * 2f)
+        } else {
+            lerpColor(Theme.white, Theme.lav, (e - 0.5f) * 2f)
+        }
+        drawIcon(ctx, iconName, x + RAIL / 2f, cy + RAIL_CELL / 2f, 16f, iconColor)
+
+        hits += Hit(x, cy, x + RAIL, cy + RAIL_CELL, inScroll = false) { button ->
+            if (button == 0) {
+                selectedCategory = category
+                searchQuery = ""
+                searchFocused = false
+                scrollY = 0f
+                scrollTarget = 0f
+                categorySwitchedAt = System.currentTimeMillis()
+                true
+            } else false
         }
     }
 
@@ -788,7 +847,11 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
 
         // category bar
         ctx.drawRoundedRect(x, y, x + catW, y + HEADER_H, RAIL_RADIUS, Theme.card, null)
-        val name = if (searchQuery.isNotBlank()) "Search" else selectedCategory.tag
+        val name = when {
+            searchQuery.isNotBlank() -> "Search"
+            selectedCategory === GUI_CATEGORY -> "GUI"
+            else -> selectedCategory.tag
+        }
         val desc = if (searchQuery.isNotBlank()) {
             "$resultCount modules found."
         } else {
@@ -1007,6 +1070,153 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
 
     private fun toggleExpanded(module: ClientModule) {
         if (!expandedModules.add(module.name)) expandedModules.remove(module.name)
+    }
+
+    // - Virtual GUI category pane (settings of the native GUI itself) -
+
+    /** One row of the "Category icons" section: which style key, which assets, which label. */
+    private class IconStyleRow(styleKey: String, val assetTag: String, val label: String) {
+        val styleKey = styleKey.lowercase()
+
+        /** Stable identity key for the dropdown open-state maps (one instance per row). */
+        val rowKey = "gui-style:${this.styleKey}"
+    }
+
+    private val iconStyleRows: List<IconStyleRow> = buildList {
+        for (category in ModuleCategories.entries) {
+            add(IconStyleRow(category.tag, category.tag.lowercase(), category.tag))
+        }
+        // the virtual category's own gear (asset tag "settings") is styleable too
+        add(IconStyleRow(GUI_CATEGORY.tag, "settings", "GUI"))
+    }
+
+    private val iconStyleNames: List<String> = LeetClickGuiSettings.ICON_STYLES.map { it.second }
+
+    /**
+     * The pane is a plain list of sections rendered sequentially - a new setting is one
+     * more entry here, no layout code to touch.
+     */
+    private val guiSettingEntries: List<GuiSettingEntry> = listOf(
+        GuiSettingEntry("Category icons") { ctx, x, y, w, mx, my ->
+            var cy = y
+            for (row in iconStyleRows) {
+                cy = drawIconStyleRow(ctx, row, x, cy, w, mx, my) + SET_GAP
+            }
+            cy - SET_GAP
+        },
+    )
+
+    /** One section of the virtual GUI pane: a label with a body laid out below it. */
+    private inner class GuiSettingEntry(
+        val title: String,
+        val body: (GuiGraphicsExtractor?, Float, Float, Float, Float, Float) -> Float,
+    ) {
+        fun layout(ctx: GuiGraphicsExtractor?, x: Float, y: Float, w: Float, mx: Float, my: Float): Float {
+            val headEnd = drawLabel(ctx, title, x, y, w)
+            return body(ctx, x, headEnd + 2f, w, mx, my)
+        }
+    }
+
+    /**
+     * Lays out the virtual GUI pane (measures when [ctx] == null - identical heights in
+     * both passes, same contract as the module settings walker). Returns the end y.
+     */
+    private fun layoutGuiPane(
+        ctx: GuiGraphicsExtractor?, x: Float, yStart: Float, w: Float, mx: Float, my: Float,
+    ): Float {
+        var y = yStart
+        for (entry in guiSettingEntries) {
+            y = entry.layout(ctx, x, y, w, mx, my) + SET_GAP
+        }
+        return y - SET_GAP
+    }
+
+    /**
+     * Icon-style selector row: live styled icon preview + category name on the left, a
+     * collapsed style field on the right (RMB expands the style list, LMB picks, list
+     * closes). Mirrors [drawDropdownRow], but the open state is keyed by the row's stable
+     * string key instead of a Value identity (these rows own no Value objects).
+     */
+    @Suppress("LongMethod")
+    private fun drawIconStyleRow(
+        ctx: GuiGraphicsExtractor?, row: IconStyleRow,
+        x: Float, y: Float, w: Float, mx: Float, my: Float,
+    ): Float {
+        val currentName = LeetClickGuiSettings.displayName(LeetClickGuiSettings.styleFor(row.styleKey))
+        val t = easeInOutCubic(dropdownProgress[row.rowKey] ?: 0f)
+
+        val nameH = lineHeight(WatermarkFont.TEXT, FONT_SET)
+        val fieldH = 14f
+        val rowH = maxOf(nameH, fieldH)
+        val fieldW = minOf(CTRL_W + 20f, w * 0.6f)
+        val fx = x + w - fieldW
+
+        if (ctx != null) {
+            // live preview: exactly the icon the rail shows for this category
+            drawIcon(ctx, styledIconName(row.assetTag, row.styleKey), x + 6f, y + rowH / 2f, 12f, Theme.white)
+            drawText(ctx, WatermarkFont.TEXT, row.label, x + 16f, y + (rowH - nameH) / 2f, FONT_SET, Theme.white)
+
+            val fy = y + (rowH - fieldH) / 2f
+            val outline = lerpColor(Theme.rowBorder, Theme.lav, t)
+            ctx.drawRoundedRect(fx, fy, fx + fieldW, fy + fieldH, 4f, Theme.listBg, outline, 1f)
+
+            val textH = lineHeight(WatermarkFont.TEXT, FONT_CTRL)
+            drawText(ctx, WatermarkFont.TEXT, currentName, fx + 6f, fy + (fieldH - textH) / 2f, FONT_CTRL, Theme.white)
+
+            // chevron morph: vertex-lerp between the down (t=0) and up (t=1) triangle
+            val chx = fx + fieldW - 9f
+            val chy = fy + fieldH / 2f
+            val sideY = chy - 1.5f + 3f * t
+            val tipY = chy + 2f - 4f * t
+            ctx.drawTriangle(chx - 3f, sideY, chx + 3f, sideY, chx, tipY, Theme.desc)
+
+            hits += Hit(fx, fy, fx + fieldW, fy + fieldH, inScroll = true) { button ->
+                if (button == 1) {
+                    if (!openDropdowns.add(row.rowKey)) openDropdowns.remove(row.rowKey)
+                    true
+                } else false
+            }
+        }
+
+        var cy = y + rowH
+        if (t > 0.001f) {
+            val listTop = cy + 3f * t
+            val fullH = iconStyleNames.size * 12f + 6f // select list: rows + 2 * pad
+            val shownH = fullH * t
+            if (ctx != null && shownH > 1f) {
+                // floor(origin) / ceil(end): no pixel row lost to truncation
+                val cx0 = floor(toRealX(x).toDouble())
+                val cy0 = floor(toRealY(listTop).toDouble())
+                val clip = ScreenRectangle(
+                    cx0.toInt(), cy0.toInt(),
+                    (ceil(toRealX(x + w).toDouble()) - cx0).toInt(),
+                    (ceil(toRealY(listTop + shownH).toDouble()) - cy0).toInt().coerceAtLeast(1),
+                )
+                ctx.scissorStack.push(clip)
+                try {
+                    // hits below the animated scissor bottom are not clickable yet
+                    val hitMark = hits.size
+                    drawSelectList(
+                        ctx, x, listTop, w, mx, my, iconStyleNames,
+                        isActive = { it == currentName },
+                        onPick = {
+                            LeetClickGuiSettings.setStyle(row.styleKey, LeetClickGuiSettings.styleId(it))
+                            openDropdowns.remove(row.rowKey)
+                        },
+                        borderT = t, keyPrefix = row.rowKey + ":", multi = false,
+                    )
+                    if (t < 1f) {
+                        for (i in hitMark until hits.size) {
+                            hits[i].clipBottom = listTop + shownH
+                        }
+                    }
+                } finally {
+                    ctx.scissorStack.pop()
+                }
+            }
+            cy = listTop + shownH
+        }
+        return cy
     }
 
     // - Settings walker -
