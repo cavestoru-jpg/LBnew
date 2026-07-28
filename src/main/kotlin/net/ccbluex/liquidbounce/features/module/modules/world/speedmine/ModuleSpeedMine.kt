@@ -43,6 +43,7 @@ import net.ccbluex.liquidbounce.utils.block.doPlacement
 import net.ccbluex.liquidbounce.utils.client.RestrictedSingleUseAction
 import net.ccbluex.liquidbounce.utils.client.SilentHotbar
 import net.ccbluex.liquidbounce.utils.collection.blockSortedSetOf
+import net.ccbluex.liquidbounce.utils.entity.anyHorizontal
 import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
 import net.ccbluex.liquidbounce.utils.inventory.InventoryAction
 import net.ccbluex.liquidbounce.utils.inventory.InventoryItemSlot
@@ -51,7 +52,6 @@ import net.ccbluex.liquidbounce.utils.inventory.Slots
 import net.ccbluex.liquidbounce.utils.inventory.findBestToolToMineBlock
 import net.ccbluex.liquidbounce.utils.item.getEnchantment
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
-import net.ccbluex.liquidbounce.utils.network.sendHeldItemChange
 import net.ccbluex.liquidbounce.utils.raytracing.raytraceBlock
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
@@ -73,7 +73,10 @@ import net.minecraft.world.phys.Vec3
 import net.minecraft.world.phys.shapes.Shapes
 import java.util.LinkedList
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.ceil
+import kotlin.math.min
 import kotlin.math.pow
 
 /**
@@ -81,7 +84,44 @@ import kotlin.math.pow
  *
  * Breaks the block you are mining faster than vanilla allows. Ported from the hellhit client's
  * `SpeedMine`, rebuilt on LiquidBounce's API with full support for double-mine, Grim/NCP air
- * rebreak, replace, on-eating bypass and ignore-block exposure for other modules.
+ * rebreak, replace and on-eating bypass.
+ *
+ * Working integrations:
+ * - GRIM rebreak, including instant-async remining: incoming block updates are only enqueued
+ *   by the packet handler (which may run on the netty thread) and remined from the tick
+ *   handler on the main thread.
+ * - AwaitAutoCrystal ([cev]): blocks hovering above the AutoCrystal target are not
+ *   insta-remined, so they don't drop items into the fight.
+ * - Hotbar arbitration: [ModuleAutoCrystal.bilateralLock] is held while a swapped slot is
+ *   in flight (until the matching swap-back completes) so AutoCrystal stays off the hotbar.
+ * - Cross-module dig arbitration with AutoCrystal (Grim WrongBreak / FastBreak /
+ *   PacketOrderI / MultiActionsF): only ONE active dig pos exists across both modules
+ *   ([activeDigPos] vs `ModuleAutoCrystal.diggingPos`), the FINISH→START >= 300 ms pacing
+ *   is shared via each other's STOP timestamps, and with AutoCrystal's ExperimentalChecks
+ *   on, dig sends are kept out of AutoCrystal's action tick-window by wall-clock
+ *   timestamps (< 40 ms = same window; the two modules' handler order is undefined).
+ * - Slot switching through the vanilla carried-item tracker (`ensureHasSentCarriedItem`),
+ *   so no duplicate SetCarriedItem packets are sent (Grim BadPacketsA).
+ *
+ * Grim discipline (packet layer):
+ * - An ANIMATION (packet-path swing) goes out immediately before every START_DESTROY_BLOCK
+ *   the module emits, and before the scheduled [StartMode.STOP] STOP (NoSwingBreak).
+ * - Insta-breakable blocks get a START only, never a STOP: the server breaks them on the
+ *   START itself and predicts air from then on (AirLiquidBreak; vanilla never sends STOP
+ *   for insta-broken blocks either).
+ * - ABORT_DESTROY_BLOCK always carries [Direction.DOWN] — vanilla never sends the real dig
+ *   face, and a non-DOWN ABORT arms PositionBreakB — and is never sent twice for the same
+ *   pos without an intermediate START (WrongBreak, tracked per action via `abortSent`).
+ * - A new dig starts no earlier than 300 ms after the last STOP, and sustained mining is
+ *   paced by a local mirror of Grim's FastBreak balance: a break that would push the
+ *   estimate past 800 (flag threshold 1000) is deferred to a later tick (FastBreak finish
+ *   branch).
+ * - DAMAGE mode never touches the destroy delay and only micro-boosts progress within the
+ *   block's own tick count (FastBreak) — on Grim it is a micro-boost only.
+ * - Replace places through a rotation target with the placement deferred until the aim is
+ *   on the wire (RotationPlace; PacketOrderI).
+ * - [Rebreak.NCP_AIR] and double-mine are Grim-incompatible by design (FastBreak,
+ *   AirLiquidBreak, MultiBreak): NCP modes, not for Grim servers.
  */
 @Suppress("TooManyFunctions", "LargeClass")
 object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
@@ -97,6 +137,10 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
     private val rebreak by enumChoice("Rebreak", Rebreak.OFF)
     private val awaitAutoCrystal by boolean("AwaitAutoCrystal", true)
     private val instantAsync by boolean("InstantAsync", true)
+    // NOTE (Grim): not for Grim servers. Sends multiple dig packets per tick-window by
+    // design, and the instant STOP of the first block lands its full predicted dig time
+    // on the FastBreak balance (STABLE) — plus MultiBreak / MultiActions exposure on
+    // servers with experimental-checks: true.
     private val doubleMine by boolean("DoubleMine", false)
     private val startMode by enumChoice("StartMode", StartMode.ABORT)
     private val factor by float("Factor", 1f, 0.5f..3f)
@@ -142,11 +186,61 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
     private var lastBreakedBlock: BlockPos? = null
     private var lastBreakTime = 0L
 
+    /**
+     * Last time a STOP_DESTROY_BLOCK went out (Grim FastBreak FINISH->START pacing).
+     * Internal: AutoCrystal shares this timestamp for the cross-module pacing.
+     */
+    internal var lastStopMs = 0L
+        private set
+
+    /**
+     * Last time this module put a dig START/STOP (or a replace placement) on the wire.
+     * AutoCrystal defers its actions while this is < 40 ms old (Grim PacketOrderI /
+     * MultiActionsF / MultiBreak, experimental — timestamp-based because the two modules'
+     * handler order is undefined: actions within one tick pass are microseconds apart,
+     * adjacent ticks 50 ms).
+     */
+    internal var lastBlockActionMs = 0L
+        private set
+
+    /**
+     * Cross-module arbitration (Grim WrongBreak, STABLE): the pos of any action whose START
+     * is on the wire and whose dig has not finished or cancelled. AutoCrystal never STARTs
+     * a dig of its own while this is set — only ONE active dig pos may exist across both
+     * modules. Computed on access; cheap (at most two actions).
+     */
+    internal val activeDigPos: BlockPos?
+        get() = actions.firstOrNull { it.digActive }?.pos
+
+    /**
+     * Grim PacketOrderI / MultiActionsF (experimental): true while AutoCrystal's last
+     * attack/place is < 40 ms old, i.e. inside the same Grim tick-window (windows close on
+     * flying/CLIENT_TICK_END). Timestamp-based because the two modules' handler order is
+     * undefined — a flag cannot see the other module's same-tick actions.
+     */
+    private fun autoCrystalBusy(): Boolean =
+        ModuleAutoCrystal.experimentalChecksActive &&
+            System.currentTimeMillis() - ModuleAutoCrystal.lastActionMs < 40L
+
+    /**
+     * Local mirror of Grim's FastBreak balance (FastBreak.java, finish branch): dig faster
+     * than the predicted break time adds the difference, dig at/below prediction decays it
+     * by 0.9. Breaks are deferred while this would exceed 800 (flag threshold is 1000).
+     */
+    private var estFastBreakBalance = 0f
+
     /** Prevents other code from swapping the hotbar while a break is in-flight. */
     var hotBarLock = AtomicBoolean(false)
 
     /** Positions recently sent a break for (await/phase): pos -> time. */
     private val unconfirmedBreaks = ConcurrentHashMap<BlockPos, Long>()
+
+    /**
+     * Positions reported by [ClientboundBlockUpdatePacket] for instant remining. Filled by
+     * the packet handler, which may run on the netty thread — no world access there! — and
+     * drained at the start of the tick handler on the main thread.
+     */
+    private val pendingInstantRemines = ConcurrentLinkedQueue<BlockPos>()
 
     /** Block positions explicitly asked to stop mining. */
     private val stopRequests = mutableSetOf<BlockPos>()
@@ -156,6 +250,22 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
 
     /** Lock for the tick-deferred [scheduled] list, which is written from the packet handler thread. */
     private val scheduledLock = Any()
+
+    /**
+     * Set while the module sends its own SetCarriedItem packets, so reset-on-switch does not
+     * mistake them for a manual hotbar switch. A plain flag suffices: MixinConnection fires
+     * OUTGOING [PacketEvent]s synchronously on the sending thread (verified in the pipeline).
+     */
+    private var internalSwap = false
+
+    private inline fun withInternalSwap(block: () -> Unit) {
+        internalSwap = true
+        try {
+            block()
+        } finally {
+            internalSwap = false
+        }
+    }
 
     override fun onDisabled() = reset(ResetReason.TOGGLE)
 
@@ -167,10 +277,13 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         lastBreakedBlock = null
         lastClickedBlock = null
         hotBarLock.set(false)
+        // Release the hotbar arbitration so AutoCrystal may swap again.
+        ModuleAutoCrystal.bilateralLock.set(false)
         swappedTool = null
         synchronized(scheduledLock) {
             scheduled.clear()
         }
+        pendingInstantRemines.clear()
         unconfirmedBreaks.clear()
         SilentHotbar.resetSlot(this)
     }
@@ -203,6 +316,18 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
 
     @Suppress("unused", "ReturnCount")
     private val tickHandler = handler<GameTickEvent> {
+        // Instant-rebreak positions deferred from the packet handler (netty thread): run the
+        // same instant-remining logic here on the main thread, after the block update has
+        // been applied to the world.
+        while (true) {
+            val pos = pendingInstantRemines.poll() ?: break
+            for (action in actions) {
+                if (action.pos == pos && action.isInstantRemining()) {
+                    action.update(async = true)
+                }
+            }
+        }
+
         processScheduled()
 
         val iterator = unconfirmedBreaks.iterator()
@@ -217,11 +342,27 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             return@handler
         }
 
-        // Damage mode: push the vanilla progress (FastBreak-style)
+        // Damage mode: push the vanilla progress — a micro-boost only on Grim.
         if (mode == Mode.DAMAGE) {
-            interaction.destroyDelay = 0
-            if (interaction.destroyProgress > 0f && interaction.destroyProgress < speed) {
-                interaction.destroyProgress = speed
+            // Grim FastBreak (STABLE): never zero the destroy delay — the next START would
+            // land ~50 ms after the break, adding ~250 balance per block (flag within
+            // ~5 blocks). The vanilla 5-tick delay keeps the FINISH->START spacing legal.
+            if (interaction.destroyProgress > 0f) {
+                val hit = mc.hitResult as? BlockHitResult
+                val state = hit?.let { world.getBlockState(it.blockPos) }
+                if (hit != null && state != null && !state.isAir) {
+                    val d = vanillaProgress(hit.blockPos, state, player.mainHandItem)
+                    if (d > 0f) {
+                        // Grim FastBreak: the dig must still take ceil(1/d) ticks, so the
+                        // boost may never save a whole tick — any bigger boost accumulates
+                        // FastBreak balance. On Grim, DAMAGE mode is a micro-boost only.
+                        val maxBoost = 1.0f - d * (ceil(1.0 / d).toFloat() - 1)
+                        val boost = min(speed, maxBoost)
+                        if (interaction.destroyProgress < boost) {
+                            interaction.destroyProgress = boost
+                        }
+                    }
+                }
             }
             return@handler
         }
@@ -258,12 +399,13 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
     private val receivePacketHandler = handler<PacketEvent> { event ->
         if (event.origin != TransferOrigin.INCOMING) return@handler
         val packet = event.packet
-        if (packet is ClientboundBlockUpdatePacket && rebreak == Rebreak.GRIM && instantAsync) {
-            for (action in actions) {
-                if (action.pos == packet.pos && action.isInstantRemining()) {
-                    action.update(async = true)
-                }
-            }
+        if (packet is ClientboundBlockUpdatePacket && rebreak == Rebreak.GRIM && instantAsync &&
+            packet.blockState.block == Blocks.OBSIDIAN
+        ) {
+            // PacketEvent can fire on the netty thread (see MixinConnection): no world
+            // access here — only enqueue the position; the tick handler drains the queue
+            // on the main thread and runs the instant rebreak there.
+            pendingInstantRemines.add(packet.pos)
         }
     }
 
@@ -271,10 +413,11 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
     private val sendPacketHandler = handler<PacketEvent> { event ->
         if (event.origin == TransferOrigin.OUTGOING &&
             event.packet is ServerboundSetCarriedItemPacket &&
-            resetOnSwitch && switchMode != SwitchMode.Silent && rebreak != Rebreak.GRIM
+            resetOnSwitch && switchMode != SwitchMode.Silent && rebreak != Rebreak.GRIM &&
+            !internalSwap
         ) {
-            // Only reset if the server has actually been told a different hotbar slot.
-            // Silent hotbar changes do not send this packet; they are filtered elsewhere.
+            // [internalSwap] filters out the module's own slot-change sends; only a slot
+            // change initiated elsewhere (e.g. the player scrolling) resets the actions.
             schedule(0) { actions.forEach { it.reset(ResetReason.SWITCH) } }
         }
     }
@@ -295,6 +438,27 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         if (!canBreak(pos) || player.abilities.instabuild || mode == Mode.DAMAGE) return
 
         if (!alreadyActing(pos)) {
+            // Grim FastBreak (STABLE) measures FINISH->START spacing (275 ms threshold): a new
+            // MineAction may not START within 300 ms of the last STOP of EITHER module
+            // (vanilla's 5-tick destroy delay ≈ 250 ms). There is no intra-burst exemption
+            // in Grim — the NCP_AIR tail and double-mine bypass this gate entirely, which is
+            // exactly why they are marked Grim-incompatible.
+            val now = System.currentTimeMillis()
+            // Grim WrongBreak (STABLE): only ONE active dig pos across both modules — while
+            // AutoCrystal digs its pos, a START here makes our pos the last START on the
+            // wire and AutoCrystal's STOP would mismatch it (and vice versa). Unconditional.
+            if (ModuleAutoCrystal.diggingPos != null) return
+            // Grim PacketOrderI / MultiActionsF (experimental): AutoCrystal's attack/place
+            // shares this tick-window — skip; the next click retries.
+            if (autoCrystalBusy()) return
+            if (now - maxOf(lastStopMs, ModuleAutoCrystal.lastMineStopMs) < 300L) return
+
+            // Grim FastBreak decays the balance by 0.9 on a START that lands >= 275 ms after
+            // the last FINISH — mirror it so the module's budget estimate tracks Grim's.
+            if (now - lastStopMs >= 275L) {
+                estFastBreakBalance *= 0.9f
+            }
+
             if (!doubleMine) {
                 if (actions.isNotEmpty()) {
                     actions.removeFirst().cancel()
@@ -302,7 +466,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             }
 
             if (doubleMine && actions.size >= 2) {
-                actions.first { it.pos == lastClickedBlock }.let {
+                (actions.firstOrNull { it.pos == lastClickedBlock } ?: actions.first()).let {
                     it.cancel()
                     actions.remove(it)
                 }
@@ -310,11 +474,11 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
 
             lastClickedBlock = pos
 
+            // Never throw from the event handler: evict the oldest conflicting action instead.
             if (actions.size >= 2) {
-                throw IllegalStateException("Already mining!")
-            } else {
-                actions.add(MineAction(pos, direction))
+                actions.removeFirst().cancel()
             }
+            actions.add(MineAction(pos, direction))
             player.swing(InteractionHand.MAIN_HAND)
         }
     }
@@ -327,8 +491,8 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             return listOf(actions.first().pos)
         }
         if (actions.size == 2) {
-            val last = actions.first { it.pos == lastClickedBlock }
-            if (validMineIgnore(last)) {
+            val last = actions.firstOrNull { it.pos == lastClickedBlock }
+            if (last != null && validMineIgnore(last)) {
                 return listOf(actions.first().pos, last.pos)
             }
         }
@@ -371,7 +535,15 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             rotation = RotationManager.serverRotation,
             pos = pos,
             state = state,
-        )?.direction ?: player.direction
+        )?.direction
+            // Raytrace miss: fall back to the face pointing toward the eyes (Grim
+            // PositionBreakA) — never the body direction.
+            ?: run {
+                val eye = player.eyePosition
+                Direction.getApproximateNearest(
+                    eye.x - (pos.x + 0.5), eye.y - (pos.y + 0.5), eye.z - (pos.z + 0.5)
+                )
+            }
     }
 
     private fun toolSlot(pos: BlockPos): ItemSlot? {
@@ -397,7 +569,21 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         return digSpeed(state, tool, onGround) / hardness / suitable
     }
 
-    private fun digSpeed(state: BlockState, tool: ItemStack?, onGround: Boolean): Float {
+    /**
+     * Vanilla per-tick destroy progress with [tool] (pass the held item for "no swap"),
+     * without [factor] — the insta-break gate (Grim AirLiquidBreak) needs the server's view
+     * of the break speed.
+     */
+    private fun vanillaProgress(pos: BlockPos, state: BlockState, tool: ItemStack): Float {
+        val hardness = state.getDestroySpeed(world, pos)
+        if (hardness < 0f) {
+            return 0f
+        }
+        val suitable = if (!state.requiresCorrectToolForDrops() || tool.isCorrectToolForDrops(state)) 30f else 100f
+        return digSpeed(state, tool, player.onGround(), applyFactor = false) / hardness / suitable
+    }
+
+    private fun digSpeed(state: BlockState, tool: ItemStack?, onGround: Boolean, applyFactor: Boolean = true): Float {
         var speedValue = 1f
         if (tool != null && !tool.isEmpty) {
             speedValue *= tool.getDestroySpeed(state)
@@ -416,7 +602,8 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         if (!onGround && !ModuleFreeCam.running) {
             speedValue /= 5f
         }
-        return (if (speedValue < 0f) 0f else speedValue) * factor
+        val clamped = if (speedValue < 0f) 0f else speedValue
+        return if (applyFactor) clamped * factor else clamped
     }
 
     /**
@@ -426,11 +613,27 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
     private fun switchTo(tool: ItemSlot?, from: Int = -1) {
         when (tool) {
             is HotbarItemSlot -> tool.hotbarIndex?.let { idx ->
+                if (idx == player.inventory.selectedSlot) {
+                    // Already in hand: nothing to swap, no slot sync needed at all.
+                    return@let
+                }
                 player.inventory.selectedSlot = idx
-                network.sendHeldItemChange(idx)
+                // All modes sync through the vanilla carried-item tracker: it sends
+                // SetCarriedItem only when the server-side tracker actually differs, so
+                // no duplicate packets go out (Grim BadPacketsA). Normal keeps the
+                // visible slot change above; Silent semantics stay as they are.
+                withInternalSwap { interaction.ensureHasSentCarriedItem() }
+                // AutoCrystal reads this to stay off the hotbar while we hold the swap.
+                ModuleAutoCrystal.bilateralLock.set(true)
             }
 
             is InventoryItemSlot -> {
+                // Grim MultiActionsC (STABLE): a container click while moving/sprinting is
+                // flagged (1.21.2+: knownInput.moving() suffices) — skip the swap while
+                // the player moves and dig with the held item.
+                if (player.isSprinting || player.input.keyPresses.anyHorizontal) {
+                    return
+                }
                 swappedTool = tool
                 val sourceSlot = if (from != -1) {
                     // Alternative mode may ask to swap the original inventory slot back,
@@ -443,26 +646,35 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                     from = sourceSlot,
                     to = HotbarItemSlot(player.inventory.selectedSlot),
                 ).performAction()
+                // AutoCrystal reads this to stay off the hotbar while we hold the swap.
+                ModuleAutoCrystal.bilateralLock.set(true)
             }
 
             else -> {}
         }
-        ModuleAutoCrystal.bilateralLock.set(false)
-        hotBarLock.set(false)
     }
 
     private fun switchBack(prevSlot: Int) {
         val swapped = swappedTool
         if (swapped != null) {
+            // Grim MultiActionsC (STABLE, see switchTo): defer the swap-back while the
+            // player is moving/sprinting; retried on the next tick.
+            if (player.isSprinting || player.input.keyPresses.anyHorizontal) {
+                schedule(1) { switchBack(prevSlot) }
+                return
+            }
             InventoryAction.Click.performSwap(
                 from = swapped,
                 to = HotbarItemSlot(player.inventory.selectedSlot),
             ).performAction()
             swappedTool = null
-        } else if (prevSlot in 0..8) {
+        } else if (prevSlot in 0..8 && prevSlot != player.inventory.selectedSlot) {
             player.inventory.selectedSlot = prevSlot
-            network.sendHeldItemChange(prevSlot)
+            // See switchTo: vanilla-tracked sync only, no duplicate packets (BadPacketsA).
+            withInternalSwap { interaction.ensureHasSentCarriedItem() }
         }
+        // Swap-back complete (delayed swap-backs included): release the hotbar.
+        ModuleAutoCrystal.bilateralLock.set(false)
     }
 
     private fun sequenced(supplier: (Int) -> ServerboundPlayerActionPacket) {
@@ -516,16 +728,38 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
 
         val slotIdx = slot.hotbarIndex ?: return false
         val prevSlot = player.inventory.selectedSlot
-        val prevServersideSlot = SilentHotbar.serversideSlot
-        SilentHotbar.selectSlotSilently(this, slotIdx, 2)
-        network.sendHeldItemChange(slotIdx)
-        player.inventory.selectedSlot = slotIdx
-        doPlacement(bestHit, swingMode = SwingMode.HIDE_CLIENT)
-        SilentHotbar.resetSlot(this)
-        if (prevServersideSlot != slotIdx) {
-            network.sendHeldItemChange(prevServersideSlot)
+        val hit = bestHit
+
+        // Grim RotationPlace (STABLE) raytraces the UseItemOn against the post-flying
+        // rotation, so the aim must be on the wire for the place; Grim PacketOrderI
+        // (experimental) flags a place in the same tick-window as the FINISH. Same
+        // pattern as breakBlock: rotate to the click location and place in whenReached,
+        // a later tick-window than the STOP. Slot sync goes through vanilla's
+        // ensureHasSentCarriedItem inside useItemOn — a raw sendHeldItemChange here would
+        // duplicate the slot (Grim BadPacketsA).
+        val place = {
+            // Grim PacketOrderI / MultiActionsF (experimental): AutoCrystal's attack/place
+            // shares this tick-window — retry the placement next tick instead.
+            if (autoCrystalBusy()) {
+                schedule(1) { replaceBlock(pos) }
+            } else {
+                SilentHotbar.selectSlotSilently(this, slotIdx, 2)
+                player.inventory.selectedSlot = slotIdx
+                doPlacement(hit, swingMode = SwingMode.HIDE_CLIENT)
+                lastBlockActionMs = System.currentTimeMillis()
+                SilentHotbar.resetSlot(this)
+                player.inventory.selectedSlot = prevSlot
+            }
         }
-        player.inventory.selectedSlot = prevSlot
+        val rotation = Rotation.lookingAt(point = hit.location, from = player.eyePosition)
+        RotationManager.setRotationTarget(
+            rotation,
+            considerInventory = false,
+            valueGroup = rotations,
+            priority = timingPriority(),
+            provider = this,
+            whenReached = RestrictedSingleUseAction({ true }, place),
+        )
         return true
     }
 
@@ -579,6 +813,23 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         private var lastStartAt = 0L
         private var lastResendAt = 0L
 
+        /**
+         * Set when the module has sent an ABORT for [pos] without an intermediate START —
+         * Grim WrongBreak (STABLE) flags a second CANCELLED on the same pos without one.
+         */
+        private var abortSent = false
+
+        /** Set when the insta-break gate completed the dig with its START (Grim AirLiquidBreak). */
+        private var instaCompleted = false
+
+        /**
+         * Set while this action's START is on the wire and the dig has not finished or
+         * cancelled — read by [ModuleSpeedMine.activeDigPos] for the cross-module
+         * single-dig arbitration (Grim WrongBreak, STABLE).
+         */
+        var digActive = false
+            private set
+
         private val mine = ModuleSpeedMine
 
         init {
@@ -590,12 +841,63 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             val prevSlot = mine.player.inventory.selectedSlot
             val pickSlot = mine.toolSlot(pos)
 
-            if (mine.swapTiming == SwapTiming.ALWAYS && mine.switchTool) {
-                if (pickSlot == null) return
-                mine.switchTo(pickSlot, -1)
+            // Grim AirLiquidBreak (STABLE, fires at default config): the server breaks an
+            // insta-breakable block on the START itself and predicts air from then on — a
+            // later STOP would be digging air, and vanilla never sends STOP for insta-broken
+            // blocks either. The dig completes right here: swing + START, no STOP.
+            val instaState = mine.world.getBlockState(pos)
+            if (!instaState.isAir) {
+                val heldInsta = mine.vanillaProgress(pos, instaState, mine.player.mainHandItem) >= 1.0f
+                // A tool-dependent insta-break only happens server-side when the tool is in
+                // hand for the START (SwapTiming.ALWAYS); ONCE swaps at the STOP, so that dig
+                // runs the normal path.
+                val swapForInsta = !heldInsta && pickSlot != null &&
+                    mine.swapTiming == SwapTiming.ALWAYS &&
+                    mine.vanillaProgress(pos, instaState, pickSlot.itemStack) >= 1.0f
+                if (heldInsta || swapForInsta) {
+                    if (swapForInsta) {
+                        mine.switchTo(pickSlot, -1)
+                    }
+                    // Grim NoSwingBreak: ANIMATION immediately before the START (the packet
+                    // path bypasses the client swing cooldown).
+                    SwingMode.HIDE_CLIENT.swing(InteractionHand.MAIN_HAND)
+                    abortSent = false
+                    mine.sequenced { seq ->
+                        ServerboundPlayerActionPacket(
+                            ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, pos, startDirection, seq
+                        )
+                    }
+                    mine.lastBlockActionMs = System.currentTimeMillis()
+                    if (swapForInsta) {
+                        mine.switchBack(prevSlot)
+                    }
+                    // Same bookkeeping as a finished break (breakBlock), minus swap/STOP.
+                    if (mine.autoCrystalIntegration) {
+                        ModuleAutoCrystal.awaitingDrop[pos] = System.currentTimeMillis()
+                    }
+                    mine.unconfirmedBreaks[pos] = System.currentTimeMillis()
+                    mine.lastBreakTime = System.currentTimeMillis()
+                    mine.lastBreakedBlock = pos
+                    mineBreaks++
+                    progress = 0f
+                    prevProgress = 0f
+                    instaCompleted = true
+                    // The START completed the dig (Grim AirLiquidBreak): no live dig pos.
+                    digActive = false
+                    return
+                }
             }
 
+            if (mine.swapTiming == SwapTiming.ALWAYS && mine.switchTool && pickSlot != null) {
+                mine.switchTo(pickSlot, -1)
+            }
+            // No tool found: still send the START without the pre-swap — the break-time
+            // switchTo in breakBlock will find the tool later, or the dig proceeds with
+            // the held item. Only the pre-swap is skipped, the action never aborts here.
+
             sendStartSequence(startDirection)
+            // The START is on the wire; the dig stays active until breakBlock/cancel.
+            digActive = true
 
             if (mine.swapTiming == SwapTiming.ALWAYS && mine.switchTool) {
                 mine.hotBarLock.set(true)
@@ -615,7 +917,30 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             lastStartAt = System.currentTimeMillis()
         }
 
+        /**
+         * Sends the module's ABORT for [pos]. Vanilla ALWAYS sends ABORT_DESTROY_BLOCK with
+         * [Direction.DOWN] (bytecode-confirmed): a non-DOWN ABORT arms Grim PositionBreakB
+         * (STABLE), which then flags any following dig packet except a START with that same
+         * face. Grim WrongBreak (STABLE) flags a second CANCELLED on the same pos without an
+         * intermediate START, so a duplicate module ABORT is suppressed via [abortSent].
+         * Raw packet, sequence 0 (BadPacketsH).
+         */
+        private fun sendAbort() {
+            if (abortSent) return
+            abortSent = true
+            mine.send(
+                ServerboundPlayerActionPacket(
+                    ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK, pos, Direction.DOWN
+                )
+            )
+        }
+
         private fun sendStartSequence(startDirection: Direction) {
+            // Grim NoSwingBreak (experimental): every tick-window containing a dig packet
+            // needs an ANIMATION — the packet-path swing bypasses the client swing cooldown,
+            // so it is always on the wire immediately BEFORE the START.
+            SwingMode.HIDE_CLIENT.swing(InteractionHand.MAIN_HAND)
+            abortSent = false
             if (mine.doubleMine) {
                 sendDoubleMineStart(startDirection)
             } else {
@@ -626,37 +951,46 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                 }
                 when (mine.startMode) {
                     StartMode.ABORT -> mine.schedule(1) {
-                        mine.send(
-                            ServerboundPlayerActionPacket(
-                                ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK, pos, Direction.DOWN
-                            )
-                        )
+                        sendAbort()
                     }
                     StartMode.STOP -> mine.schedule(1) {
-                        mine.sequenced { seq ->
-                            ServerboundPlayerActionPacket(
-                                ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, pos, startDirection, seq
-                            )
-                        }
+                        sendScheduledStop(startDirection)
                     }
                     StartMode.NONE -> {}
                 }
             }
+            mine.lastBlockActionMs = System.currentTimeMillis()
+        }
+
+        /** The scheduled [StartMode.STOP] STOP, one tick after the START. */
+        private fun sendScheduledStop(startDirection: Direction) {
+            // Grim PacketOrderI / MultiActionsF (experimental): AutoCrystal's attack/place
+            // shares this tick-window — retry next tick instead of dropping the STOP.
+            if (mine.autoCrystalBusy()) {
+                mine.schedule(1) { sendScheduledStop(startDirection) }
+                return
+            }
+            // Grim NoSwingBreak (experimental): this window's dig packet needs
+            // an ANIMATION of its own, immediately before the STOP.
+            SwingMode.HIDE_CLIENT.swing(InteractionHand.MAIN_HAND)
+            mine.sequenced { seq ->
+                ServerboundPlayerActionPacket(
+                    ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, pos, startDirection, seq
+                )
+            }
+            mine.lastBlockActionMs = System.currentTimeMillis()
         }
 
         private fun sendDoubleMineStart(startDirection: Direction) {
-            // Old order: START then immediate STOP with an in-between ABORT to keep Grim happy.
-            // New order: vanilla START -> ABORT -> STOP.
+            // Order: vanilla START -> ABORT -> STOP. Not for Grim servers (see the
+            // DoubleMine setting note): the instant STOP lands the full predicted dig time
+            // on the FastBreak balance.
             mine.sequenced { seq ->
                 ServerboundPlayerActionPacket(
                     ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, pos, startDirection, seq
                 )
             }
-            mine.send(
-                ServerboundPlayerActionPacket(
-                    ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK, pos, startDirection
-                )
-            )
+            sendAbort()
             mine.sequenced { seq ->
                 ServerboundPlayerActionPacket(
                     ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, pos, startDirection, seq
@@ -667,6 +1001,15 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         private fun shouldResend(now: Long): Boolean =
             progress == 0f && prevProgress == -1f && mine.mode == Mode.PACKET &&
                 now - lastResendAt > mine.retryDelay &&
+                // Grim WrongBreak (STABLE): one active dig pos across both modules — no
+                // re-START while AutoCrystal's dig is live.
+                ModuleAutoCrystal.diggingPos == null &&
+                // Grim FastBreak: even with RetryDelay = 0, a re-START waits >= 300 ms after
+                // the last STOP of EITHER module (shared FINISH->START pacing).
+                now - maxOf(mine.lastStopMs, ModuleAutoCrystal.lastMineStopMs) >= 300L &&
+                // Grim PacketOrderI / MultiActionsF (experimental): AutoCrystal's action is
+                // in this tick-window — the resend fires on a later tick instead.
+                !mine.autoCrystalBusy() &&
                 !(mineBreaks > 0 && mine.rebreak == Rebreak.GRIM &&
                     (pos == mine.lastClickedBlock || mine.actions.size <= 1))
 
@@ -692,7 +1035,17 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                 progress = 0f
                 prevProgress = -1f
                 groundStates.add(mine.player.onGround())
+                instaCompleted = false
+                // The block is gone: no live dig pos until the resend re-STARTs it.
+                digActive = false
                 return pos != mine.lastClickedBlock && mine.actions.size > 1
+            }
+
+            // The insta-break gate already finished this dig with its START (Grim
+            // AirLiquidBreak): the block is broken server-side, so no progress accumulates
+            // and no STOP is sent — the action only waits for the block update.
+            if (instaCompleted) {
+                return false
             }
 
             val now = System.currentTimeMillis()
@@ -726,16 +1079,25 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                 val isBlockedDoubleMine = firstActive != null && firstActive == this && activeCount == 2
                 if (!isBlockedDoubleMine) {
                     val state = mine.world.getBlockState(pos)
+                    // Instant remining is precisely the rebreak of an unconfirmed position,
+                    // so it must bypass the await gate.
                     val canBreakNow = !state.isAir && !state.liquid() &&
-                        (!mine.unconfirmedBreaks.containsKey(pos) || !mine.await)
+                        (!mine.await || !mine.unconfirmedBreaks.containsKey(pos) || instantRemining)
                     if (canBreakNow) {
-                        val doBreak = { if (!async) breakBlock(tool, mine.player.inventory.selectedSlot, dir) }
-
                         if (mine.rotate) {
                             val rotation = Rotation.lookingAt(
                                 point = Vec3.atCenterOf(pos).add(0.0, 0.5, 0.0),
                                 from = mine.player.eyePosition
                             )
+                            // The break runs once the rotation is on the wire: the dig
+                            // direction is raytraced inside doBreak against the applied
+                            // rotation (Grim PositionBreakA). The async (drained
+                            // instant-remine) path takes the same rotation route — the
+                            // 1-tick delay keeps the aim on the wire for the dig packets
+                            // (Grim RotationBreak, experimental).
+                            val doBreak = {
+                                breakBlock(tool, mine.player.inventory.selectedSlot, mine.faceOf(pos))
+                            }
                             RotationManager.setRotationTarget(
                                 rotation,
                                 considerInventory = false,
@@ -744,10 +1106,12 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                                 provider = ModuleSpeedMine,
                                 whenReached = RestrictedSingleUseAction({ true }, doBreak),
                             )
-                        }
-
-                        if (async || !mine.rotate) {
-                            doBreak()
+                        } else {
+                            // Rotate off: user's choice — dig packets go out without the aim
+                            // (Grim RotationBreak, experimental), same exposure class as
+                            // Rotate=false elsewhere. The face falls back to the
+                            // eye-facing direction on a raytrace miss (PositionBreakA).
+                            breakBlock(tool, mine.player.inventory.selectedSlot, mine.faceOf(pos))
                         }
                     }
                 }
@@ -759,34 +1123,76 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         }
 
         fun isInstantRemining() = mineBreaks > 0 && mine.rebreak == Rebreak.GRIM &&
-            mine.unconfirmedBreaks.containsKey(pos)
+            // hellhit additionally ORs its WorldCacheService lock here; LiquidBounce has
+            // no equivalent world cache, so that clause is omitted.
+            (!mine.cev(pos) || !mine.awaitAutoCrystal) &&
+            (pos == mine.lastClickedBlock || mine.actions.size <= 1)
 
         private fun breakBlock(tool: ItemSlot, prevSlot: Int, dir: Direction) {
+            // Grim PacketOrderI / MultiActionsF (experimental): AutoCrystal's attack/place
+            // shares this tick-window — defer the whole break; update() retries next tick.
+            if (mine.autoCrystalBusy()) return
+
+            // Grim FastBreak (STABLE), finish branch of FastBreak.java: the server predicts
+            // the dig time as ceil(1/damage) ticks (predictedMs = ceil(1/damage) * 50) and
+            // compares it to the real dig time; breaking more than 25 ms faster adds the
+            // difference to a balance that flags at >1000 (<=25 ms decays it by 0.9).
+            // Mirror it here and defer the break to a later tick while the budget would
+            // exceed 800 (margin below the threshold) — this paces sustained mining with
+            // factor > 1 to the fastest flag-free rate.
+            val state = mine.world.getBlockState(pos)
+            val vanillaDamage = mine.vanillaProgress(pos, state, tool.itemStack)
+            if (vanillaDamage > 0f && vanillaDamage < 1f) {
+                val predictedMs = ceil(1.0 / vanillaDamage) * 50.0
+                val realMs = (System.currentTimeMillis() - lastStartAt).toDouble()
+                val diff = predictedMs - realMs
+                if (diff > 25) {
+                    if (mine.estFastBreakBalance + diff > 800) {
+                        return
+                    }
+                    mine.estFastBreakBalance += diff.toFloat()
+                } else {
+                    mine.estFastBreakBalance *= 0.9f
+                }
+            }
+
             mine.switchTo(tool, -1)
             mine.hotBarLock.set(true)
 
+            // Grim NoSwingBreak: this window's ANIMATION precedes the STOP — and the NCP_AIR
+            // tail START below, which therefore needs no swing of its own. The packet path
+            // bypasses the client swing cooldown; the visual player.swing below stays as-is.
+            SwingMode.HIDE_CLIENT.swing(InteractionHand.MAIN_HAND)
             mine.sequenced { seq ->
                 ServerboundPlayerActionPacket(
                     ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, pos, dir, seq
                 )
             }
+            // Grim FastBreak measures FINISH->START spacing; startMine/shouldResend pace the
+            // next START off this timestamp.
+            mine.lastStopMs = System.currentTimeMillis()
+            mine.lastBlockActionMs = mine.lastStopMs
+            // The FINISH is out: no live dig pos from here on (Grim WrongBreak arbitration).
+            digActive = false
 
             if (mine.rebreak == Rebreak.NCP_AIR) {
-                mine.send(
-                    ServerboundPlayerActionPacket(
-                        ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK, pos, Direction.DOWN
-                    )
-                )
+                sendAbort()
                 mine.sequenced { seq ->
                     ServerboundPlayerActionPacket(
                         ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, pos, dir, seq
                     )
                 }
+                // NOT Grim-safe (NCP mode, see the Rebreak enum note): this tail START lands
+                // ~0 ms after the FINISH (+300 FastBreak balance per block) and the tail
+                // STOP+START dig the air Grim predicts after the FINISH (AirLiquidBreak on
+                // 1.19+). There is no intra-burst exemption in Grim's FINISH->START check.
+                abortSent = false
                 mine.sequenced { seq ->
                     ServerboundPlayerActionPacket(
                         ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, pos, dir, seq
                     )
                 }
+                mine.lastBlockActionMs = System.currentTimeMillis()
             }
 
             if (mine.autoCrystalIntegration) {
@@ -827,11 +1233,17 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             if (reason == ResetReason.SWITCH && mine.rebreak == Rebreak.NCP_AIR && mine.world.isEmptyBlock(pos)) {
                 progress = 0f
                 prevProgress = progress
+                // Grim NoSwingBreak: ANIMATION immediately before the START (packet path,
+                // no client swing cooldown).
+                SwingMode.HIDE_CLIENT.swing(InteractionHand.MAIN_HAND)
+                abortSent = false
                 mine.sequenced { seq ->
                     ServerboundPlayerActionPacket(
                         ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, pos, dir, seq
                     )
                 }
+                mine.lastBlockActionMs = System.currentTimeMillis()
+                digActive = true
                 return
             }
 
@@ -839,22 +1251,15 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
 
             progress = 0f
             prevProgress = progress
-            mine.send(
-                ServerboundPlayerActionPacket(
-                    ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK, pos, Direction.DOWN
-                )
-            )
+            sendAbort()
             start(dir)
         }
 
         fun cancel() {
             groundStates.clear()
+            digActive = false
             if (progress != 0f || prevProgress != 0f) {
-                mine.send(
-                    ServerboundPlayerActionPacket(
-                        ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK, pos, Direction.DOWN
-                    )
-                )
+                sendAbort()
             }
         }
     }
@@ -872,8 +1277,11 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
 
     enum class Rebreak(override val tag: String) : Tagged {
         OFF("Off"),
-        INSTANT("Instant"),
         GRIM("Grim"),
+        // NOT for Grim servers — NCP mode. The tail START lands ~0 ms after the FINISH
+        // (+300 FastBreak balance per block, STABLE), and the tail STOP+START dig the air
+        // Grim predicts immediately after a FINISH (AirLiquidBreak, STABLE, 1.19+); plus
+        // MultiBreak / MultiActions exposure with experimental-checks: true.
         NCP_AIR("NCPAir"),
     }
 
