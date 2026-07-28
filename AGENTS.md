@@ -294,7 +294,9 @@ FBO; this port uses bounding boxes instead.
 Native (OpenGL, no JCEF browser) ClickGUI. Everything lives in ONE file:
 `features/module/modules/render/clickgui/LeetClickGuiScreen.kt` (~2400 lines).
 Opened by `ModuleClickGui.kt` when its `Renderer` value is `Native` (default);
-`Browser` opens the legacy JCEF web UI.
+`Browser` opens the legacy JCEF web UI. **Style guide: `LEET_STYLE.md` in the
+same directory — read it before any native-GUI UI work** (colors, geometry,
+widgets, animation system, input model, measure/draw contract, checklist).
 
 ### Layout
 
