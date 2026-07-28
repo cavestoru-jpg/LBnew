@@ -33,7 +33,7 @@ build/deploy workflow changes.
   may be used as read-only reference/imports.
 - `render/esp/` + `render/hawenesp/` — shader ESP (hawen port), see the
   Shader ESP section.
-- `render/clickgui/LeetClickGuiScreen.kt` — native ClickGUI, single ~1600-line
+- `render/clickgui/LeetClickGuiScreen.kt` — native ClickGUI, single ~2400-line
   file, see its section (encoding gotchas inside).
 - `movement/inventorymove/InventoryMoveGuiBypass.kt` — syntax GuiMove port;
   movement in GUI only via `shouldHandleInputs` (MixinKeyboardInput).
@@ -292,7 +292,7 @@ FBO; this port uses bounding boxes instead.
 ## Native ClickGUI ("Leet" design)
 
 Native (OpenGL, no JCEF browser) ClickGUI. Everything lives in ONE file:
-`features/module/modules/render/clickgui/LeetClickGuiScreen.kt` (~1600 lines).
+`features/module/modules/render/clickgui/LeetClickGuiScreen.kt` (~2400 lines).
 Opened by `ModuleClickGui.kt` when its `Renderer` value is `Native` (default);
 `Browser` opens the legacy JCEF web UI.
 
