@@ -76,7 +76,41 @@ $z.Dispose()
 
 - Source trees seen so far: `C:\Users\caves\Music\echo` (Java/Fabric, Stonecutter),
   `C:\Users\caves\Music\hawen-output` (decompiled Java); "syntax" client snippets
-  are provided inline by the user (Yarn mappings).
+  are provided inline by the user (Yarn mappings). Newest: `C:\Users\caves\Music\OpenMio-main`
+  (obfuscated Java, `field_XXXX`; setting defaults are encrypted in `libs/mio-loader.jar`
+  and unrecoverable — choose your own).
+- `ModuleAutoCrystal.kt` is a port of OpenMio's `AutoCrystalModule` (visuals kept from the
+  previous wyvern-based implementation). It was hardened against Grim by a dedicated audit —
+  do NOT regress these invariants: settled-rotation gates before every action (rotation
+  reaches the wire one move packet after `setRotationTarget`), `silentSwap` only via
+  `interaction.ensureHasSentCarriedItem()` (never raw `SetCarriedItem` — BadPacketsA),
+  attack reach clamped to 2.95 from the entity box (Reach), dig packets isolated at the
+  END of the tick handler (PacketOrderI), insta-break blocks get START only, never STOP
+  (AirLiquidBreak), swap-back deferred to next tick head (PacketOrderE), >=300 ms between
+  a dig STOP and the next START (FastBreak measures FINISH->START, both modes).
+- `ModuleAutoCrystal` also has an `ExperimentalChecks` mode (for Grim servers with
+  `experimental-checks: true`; Grim reference clone: `C:\Users\caves\Music\lb+b\Grim`).
+  Its invariants, do NOT regress: `actedThisTick` one-action-per-tick mutex
+  (PacketOrderJ/MultiActionsF/MultiPlace/MultiInteractA), HitFactor force-off + no raw
+  id-attack fallback (BadPacketsW), DuplicateRotPlace tracked per outgoing look packet
+  (raw yaw delta, NO wrapDegrees — Grim uses `yaw - lastYaw`), dig STOP deferred when the
+  tick is busy or the aim was claimed by another action (MultiActionsF/RotationBreak),
+  full yield to KillAura while it has a live target (cross-module attacks share the Grim
+  tick-window), FarBreak box-distance clamp on undermine.
+- `ModuleSpeedMine.kt` is a port of HellHit's `SpeedMine.kt` (`C:\Users\caves\Downloads\SpeedMine.kt`),
+  Grim-audited the same way. Invariants, do NOT regress: ABORT_DESTROY_BLOCK always
+  `Direction.DOWN` with an `abortSent` per-action flag (vanilla never sends the real
+  face — PositionBreakB; no duplicate ABORT — WrongBreak); START-only for insta-break
+  blocks (AirLiquidBreak); swing before every START (NoSwingBreak); FINISH→START ≥ 300 ms
+  and the `estFastBreakBalance` budget mirroring Grim's finish branch (FastBreak — this
+  is what makes factor > 1 sustainable); DAMAGE mode is a per-block micro-boost capped to
+  never save a whole tick; replace places via RotationManager (RotationPlace/PacketOrderI);
+  NCP_AIR and doubleMine are documented NOT-for-Grim (FastBreak/AirLiquidBreak/MultiBreak
+  are inherent to their design). Cross-module arbitration with AutoCrystal: single active
+  dig pos (`activeDigPos` vs `diggingPos` — WrongBreak), shared FINISH→START timestamps
+  (FastBreak), timestamp-based (<40 ms) window mutex in experimental mode (handler order
+  between modules is undefined — never use per-tick flags for this), AC swap-back flush
+  respects `bilateralLock`.
 - A port is NOT done when it merely compiles. Checklist:
   1. Read the ORIGINAL source fully; port semantics, not shape. Event mapping:
      echo `EventStartAttack.Pre` (pre-handleKeybinds click) -> raw GLFW press
