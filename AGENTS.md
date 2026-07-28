@@ -3,6 +3,43 @@
 Notes for AI agents working in this repo. Keep this file updated when the
 build/deploy workflow changes.
 
+## Start here (new chat)
+
+- Build: `.\gradlew.bat build -x detekt -x test` (detekt fails on a
+  pre-existing issue — ALWAYS skip it). Fast check:
+  `.\gradlew.bat compileKotlin --console=plain`.
+- Deploy: copy `build\libs\LBnew-0.38.1.jar` into the Prism mods folder
+  (path in Deploy) and tell the user to relaunch. Runtime logs:
+  `C:/Users/caves/AppData/Roaming/PrismLauncher/instances/LB/minecraft/logs/latest.log`.
+- Git: conventional scoped commits; push to `origin main` only when the user
+  asks; ALWAYS ask before any git mutation (see the Git section).
+- Custom ("ours") modules: see the map below. Ports come from source trees
+  in `C:\Users\caves\Music\` (paths in the Porting section).
+- Grim-safety is a HARD requirement for anything that sends packets. Grim
+  clone: `C:\Users\caves\Music\lb+b\Grim`. Per-module invariants: Porting
+  section; audit workflow: "Adding a new module" section.
+- Language: the user chats in Russian; code, comments, docs and commit
+  messages stay in English.
+
+## Custom module map ("ours", not upstream)
+
+- `combat/autocrystal/` — AutoCrystal (OpenMio port; split package, hub =
+  `ModuleAutoCrystal.kt`). Grim invariants: Porting section.
+- `world/speedmine/ModuleSpeedMine.kt` — HellHit SpeedMine port; cross-module
+  arbitration with AutoCrystal (invariants: Porting section).
+- `combat/ModuleCrystalOptimizer.kt` — use-key crystal spammer (wyvern port),
+  Raytrace/Rotate explode modes.
+- `combat/crystalaura/` — upstream CrystalAura. DO NOT MODIFY (user's rule);
+  may be used as read-only reference/imports.
+- `render/esp/` + `render/hawenesp/` — shader ESP (hawen port), see the
+  Shader ESP section.
+- `render/clickgui/LeetClickGuiScreen.kt` — native ClickGUI, single ~1600-line
+  file, see its section (encoding gotchas inside).
+- `movement/inventorymove/InventoryMoveGuiBypass.kt` — syntax GuiMove port;
+  movement in GUI only via `shouldHandleInputs` (MixinKeyboardInput).
+- Echo-module ports in `combat/` — see commit "faithfully re-port the seven
+  echo modules" for the list.
+
 ## Project
 
 - Fabric mod fork of **LiquidBounce** (Minecraft `26.1.2`, Fabric, Kotlin).
@@ -93,6 +130,49 @@ conflicts. Reference pattern — `modules/combat/autocrystal/`:
   move (grep the old fully-qualified name).
 - Such splits must be PURE moves (plus visibility/import adjustments) —
   no logic edits, no renames; verify with `compileKotlin`.
+
+## Adding a new module
+
+- Location: `features/module/modules/<category>/`; register in
+  `ModuleManager.kt`. Past ~1000 lines, split per the section above.
+- Use the existing idioms: Value DSL (`boolean`/`float`/`int`/`enumChoice`/
+  `tree(...)`) and `handler<Event> { }` like neighboring modules. KDoc
+  header: source of the module (ported from X / original) + Grim-relevant
+  design decisions naming the checks they address.
+- Packets only through sanctioned APIs (Porting checklist, item 2).
+- If the module sends packets, it is NOT done until it passes a Grim audit:
+  map its full packet surface, read the relevant check sources in the Grim
+  clone (swarm of read-only agents works well — one per check family),
+  fix, re-verify with `compileKotlin`. Then record the resulting invariants
+  in the Porting section.
+
+## Cross-cutting gotchas
+
+- `PacketEvent` can fire on the NETTY thread (both directions): never touch
+  the world or send game packets there — enqueue to a
+  `ConcurrentLinkedQueue` and drain on the tick handler (pattern:
+  AutoCrystal `pendingSpawns`).
+- `GameTickEvent` fires at HEAD of `Minecraft.tick()`;
+  `RotationManager.update()` runs on it with `FIRST_PRIORITY`, so a rotation
+  requested in tick N reaches the wire in tick N+1's move packet. Anything
+  that needs the aim on the wire BEFORE acting must gate on
+  `RotationManager.serverRotation` (settled gates), not on when the target
+  was set.
+- Slot changes: only `inventory.selectedSlot = x` +
+  `interaction.ensureHasSentCarriedItem()` (the vanilla tracker dedups; a
+  raw `ServerboundSetCarriedItemPacket` desyncs `carriedIndex` → Grim
+  BadPacketsA duplicates). `MixinMultiPlayerGameMode` redirects the
+  tracker's slot source to `SilentHotbar.serversideSlot` while another
+  module holds a SilentHotbar state — check it before assuming your slot
+  goes out.
+- Outgoing `PacketEvent` fires synchronously on the sending thread, so a
+  plain boolean guard around the module's own sends is a valid self-filter
+  (pattern: SpeedMine `internalSwap`).
+- One Grim tick-window closes on flying/`CLIENT_TICK_END`: multiple module
+  actions inside one tick-handler pass share one window — this is what the
+  per-tick mutexes and <40 ms timestamp gates in AutoCrystal/SpeedMine
+  protect. Relative handler order BETWEEN modules is undefined — use
+  timestamps, not per-tick flags, for cross-module window checks.
 
 ## Verifying jar contents (sanity check)
 
