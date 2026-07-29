@@ -25,8 +25,7 @@ import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.client.renderer.ItemInHandRenderer;
-import net.minecraft.client.renderer.RenderBuffers;
-import net.minecraft.client.renderer.feature.FeatureRenderDispatcher;
+import net.minecraft.client.renderer.state.GameRenderState;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
 import org.joml.Matrix4fc;
 import org.spongepowered.asm.mixin.Final;
@@ -40,29 +39,29 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 /**
  * BurningHands (exploit-client port): captures the first-person hands into an offscreen mask FBO.
  *
- * In 26.1.2 {@link ItemInHandRenderer#renderHandsWithItems} only SUBMITS render nodes; the
- * actual rasterization happens in {@link FeatureRenderDispatcher#renderAllFeatures()}, which
- * honors {@code RenderSystem.outputColorTextureOverride}/{@code outputDepthTextureOverride}
- * (see {@code RenderType#draw}). Vanilla flushes the hand nodes in {@code renderLevel} right
- * after {@code renderItemInHand} returns (and the screen effects are submitted).
+ * In 26.1.2 {@link ItemInHandRenderer#renderHandsWithItems} only SUBMITS render nodes
+ * (each node stores a {@code PoseStack.Pose.copy()}); rasterization happens later in
+ * {@code FeatureRenderDispatcher.renderAllFeatures()}, which honors
+ * {@code RenderSystem.outputColorTextureOverride}/{@code outputDepthTextureOverride}
+ * (see {@code RenderType#draw}).
  *
  * The hook sequence per frame is:
  *
- * 1. HEAD of {@code renderItemInHand}: drop last frame's stashed pose (covers frames where
- *    the hands are not drawn at all — third person, spectator, hidden GUI, ...).
- * 2. BEFORE the {@code renderHandsWithItems} invoke: stash a copy of the hand {@link PoseStack}
- *    (it already contains the inverse view-rotation and camera bobbing applied by vanilla) and
- *    the tick delta, so the hands can be re-submitted identically later.
+ * 1. BEFORE the vanilla {@code renderHandsWithItems} invoke: push the hand {@link PoseStack}
+ *    (the method mutates the passed pose with the xBob/yBob rotations and does NOT restore it —
+ *    verified in bytecode: 0 pushPose/0 popPose in {@code renderHandsWithItems} itself).
+ * 2. AFTER the invoke: pop back to the exact pose vanilla saw, then call
+ *    {@code renderHandsWithItems} a SECOND time with the SAME pose object and the SAME light
+ *    vanilla computes at the call site
+ *    ({@code minecraft.getEntityRenderDispatcher().getPackedLightCoords(player, tickDelta)}),
+ *    but submitting into the module's PRIVATE {@code SubmitNodeStorage}. The stored pose copies
+ *    are therefore byte-identical to vanilla's.
  * 3. AFTER vanilla's own hand flush in {@code renderLevel} (the {@code renderAllFeatures} +
- *    {@code endBatch} pair right after {@code renderItemInHand} and the screen effects) — the
- *    hands are now on screen, drawn by vanilla itself with its own matrices (no custom re-draw
- *    on the main framebuffer — an earlier version flushed the re-submit manually inside
- *    {@code renderItemInHand}, which produced a duplicated, world-detached hand copy):
- *    a. point the output overrides at the HAND_MASK FBO;
- *    b. re-submit the hands with the stashed pose and flush — the nodes are rasterized into
- *       the mask with the very same model-view/projection state vanilla just used;
- *    c. clear the overrides and run the glow -> trail -> composite passes onto the main
- *       framebuffer.
+ *    {@code endBatch} pair that follows {@code renderItemInHand} and the screen effects), flush
+ *    the private storage through the module's private {@code FeatureRenderDispatcher} with the
+ *    output overrides pointing at HAND_MASK, then run the glow -> trail -> composite passes.
+ *    Vanilla draws the on-screen hands entirely by itself — no custom re-draw on the main
+ *    framebuffer.
  */
 @Mixin(GameRenderer.class)
 public abstract class MixinGameRendererBurningHands {
@@ -77,69 +76,56 @@ public abstract class MixinGameRendererBurningHands {
 
     @Shadow
     @Final
-    private RenderBuffers renderBuffers;
-
-    @Shadow
-    @Final
-    private FeatureRenderDispatcher featureRenderDispatcher;
+    private GameRenderState gameRenderState;
 
     @Unique
-    private PoseStack liquidbounce$burningHandsPose;
-
-    @Unique
-    private float liquidbounce$burningHandsTickDelta;
-
-    @Inject(method = "renderItemInHand", at = @At("HEAD"))
-    private void liquidbounce$burningHandsResetPose(CameraRenderState cameraRenderState, float tickDelta,
-                                                    Matrix4fc positionMatrix, CallbackInfo ci) {
-        this.liquidbounce$burningHandsPose = null;
-    }
+    private boolean liquidbounce$burningHandsGuarded;
 
     @Inject(method = "renderItemInHand", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/client/renderer/ItemInHandRenderer;renderHandsWithItems(FLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/player/LocalPlayer;I)V"))
-    private void liquidbounce$burningHandsStashPose(CameraRenderState cameraRenderState, float tickDelta,
+    private void liquidbounce$burningHandsGuardPose(CameraRenderState cameraRenderState, float tickDelta,
                                                     Matrix4fc positionMatrix, CallbackInfo ci,
                                                     @Local PoseStack poseStack) {
+        this.liquidbounce$burningHandsGuarded = false;
         if (!BurningHandsRenderer.canCapture()) {
             return;
         }
-        var copy = new PoseStack();
-        copy.last().set(poseStack.last());
-        this.liquidbounce$burningHandsPose = copy;
-        this.liquidbounce$burningHandsTickDelta = tickDelta;
+        // renderHandsWithItems mutates the top pose and does not restore it; keep a copy on
+        // the stack so the second call sees the identical entry pose.
+        poseStack.pushPose();
+        this.liquidbounce$burningHandsGuarded = true;
+    }
+
+    @Inject(method = "renderItemInHand", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/client/renderer/ItemInHandRenderer;renderHandsWithItems(FLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/player/LocalPlayer;I)V",
+            shift = At.Shift.AFTER))
+    private void liquidbounce$burningHandsSubmitCopy(CameraRenderState cameraRenderState, float tickDelta,
+                                                     Matrix4fc positionMatrix, CallbackInfo ci,
+                                                     @Local PoseStack poseStack) {
+        if (!this.liquidbounce$burningHandsGuarded) {
+            return;
+        }
+        this.liquidbounce$burningHandsGuarded = false;
+        // Restore the exact pose vanilla's call saw, then submit an identical second copy
+        // into the module's private storage.
+        poseStack.popPose();
+        this.itemInHandRenderer.renderHandsWithItems(
+                tickDelta,
+                poseStack,
+                BurningHandsRenderer.submitStorage(),
+                this.minecraft.player,
+                this.minecraft.getEntityRenderDispatcher().getPackedLightCoords(this.minecraft.player, tickDelta)
+        );
     }
 
     @Inject(method = "renderLevel", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/client/renderer/MultiBufferSource$BufferSource;endBatch()V",
             shift = At.Shift.AFTER))
     private void liquidbounce$burningHandsCapture(DeltaTracker deltaTracker, CallbackInfo ci) {
-        var pose = this.liquidbounce$burningHandsPose;
-        this.liquidbounce$burningHandsPose = null;
-        if (pose == null || !BurningHandsRenderer.canCapture()) {
+        if (!BurningHandsRenderer.canCapture()) {
+            BurningHandsRenderer.clearCapturedGeometry();
             return;
         }
-        if (!BurningHandsRenderer.beginMaskCapture()) {
-            return;
-        }
-        try {
-            // Vanilla's flush above already drew the hands to the main framebuffer and cleared
-            // the submit storage. Re-submit an identical copy so it can be rasterized into the
-            // HAND_MASK FBO with the same matrices vanilla just used.
-            this.itemInHandRenderer.renderHandsWithItems(
-                    this.liquidbounce$burningHandsTickDelta,
-                    pose,
-                    this.featureRenderDispatcher.getSubmitNodeStorage(),
-                    this.minecraft.player,
-                    this.minecraft.getEntityRenderDispatcher()
-                            .getPackedLightCoords(this.minecraft.player, this.liquidbounce$burningHandsTickDelta)
-            );
-            this.featureRenderDispatcher.renderAllFeatures();
-            this.renderBuffers.bufferSource().endBatch();
-        } finally {
-            BurningHandsRenderer.endMaskCapture();
-        }
-
-        // Glow -> trail -> composite onto the main framebuffer.
-        BurningHandsRenderer.runPasses();
+        BurningHandsRenderer.flushCapturedGeometry(this.gameRenderState);
     }
 }

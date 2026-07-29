@@ -30,6 +30,9 @@ import net.ccbluex.liquidbounce.utils.client.logger
 import net.ccbluex.liquidbounce.utils.client.mc
 import net.ccbluex.liquidbounce.utils.render.clearColor
 import net.ccbluex.liquidbounce.utils.render.writeStd140
+import net.minecraft.client.renderer.SubmitNodeStorage
+import net.minecraft.client.renderer.feature.FeatureRenderDispatcher
+import net.minecraft.client.renderer.state.GameRenderState
 
 /**
  * FBO orchestration for [ModuleBurningHands] — a port of the exploit client's
@@ -39,14 +42,17 @@ import net.ccbluex.liquidbounce.utils.render.writeStd140
  * Per frame, driven by the mixin hooks in
  * `net.ccbluex.liquidbounce.injection.mixins.minecraft.render.MixinGameRendererBurningHands`:
  *
- * 1. Vanilla draws the hands to the main framebuffer itself (its own
- *    `renderAllFeatures` + `endBatch` after `renderItemInHand`).
- * 2. [beginMaskCapture] then clears the window-sized HAND_MASK target (color + depth) and points
- *    [RenderSystem.outputColorTextureOverride] / [RenderSystem.outputDepthTextureOverride] at it.
- *    The mixin re-submits the hands with a stashed [com.mojang.blaze3d.vertex.PoseStack] copy and
- *    flushes via `FeatureRenderDispatcher.renderAllFeatures()` — `RenderType` honors the
- *    overrides, so this second copy is rasterized into HAND_MASK with the same matrices vanilla
- *    just used for the on-screen copy. [endMaskCapture] restores the overrides.
+ * 1. Right after the vanilla `ItemInHandRenderer.renderHandsWithItems` invoke, the mixin calls
+ *    it a SECOND time with the SAME [com.mojang.blaze3d.vertex.PoseStack] object (guarded by
+ *    push/popPose, since `renderHandsWithItems` mutates the pose) and the SAME light vanilla
+ *    passes — but submitting into [submitStorage], a private node storage. Vanilla then draws
+ *    the on-screen hands from its own storage exactly as usual.
+ * 2. After vanilla's hand flush in `renderLevel`, [flushCapturedGeometry] clears the
+ *    window-sized HAND_MASK target (color + depth), points
+ *    [RenderSystem.outputColorTextureOverride] / [RenderSystem.outputDepthTextureOverride] at it
+ *    and flushes [submitStorage] through a private [FeatureRenderDispatcher] — `RenderType`
+ *    honors the overrides, so the identical hand copy is rasterized into HAND_MASK with the
+ *    same matrices vanilla just used for the on-screen copy.
  * 3. [runPasses] executes the shader chain, all fullscreen triangle-pairs (`draw(0, 6)`):
  *    glow (HAND_MASK -> GLOW_BUFFER, radial fire halo) ->
  *    trail (GLOW_BUFFER + previous trail -> next trail, ping-pong TRAIL_A/TRAIL_B with decay) ->
@@ -57,6 +63,21 @@ import net.ccbluex.liquidbounce.utils.render.writeStd140
  * (same idiom as the hawen ESP passes).
  */
 object BurningHandsRenderer {
+
+    /**
+     * Private submit-node storage that receives the second, identical hand submission.
+     * Flushed once per frame into HAND_MASK by [flushCapturedGeometry]; cleared defensively
+     * whenever the capture cannot run so stale nodes never accumulate.
+     */
+    private val submitStorage = SubmitNodeStorage()
+
+    /**
+     * Private dispatcher wrapping [submitStorage], reusing the shared buffer sources.
+     * Constructed like `GameRenderer`'s own dispatcher (same constructor arguments).
+     * NEVER closed — it shares the game's buffer sources, so [AutoCloseable.close] would
+     * tear down vanilla state; it simply lives as long as the game.
+     */
+    private var featureDispatcher: FeatureRenderDispatcher? = null
 
     /** Hand silhouette + colors, captured with depth so held items occlude correctly. */
     private val handMask = LazyRenderTargetHolder("LiquidBounce BurningHands HandMask", useDepth = true)
@@ -88,6 +109,52 @@ object BurningHandsRenderer {
             mc.level != null &&
             mc.mainRenderTarget.colorTextureView != null &&
             RenderSystem.isOnRenderThread()
+
+    /** The private storage the mixin submits the second hand copy into. */
+    @JvmStatic
+    fun submitStorage(): SubmitNodeStorage = submitStorage
+
+    private fun dispatcher(gameRenderState: GameRenderState): FeatureRenderDispatcher =
+        featureDispatcher ?: FeatureRenderDispatcher(
+            submitStorage,
+            mc.modelManager,
+            mc.gameRenderer.renderBuffers.bufferSource(),
+            mc.atlasManager,
+            mc.gameRenderer.renderBuffers.outlineBufferSource(),
+            mc.gameRenderer.renderBuffers.crumblingBufferSource(),
+            mc.font,
+            gameRenderState,
+        ).also { featureDispatcher = it }
+
+    /**
+     * Flushes the captured hand nodes into HAND_MASK (output overrides) and runs the
+     * glow -> trail -> composite chain onto the main framebuffer. Called by the mixin
+     * right after vanilla's own hand flush in `renderLevel`.
+     */
+    @JvmStatic
+    fun flushCapturedGeometry(gameRenderState: GameRenderState) {
+        if (!canCapture()) {
+            submitStorage.clear()
+            return
+        }
+        if (!beginMaskCapture()) {
+            submitStorage.clear()
+            return
+        }
+        try {
+            dispatcher(gameRenderState).renderAllFeatures()
+            mc.gameRenderer.renderBuffers.bufferSource().endBatch()
+        } finally {
+            endMaskCapture()
+        }
+        runPasses()
+    }
+
+    /** Drops captured nodes without rendering (capture aborted this frame). */
+    @JvmStatic
+    fun clearCapturedGeometry() {
+        submitStorage.clear()
+    }
 
     /**
      * Prepares all targets and redirects the render output into HAND_MASK.
@@ -229,6 +296,7 @@ object BurningHandsRenderer {
     @JvmStatic
     fun release() {
         reset()
+        submitStorage.clear()
         handMask.close()
         glowTarget?.destroyBuffers()
         glowTarget = null

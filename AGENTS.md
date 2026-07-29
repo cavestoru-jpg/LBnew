@@ -35,10 +35,12 @@ build/deploy workflow changes.
   Shader ESP section.
 - `render/ModuleBurningHands.kt` + `render/burninghands/BurningHandsRenderer.kt` —
   Burning Hands fire glow/trail around first-person hands (exploit-client port,
-  render-only). Capture hook: `MixinGameRendererBurningHands` (after vanilla's own
-  hand flush in `renderLevel`, re-submits the hands with a stashed pose and
-  rasterizes them into an offscreen mask FBO via
-  `RenderSystem.outputColorTextureOverride`, then glow→trail→composite passes).
+  render-only). Capture hook: `MixinGameRendererBurningHands` (calls
+  `renderHandsWithItems` a second time with the SAME PoseStack — push/pop guarded —
+  and vanilla's light, into a PRIVATE `SubmitNodeStorage`; after vanilla's own hand
+  flush in `renderLevel`, a private `FeatureRenderDispatcher` rasterizes it into an
+  offscreen mask FBO via `RenderSystem.outputColorTextureOverride`, then
+  glow→trail→composite passes).
   Shaders: `shaders/burninghands/`, pipelines `BurnGlow/BurnTrail/BurnComposite`,
   UBO `BURN_DATA`.
 - `render/clickgui/LeetClickGuiScreen.kt` — native ClickGUI, single ~2400-line
