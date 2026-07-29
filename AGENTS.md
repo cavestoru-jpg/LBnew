@@ -33,6 +33,13 @@ build/deploy workflow changes.
   may be used as read-only reference/imports.
 - `render/esp/` + `render/hawenesp/` — shader ESP (hawen port), see the
   Shader ESP section.
+- `render/ModuleBurningHands.kt` + `render/burninghands/BurningHandsRenderer.kt` —
+  Burning Hands fire glow/trail around first-person hands (exploit-client port,
+  render-only). Capture hook: `MixinGameRendererBurningHands` (re-rasterizes the
+  vanilla hand submit-nodes into an offscreen mask FBO via
+  `RenderSystem.outputColorTextureOverride`, then glow→trail→composite passes).
+  Shaders: `shaders/burninghands/`, pipelines `BurnGlow/BurnTrail/BurnComposite`,
+  UBO `BURN_DATA`.
 - `render/clickgui/LeetClickGuiScreen.kt` — native ClickGUI, single ~2400-line
   file, see its section (encoding gotchas inside).
 - `movement/inventorymove/InventoryMoveGuiBypass.kt` — syntax GuiMove port;
