@@ -1616,17 +1616,17 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             // drag hit: the press CAPTURES this slider until the button is released,
             // so passing over another slider can never steal the drag.
             // Range sliders: the active handle (0 = min, 1 = max) is picked on the FIRST
-            // application (the press position); when the drag then carries it PAST the
-            // other handle, the drag is handed over to that handle (see
-            // [transferRangeHandle]) instead of clamping dead.
+            // application and never changes mid-drag — handles clamp against each other
+            // and cannot cross. Collapsed handles (e.g. `4..4` at the minimum) are picked
+            // by drag DIRECTION: right grabs the max handle, left grabs the min one, so a
+            // collapsed range is always draggable (see [pickRangeHandle]).
             val applyFrac: (Float) -> Unit = when (value.valueType) {
                 ValueType.FLOAT_RANGE, ValueType.INT_RANGE -> {
                     var handle = -1
                     { rawFrac ->
                         val frac = rawFrac.coerceIn(0f, 1f)
                         if (handle < 0) handle = pickRangeHandle(value, frac)
-                        handle = transferRangeHandle(value, frac, handle)
-                        applyRangeFrac(value, frac, handle)
+                        if (handle >= 0) applyRangeFrac(value, frac, handle)
                     }
                 }
                 else -> { rawFrac -> applySliderFrac(value, rawFrac.coerceIn(0f, 1f)) }
@@ -1680,23 +1680,22 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
     }
 
     /**
-     * Pass-through handle transfer for range drags: [applyRangeFrac] clamps each handle at
-     * the other one, so when the drag carries the locked handle PAST the other, the drag is
-     * handed over to that handle instead of clamping dead. Without this a collapsed range
-     * (both handles together, e.g. `4..4` at the minimum) is undraggable — the press tie
-     * always picks the clamped min handle — and crossing handles mid-drag feels like the
-     * other one "steals" the drag. Cannot oscillate: after a transfer the drag position is
-     * beyond the other handle, so the reverse condition is false until the handles meet again.
+     * Which handle a range drag grabs: the nearer one in fraction space. The pick is FINAL
+     * for the whole drag — handles clamp against each other and never trade the drag.
+     * Collapsed handles (both at the same spot, e.g. `4..4`): decided by drag DIRECTION
+     * once the pointer leaves the overlap — right grabs the max handle, left grabs the min
+     * one; returns -1 while the direction is not yet clear (nothing is applied that frame),
+     * which is what makes a collapsed range draggable at all.
      */
-    private fun transferRangeHandle(value: RangedValue<*>, frac: Float, handle: Int): Int {
-        val (f0, f1) = rangeFracs(value) ?: return handle
-        return if (handle == 0 && frac > f1) 1 else if (handle == 1 && frac < f0) 0 else handle
-    }
-
-    /** Which handle a range drag grabs: the nearer one in fraction space (min wins ties). */
-    @Suppress("UNCHECKED_CAST")
     private fun pickRangeHandle(value: RangedValue<*>, frac: Float): Int {
         val (f0, f1) = rangeFracs(value) ?: return 0
+        if (abs(f1 - f0) < 1.0e-3f) {
+            return when {
+                frac > f0 + 1.0e-3f -> 1
+                frac < f0 - 1.0e-3f -> 0
+                else -> -1
+            }
+        }
         return if (abs(frac - f0) <= abs(frac - f1)) 0 else 1
     }
 
