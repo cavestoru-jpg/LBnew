@@ -78,6 +78,9 @@ sealed class ClientShaders(val type: ShaderType) : ShaderSource {
         @JvmField
         val BurnComposite = "burn_composite"("shaders/burninghands/burn_composite.vsh")
 
+        @JvmField
+        val BurnBlit = "burn_blit"("shaders/burninghands/burn_blit.vsh")
+
     }
 
     object Fragment : ClientShaders(ShaderType.FRAGMENT) {
@@ -147,6 +150,9 @@ sealed class ClientShaders(val type: ShaderType) : ShaderSource {
 
         @JvmField
         val BurnComposite = "burn_composite"("shaders/burninghands/burn_composite.fsh")
+
+        @JvmField
+        val BurnBlit = "burn_blit"("shaders/burninghands/burn_blit.fsh")
 
     }
 
