@@ -25,10 +25,10 @@ import net.ccbluex.liquidbounce.features.module.modules.render.ModuleBurningHand
 import net.ccbluex.liquidbounce.render.ClientRenderPipelines
 import net.ccbluex.liquidbounce.render.ClientUniformDefine
 import net.ccbluex.liquidbounce.render.createRenderPass
-import net.ccbluex.liquidbounce.render.engine.LazyRenderTargetHolder
 import net.ccbluex.liquidbounce.utils.client.logger
 import net.ccbluex.liquidbounce.utils.client.mc
 import net.ccbluex.liquidbounce.utils.render.clearColor
+import net.ccbluex.liquidbounce.utils.render.clearColorAndDepth
 import net.ccbluex.liquidbounce.utils.render.writeStd140
 
 /**
@@ -61,8 +61,13 @@ import net.ccbluex.liquidbounce.utils.render.writeStd140
  */
 object BurningHandsRenderer {
 
-    /** Hand silhouette + colors, captured with depth so held items occlude correctly. */
-    private val handMask = LazyRenderTargetHolder("LiquidBounce BurningHands HandMask", useDepth = true)
+    /**
+     * Hand silhouette + colors, captured with depth so held items occlude correctly.
+     * Managed manually (like the trail targets): cleared exactly ONCE per frame in
+     * [beginMaskCapture], right before vanilla's redirected hand flush — never between
+     * the capture and [runPasses].
+     */
+    private var maskTarget: TextureTarget? = null
 
     /** Trail accumulation targets. NOT auto-cleared — the trail must persist across frames. */
     private var trailTargets: Array<TextureTarget>? = null
@@ -80,6 +85,15 @@ object BurningHandsRenderer {
     private var trailValid = false
     private var writeTrailA = true
     private var failureLogged = false
+
+    /** One-shot checkpoint messages (re-armed on [reset]) so a silent death is visible once. */
+    private val checkpointsLogged = HashSet<String>()
+
+    private fun logCheckpoint(key: String, message: String) {
+        if (checkpointsLogged.add(key)) {
+            logger.info("[BurningHands] $message")
+        }
+    }
 
     /** Trail decay is hardcoded in the source (not exposed as a setting). */
     private const val TRAIL_DECAY = 0.94f
@@ -102,13 +116,22 @@ object BurningHandsRenderer {
             return false
         }
         return try {
-            // initAndGet() resizes on window changes and clears color+depth every frame.
-            val mask = handMask.initAndGet()
+            val mask = ensureMaskTarget()
             ensureSizedTargets()
+            // The ONLY clear of the frame: vanilla's redirected flush draws into the mask
+            // right after this, and nothing touches the mask again until runPasses().
+            mask.clearColorAndDepth()
             RenderSystem.outputColorTextureOverride = mask.colorTextureView
             RenderSystem.outputDepthTextureOverride = mask.depthTextureView
-            RenderSystem.outputColorTextureOverride != null && RenderSystem.outputDepthTextureOverride != null
-        } catch (@Suppress("SwallowedException") t: Throwable) {
+            val ok = RenderSystem.outputColorTextureOverride != null && RenderSystem.outputDepthTextureOverride != null
+            if (ok) {
+                logCheckpoint("capture", "mask capture started (override set, ${mask.width}x${mask.height})")
+            } else {
+                logCheckpoint("capture-fail", "mask capture FAILED: texture views are null")
+            }
+            ok
+        } catch (t: Throwable) {
+            logCheckpoint("capture-throw", "mask capture threw: $t")
             endMaskCapture()
             false
         }
@@ -127,12 +150,13 @@ object BurningHandsRenderer {
      */
     @JvmStatic
     fun runPasses() {
-        val mask = handMask.raw ?: return
-        val glow = glowTarget ?: return
-        val trails = trailTargets ?: return
-        val maskView = mask.colorTextureView ?: return
-        val glowView = glow.colorTextureView ?: return
-        val mainView = mc.mainRenderTarget.colorTextureView ?: return
+        val mask = maskTarget ?: return logCheckpoint("no-mask", "runPasses: early return (no mask target)")
+        val glow = glowTarget ?: return logCheckpoint("no-glow", "runPasses: early return (no glow target)")
+        val trails = trailTargets ?: return logCheckpoint("no-trails", "runPasses: early return (no trail targets)")
+        val maskView = mask.colorTextureView ?: return logCheckpoint("no-maskview", "runPasses: early return (mask colorTextureView null)")
+        val glowView = glow.colorTextureView ?: return logCheckpoint("no-glowview", "runPasses: early return (glow colorTextureView null)")
+        mc.mainRenderTarget.colorTextureView ?: return logCheckpoint("no-mainview", "runPasses: early return (main colorTextureView null)")
+        logCheckpoint("blit", "runPasses: views ok, blitting ${mask.width}x${mask.height}")
 
         try {
             if (!trailValid) {
@@ -235,6 +259,7 @@ object BurningHandsRenderer {
         trailValid = false
         writeTrailA = true
         failureLogged = false
+        checkpointsLogged.clear()
         endMaskCapture()
     }
 
@@ -242,11 +267,24 @@ object BurningHandsRenderer {
     @JvmStatic
     fun release() {
         reset()
-        handMask.close()
+        maskTarget?.destroyBuffers()
+        maskTarget = null
         glowTarget?.destroyBuffers()
         glowTarget = null
         trailTargets?.forEach { it.destroyBuffers() }
         trailTargets = null
+    }
+
+    /** Keeps the hand mask at window size (resize recreates the target). */
+    private fun ensureMaskTarget(): TextureTarget {
+        val width = mc.window.width.coerceAtLeast(1)
+        val height = mc.window.height.coerceAtLeast(1)
+        val current = maskTarget
+        if (current == null || current.width != width || current.height != height) {
+            current?.destroyBuffers()
+            maskTarget = TextureTarget("LiquidBounce BurningHands HandMask", width, height, true)
+        }
+        return maskTarget!!
     }
 
     /**
