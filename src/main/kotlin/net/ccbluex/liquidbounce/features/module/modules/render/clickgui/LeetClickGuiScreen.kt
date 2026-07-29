@@ -1615,15 +1615,17 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
 
             // drag hit: the press CAPTURES this slider until the button is released,
             // so passing over another slider can never steal the drag.
-            // Range sliders: the active handle (0 = min, 1 = max) is locked on the FIRST
-            // application (which is the press position) and never re-picked mid-drag,
-            // so crossing the other handle cannot flip the drag target.
+            // Range sliders: the active handle (0 = min, 1 = max) is picked on the FIRST
+            // application (the press position); when the drag then carries it PAST the
+            // other handle, the drag is handed over to that handle (see
+            // [transferRangeHandle]) instead of clamping dead.
             val applyFrac: (Float) -> Unit = when (value.valueType) {
                 ValueType.FLOAT_RANGE, ValueType.INT_RANGE -> {
                     var handle = -1
                     { rawFrac ->
                         val frac = rawFrac.coerceIn(0f, 1f)
                         if (handle < 0) handle = pickRangeHandle(value, frac)
+                        handle = transferRangeHandle(value, frac, handle)
                         applyRangeFrac(value, frac, handle)
                     }
                 }
@@ -1659,24 +1661,43 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         }
     }
 
-    /** Which handle a range drag grabs: the nearer one in fraction space (min wins ties). */
+    /** Current (start, end) handle positions of a range value in fraction space, or null if not a range. */
     @Suppress("UNCHECKED_CAST")
-    private fun pickRangeHandle(value: RangedValue<*>, frac: Float): Int = when (value.valueType) {
+    private fun rangeFracs(value: RangedValue<*>): Pair<Float, Float>? = when (value.valueType) {
         ValueType.FLOAT_RANGE -> {
             val range = value.range as ClosedFloatingPointRange<Float>
             val cur = value.get() as ClosedFloatingPointRange<Float>
-            val f0 = fracOf(cur.start, range.start, range.endInclusive)
-            val f1 = fracOf(cur.endInclusive, range.start, range.endInclusive)
-            if (abs(frac - f0) <= abs(frac - f1)) 0 else 1
+            fracOf(cur.start, range.start, range.endInclusive) to
+                fracOf(cur.endInclusive, range.start, range.endInclusive)
         }
         ValueType.INT_RANGE -> {
             val range = value.range as IntRange
             val cur = value.get() as IntRange
-            val f0 = fracOf(cur.first.toFloat(), range.first.toFloat(), range.last.toFloat())
-            val f1 = fracOf(cur.last.toFloat(), range.first.toFloat(), range.last.toFloat())
-            if (abs(frac - f0) <= abs(frac - f1)) 0 else 1
+            fracOf(cur.first.toFloat(), range.first.toFloat(), range.last.toFloat()) to
+                fracOf(cur.last.toFloat(), range.first.toFloat(), range.last.toFloat())
         }
-        else -> 0
+        else -> null
+    }
+
+    /**
+     * Pass-through handle transfer for range drags: [applyRangeFrac] clamps each handle at
+     * the other one, so when the drag carries the locked handle PAST the other, the drag is
+     * handed over to that handle instead of clamping dead. Without this a collapsed range
+     * (both handles together, e.g. `4..4` at the minimum) is undraggable — the press tie
+     * always picks the clamped min handle — and crossing handles mid-drag feels like the
+     * other one "steals" the drag. Cannot oscillate: after a transfer the drag position is
+     * beyond the other handle, so the reverse condition is false until the handles meet again.
+     */
+    private fun transferRangeHandle(value: RangedValue<*>, frac: Float, handle: Int): Int {
+        val (f0, f1) = rangeFracs(value) ?: return handle
+        return if (handle == 0 && frac > f1) 1 else if (handle == 1 && frac < f0) 0 else handle
+    }
+
+    /** Which handle a range drag grabs: the nearer one in fraction space (min wins ties). */
+    @Suppress("UNCHECKED_CAST")
+    private fun pickRangeHandle(value: RangedValue<*>, frac: Float): Int {
+        val (f0, f1) = rangeFracs(value) ?: return 0
+        return if (abs(frac - f0) <= abs(frac - f1)) 0 else 1
     }
 
     /** Applies [frac] to the drag-locked [handle] (0 = min, 1 = max) of a range slider. */
