@@ -131,6 +131,23 @@ Rules:
 - **Text field**: buffered (commit on Enter/click-away, invalid regex
   rejected); lists → read-only `N items` badge. Never cast text values
   blindly to `Value<String>` (may be Regex/list).
+- **Registry list** (blocks/items/sounds/…): compact field with `k/total`
+  count, RMB reveal; inside — a search field + scrollable multi-checkbox
+  list (8-row cap with its own wheel scroll; wheel over the list never
+  scrolls the pane). Entry names = registry path without namespace.
+- **Items-choose**: same picker, but ordered: chosen rows with `x` remove
+  badges on top, add-picker (unchosen only) below.
+- **Mutable list** (textList/regexList): expandable rows of keyed text
+  fields, `x` per row, `+` row appends and focuses a new entry.
+- **File**: badge row with the file name; LMB opens the FileValue
+  TinyFileDialogs dialog, RMB resets to default.
+- **Vec2/Vec3**: one row of compact numeric fields (per-axis keyed edit,
+  invalid input rejected).
+- **Group list**: folder entries + `+` add badge and per-entry `−` badges
+  (hidden when a single entry remains).
+- **Bind**: key-capture badge + compact action dropdown
+  (Toggle/Hold/Smart); modifiers display-only.
+- **Curve**: read-only `N points` badge (no editor in native GUI).
 - **GUI-pane row** (`guiSettingCard`): 20 px compact card, small `lav` icon
   + `desc` label left, fixed-width control right (104 px). New GUI settings
   MUST use it.

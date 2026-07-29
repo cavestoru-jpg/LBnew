@@ -23,19 +23,27 @@ import com.mojang.blaze3d.systems.RenderSystem
 import com.mojang.blaze3d.textures.FilterMode
 import net.ccbluex.liquidbounce.LiquidBounce
 import net.ccbluex.liquidbounce.config.types.BindValue
+import net.ccbluex.liquidbounce.config.types.CurveValue
+import net.ccbluex.liquidbounce.config.types.FileValue
 import net.ccbluex.liquidbounce.config.types.RangedValue
 import net.ccbluex.liquidbounce.config.types.Value
 import net.ccbluex.liquidbounce.config.types.ValueType
 import net.ccbluex.liquidbounce.config.types.group.ModeValueGroup
+import net.ccbluex.liquidbounce.config.types.group.MutableGroupListValueGroup
 import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
 import net.ccbluex.liquidbounce.config.types.group.ValueGroup
 import net.ccbluex.liquidbounce.config.types.list.ChoiceListValue
+import net.ccbluex.liquidbounce.config.types.list.ItemsChooseValue
+import net.ccbluex.liquidbounce.config.types.list.ListValue
 import net.ccbluex.liquidbounce.config.types.list.MultiChoiceListValue
+import net.ccbluex.liquidbounce.config.types.list.MutableListValue
+import net.ccbluex.liquidbounce.config.types.list.RegistryListValue
 import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.ModuleCategory
 import net.ccbluex.liquidbounce.features.module.ModuleManager
+import net.ccbluex.liquidbounce.features.module.modules.render.ModuleClickGui
 import net.ccbluex.liquidbounce.features.module.modules.render.WatermarkFont
 import net.ccbluex.liquidbounce.render.drawCircle
 import net.ccbluex.liquidbounce.render.drawCustomElement
@@ -49,6 +57,7 @@ import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.utils.client.logger
 import net.ccbluex.liquidbounce.utils.client.mc
 import net.ccbluex.liquidbounce.utils.input.InputBind
+import net.ccbluex.liquidbounce.utils.network.packetRegistry
 import net.ccbluex.liquidbounce.utils.render.asTexture
 import net.ccbluex.liquidbounce.utils.render.readNativeImage
 import net.ccbluex.liquidbounce.utils.text.asPlainText
@@ -59,9 +68,18 @@ import net.minecraft.client.gui.screens.Screen
 import net.minecraft.client.input.CharacterEvent
 import net.minecraft.client.input.KeyEvent
 import net.minecraft.client.input.MouseButtonEvent
+import net.minecraft.core.Registry
+import net.minecraft.core.Vec3i
+import net.minecraft.core.registries.BuiltInRegistries
+import net.minecraft.network.protocol.PacketFlow
 import net.minecraft.util.ARGB
+import net.minecraft.world.item.Item
+import net.minecraft.world.phys.Vec3
+import org.joml.Vector2f
+import org.joml.Vector2fc
 import org.lwjgl.glfw.GLFW
 import java.awt.Color
+import java.io.File
 import java.util.Collections
 import java.util.IdentityHashMap
 import kotlin.math.abs
@@ -179,6 +197,10 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         /** One uniform vertical gap: between settings, above/below setting blocks, etc. */
         const val SET_GAP = 6f
 
+        /** Registry/items pickers: entry row height and max visible rows (then internal scroll). */
+        const val REG_ROW_H = 12f
+        const val LIST_MAX_ROWS = 8
+
         val CATEGORY_DESC = mapOf(
             "Combat" to "Advanced modules for total battlefield control.",
             "Player" to "Automation for the player itself.",
@@ -208,6 +230,10 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         val openDropdowns: MutableSet<Any> = Collections.newSetFromMap(IdentityHashMap())
         val openPickers: MutableSet<Value<*>> = Collections.newSetFromMap(IdentityHashMap())
         val pickerState = IdentityHashMap<Value<*>, FloatArray>()
+        // registry/items pickers: per-value scroll offset, search query, full entry cache
+        val listScrollOffsets = IdentityHashMap<Value<*>, Float>()
+        val pickerSearchQueries = IdentityHashMap<Value<*>, String>()
+        val pickerEntries = IdentityHashMap<Value<*>, List<RegEntry>>()
         var scrollY = 0f
         var searchQuery = ""
         var searchFocused = false
@@ -226,6 +252,9 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         var bindCaptureT = 0f
         var scrollTarget = 0f
         var categorySwitchedAt = 0L
+
+        /** Bind action dropdown items (Toggle/Hold/Smart), fixed for the JVM lifetime. */
+        val BIND_ACTION_TAGS: List<String> = InputBind.BindAction.entries.map { it.tag }
     }
 
     /** Resolved-color watcher state: lerps from the on-screen color to the new target. */
@@ -349,9 +378,17 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
     private var pendingBind: Value<InputBind>? = null
     private var pendingKey: Value<InputConstants.Key>? = null
 
-    /** Text editing happens in a buffer and is committed on Enter/click-away (Regex-safe). */
+    /**
+     * Text editing happens in a buffer and is committed on Enter/click-away (Regex-safe).
+     * The focus target is identified by a stable KEY so non-Value targets (the search box
+     * of the registry/items pickers) share the same machinery: Value-backed module fields
+     * get "text:<identityHash>", picker search boxes their own key. [focusedField] is null
+     * for keyed non-Value targets - their buffer is handed back through [keyedCommit].
+     */
     private var focusedField: Value<*>? = null
+    private var focusedFieldKey: String? = null
     private var editBuffer = ""
+    private var keyedCommit: ((String) -> Unit)? = null
 
     private var viewTop = 0f
     private var viewBottom = 0f
@@ -362,6 +399,10 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
     private val groupTargets = Collections.newSetFromMap(IdentityHashMap<Value<*>, Boolean>())
     private val checkboxTargets = Collections.newSetFromMap(IdentityHashMap<Value<*>, Boolean>())
     private var hoveredListKey: String? = null
+    /** Selection-feedback feed of picker entry rows (same lifecycle as [hoveredListKey]). */
+    private val registryPickTargets = HashSet<String>()
+    /** Wheel-capture regions of open picker lists, rebuilt every frame (see mouseScrolled). */
+    private val listScrollRegions = ArrayList<ListScrollRegion>(8)
     private var hoveredCategory: ModuleCategory? = null
     private var frameDt = 1f / 60f
     private var introE = 1f
@@ -460,6 +501,11 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         if (!prunedOnOpen) {
             prunedOnOpen = true // init() also runs on resize; prune only once per open
             pruneStaleState()
+            // honor the module's SearchBarAutoFocus (mirrors the browser GUI): focus the
+            // search field once on open; click-to-focus/-clear semantics are untouched
+            searchFocused = ModuleClickGui.inner
+                .firstOrNull { it.name == "SearchBarAutoFocus" }
+                ?.let { it.get() as? Boolean } ?: true
         }
     }
 
@@ -477,6 +523,9 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         openDropdowns.clear()
         openPickers.clear()
         pickerState.clear()
+        listScrollOffsets.clear()
+        pickerSearchQueries.clear()
+        pickerEntries.clear()
         // these pair with the cleared sets above - a reopened widget must re-animate
         dropdownProgress.clear()
         pickerProgress.clear()
@@ -609,6 +658,8 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
                 for (tagged in v.get()) pickTargets += prefix + tagged.tag
             }
         }
+        // picker entry rows feed their own keys during the layout passes (drawEntryRow)
+        pickTargets += registryPickTargets
         advanceSetProgress(listPickProgress, pickTargets, dtSec, PICK_SEC)
 
         // dropdown item hover (only one item can be hovered at a time)
@@ -636,6 +687,8 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         groupTargets.clear()
         checkboxTargets.clear()
         hoveredListKey = null
+        registryPickTargets.clear()
+        listScrollRegions.clear()
 
         // category switch content intro: colors fade + cards rise 6 units (no crossfade)
         introE = easeInOutCubic((System.currentTimeMillis() - categorySwitchedAt) / INTRO_MS)
@@ -1358,16 +1411,7 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
                 }
             }
 
-            is BindValue -> {
-                val binding = pendingBind === value
-                val label = if (binding) "Press key..." else value.get().keyName
-                y = drawBadgeRow(ctx, value.name, label, binding, x, y, w) {
-                    pendingBind = if (binding) null else value
-                    pendingKey = null
-                    commitEdit()
-                    searchFocused = false
-                }
-            }
+            is BindValue -> y = drawBindRow(ctx, value, x, y, w, mx, my)
 
             is MultiChoiceListValue<*> -> {
                 val selected = value.get()
@@ -1400,7 +1444,44 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
                 )
             }
 
+            is RegistryListValue<*, *> -> y = drawRegistryList(ctx, value, x, y, w, mx, my)
+
+            is ItemsChooseValue -> y = drawItemsChoose(ctx, value, x, y, w, mx, my)
+
+            is CurveValue -> {
+                // read-only point count: a real curve editor (draggable 2D point canvas
+                // with tension) is out of scope for the native GUI
+                y = drawBadgeRow(ctx, value.name, "${value.get().size} points", false, x, y, w) {}
+            }
+
+            is MutableListValue<*, *> -> y = drawMutableList(ctx, value, x, y, w, mx, my)
+
+            is FileValue -> y = drawFileRow(ctx, value, x, y, w)
+
             is RangedValue<*> -> y = drawSlider(ctx, value, x, y, w)
+
+            is MutableGroupListValueGroup<*> -> {
+                // the folder look PLUS add/remove: a "+" badge on the head appends a fresh
+                // factory-built entry, per-entry "-" badges remove (never the last entry -
+                // mirrors GroupListSetting.svelte); entries render as today
+                y = drawBadgeRow(ctx, value.name, "+", false, x, y, w) { value.addEntry() }
+                if (value.entries.isNotEmpty()) {
+                    y = layoutGroupBox(ctx, x, y, w) { c, cx, cy, cw ->
+                        var yy = cy
+                        for ((index, entry) in value.entries.withIndex()) {
+                            yy = drawGroupEntryHead(
+                                c, value.entries.size > 1, index,
+                                "grouprm:" + System.identityHashCode(value) + ":" + index,
+                                cx, yy, cw, mx, my,
+                            ) {
+                                removeGroupEntry(value, index)
+                            }
+                            yy = layoutSetting(c, entry, cx, yy, cw, mx, my, depth + 1)
+                        }
+                        yy
+                    }
+                }
+            }
 
             is ValueGroup -> {  // plain Configurable folder
                 y = drawLabel(ctx, value.name, x, y, w)
@@ -1451,6 +1532,9 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
                         searchFocused = false
                     }
                 }
+
+                ValueType.VECTOR3_I, ValueType.VECTOR3_D, ValueType.VECTOR2_F ->
+                    y = drawVecFields(ctx, value, x, y, w)
 
                 else -> {
                     // unsupported type: name + n/a badge (read-only)
@@ -1938,23 +2022,8 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             ctx.drawRoundedRect(fx, fy, fx + fieldW, fy + fieldH, 5f, Theme.field, outline, 1f)
 
             val caret = if (focused && System.currentTimeMillis() / 500 % 2 == 0L) "_" else ""
-            var display = current + caret
-            // clip from the left so the caret stays visible. Font width is additive per
-            // glyph, so walk ONCE from the end accumulating widths, then one substring
-            // (the old substring-per-char loop was O(n^2) allocs + width lookups).
-            val maxTextW = fieldW - 8f
-            if (display.length > 1 && textWidth(WatermarkFont.TEXT, display, FONT_CTRL) > maxTextW) {
-                var start = display.length
-                var acc = 0f
-                while (start > 1) {
-                    val cw = textWidth(WatermarkFont.TEXT, display[start - 1].toString(), FONT_CTRL)
-                    if (acc + cw > maxTextW) break
-                    acc += cw
-                    start--
-                }
-                if (start == display.length) start = display.length - 1 // keep at least one char
-                display = display.substring(start)
-            }
+            // clip from the left so the caret stays visible
+            val display = clipFieldText(current + caret, FONT_CTRL, fieldW - 8f)
             val textH = lineHeight(WatermarkFont.TEXT, FONT_CTRL)
             val color = if (current.isEmpty() && !focused) Theme.dim else Theme.white
             drawText(ctx, WatermarkFont.TEXT, display, fx + 4f, fy + (fieldH - textH) / 2f, FONT_CTRL, color)
@@ -1976,20 +2045,65 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         else -> raw.toString()
     }
 
+    /**
+     * Clips [display] from the left so it fits [maxW] (the caret end stays visible). Font
+     * width is additive per glyph, so walk ONCE from the end accumulating widths, then one
+     * substring (a substring-per-char loop would be O(n^2) allocs + width lookups).
+     */
+    private fun clipFieldText(display: String, px: Float, maxW: Float): String {
+        if (display.length <= 1 || textWidth(WatermarkFont.TEXT, display, px) <= maxW) return display
+        var start = display.length
+        var acc = 0f
+        while (start > 1) {
+            val cw = textWidth(WatermarkFont.TEXT, display[start - 1].toString(), px)
+            if (acc + cw > maxW) break
+            acc += cw
+            start--
+        }
+        if (start == display.length) start = display.length - 1 // keep at least one char
+        return display.substring(start)
+    }
+
     private fun beginEdit(value: Value<*>) {
         commitEdit()
         focusedField = value
+        focusedFieldKey = "text:" + System.identityHashCode(value)
+        keyedCommit = null
         editBuffer = fieldTextOf(value)
         pendingBind = null
         pendingKey = null
         searchFocused = false
     }
 
-    /** Writes the edit buffer back into the value; invalid regex keeps the old value. */
+    /**
+     * Focuses a keyed non-Value text target (the picker search boxes). [onCommit] receives
+     * the buffer on Enter/click-away; ESC cancels without committing.
+     */
+    private fun beginKeyedEdit(key: String, initial: String, onCommit: (String) -> Unit) {
+        commitEdit()
+        focusedField = null
+        focusedFieldKey = key
+        keyedCommit = onCommit
+        editBuffer = initial
+        pendingBind = null
+        pendingKey = null
+        searchFocused = false
+    }
+
+    /** Writes the edit buffer back into the target; invalid regex keeps the old value. */
     @Suppress("UNCHECKED_CAST")
     private fun commitEdit() {
-        val value = focusedField ?: return
+        if (focusedFieldKey == null) return
+        focusedFieldKey = null
+        val commit = keyedCommit
+        keyedCommit = null
+        val value = focusedField
         focusedField = null
+        if (value == null) {
+            // keyed non-Value target (picker search boxes): the owner takes the buffer
+            commit?.invoke(editBuffer)
+            return
+        }
         try {
             // skip the set() when nothing changed - listeners/autosave would fire for nothing
             when (val cur = value.get()) {
@@ -2004,6 +2118,976 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
 
     private fun cancelEdit() {
         focusedField = null
+        focusedFieldKey = null
+        keyedCommit = null
+    }
+
+    // - Registry/items list pickers (REGISTRY_LIST + ITEMS_CHOOSE) -
+
+    /** One selectable entry of a list picker: the raw registry element + its display name. */
+    private class RegEntry(val element: Any, val name: String)
+
+    /**
+     * Wheel-capture region of an open picker list: while the mouse is inside, the wheel
+     * drives the list's own scroll offset instead of the pane scroll (see mouseScrolled).
+     */
+    private class ListScrollRegion(
+        val x0: Float, val y0: Float, val x1: Float, val y1: Float,
+        val key: Value<*>, val maxOff: Float,
+    )
+
+    /**
+     * The full selectable entry set of a REGISTRY_LIST / ITEMS_CHOOSE value, enumerated
+     * from the built-in registries once per value and cached. Display names follow the
+     * simple form of the REST registry endpoint: the registry path without namespace
+     * ("obsidian"); client modules keep their module name.
+     */
+    private fun pickEntriesOf(value: Value<*>): List<RegEntry> = pickerEntries.getOrPut(value) {
+        fun <T : Any> Registry<T>.regEntries(): List<RegEntry> =
+            mapNotNull { e -> getKey(e)?.let { RegEntry(e, it.path) } }
+
+        when (value) {
+            is ItemsChooseValue -> BuiltInRegistries.ITEM.regEntries()
+            is RegistryListValue<*, *> -> when (value.registry) {
+                "block" -> BuiltInRegistries.BLOCK.regEntries()
+                "item" -> BuiltInRegistries.ITEM.regEntries()
+                "sound_event" -> BuiltInRegistries.SOUND_EVENT.regEntries()
+                "mob_effect" -> BuiltInRegistries.MOB_EFFECT.regEntries()
+                "entity_type" -> BuiltInRegistries.ENTITY_TYPE.regEntries()
+                "menu" -> BuiltInRegistries.MENU.regEntries()
+                "c2s_packet" -> packetRegistry[PacketFlow.SERVERBOUND].orEmpty().map { RegEntry(it, it.path) }
+                "s2c_packet" -> packetRegistry[PacketFlow.CLIENTBOUND].orEmpty().map { RegEntry(it, it.path) }
+                "client_module" -> ModuleManager.map { RegEntry(it.name, it.name) }
+                else -> emptyList()
+            }
+            else -> emptyList()
+        }
+    }
+
+    /**
+     * Re-fires listeners + autosave after an IN-PLACE mutation of a list value's
+     * collection: plain set() would see identity equality and skip, so the two-arg
+     * overload is used (same trick as ListValue.deserializeFrom). The generic signature
+     * sidesteps the star-projection ban on set() at the call sites.
+     */
+    private fun <T : MutableCollection<E>, E> refireListValue(value: ListValue<T, E>) {
+        value.set(value.get()) { }
+    }
+
+    /**
+     * Toggles [element] in the selected set of a REGISTRY_LIST value (mutated in place,
+     * then re-fired via [refireListValue]).
+     */
+    @Suppress("UNCHECKED_CAST")
+    private fun toggleRegistryEntry(value: RegistryListValue<*, *>, element: Any) {
+        val selected = value.get() as MutableSet<Any>
+        if (!selected.remove(element)) selected.add(element)
+        refireListValue(value)
+    }
+
+    /** Adds [item] to an ITEMS_CHOOSE list (order preserved, duplicates refused). */
+    private fun addChosenItem(value: ItemsChooseValue, item: Item) {
+        val list = value.get()
+        if (item in list) return
+        list.add(item)
+        refireListValue(value)
+    }
+
+    /** Removes the [index]-th entry of an ITEMS_CHOOSE list. */
+    private fun removeChosenItem(value: ItemsChooseValue, index: Int) {
+        val list = value.get()
+        if (index !in list.indices) return
+        list.removeAt(index)
+        refireListValue(value)
+    }
+
+    /**
+     * Collapsed head of the expandable list pickers: the setting name on the left and a
+     * compact dropdown-style field ([label] + chevron morph by [t]) on the right - same
+     * field metrics as [drawDropdownRow]. RMB toggles the reveal via [onToggle].
+     */
+    private fun drawListHead(
+        ctx: GuiGraphicsExtractor?, name: String, label: String, t: Float,
+        x: Float, y: Float, w: Float, onToggle: () -> Unit,
+    ): Float {
+        val nameH = lineHeight(WatermarkFont.TEXT, FONT_SET)
+        val fieldH = 14f
+        val rowH = maxOf(nameH, fieldH)
+
+        if (ctx != null) {
+            drawText(ctx, WatermarkFont.TEXT, name, x, y + (rowH - nameH) / 2f, FONT_SET, Theme.white)
+
+            val fieldW = minOf(CTRL_W + 20f, w * 0.6f)
+            val fx = x + w - fieldW
+            val fy = y + (rowH - fieldH) / 2f
+            ctx.drawRoundedRect(
+                fx, fy, fx + fieldW, fy + fieldH, 4f, Theme.listBg,
+                lerpColor(Theme.rowBorder, Theme.lav, t), 1f,
+            )
+
+            val textH = lineHeight(WatermarkFont.TEXT, FONT_CTRL)
+            drawText(ctx, WatermarkFont.TEXT, label, fx + 6f, fy + (fieldH - textH) / 2f, FONT_CTRL, Theme.white)
+
+            // chevron morph: vertex-lerp between the down (t=0) and up (t=1) triangle
+            val chx = fx + fieldW - 9f
+            val chy = fy + fieldH / 2f
+            val sideY = chy - 1.5f + 3f * t
+            val tipY = chy + 2f - 4f * t
+            ctx.drawTriangle(chx - 3f, sideY, chx + 3f, sideY, chx, tipY, Theme.desc)
+
+            hits += Hit(fx, fy, fx + fieldW, fy + fieldH, inScroll = true) { button ->
+                if (button == 1) { onToggle(); true } else false
+            }
+        }
+        return y + rowH
+    }
+
+    /**
+     * The search field on top of an open list picker: full width, keyed text-edit target
+     * ([key]). While focused the live text is [editBuffer], otherwise [query]; Enter /
+     * click-away commits through the keyed commit hook, ESC cancels. The focused border
+     * snaps to lav (typing is direct manipulation - no focus animation).
+     */
+    private fun drawKeyedSearchField(
+        ctx: GuiGraphicsExtractor?, key: String, query: String,
+        x: Float, y: Float, w: Float, onBegin: () -> Unit,
+    ): Float {
+        val fieldH = 14f
+        if (ctx != null) {
+            val focused = focusedFieldKey == key
+            val current = if (focused) editBuffer else query
+            ctx.drawRoundedRect(
+                x, y, x + w, y + fieldH, 5f, Theme.field,
+                if (focused) Theme.lav else Theme.rowBorder, 1f,
+            )
+
+            val caret = if (focused && System.currentTimeMillis() / 500 % 2 == 0L) "_" else ""
+            val placeholder = current.isEmpty() && !focused
+            val display = clipFieldText(if (placeholder) "Search" else current + caret, FONT_CTRL, w - 10f)
+            val textH = lineHeight(WatermarkFont.TEXT, FONT_CTRL)
+            drawText(
+                ctx, WatermarkFont.TEXT, display, x + 5f, y + (fieldH - textH) / 2f, FONT_CTRL,
+                if (placeholder) Theme.dim else Theme.white,
+            )
+
+            hits += Hit(x, y, x + w, y + fieldH, inScroll = true) { button ->
+                if (button == 0) { onBegin(); true } else false
+            }
+        }
+        return y + fieldH
+    }
+
+    /** Box height of [drawEntryScrollList] for [count] entries (shared by the reveal math). */
+    private fun entryListHeight(count: Int): Float =
+        minOf(count, LIST_MAX_ROWS).coerceAtLeast(1) * REG_ROW_H + 6f
+
+    /**
+     * Scrollable entry list of the pickers: a [Theme.listBg] box of at most [LIST_MAX_ROWS]
+     * rows; longer content gets an internal scroll offset (wheel-driven while the mouse is
+     * over the box - see [listScrollRegions]) and a thin scrollbar. Rows are clipped to the
+     * box interior; partially clipped rows stay clickable on their visible part only. The
+     * height formula is shared with the callers' reveal math (measure/draw contract).
+     */
+    @Suppress("LongParameterList")
+    private fun drawEntryScrollList(
+        ctx: GuiGraphicsExtractor?, x: Float, y: Float, w: Float, mx: Float, my: Float,
+        listKey: Value<*>, entries: List<RegEntry>, showCheck: Boolean,
+        isMarked: (RegEntry) -> Boolean, onPick: (RegEntry) -> Unit,
+        clipBottom: Float,
+    ): Float {
+        val pad = 3f
+        val boxH = entryListHeight(entries.size)
+        val innerH = boxH - pad * 2
+        // internal scroll offset, clamped to the (possibly filtered) content in BOTH passes
+        val maxOff = (entries.size * REG_ROW_H - innerH).coerceAtLeast(0f)
+        val offset = (listScrollOffsets[listKey] ?: 0f).coerceIn(0f, maxOff)
+        listScrollOffsets[listKey] = offset
+
+        if (ctx != null) {
+            ctx.drawRoundedRect(x, y, x + w, y + boxH, 6f, Theme.listBg, Theme.rowBorder, 1f)
+            if (maxOff > 0f) {
+                // wheel over the box scrolls the list, not the pane (consumed in mouseScrolled)
+                listScrollRegions += ListScrollRegion(x, y, x + w, minOf(y + boxH, clipBottom), listKey, maxOff)
+            }
+
+            // rows are clipped to the box interior (floor/ceil, no lost pixel rows)
+            val cx0 = floor(toRealX(x + 1f).toDouble())
+            val cy0 = floor(toRealY(y + 1f).toDouble())
+            val clip = ScreenRectangle(
+                cx0.toInt(), cy0.toInt(),
+                (ceil(toRealX(x + w - 1f).toDouble()) - cx0).toInt(),
+                (ceil(toRealY(y + boxH - 1f).toDouble()) - cy0).toInt().coerceAtLeast(1),
+            )
+            ctx.scissorStack.push(clip)
+            try {
+                var ry = y + pad - offset
+                for (entry in entries) {
+                    if (ry + REG_ROW_H > y && ry < y + boxH) {
+                        drawEntryRow(
+                            ctx, entry, x + pad, ry, w - pad * 2, mx, my, listKey,
+                            showCheck, isMarked(entry), onPick, y + 1f, y + boxH - 1f,
+                        )
+                    }
+                    ry += REG_ROW_H
+                }
+                if (entries.isEmpty()) {
+                    val textH = lineHeight(WatermarkFont.TEXT, FONT_CTRL)
+                    drawText(ctx, WatermarkFont.TEXT, "no matches", x + pad + 5f,
+                        y + (boxH - textH) / 2f, FONT_CTRL, Theme.dim)
+                }
+            } finally {
+                ctx.scissorStack.pop()
+            }
+
+            // thin scrollbar while the content overflows
+            if (maxOff > 0f) {
+                val trackH = boxH - 4f
+                val thumbH = (trackH * innerH / (entries.size * REG_ROW_H)).coerceIn(6f, trackH)
+                val thumbY = y + 2f + (trackH - thumbH) * (offset / maxOff)
+                ctx.drawRoundedRect(x + w - 3f, thumbY, x + w - 1f, thumbY + thumbH, 1f, Theme.dim, null)
+            }
+        }
+        return y + boxH
+    }
+
+    /**
+     * One entry row of a picker list: an optional checkbox (badge -> lav lerp on toggle,
+     * fed through [registryPickTargets]) + the entry name. Hover/selection feedback reuses
+     * the select-list progress maps keyed by "identityHash(value):name".
+     */
+    @Suppress("LongParameterList")
+    private fun drawEntryRow(
+        ctx: GuiGraphicsExtractor, entry: RegEntry,
+        x: Float, y: Float, w: Float, mx: Float, my: Float,
+        listKey: Value<*>, showCheck: Boolean, marked: Boolean, onPick: (RegEntry) -> Unit,
+        clipTop: Float, clipBottom: Float,
+    ) {
+        val key = System.identityHashCode(listKey).toString() + ":" + entry.name
+        if (marked) registryPickTargets += key
+        val pickT = easeInOutCubic(listPickProgress[key] ?: 0f)
+        val hovered = mx >= x && mx <= x + w && my >= y && my <= y + REG_ROW_H
+        if (hovered) hoveredListKey = key
+        val hoverT = easeInOutCubic(listHoverProgress[key] ?: 0f)
+
+        val bgT = maxOf(pickT * 0.6f, hoverT * 0.55f)
+        if (bgT > 0.01f) {
+            ctx.drawRoundedRect(x, y, x + w, y + REG_ROW_H, 4f, Theme.listActive.alphaMul(bgT), null)
+        }
+
+        var textX = x + 5f
+        if (showCheck) {
+            val box = 8f
+            val byy = y + (REG_ROW_H - box) / 2f
+            ctx.drawRoundedRect(
+                x + 3f, byy, x + 3f + box, byy + box, 2.5f,
+                lerpColor(Theme.badge, Theme.lav, pickT), lerpColor(Theme.rowBorder, Theme.lav, pickT), 1f,
+            )
+            textX = x + 3f + box + 5f
+        }
+        val textH = lineHeight(WatermarkFont.TEXT, FONT_CTRL)
+        drawText(
+            ctx, WatermarkFont.TEXT, entry.name, textX, y + (REG_ROW_H - textH) / 2f, FONT_CTRL,
+            lerpColor(Theme.desc, Theme.white, pickT),
+        )
+
+        // partially clipped rows stay clickable on their visible part only
+        val hy0 = maxOf(y, clipTop)
+        val hy1 = minOf(y + REG_ROW_H, clipBottom)
+        if (hy1 > hy0) {
+            hits += Hit(x, hy0, x + w, hy1, inScroll = true) { button ->
+                if (button == 0) { onPick(entry); true } else false
+            }
+        }
+    }
+
+    /**
+     * REGISTRY_LIST widget: the collapsed field shows `k/n` (selected vs total entries);
+     * RMB reveals a search field (live case-insensitive filter) and a scroll-capped
+     * multi-checkbox list of the matching entries. LMB on a row toggles membership -
+     * the value's set is mutated in place and persisted via the two-arg set() (see
+     * [toggleRegistryEntry]). The reveal reuses the dropdown machinery (height scissor +
+     * clipBottom hit stamping); the returned height follows `fullH * t` in BOTH passes.
+     */
+    private fun drawRegistryList(
+        ctx: GuiGraphicsExtractor?, value: RegistryListValue<*, *>,
+        x: Float, y: Float, w: Float, mx: Float, my: Float,
+    ): Float {
+        val entries = pickEntriesOf(value)
+        val selected = value.get()
+        val t = easeInOutCubic(dropdownProgress[value] ?: 0f)
+
+        var cy = drawListHead(ctx, value.name, "${selected.size}/${entries.size}", t, x, y, w) {
+            if (!openDropdowns.add(value)) openDropdowns.remove(value)
+        }
+
+        if (t > 0.001f) {
+            val listTop = cy + 3f * t
+            val searchKey = "regsearch:" + System.identityHashCode(value)
+            val query = if (focusedFieldKey == searchKey) editBuffer else pickerSearchQueries[value] ?: ""
+            val filtered = if (query.isBlank()) {
+                entries
+            } else {
+                val q = query.trim()
+                entries.filter { it.name.contains(q, ignoreCase = true) }
+            }
+
+            val searchH = 14f
+            val gap = 4f
+            val fullH = searchH + gap + entryListHeight(filtered.size)
+            val shownH = fullH * t
+            if (ctx != null && shownH > 1f) {
+                // floor(origin) / ceil(end): no pixel row lost to truncation
+                val cx0 = floor(toRealX(x).toDouble())
+                val cy0 = floor(toRealY(listTop).toDouble())
+                val clip = ScreenRectangle(
+                    cx0.toInt(), cy0.toInt(),
+                    (ceil(toRealX(x + w).toDouble()) - cx0).toInt(),
+                    (ceil(toRealY(listTop + shownH).toDouble()) - cy0).toInt().coerceAtLeast(1),
+                )
+                ctx.scissorStack.push(clip)
+                try {
+                    // hits below the animated scissor bottom are not clickable yet
+                    val hitMark = hits.size
+                    drawKeyedSearchField(ctx, searchKey, pickerSearchQueries[value] ?: "", x, listTop, w) {
+                        beginKeyedEdit(searchKey, pickerSearchQueries[value] ?: "") {
+                            pickerSearchQueries[value] = it
+                        }
+                    }
+                    drawEntryScrollList(
+                        ctx, x, listTop + searchH + gap, w, mx, my, value, filtered,
+                        showCheck = true,
+                        isMarked = { it.element in selected },
+                        onPick = { toggleRegistryEntry(value, it.element) },
+                        clipBottom = listTop + shownH,
+                    )
+                    if (t < 1f) {
+                        for (i in hitMark until hits.size) {
+                            hits[i].clipBottom = listTop + shownH
+                        }
+                    }
+                } finally {
+                    ctx.scissorStack.pop()
+                }
+            }
+            cy = listTop + shownH
+        }
+        return cy
+    }
+
+    /**
+     * ITEMS_CHOOSE widget (ordered item list, e.g. ItemBind): the collapsed field shows
+     * the chosen count; the reveal lists the chosen entries in order (each with an "x"
+     * remove badge) plus the search picker for adding new ones. Add/remove mutate the
+     * value's list in place and persist via the two-arg set() (see [refireListValue]).
+     * Same reveal + measure/draw contract as [drawRegistryList].
+     */
+    private fun drawItemsChoose(
+        ctx: GuiGraphicsExtractor?, value: ItemsChooseValue,
+        x: Float, y: Float, w: Float, mx: Float, my: Float,
+    ): Float {
+        val chosen = value.get()
+        val t = easeInOutCubic(dropdownProgress[value] ?: 0f)
+
+        var cy = drawListHead(
+            ctx, value.name, "${chosen.size} item${if (chosen.size == 1) "" else "s"}", t, x, y, w,
+        ) {
+            if (!openDropdowns.add(value)) openDropdowns.remove(value)
+        }
+
+        if (t > 0.001f) {
+            val listTop = cy + 3f * t
+            val searchKey = "itemsearch:" + System.identityHashCode(value)
+            val query = if (focusedFieldKey == searchKey) editBuffer else pickerSearchQueries[value] ?: ""
+            val available = pickEntriesOf(value).filter { e ->
+                e.element is Item && e.element !in chosen &&
+                    (query.isBlank() || e.name.contains(query.trim(), ignoreCase = true))
+            }
+
+            val searchH = 14f
+            val gap = 4f
+            val chosenH = chosen.size * REG_ROW_H
+            val chosenGap = if (chosen.isEmpty()) 0f else gap
+            val fullH = chosenH + chosenGap + searchH + gap + entryListHeight(available.size)
+            val shownH = fullH * t
+            if (ctx != null && shownH > 1f) {
+                // floor(origin) / ceil(end): no pixel row lost to truncation
+                val cx0 = floor(toRealX(x).toDouble())
+                val cy0 = floor(toRealY(listTop).toDouble())
+                val clip = ScreenRectangle(
+                    cx0.toInt(), cy0.toInt(),
+                    (ceil(toRealX(x + w).toDouble()) - cx0).toInt(),
+                    (ceil(toRealY(listTop + shownH).toDouble()) - cy0).toInt().coerceAtLeast(1),
+                )
+                ctx.scissorStack.push(clip)
+                try {
+                    // hits below the animated scissor bottom are not clickable yet
+                    val hitMark = hits.size
+                    var ry = listTop
+                    // chosen entries in order, each with an "x" remove badge
+                    for ((index, item) in chosen.withIndex()) {
+                        drawChosenRow(ctx, value, item, index, x, ry, w, mx, my)
+                        ry += REG_ROW_H
+                    }
+                    ry += chosenGap
+                    drawKeyedSearchField(ctx, searchKey, pickerSearchQueries[value] ?: "", x, ry, w) {
+                        beginKeyedEdit(searchKey, pickerSearchQueries[value] ?: "") {
+                            pickerSearchQueries[value] = it
+                        }
+                    }
+                    drawEntryScrollList(
+                        ctx, x, ry + searchH + gap, w, mx, my, value, available,
+                        showCheck = false,
+                        isMarked = { false },
+                        onPick = { addChosenItem(value, it.element as Item) },
+                        clipBottom = listTop + shownH,
+                    )
+                    if (t < 1f) {
+                        for (i in hitMark until hits.size) {
+                            hits[i].clipBottom = listTop + shownH
+                        }
+                    }
+                } finally {
+                    ctx.scissorStack.pop()
+                }
+            }
+            cy = listTop + shownH
+        }
+        return cy
+    }
+
+    /** One chosen entry of [drawItemsChoose]: the item name + an "x" remove badge (LMB). */
+    @Suppress("LongParameterList")
+    private fun drawChosenRow(
+        ctx: GuiGraphicsExtractor, value: ItemsChooseValue, item: Item, index: Int,
+        x: Float, y: Float, w: Float, mx: Float, my: Float,
+    ) {
+        val name = BuiltInRegistries.ITEM.getKey(item)?.path ?: item.toString()
+        val key = "chosen:" + System.identityHashCode(value) + ":" + name
+        val hovered = mx >= x && mx <= x + w && my >= y && my <= y + REG_ROW_H
+        if (hovered) hoveredListKey = key
+        val hoverT = easeInOutCubic(listHoverProgress[key] ?: 0f)
+        if (hoverT > 0.01f) {
+            ctx.drawRoundedRect(x, y, x + w, y + REG_ROW_H, 4f,
+                Theme.listActive.alphaMul(hoverT * 0.55f), null)
+        }
+
+        val textH = lineHeight(WatermarkFont.TEXT, FONT_CTRL)
+        drawText(ctx, WatermarkFont.TEXT, name, x + 5f, y + (REG_ROW_H - textH) / 2f, FONT_CTRL, Theme.desc)
+
+        // "x" remove badge (badge -> lav lerp on hover, like the bind-capture badge)
+        val badge = 11f
+        val bx = x + w - badge - 3f
+        val byy = y + (REG_ROW_H - badge) / 2f
+        ctx.drawRoundedRect(bx, byy, bx + badge, byy + badge, 3f,
+            lerpColor(Theme.badge, Theme.lav, hoverT), null)
+        val xW = textWidth(WatermarkFont.TEXT, "x", FONT_CTRL)
+        drawText(ctx, WatermarkFont.TEXT, "x", bx + (badge - xW) / 2f, byy + (badge - textH) / 2f, FONT_CTRL,
+            lerpColor(Theme.white, Theme.lavDark, hoverT))
+
+        hits += Hit(bx - 2f, y, bx + badge + 2f, y + REG_ROW_H, inScroll = true) { button ->
+            if (button == 0) { removeChosenItem(value, index); true } else false
+        }
+    }
+
+    // - Bind setting: key-capture badge + action dropdown -
+
+    /**
+     * BIND setting: the key-capture badge (LMB captures - mouse buttons included - like the
+     * module-card MMB capture) plus a compact action dropdown (Toggle/Hold/Smart, RMB opens)
+     * to its left. The action persists via `copy(action = ...)`, so the bound key and the
+     * modifiers survive; modifiers themselves stay display-only (the badge keeps showing
+     * the full bind name).
+     */
+    @Suppress("LongMethod")
+    private fun drawBindRow(
+        ctx: GuiGraphicsExtractor?, value: BindValue,
+        x: Float, y: Float, w: Float, mx: Float, my: Float,
+    ): Float {
+        val nameH = lineHeight(WatermarkFont.TEXT, FONT_SET)
+        val fieldH = 14f
+        val badgeH = 13f
+        val rowH = maxOf(nameH, fieldH)
+        val rowKey = "bindact:" + System.identityHashCode(value)
+        val t = easeInOutCubic(dropdownProgress[rowKey] ?: 0f)
+        val action = value.get().action
+
+        val binding = pendingBind === value
+        val label = if (binding) "Press key..." else value.get().keyName
+        val badgeW = textWidth(WatermarkFont.TEXT, label, FONT_CTRL) + 12f
+        val fieldW = 46f
+        val bx = x + w - badgeW
+        val fx = bx - 4f - fieldW
+
+        if (ctx != null) {
+            drawText(ctx, WatermarkFont.TEXT, value.name, x, y + (rowH - nameH) / 2f, FONT_SET, Theme.white)
+            val textH = lineHeight(WatermarkFont.TEXT, FONT_CTRL)
+
+            // key badge (right-most): LMB toggles the capture
+            val byy = y + (rowH - badgeH) / 2f
+            ctx.drawRoundedRect(
+                bx, byy, bx + badgeW, byy + badgeH, 4f,
+                if (binding) Theme.lav else Theme.badge, null,
+            )
+            drawText(
+                ctx, WatermarkFont.TEXT, label, bx + 6f, byy + (badgeH - textH) / 2f, FONT_CTRL,
+                if (binding) Theme.lavDark else Theme.white,
+            )
+            hits += Hit(bx, byy, bx + badgeW, byy + badgeH, inScroll = true) { button ->
+                if (button == 0) {
+                    pendingBind = if (binding) null else value
+                    pendingKey = null
+                    commitEdit()
+                    searchFocused = false
+                    true
+                } else false
+            }
+
+            // action field (left of the badge): RMB opens the Toggle/Hold/Smart list
+            val fy = y + (rowH - fieldH) / 2f
+            ctx.drawRoundedRect(
+                fx, fy, fx + fieldW, fy + fieldH, 4f, Theme.listBg,
+                lerpColor(Theme.rowBorder, Theme.lav, t), 1f,
+            )
+            drawText(ctx, WatermarkFont.TEXT, action.tag, fx + 5f, fy + (fieldH - textH) / 2f,
+                FONT_CTRL, Theme.white)
+            // chevron morph: vertex-lerp between the down (t=0) and up (t=1) triangle
+            val chx = fx + fieldW - 8f
+            val chy = fy + fieldH / 2f
+            val sideY = chy - 1.5f + 3f * t
+            val tipY = chy + 2f - 4f * t
+            ctx.drawTriangle(chx - 3f, sideY, chx + 3f, sideY, chx, tipY, Theme.desc)
+            hits += Hit(fx, fy, fx + fieldW, fy + fieldH, inScroll = true) { button ->
+                if (button == 1) {
+                    if (!openDropdowns.add(rowKey)) openDropdowns.remove(rowKey)
+                    true
+                } else false
+            }
+        }
+
+        var cy = y + rowH
+        if (t > 0.001f) {
+            val listTop = cy + 3f * t
+            val fullH = BIND_ACTION_TAGS.size * 12f + 6f // select list: rows + 2 * pad
+            val shownH = fullH * t
+            if (ctx != null && shownH > 1f) {
+                // floor(origin) / ceil(end): no pixel row lost to truncation
+                val cx0 = floor(toRealX(x).toDouble())
+                val cy0 = floor(toRealY(listTop).toDouble())
+                val clip = ScreenRectangle(
+                    cx0.toInt(), cy0.toInt(),
+                    (ceil(toRealX(x + w).toDouble()) - cx0).toInt(),
+                    (ceil(toRealY(listTop + shownH).toDouble()) - cy0).toInt().coerceAtLeast(1),
+                )
+                ctx.scissorStack.push(clip)
+                try {
+                    // hits below the animated scissor bottom are not clickable yet
+                    val hitMark = hits.size
+                    drawSelectList(
+                        ctx, x, listTop, fx + fieldW - x, mx, my, BIND_ACTION_TAGS,
+                        isActive = { it == action.tag },
+                        onPick = { tag ->
+                            InputBind.BindAction.of(tag)?.let { value.set(value.get().copy(action = it)) }
+                            openDropdowns.remove(rowKey)
+                        },
+                        borderT = t, keyPrefix = "$rowKey:", multi = false,
+                        listWidth = fieldW,
+                    )
+                    if (t < 1f) {
+                        for (i in hitMark until hits.size) {
+                            hits[i].clipBottom = listTop + shownH
+                        }
+                    }
+                } finally {
+                    ctx.scissorStack.pop()
+                }
+            }
+            cy = listTop + shownH
+        }
+        return cy
+    }
+
+    // - Mutable string/regex list (MUTABLE_LIST) -
+
+    /**
+     * MUTABLE_LIST widget (textList/regexList, e.g. Spammer messages, BetterChat filters):
+     * the collapsed field shows the entry count; RMB reveals one text field per entry
+     * (keyed edit, commit on Enter/click-away, invalid regex patterns rejected) with an
+     * "x" remove badge, plus a "+" row that appends a new empty entry and focuses it.
+     * Mutations happen in place and are re-fired via [refireListValue]. Same reveal +
+     * measure/draw contract as [drawItemsChoose].
+     */
+    private fun drawMutableList(
+        ctx: GuiGraphicsExtractor?, value: MutableListValue<*, *>,
+        x: Float, y: Float, w: Float, mx: Float, my: Float,
+    ): Float {
+        val entries = value.get().toList()
+        val regex = value.innerType == Regex::class.java
+        val t = easeInOutCubic(dropdownProgress[value] ?: 0f)
+
+        var cy = drawListHead(
+            ctx, value.name, "${entries.size} item${if (entries.size == 1) "" else "s"}", t, x, y, w,
+        ) {
+            if (!openDropdowns.add(value)) openDropdowns.remove(value)
+        }
+
+        if (t > 0.001f) {
+            val listTop = cy + 3f * t
+            val rowH = 14f
+            val gap = 3f
+            val fullH = entries.size * (rowH + gap) + rowH // entry rows + the "+" row
+            val shownH = fullH * t
+            if (ctx != null && shownH > 1f) {
+                // floor(origin) / ceil(end): no pixel row lost to truncation
+                val cx0 = floor(toRealX(x).toDouble())
+                val cy0 = floor(toRealY(listTop).toDouble())
+                val clip = ScreenRectangle(
+                    cx0.toInt(), cy0.toInt(),
+                    (ceil(toRealX(x + w).toDouble()) - cx0).toInt(),
+                    (ceil(toRealY(listTop + shownH).toDouble()) - cy0).toInt().coerceAtLeast(1),
+                )
+                ctx.scissorStack.push(clip)
+                try {
+                    // hits below the animated scissor bottom are not clickable yet
+                    val hitMark = hits.size
+                    var ry = listTop
+                    for ((index, entry) in entries.withIndex()) {
+                        val text = (entry as? Regex)?.pattern ?: entry.toString()
+                        drawMutableListRow(ctx, value, index, text, regex, x, ry, w, mx, my)
+                        ry += rowH + gap
+                    }
+                    drawMutableListAddRow(ctx, value, regex, x, ry, w, mx, my)
+                    if (t < 1f) {
+                        for (i in hitMark until hits.size) {
+                            hits[i].clipBottom = listTop + shownH
+                        }
+                    }
+                } finally {
+                    ctx.scissorStack.pop()
+                }
+            }
+            cy = listTop + shownH
+        }
+        return cy
+    }
+
+    /** One entry of [drawMutableList]: a keyed text field + an "x" remove badge (LMB). */
+    @Suppress("LongParameterList")
+    private fun drawMutableListRow(
+        ctx: GuiGraphicsExtractor, value: MutableListValue<*, *>, index: Int, text: String,
+        regex: Boolean, x: Float, y: Float, w: Float, mx: Float, my: Float,
+    ) {
+        val rowH = 14f
+        val badge = 11f
+        val bx = x + w - badge
+        val fieldW = w - badge - 3f
+        val key = "mlist:" + System.identityHashCode(value) + ":" + index
+
+        // hover feedback of the "x" badge (badge -> lav lerp, like drawChosenRow)
+        val hovered = mx >= bx - 2f && mx <= x + w && my >= y && my <= y + rowH
+        val hKey = "$key:x"
+        if (hovered) hoveredListKey = hKey
+        val hoverT = easeInOutCubic(listHoverProgress[hKey] ?: 0f)
+
+        val focused = focusedFieldKey == key
+        val current = if (focused) editBuffer else text
+        ctx.drawRoundedRect(
+            x, y, x + fieldW, y + rowH, 5f, Theme.field,
+            if (focused) Theme.lav else Theme.rowBorder, 1f,
+        )
+        val caret = if (focused && System.currentTimeMillis() / 500 % 2 == 0L) "_" else ""
+        val display = clipFieldText(current + caret, FONT_CTRL, fieldW - 8f)
+        val textH = lineHeight(WatermarkFont.TEXT, FONT_CTRL)
+        drawText(
+            ctx, WatermarkFont.TEXT, display, x + 4f, y + (rowH - textH) / 2f, FONT_CTRL,
+            if (current.isEmpty() && !focused) Theme.dim else Theme.white,
+        )
+
+        val byy = y + (rowH - badge) / 2f
+        ctx.drawRoundedRect(bx, byy, bx + badge, byy + badge, 3f,
+            lerpColor(Theme.badge, Theme.lav, hoverT), null)
+        val xW = textWidth(WatermarkFont.TEXT, "x", FONT_CTRL)
+        drawText(ctx, WatermarkFont.TEXT, "x", bx + (badge - xW) / 2f, byy + (badge - textH) / 2f,
+            FONT_CTRL, lerpColor(Theme.white, Theme.lavDark, hoverT))
+
+        hits += Hit(x, y, x + fieldW, y + rowH, inScroll = true) { button ->
+            if (button == 0) {
+                beginKeyedEdit(key, text) { commitMutableListEntry(value, index, it, regex) }
+                true
+            } else false
+        }
+        hits += Hit(bx - 2f, y, x + w, y + rowH, inScroll = true) { button ->
+            if (button == 0) { removeListEntry(value, index); true } else false
+        }
+    }
+
+    /** The "+" row of [drawMutableList]: appends a new empty entry and focuses it (LMB). */
+    private fun drawMutableListAddRow(
+        ctx: GuiGraphicsExtractor, value: MutableListValue<*, *>, regex: Boolean,
+        x: Float, y: Float, w: Float, mx: Float, my: Float,
+    ) {
+        val rowH = 14f
+        val hovered = mx >= x && mx <= x + w && my >= y && my <= y + rowH
+        val hKey = "mlistadd:" + System.identityHashCode(value)
+        if (hovered) hoveredListKey = hKey
+        val hoverT = easeInOutCubic(listHoverProgress[hKey] ?: 0f)
+
+        ctx.drawRoundedRect(x, y, x + w, y + rowH, 5f, Theme.listBg,
+            lerpColor(Theme.rowBorder, Theme.lav, hoverT), 1f)
+        val textH = lineHeight(WatermarkFont.TEXT, FONT_CTRL)
+        val plusW = textWidth(WatermarkFont.TEXT, "+", FONT_CTRL)
+        drawText(ctx, WatermarkFont.TEXT, "+", x + (w - plusW) / 2f, y + (rowH - textH) / 2f,
+            FONT_CTRL, lerpColor(Theme.desc, Theme.lav, hoverT))
+
+        hits += Hit(x, y, x + w, y + rowH, inScroll = true) { button ->
+            if (button == 0) { addListEntry(value, regex); true } else false
+        }
+    }
+
+    /**
+     * Commits one entry edit: regex entries reject invalid patterns (the old entry stays,
+     * like the plain regex text field); unchanged text is skipped. List payloads are
+     * indexed in place; set payloads swap the element (remove + add).
+     */
+    @Suppress("UNCHECKED_CAST")
+    private fun commitMutableListEntry(value: MutableListValue<*, *>, index: Int, text: String, regex: Boolean) {
+        val element: Any = if (regex) {
+            try {
+                Regex(text)
+            } catch (e: Throwable) {
+                logger.warn("LeetClickGui: invalid regex for ${value.name}: ${e.message}")
+                return
+            }
+        } else {
+            text
+        }
+        val coll = value.get() as MutableCollection<Any>
+        val old = coll.elementAtOrNull(index) ?: return
+        if (old == element) return
+        if (coll is MutableList<*>) {
+            (coll as MutableList<Any>)[index] = element
+        } else {
+            coll.remove(old)
+            coll.add(element)
+        }
+        refireListValue(value)
+    }
+
+    /** Removes the [index]-th entry of a MUTABLE_LIST value (list: by index, set: by element). */
+    @Suppress("UNCHECKED_CAST")
+    private fun removeListEntry(value: MutableListValue<*, *>, index: Int) {
+        val coll = value.get() as MutableCollection<Any>
+        if (coll is MutableList<*>) {
+            if (index !in coll.indices) return
+            (coll as MutableList<Any>).removeAt(index)
+        } else {
+            val old = coll.elementAtOrNull(index) ?: return
+            coll.remove(old)
+        }
+        refireListValue(value)
+    }
+
+    /** Appends a new empty entry to a MUTABLE_LIST value, then focuses its row for typing. */
+    @Suppress("UNCHECKED_CAST")
+    private fun addListEntry(value: MutableListValue<*, *>, regex: Boolean) {
+        val element: Any = if (regex) Regex("") else ""
+        (value.get() as MutableCollection<Any>).add(element)
+        refireListValue(value)
+        val index = value.get().size - 1
+        val key = "mlist:" + System.identityHashCode(value) + ":" + index
+        beginKeyedEdit(key, "") { commitMutableListEntry(value, index, it, regex) }
+    }
+
+    // - File setting (FILE) -
+
+    /**
+     * FILE setting: badge row with the current file name (clipped from the left to fit).
+     * LMB opens the SAME native TinyFileDialogs dialog [FileValue] defines for its dialog
+     * mode (a cancelled dialog is an empty selection = no-op); RMB resets to the default.
+     */
+    private fun drawFileRow(ctx: GuiGraphicsExtractor?, value: FileValue, x: Float, y: Float, w: Float): Float {
+        val nameH = lineHeight(WatermarkFont.TEXT, FONT_SET)
+        val badgeH = 13f
+        val rowH = maxOf(nameH, badgeH)
+
+        if (ctx != null) {
+            drawText(ctx, WatermarkFont.TEXT, value.name, x, y + (rowH - nameH) / 2f, FONT_SET, Theme.white)
+
+            val maxBadgeW = minOf(CTRL_W + 30f, w * 0.6f)
+            val label = clipFieldText(value.get().name.ifEmpty { "?" }, FONT_CTRL, maxBadgeW - 12f)
+            val badgeW = textWidth(WatermarkFont.TEXT, label, FONT_CTRL) + 12f
+            val bx = x + w - badgeW
+            val byy = y + (rowH - badgeH) / 2f
+            ctx.drawRoundedRect(bx, byy, bx + badgeW, byy + badgeH, 4f, Theme.badge, null)
+            val textH = lineHeight(WatermarkFont.TEXT, FONT_CTRL)
+            drawText(ctx, WatermarkFont.TEXT, label, bx + 6f, byy + (badgeH - textH) / 2f, FONT_CTRL, Theme.white)
+
+            hits += Hit(bx, byy, bx + badgeW, byy + badgeH, inScroll = true) { button ->
+                when (button) {
+                    0 -> { openFileDialog(value); true }
+                    1 -> { value.restore(); true }
+                    else -> false
+                }
+            }
+        }
+        return y + rowH
+    }
+
+    /** Opens the native file dialog of [value]'s dialog mode and applies the first pick. */
+    private fun openFileDialog(value: FileValue) {
+        try {
+            val path = value.dialogMode.selectFiles(value.supportedExtensions).firstOrNull() ?: return
+            value.set(File(path))
+        } catch (e: Throwable) {
+            logger.warn("LeetClickGui: file dialog for ${value.name} failed: ${e.message}")
+        }
+    }
+
+    // - Vector settings (VECTOR3_I / VECTOR3_D / VECTOR2_F) -
+
+    /**
+     * Vector setting: one row of 2-3 compact numeric fields (X, Y, Z) in the text-field
+     * look. Each field is a keyed edit target (per-axis keys, commit on Enter/click-away);
+     * invalid input is rejected and keeps the old value, int axes round.
+     */
+    private fun drawVecFields(ctx: GuiGraphicsExtractor?, value: Value<*>, x: Float, y: Float, w: Float): Float {
+        val nameH = lineHeight(WatermarkFont.TEXT, FONT_SET)
+        val fieldH = 14f
+        val rowH = maxOf(nameH, fieldH)
+        val axes = if (value.valueType == ValueType.VECTOR2_F) 2 else 3
+        val gap = 3f
+        val fieldW = (minOf(CTRL_W, w * 0.55f) - gap * (axes - 1)) / axes
+        val axisLetters = arrayOf("X", "Y", "Z")
+
+        if (ctx != null) {
+            drawText(ctx, WatermarkFont.TEXT, value.name, x, y + (rowH - nameH) / 2f, FONT_SET, Theme.white)
+            val textH = lineHeight(WatermarkFont.TEXT, FONT_CTRL)
+            for (axis in 0 until axes) {
+                val fx = x + w - fieldW * (axes - axis) - gap * (axes - 1 - axis)
+                val fy = y + (rowH - fieldH) / 2f
+                val key = "vec:" + System.identityHashCode(value) + ":" + axis
+                val focused = focusedFieldKey == key
+                val current = if (focused) editBuffer else vecAxisText(value, axis)
+                ctx.drawRoundedRect(
+                    fx, fy, fx + fieldW, fy + fieldH, 5f, Theme.field,
+                    if (focused) Theme.lav else Theme.rowBorder, 1f,
+                )
+                val letter = axisLetters[axis]
+                val letterW = textWidth(WatermarkFont.TEXT, "$letter ", FONT_CTRL)
+                drawText(ctx, WatermarkFont.TEXT, letter, fx + 3f, fy + (fieldH - textH) / 2f,
+                    FONT_CTRL, Theme.dim)
+                val caret = if (focused && System.currentTimeMillis() / 500 % 2 == 0L) "_" else ""
+                val display = clipFieldText(current + caret, FONT_CTRL, fieldW - 6f - letterW)
+                drawText(ctx, WatermarkFont.TEXT, display, fx + 3f + letterW,
+                    fy + (fieldH - textH) / 2f, FONT_CTRL, Theme.white)
+
+                hits += Hit(fx, fy, fx + fieldW, fy + fieldH, inScroll = true) { button ->
+                    if (button == 0) {
+                        beginKeyedEdit(key, vecAxisText(value, axis)) { commitVecAxis(value, axis, it) }
+                        true
+                    } else false
+                }
+            }
+        }
+        return y + rowH
+    }
+
+    /** Current text of one vector axis (ints plain, floats/doubles via [fmtAxis]). */
+    private fun vecAxisText(value: Value<*>, axis: Int): String = when (val v = value.get()) {
+        is Vec3i -> when (axis) { 0 -> v.x.toString(); 1 -> v.y.toString(); else -> v.z.toString() }
+        is Vec3 -> when (axis) { 0 -> fmtAxis(v.x); 1 -> fmtAxis(v.y); else -> fmtAxis(v.z) }
+        is Vector2fc -> fmtAxis((if (axis == 0) v.x() else v.y()).toDouble())
+        else -> "0"
+    }
+
+    /** Compact axis display: integers without decimals, others trimmed to two decimals. */
+    private fun fmtAxis(v: Double): String =
+        if (v == floor(v) && abs(v) < 1e9) {
+            v.toLong().toString()
+        } else {
+            "%.2f".format(v).trimEnd('0').trimEnd('.')
+        }
+
+    /** Parses [text] into axis [axis] of [value]; invalid input keeps the old value. */
+    @Suppress("UNCHECKED_CAST")
+    private fun commitVecAxis(value: Value<*>, axis: Int, text: String) {
+        val parsed = text.trim().toDoubleOrNull() ?: return
+        when (val v = value.get()) {
+            is Vec3i -> {
+                val n = parsed.roundToInt()
+                if (n == when (axis) { 0 -> v.x; 1 -> v.y; else -> v.z }) return
+                val nv = when (axis) {
+                    0 -> Vec3i(n, v.y, v.z)
+                    1 -> Vec3i(v.x, n, v.z)
+                    else -> Vec3i(v.x, v.y, n)
+                }
+                (value as Value<Vec3i>).set(nv)
+            }
+            is Vec3 -> {
+                if (parsed == when (axis) { 0 -> v.x; 1 -> v.y; else -> v.z }) return
+                val nv = when (axis) {
+                    0 -> Vec3(parsed, v.y, v.z)
+                    1 -> Vec3(v.x, parsed, v.z)
+                    else -> Vec3(v.x, v.y, parsed)
+                }
+                (value as Value<Vec3>).set(nv)
+            }
+            is Vector2fc -> {
+                val f = parsed.toFloat()
+                if (f == (if (axis == 0) v.x() else v.y())) return
+                val nv = if (axis == 0) Vector2f(f, v.y()) else Vector2f(v.x(), f)
+                (value as Value<Vector2fc>).set(nv)
+            }
+            else -> Unit
+        }
+    }
+
+    // - Mutable group list (GROUP_LIST) -
+
+    /**
+     * Head of one [MutableGroupListValueGroup] entry: a dim "#N" label and a "-" remove
+     * badge (LMB, only while more than one entry exists - mirrors GroupListSetting.svelte).
+     */
+    @Suppress("LongParameterList")
+    private fun drawGroupEntryHead(
+        ctx: GuiGraphicsExtractor?, canRemove: Boolean, index: Int, hKey: String,
+        x: Float, y: Float, w: Float, mx: Float, my: Float, onRemove: () -> Unit,
+    ): Float {
+        val rowH = 11f
+        if (ctx != null) {
+            val textH = lineHeight(WatermarkFont.TEXT, FONT_CTRL)
+            drawText(ctx, WatermarkFont.TEXT, "#${index + 1}", x, y + (rowH - textH) / 2f,
+                FONT_CTRL, Theme.dim)
+            if (canRemove) {
+                val hovered = mx >= x + w - 13f && mx <= x + w && my >= y && my <= y + rowH
+                if (hovered) hoveredListKey = hKey
+                val hoverT = easeInOutCubic(listHoverProgress[hKey] ?: 0f)
+                val badge = 11f
+                val bx = x + w - badge
+                val byy = y + (rowH - badge) / 2f
+                ctx.drawRoundedRect(bx, byy, bx + badge, byy + badge, 3f,
+                    lerpColor(Theme.badge, Theme.lav, hoverT), null)
+                val mW = textWidth(WatermarkFont.TEXT, "-", FONT_CTRL)
+                drawText(ctx, WatermarkFont.TEXT, "-", bx + (badge - mW) / 2f,
+                    byy + (badge - textH) / 2f, FONT_CTRL, lerpColor(Theme.white, Theme.lavDark, hoverT))
+                hits += Hit(bx - 2f, y, x + w, y + rowH, inScroll = true) { button ->
+                    if (button == 0) { onRemove(); true } else false
+                }
+            }
+        }
+        return y + rowH
+    }
+
+    /**
+     * Removes the [index]-th entry of a GROUP_LIST: [ValueGroup.drop] unhooks it from the
+     * config tree, then the live entry list (exposed read-only as `entries`) is shrunk.
+     * Never removes the last entry (the group's API requires >= 1).
+     */
+    @Suppress("UNCHECKED_CAST")
+    private fun removeGroupEntry(group: MutableGroupListValueGroup<*>, index: Int) {
+        if (group.entries.size <= 1) return
+        val entry = group.entries.getOrNull(index) ?: return
+        group.drop(entry)
+        (group.entries as MutableList<ValueGroup>).removeAt(index)
     }
 
     // - Color setting: swatch row + full HSV/alpha picker -
@@ -2316,6 +3400,18 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             return true
         }
 
+        // wheel over an open registry/items picker list scrolls the LIST, not the pane
+        val vmx = toVirtualX(mouseX.toFloat())
+        val vmy = toVirtualY(mouseY.toFloat())
+        for (region in listScrollRegions) {
+            if (vmx >= region.x0 && vmx <= region.x1 && vmy >= region.y0 && vmy <= region.y1) {
+                val cur = listScrollOffsets[region.key] ?: 0f
+                listScrollOffsets[region.key] =
+                    (cur - verticalAmount.toFloat() * REG_ROW_H).coerceIn(0f, region.maxOff)
+                return true
+            }
+        }
+
         // smooth scroll: the wheel moves the TARGET; drawGui eases scrollY towards it
         scrollTarget = (scrollTarget - verticalAmount.toFloat() * 24f).coerceIn(0f, maxScroll())
         return true
@@ -2352,7 +3448,7 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         }
 
         // text field editing (buffer-based; commit on Enter, cancel on Escape)
-        if (focusedField != null) {
+        if (focusedFieldKey != null) {
             when (key) {
                 GLFW.GLFW_KEY_BACKSPACE -> if (editBuffer.isNotEmpty()) editBuffer = editBuffer.dropLast(1)
                 GLFW.GLFW_KEY_ENTER -> commitEdit()
@@ -2400,7 +3496,7 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         val ch = codepoint.toChar()
         if (ch.isISOControl()) return false
 
-        focusedField?.let {
+        if (focusedFieldKey != null) {
             editBuffer += ch
             return true
         }
