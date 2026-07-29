@@ -26,6 +26,7 @@ import net.ccbluex.liquidbounce.render.ClientRenderPipelines
 import net.ccbluex.liquidbounce.render.ClientUniformDefine
 import net.ccbluex.liquidbounce.render.createRenderPass
 import net.ccbluex.liquidbounce.render.engine.LazyRenderTargetHolder
+import net.ccbluex.liquidbounce.utils.client.logger
 import net.ccbluex.liquidbounce.utils.client.mc
 import net.ccbluex.liquidbounce.utils.render.clearColor
 import net.ccbluex.liquidbounce.utils.render.writeStd140
@@ -38,14 +39,14 @@ import net.ccbluex.liquidbounce.utils.render.writeStd140
  * Per frame, driven by the mixin hooks in
  * `net.ccbluex.liquidbounce.injection.mixins.minecraft.render.MixinGameRendererBurningHands`:
  *
- * 1. [beginMaskCapture] clears the window-sized HAND_MASK target (color + depth) and points
+ * 1. Vanilla draws the hands to the main framebuffer itself (its own
+ *    `renderAllFeatures` + `endBatch` after `renderItemInHand`).
+ * 2. [beginMaskCapture] then clears the window-sized HAND_MASK target (color + depth) and points
  *    [RenderSystem.outputColorTextureOverride] / [RenderSystem.outputDepthTextureOverride] at it.
- *    Vanilla's already-submitted hand nodes are then flushed via
- *    `FeatureRenderDispatcher.renderAllFeatures()` — `RenderType` honors the overrides, so the
- *    hands are rasterized into HAND_MASK instead of the main framebuffer. [endMaskCapture]
- *    restores the overrides.
- * 2. The mixin re-submits the hands with a stashed [com.mojang.blaze3d.vertex.PoseStack] copy
- *    and flushes again (overrides cleared) so they still land on the main framebuffer.
+ *    The mixin re-submits the hands with a stashed [com.mojang.blaze3d.vertex.PoseStack] copy and
+ *    flushes via `FeatureRenderDispatcher.renderAllFeatures()` — `RenderType` honors the
+ *    overrides, so this second copy is rasterized into HAND_MASK with the same matrices vanilla
+ *    just used for the on-screen copy. [endMaskCapture] restores the overrides.
  * 3. [runPasses] executes the shader chain, all fullscreen triangle-pairs (`draw(0, 6)`):
  *    glow (HAND_MASK -> GLOW_BUFFER, radial fire halo) ->
  *    trail (GLOW_BUFFER + previous trail -> next trail, ping-pong TRAIL_A/TRAIL_B with decay) ->
@@ -75,6 +76,7 @@ object BurningHandsRenderer {
 
     private var trailValid = false
     private var writeTrailA = true
+    private var failureLogged = false
 
     /** Trail decay is hardcoded in the source (not exposed as a setting). */
     private const val TRAIL_DECAY = 0.94f
@@ -203,8 +205,12 @@ object BurningHandsRenderer {
                 }
 
             writeTrailA = !writeTrailA
-        } catch (@Suppress("SwallowedException") t: Throwable) {
+        } catch (t: Throwable) {
             trailValid = false
+            if (!failureLogged) {
+                failureLogged = true
+                logger.error("BurningHands pass failed — the fire effect is disabled until the next reset", t)
+            }
         } finally {
             endMaskCapture()
         }
@@ -215,6 +221,7 @@ object BurningHandsRenderer {
     fun reset() {
         trailValid = false
         writeTrailA = true
+        failureLogged = false
         endMaskCapture()
     }
 

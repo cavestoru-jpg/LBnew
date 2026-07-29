@@ -35,8 +35,9 @@ build/deploy workflow changes.
   Shader ESP section.
 - `render/ModuleBurningHands.kt` + `render/burninghands/BurningHandsRenderer.kt` —
   Burning Hands fire glow/trail around first-person hands (exploit-client port,
-  render-only). Capture hook: `MixinGameRendererBurningHands` (re-rasterizes the
-  vanilla hand submit-nodes into an offscreen mask FBO via
+  render-only). Capture hook: `MixinGameRendererBurningHands` (after vanilla's own
+  hand flush in `renderLevel`, re-submits the hands with a stashed pose and
+  rasterizes them into an offscreen mask FBO via
   `RenderSystem.outputColorTextureOverride`, then glow→trail→composite passes).
   Shaders: `shaders/burninghands/`, pipelines `BurnGlow/BurnTrail/BurnComposite`,
   UBO `BURN_DATA`.
