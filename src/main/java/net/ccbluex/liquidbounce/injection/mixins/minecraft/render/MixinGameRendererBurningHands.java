@@ -56,10 +56,13 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  *    ({@code minecraft.getEntityRenderDispatcher().getPackedLightCoords(player, tickDelta)}),
  *    but submitting into the module's PRIVATE {@code SubmitNodeStorage}. The stored pose copies
  *    are therefore byte-identical to vanilla's.
- * 3. AFTER vanilla's own hand flush in {@code renderLevel} (the {@code renderAllFeatures} +
- *    {@code endBatch} pair that follows {@code renderItemInHand} and the screen effects), flush
- *    the private storage through the module's private {@code FeatureRenderDispatcher} with the
- *    output overrides pointing at HAND_MASK, then run the glow -> trail -> composite passes.
+ * 3. IMMEDIATELY BEFORE vanilla's own {@code renderAllFeatures} invoke in {@code renderLevel}
+ *    (state bit-identical to vanilla's hand rasterization — model-view stack untouched since
+ *    {@code renderItemInHand}'s pop, HUD 3D projection set just before the hand section):
+ *    flush the private storage through the module's private {@code FeatureRenderDispatcher}
+ *    with the output overrides pointing at HAND_MASK.
+ * 4. AFTER vanilla's flush + {@code endBatch} (hands on screen): run the
+ *    glow -> trail -> composite passes onto the main framebuffer.
  *    Vanilla draws the on-screen hands entirely by itself — no custom re-draw on the main
  *    framebuffer.
  */
@@ -119,13 +122,25 @@ public abstract class MixinGameRendererBurningHands {
     }
 
     @Inject(method = "renderLevel", at = @At(value = "INVOKE",
-            target = "Lnet/minecraft/client/renderer/MultiBufferSource$BufferSource;endBatch()V",
-            shift = At.Shift.AFTER))
-    private void liquidbounce$burningHandsCapture(DeltaTracker deltaTracker, CallbackInfo ci) {
+            target = "Lnet/minecraft/client/renderer/feature/FeatureRenderDispatcher;renderAllFeatures()V"))
+    private void liquidbounce$burningHandsCaptureMask(DeltaTracker deltaTracker, CallbackInfo ci) {
         if (!BurningHandsRenderer.canCapture()) {
             BurningHandsRenderer.clearCapturedGeometry();
             return;
         }
-        BurningHandsRenderer.flushCapturedGeometry(this.gameRenderState);
+        // Immediately before vanilla's own hand flush: the RenderSystem model-view stack and
+        // the HUD 3D projection are exactly what vanilla's hand rasterization is about to use.
+        BurningHandsRenderer.captureMask(this.gameRenderState);
+    }
+
+    @Inject(method = "renderLevel", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/client/renderer/MultiBufferSource$BufferSource;endBatch()V",
+            shift = At.Shift.AFTER))
+    private void liquidbounce$burningHandsComposite(DeltaTracker deltaTracker, CallbackInfo ci) {
+        if (!BurningHandsRenderer.canCapture()) {
+            return;
+        }
+        // Vanilla's hands are on screen, the mask is captured: glow -> trail -> composite.
+        BurningHandsRenderer.runPasses();
     }
 }

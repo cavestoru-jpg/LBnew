@@ -127,12 +127,15 @@ object BurningHandsRenderer {
         ).also { featureDispatcher = it }
 
     /**
-     * Flushes the captured hand nodes into HAND_MASK (output overrides) and runs the
-     * glow -> trail -> composite chain onto the main framebuffer. Called by the mixin
-     * right after vanilla's own hand flush in `renderLevel`.
+     * Flushes the captured hand nodes into HAND_MASK (output overrides).
+     * Called by the mixin immediately BEFORE vanilla's own
+     * `FeatureRenderDispatcher.renderAllFeatures()` invoke in `renderLevel`, so the
+     * RenderSystem model-view stack and the HUD 3D projection are bit-identical to what
+     * vanilla's hand rasterization is about to use. [runPasses] is invoked separately,
+     * after vanilla's flush.
      */
     @JvmStatic
-    fun flushCapturedGeometry(gameRenderState: GameRenderState) {
+    fun captureMask(gameRenderState: GameRenderState) {
         if (!canCapture()) {
             submitStorage.clear()
             return
@@ -147,7 +150,6 @@ object BurningHandsRenderer {
         } finally {
             endMaskCapture()
         }
-        runPasses()
     }
 
     /** Drops captured nodes without rendering (capture aborted this frame). */
