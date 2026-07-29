@@ -69,6 +69,15 @@ sealed class ClientShaders(val type: ShaderType) : ShaderSource {
         @JvmField
         val KillWave = "kill_wave"("shaders/kill_effect/wave.vsh")
 
+        @JvmField
+        val BurnGlow = "burn_glow"("shaders/burninghands/burn_glow.vsh")
+
+        @JvmField
+        val BurnTrail = "burn_trail"("shaders/burninghands/burn_trail.vsh")
+
+        @JvmField
+        val BurnComposite = "burn_composite"("shaders/burninghands/burn_composite.vsh")
+
     }
 
     object Fragment : ClientShaders(ShaderType.FRAGMENT) {
@@ -129,6 +138,15 @@ sealed class ClientShaders(val type: ShaderType) : ShaderSource {
 
         @JvmField
         val HawenOutline = "hawen_outline"("shaders/hawenesp/outline.fsh")
+
+        @JvmField
+        val BurnGlow = "burn_glow"("shaders/burninghands/burn_glow.fsh")
+
+        @JvmField
+        val BurnTrail = "burn_trail"("shaders/burninghands/burn_trail.fsh")
+
+        @JvmField
+        val BurnComposite = "burn_composite"("shaders/burninghands/burn_composite.fsh")
 
     }
 

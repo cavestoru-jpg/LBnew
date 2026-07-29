@@ -25,6 +25,8 @@ import com.mojang.blaze3d.pipeline.ColorTargetState
 import com.mojang.blaze3d.pipeline.DepthStencilState
 import com.mojang.blaze3d.pipeline.RenderPipeline
 import com.mojang.blaze3d.platform.CompareOp
+import com.mojang.blaze3d.platform.DestFactor
+import com.mojang.blaze3d.platform.SourceFactor
 import com.mojang.blaze3d.shaders.UniformType
 import com.mojang.blaze3d.vertex.DefaultVertexFormat
 import com.mojang.blaze3d.vertex.VertexFormat
@@ -512,6 +514,61 @@ object ClientRenderPipelines {
         // Straight (non-premultiplied) alpha: the shader emits vec4(rgb, a).
         withColorTargetState(ColorTargetState(BlendFunction.TRANSLUCENT))
         withDepthStencilState(optional())
+    }
+
+    /**
+     * BurningHands (exploit-client port): REPLACE blend — the pass fully overwrites the
+     * offscreen target (ONE/ZERO, ONE/ZERO), used by the glow and trail passes.
+     */
+    private val BURN_REPLACE_BLEND =
+        BlendFunction(SourceFactor.ONE, DestFactor.ZERO, SourceFactor.ONE, DestFactor.ZERO)
+
+    /**
+     * BurningHands (exploit-client port): additive composite onto the main framebuffer —
+     * color accumulates (`ONE, ONE`), destination alpha is preserved (`ZERO, ONE`).
+     */
+    private val BURN_ADDITIVE_BLEND =
+        BlendFunction(SourceFactor.ONE, DestFactor.ONE, SourceFactor.ZERO, DestFactor.ONE)
+
+    private fun RenderPipeline.Builder.burnSnippet() {
+        // Fullscreen triangle-pair drawn from gl_VertexID — no vertex buffer required.
+        withVertexFormat(DefaultVertexFormat.EMPTY, VertexFormat.Mode.TRIANGLES)
+        withUniformBuffer(ClientUniformDefine.BURN_DATA)
+        withCull(false)
+        withDepthStencilState(optional())
+    }
+
+    @JvmField
+    val BurnGlow = newPipeline("burninghands/burn_glow") {
+        withVertexShader(ClientShaders.Vertex.BurnGlow)
+        withFragmentShader(ClientShaders.Fragment.BurnGlow)
+        burnSnippet()
+        withSampler("HandSampler")
+        withSampler("MaskSampler")
+        withColorTargetState(ColorTargetState(BURN_REPLACE_BLEND))
+    }
+
+    @JvmField
+    val BurnTrail = newPipeline("burninghands/burn_trail") {
+        withVertexShader(ClientShaders.Vertex.BurnTrail)
+        withFragmentShader(ClientShaders.Fragment.BurnTrail)
+        burnSnippet()
+        withSampler("TrailSampler")
+        withSampler("GlowSampler")
+        withSampler("HandSampler")
+        withSampler("MaskSampler")
+        withColorTargetState(ColorTargetState(BURN_REPLACE_BLEND))
+    }
+
+    @JvmField
+    val BurnComposite = newPipeline("burninghands/burn_composite") {
+        withVertexShader(ClientShaders.Vertex.BurnComposite)
+        withFragmentShader(ClientShaders.Fragment.BurnComposite)
+        burnSnippet()
+        withSampler("MaskSampler")
+        withSampler("GlowSampler")
+        withSampler("TrailSampler")
+        withColorTargetState(ColorTargetState(BURN_ADDITIVE_BLEND))
     }
 
     @JvmField

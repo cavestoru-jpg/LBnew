@@ -40,6 +40,14 @@ enum class ClientUniformDefine(val uboName: String, val size: Int) {
     HAWEN_COMPOSITE("HawenCompositeData", std140Size { vec4 + vec4 + vec4 }),
     HAWEN_KAWASE("KawaseBlurData", std140Size { vec4 }),
     HAWEN_OUTLINE("HawenOutlineData", std140Size { vec4 + vec4 }),
+    /**
+     * BurningHands (exploit-client port): Screen(w, h, time, fillMode),
+     * GlowParams(radius, strength, speed, colorMix),
+     * TrailParams(decay, flameHeight, flowSpeed, trailStrength),
+     * FireParams(r, g, b, glowStrength). Keep this exact order — the GLSL block
+     * `BurnData` in the burninghands .fsh files is verbatim from the source.
+     */
+    BURN_DATA("BurnData", std140Size { vec4 + vec4 + vec4 + vec4 }),
     ;
 
     fun label(): String = "${LiquidBounce.CLIENT_NAME} Uniform ${this.uboName} (${this.size}b)"

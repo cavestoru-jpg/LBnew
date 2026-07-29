@@ -213,6 +213,7 @@ import net.ccbluex.liquidbounce.features.module.modules.render.ModuleBetterInven
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleBlockESP
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleBlockOutline
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleBreadcrumbs
+import net.ccbluex.liquidbounce.features.module.modules.render.ModuleBurningHands
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleChams
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleClickGui
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleCombineMobs
@@ -673,6 +674,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleBlockESP,
             ModuleBlockOutline,
             ModuleBreadcrumbs,
+            ModuleBurningHands,
             ModuleCameraClip,
             ModuleClickGui,
             ModuleDamageParticles,
