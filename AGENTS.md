@@ -11,8 +11,8 @@ build/deploy workflow changes.
 - Deploy: copy `build\libs\LBnew-0.38.1.jar` into the Prism mods folder
   (path in Deploy) and tell the user to relaunch. Runtime logs:
   `C:/Users/caves/AppData/Roaming/PrismLauncher/instances/LB/minecraft/logs/latest.log`.
-- Git: conventional scoped commits; push to `origin main` only when the user
-  asks; ALWAYS ask before any git mutation (see the Git section).
+- Git: conventional scoped commits; ask before committing, then push to
+  `origin main` AUTOMATICALLY — no second confirmation (see the Git section).
 - Custom ("ours") modules: see the map below. Ports come from source trees
   in `C:\Users\caves\Music\` (paths in the Porting section).
 - Grim-safety is a HARD requirement for anything that sends packets. Grim
@@ -131,15 +131,17 @@ newer than your build.
 ## Git
 
 - Remotes: `origin` = GitHub (`cavestoru-jpg/LBnew`), `gitlab` = GitLab
-  (`cavestoru-jpg/lb`). Push to `origin main` when the user asks to push;
-  push to `gitlab` only when explicitly requested.
+  (`cavestoru-jpg/lb`). **Push to `origin main` automatically** once a commit
+  exists — do NOT ask (user's rule, 2026-07-31). Push to `gitlab` ONLY when
+  explicitly requested.
 - Commit style (match history): conventional, scoped — `feat(ModuleName): ...`,
   `fix(ModuleName): ...`, `docs(AGENTS): ...`, `chore: ...`. One commit per
   logical change (e.g. module port, hardening pass, docs) — do not bundle
   unrelated modules into one commit.
-- The user expects finished work to end committed and pushed — but ask
-  before every `git commit`/`git push` (rule of this workspace), even if
-  they approved it for a previous task.
+- The user expects finished work to end committed and pushed. Ask before every
+  `git commit` (rule of this workspace), even if they approved it for a previous
+  task — but once the commit is made, `git push origin main` follows without a
+  second confirmation.
 
 ## Splitting large modules for parallel agent work
 
