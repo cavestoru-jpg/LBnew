@@ -18,7 +18,9 @@
  */
 package net.ccbluex.liquidbounce.render.burninghands
 
+import com.mojang.blaze3d.ProjectionType
 import com.mojang.blaze3d.buffers.GpuBuffer
+import com.mojang.blaze3d.buffers.GpuBufferSlice
 import com.mojang.blaze3d.pipeline.TextureTarget
 import com.mojang.blaze3d.systems.RenderSystem
 import com.mojang.blaze3d.textures.FilterMode
@@ -36,24 +38,25 @@ import net.ccbluex.liquidbounce.utils.render.writeStd140
 import net.minecraft.client.renderer.SubmitNodeStorage
 import net.minecraft.client.renderer.feature.FeatureRenderDispatcher
 import net.minecraft.client.renderer.state.GameRenderState
+import org.joml.Matrix4f
+import org.joml.Matrix4fc
 
 /**
  * FBO orchestration for [ModuleBurningHands] — a port of the exploit client's
  * `BurningHandsRenderer` + `BurningHandsPipeline` (fire glow/trail around the
  * first-person hands and held items).
  *
- * Capture via own submit + own flush: vanilla draws the on-screen hands by itself;
- * the mixin submits an identical second copy (same pose object, same light) into
- * [submitStorage], and after vanilla's hand rasterization this renderer flushes the
- * private storage into HAND_MASK through a private [FeatureRenderDispatcher] with the
- * output overrides set (the module's OWN `endBatch` honors the overrides — proven —
- * while vanilla's own hand rasterization in this runtime ignores them). Per frame:
+ * Capture via own submit + own flush: vanilla draws the on-screen hands by itself; the mixin
+ * submits an identical second copy (same pose object, same light) into [submitStorage], and
+ * after vanilla's hand rasterization this renderer flushes the private storage into HAND_MASK
+ * through a private [FeatureRenderDispatcher] with the output overrides set. Per frame:
  *
  * 1. [flushCapturedGeometry] clears the window-sized HAND_MASK target (color + depth),
  *    points [RenderSystem.outputColorTextureOverride] /
  *    [RenderSystem.outputDepthTextureOverride] at it, flushes [submitStorage]
- *    (`renderAllFeatures` builds the meshes, `endBatch` rasterizes them into the mask),
- *    and restores the overrides.
+ *    (`renderAllFeatures` builds the meshes, `endBatch` rasterizes them into the mask)
+ *    under the camera rotation matrix (see [vanillaModelView] — without it the copy is
+ *    locked to the world instead of the camera), and restores the overrides.
  * 2. [runPasses] executes the shader chain, all fullscreen triangle-pairs (`draw(0, 6)`):
  *    blit is skipped (vanilla's hands are already on screen) — glow (HAND_MASK ->
  *    GLOW_BUFFER, radial fire halo) ->
@@ -106,6 +109,24 @@ object BurningHandsRenderer {
     private var writeTrailA = true
     private var failureLogged = false
 
+    /**
+     * The camera rotation matrix (`CameraRenderState.viewRotationMatrix`) that vanilla passes
+     * to `GameRenderer.renderItemInHand`, captured by the mixin at the hand submit.
+     *
+     * `renderItemInHand` bakes its INVERSE into the hand pose (`poseStack.mulPose(R.invert())`)
+     * and compensates by multiplying the model-view stack with R — but it pops that push
+     * immediately after the submit, well before the geometry is rasterized. Our flush must
+     * therefore supply R itself: without it the captured hands keep an uncancelled R⁻¹ and
+     * end up locked to the world instead of to the camera (they coincide with the real hands
+     * only where R is the identity, i.e. yaw 180 / pitch 0).
+     *
+     * Reading the model-view at the rasterization point does NOT work — it is the identity
+     * there (measured), which is exactly why the previous approach was a no-op.
+     */
+    private var vanillaModelView: Matrix4f? = null
+    private var vanillaProjection: GpuBufferSlice? = null
+    private var vanillaProjectionType: ProjectionType? = null
+
     /** One-shot checkpoint messages (re-armed on [reset]) so a silent death is visible once. */
     private val checkpointsLogged = HashSet<String>()
 
@@ -113,6 +134,18 @@ object BurningHandsRenderer {
         if (checkpointsLogged.add(key)) {
             logger.info("[BurningHands] $message")
         }
+    }
+
+    private fun formatMat4(m: Matrix4f): String = buildString {
+        append('[')
+        for (row in 0..3) {
+            if (row > 0) append(" | ")
+            for (col in 0..3) {
+                append(String.format("%.3f", m.get(row, col)))
+                if (col < 3) append(' ')
+            }
+        }
+        append(']')
     }
 
     /** Trail decay is hardcoded in the source (not exposed as a setting). */
@@ -143,9 +176,32 @@ object BurningHandsRenderer {
         ).also { featureDispatcher = it }
 
     /**
-     * Flushes the captured hand nodes into HAND_MASK (output overrides set around our OWN
-     * `endBatch` — the call that actually rasterizes), then restores the overrides and runs
-     * the shader passes. Called by the mixin right after vanilla's own hand rasterization.
+     * Captures the state the hand copy must be rasterized under: the camera rotation matrix
+     * [viewRotation] vanilla hands to `renderItemInHand`, plus the hand projection that is
+     * already active at that point (`renderLevel` sets it right before the call and nothing
+     * touches it again until the flush). Called by the mixin at the second hand submit.
+     */
+    @JvmStatic
+    fun stashHandViewMatrix(viewRotation: Matrix4fc) {
+        if (!canCapture()) {
+            return
+        }
+        val mv = Matrix4f(viewRotation)
+        vanillaModelView = mv
+        vanillaProjection = RenderSystem.getProjectionMatrixBuffer()
+        vanillaProjectionType = RenderSystem.getProjectionType()
+        logCheckpoint(
+            "vanilla-state",
+            "hand view matrix: modelview=${formatMat4(mv)}, projectionType=${RenderSystem.getProjectionType()}"
+        )
+    }
+
+    /**
+     * Flushes the captured hand nodes into HAND_MASK with the camera rotation as the model-view
+     * (see [vanillaModelView]) and the stashed hand projection, applied around our OWN
+     * `endBatch` — the call that actually rasterizes. Restores the previous state afterwards
+     * and runs the shader passes. Called by the mixin right after vanilla's own hand
+     * rasterization.
      */
     @JvmStatic
     fun flushCapturedGeometry(gameRenderState: GameRenderState) {
@@ -153,16 +209,31 @@ object BurningHandsRenderer {
             submitStorage.clear()
             return
         }
+        val mv = vanillaModelView
+        val proj = vanillaProjection
+        val projType = vanillaProjectionType
+        if (mv == null || proj == null || projType == null) {
+            submitStorage.clear()
+            logCheckpoint("no-state", "flush skipped: hand view matrix not captured")
+            return
+        }
         if (!beginMaskCapture()) {
             submitStorage.clear()
             return
         }
+        val stack = RenderSystem.getModelViewStack()
+        stack.pushMatrix()
+        stack.set(mv)
+        RenderSystem.backupProjectionMatrix()
+        RenderSystem.setProjectionMatrix(proj, projType)
         try {
-            logCheckpoint("flush-state", "flush modelview=${RenderSystem.getModelViewMatrix()}")
+            logCheckpoint("flush-state", "flush modelview=${formatMat4(RenderSystem.getModelViewMatrix())}")
             dispatcher(gameRenderState).renderAllFeatures()
             mc.gameRenderer.renderBuffers.bufferSource().endBatch()
         } finally {
             endMaskCapture()
+            stack.popMatrix()
+            RenderSystem.restoreProjectionMatrix()
         }
         runPasses()
     }
@@ -318,6 +389,9 @@ object BurningHandsRenderer {
         trailValid = false
         writeTrailA = true
         failureLogged = false
+        vanillaModelView = null
+        vanillaProjection = null
+        vanillaProjectionType = null
         checkpointsLogged.clear()
         endMaskCapture()
     }

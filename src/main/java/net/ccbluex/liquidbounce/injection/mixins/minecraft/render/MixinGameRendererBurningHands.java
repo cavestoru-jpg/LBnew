@@ -57,13 +57,17 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  *    submitting into the module's PRIVATE {@code SubmitNodeStorage}. Submit nodes deep-copy
  *    the pose ({@code PoseStack.Pose.copy()} -> {@code new Pose().set(this)}), so the stored
  *    copies are byte-identical to vanilla's.
- * 3. AFTER vanilla's hand rasterization (the {@code endBatch} invoke in {@code renderLevel}
- *    that follows {@code renderAllFeatures}): point the output overrides at HAND_MASK and
- *    flush the private storage through the module's private {@code FeatureRenderDispatcher}
- *    (+ {@code endBatch}, which is what actually rasterizes — {@code renderAllFeatures}
- *    alone only builds meshes), immediately adjacent to vanilla's own draw so the
- *    RenderSystem model-view/projection state matches. Then restore overrides and run
- *    blit -> glow -> trail -> composite.
+ * 3. At the same point, stash the {@code positionMatrix} parameter — that is
+ *    {@code CameraRenderState.viewRotationMatrix} (R), which {@code renderItemInHand} bakes
+ *    INVERTED into the hand pose while compensating via {@code modelViewStack.mul(R)}. That
+ *    push is popped immediately after the submit (before anything rasterizes), so the module
+ *    has to supply R itself — see {@code BurningHandsRenderer.vanillaModelView}. Reading the
+ *    model-view at the rasterization point yields the identity (measured), which is why the
+ *    earlier stash-at-{@code endBatch} attempt was a no-op.
+ * 4. Shift.AFTER the {@code endBatch} invoke in {@code renderLevel} (vanilla's hands are on
+ *    screen by then): apply R + the stashed hand projection around our own dispatcher flush +
+ *    {@code endBatch}, rasterizing the private storage into HAND_MASK with the output
+ *    overrides set. Then restore the state and run glow -> trail -> composite.
  */
 @Mixin(GameRenderer.class)
 public abstract class MixinGameRendererBurningHands {
@@ -108,6 +112,9 @@ public abstract class MixinGameRendererBurningHands {
             return;
         }
         this.liquidbounce$burningHandsGuarded = false;
+        // R = CameraRenderState.viewRotationMatrix. The hand pose carries R^-1; the model-view
+        // push that cancels it is gone before anything rasterizes, so the flush re-applies R.
+        BurningHandsRenderer.stashHandViewMatrix(positionMatrix);
         // Restore the exact pose vanilla's call saw, then submit an identical second copy
         // into the module's private storage.
         poseStack.popPose();
