@@ -33,28 +33,30 @@ import net.ccbluex.liquidbounce.utils.render.clearColor
 import net.ccbluex.liquidbounce.utils.render.clearColorAndDepth
 import net.ccbluex.liquidbounce.utils.render.mapBuffer
 import net.ccbluex.liquidbounce.utils.render.writeStd140
+import net.minecraft.client.renderer.SubmitNodeStorage
+import net.minecraft.client.renderer.feature.FeatureRenderDispatcher
+import net.minecraft.client.renderer.state.GameRenderState
 
 /**
  * FBO orchestration for [ModuleBurningHands] — a port of the exploit client's
  * `BurningHandsRenderer` + `BurningHandsPipeline` (fire glow/trail around the
  * first-person hands and held items).
  *
- * Capture-by-redirect: VANILLA itself rasterizes the hands into the mask FBO, so the
- * capture state (HUD 3D projection, model-view, pose, light) is bit-correct by
- * construction. Per frame, driven by the mixin hooks in
- * `net.ccbluex.liquidbounce.injection.mixins.minecraft.render.MixinGameRendererBurningHands`:
+ * Capture via own submit + own flush: vanilla draws the on-screen hands by itself;
+ * the mixin submits an identical second copy (same pose object, same light) into
+ * [submitStorage], and after vanilla's hand rasterization this renderer flushes the
+ * private storage into HAND_MASK through a private [FeatureRenderDispatcher] with the
+ * output overrides set (the module's OWN `endBatch` honors the overrides — proven —
+ * while vanilla's own hand rasterization in this runtime ignores them). Per frame:
  *
- * 1. Immediately BEFORE vanilla's `FeatureRenderDispatcher.renderAllFeatures()` invoke in
- *    `renderLevel` (the hand flush), [beginMaskCapture] clears the window-sized HAND_MASK
- *    target (color + depth) and points [RenderSystem.outputColorTextureOverride] /
- *    [RenderSystem.outputDepthTextureOverride] at it — `RenderType` honors the overrides,
- *    so vanilla's own flush rasterizes the hands into HAND_MASK instead of the screen.
- *    (The storage at that point can also contain screen-effect submits — nausea/portal/fire
- *    overlays; those land in the mask too and are blitted back below, which is visually
- *    identical to vanilla.) [endMaskCapture] restores the overrides right after the invoke.
+ * 1. [flushCapturedGeometry] clears the window-sized HAND_MASK target (color + depth),
+ *    points [RenderSystem.outputColorTextureOverride] /
+ *    [RenderSystem.outputDepthTextureOverride] at it, flushes [submitStorage]
+ *    (`renderAllFeatures` builds the meshes, `endBatch` rasterizes them into the mask),
+ *    and restores the overrides.
  * 2. [runPasses] executes the shader chain, all fullscreen triangle-pairs (`draw(0, 6)`):
- *    blit (HAND_MASK -> main framebuffer, alpha-blended 1:1 — puts the hands back on
- *    screen) -> glow (HAND_MASK -> GLOW_BUFFER, radial fire halo) ->
+ *    blit is skipped (vanilla's hands are already on screen) — glow (HAND_MASK ->
+ *    GLOW_BUFFER, radial fire halo) ->
  *    trail (GLOW_BUFFER + previous trail -> next trail, ping-pong TRAIL_A/TRAIL_B with decay) ->
  *    composite (glow + trail additively onto the main framebuffer).
  *
@@ -65,10 +67,25 @@ import net.ccbluex.liquidbounce.utils.render.writeStd140
 object BurningHandsRenderer {
 
     /**
+     * Private submit-node storage that receives the second, identical hand submission.
+     * Flushed once per frame into HAND_MASK by [flushCapturedGeometry]; cleared
+     * defensively whenever the capture cannot run so stale nodes never accumulate.
+     */
+    private val submitStorage = SubmitNodeStorage()
+
+    /**
+     * Private dispatcher wrapping [submitStorage], reusing the shared buffer sources.
+     * Constructed like `GameRenderer`'s own dispatcher (same constructor arguments).
+     * NEVER closed — it shares the game's buffer sources, so [AutoCloseable.close] would
+     * tear down vanilla state; it simply lives as long as the game.
+     */
+    private var featureDispatcher: FeatureRenderDispatcher? = null
+
+    /**
      * Hand silhouette + colors, captured with depth so held items occlude correctly.
      * Managed manually (like the trail targets): cleared exactly ONCE per frame in
-     * [beginMaskCapture], right before vanilla's redirected hand flush — never between
-     * the capture and [runPasses].
+     * [beginMaskCapture], right before the private flush — never between the capture
+     * and [runPasses].
      */
     private var maskTarget: TextureTarget? = null
 
@@ -109,6 +126,53 @@ object BurningHandsRenderer {
             mc.mainRenderTarget.colorTextureView != null &&
             RenderSystem.isOnRenderThread()
 
+    /** The private storage the mixin submits the second, identical hand copy into. */
+    @JvmStatic
+    fun submitStorage(): SubmitNodeStorage = submitStorage
+
+    private fun dispatcher(gameRenderState: GameRenderState): FeatureRenderDispatcher =
+        featureDispatcher ?: FeatureRenderDispatcher(
+            submitStorage,
+            mc.modelManager,
+            mc.gameRenderer.renderBuffers.bufferSource(),
+            mc.atlasManager,
+            mc.gameRenderer.renderBuffers.outlineBufferSource(),
+            mc.gameRenderer.renderBuffers.crumblingBufferSource(),
+            mc.font,
+            gameRenderState,
+        ).also { featureDispatcher = it }
+
+    /**
+     * Flushes the captured hand nodes into HAND_MASK (output overrides set around our OWN
+     * `endBatch` — the call that actually rasterizes), then restores the overrides and runs
+     * the shader passes. Called by the mixin right after vanilla's own hand rasterization.
+     */
+    @JvmStatic
+    fun flushCapturedGeometry(gameRenderState: GameRenderState) {
+        if (!canCapture()) {
+            submitStorage.clear()
+            return
+        }
+        if (!beginMaskCapture()) {
+            submitStorage.clear()
+            return
+        }
+        try {
+            logCheckpoint("flush-state", "flush modelview=${RenderSystem.getModelViewMatrix()}")
+            dispatcher(gameRenderState).renderAllFeatures()
+            mc.gameRenderer.renderBuffers.bufferSource().endBatch()
+        } finally {
+            endMaskCapture()
+        }
+        runPasses()
+    }
+
+    /** Drops captured nodes without rendering (capture aborted this frame). */
+    @JvmStatic
+    fun clearCapturedGeometry() {
+        submitStorage.clear()
+    }
+
     /**
      * Prepares all targets and redirects the render output into HAND_MASK.
      * Must be paired with [endMaskCapture].
@@ -147,9 +211,9 @@ object BurningHandsRenderer {
     }
 
     /**
-     * Runs the blit -> glow -> trail -> composite chain onto the main framebuffer.
-     * Call after vanilla's hand flush was redirected into HAND_MASK and the overrides
-     * were restored.
+     * Runs the glow -> trail -> composite chain onto the main framebuffer.
+     * Call after the private flush captured the hands into HAND_MASK and the overrides
+     * were restored. No blit: vanilla's own hands are already on screen.
      */
     @JvmStatic
     fun runPasses() {
@@ -159,7 +223,7 @@ object BurningHandsRenderer {
         val maskView = mask.colorTextureView ?: return logCheckpoint("no-maskview", "runPasses: early return (mask colorTextureView null)")
         val glowView = glow.colorTextureView ?: return logCheckpoint("no-glowview", "runPasses: early return (glow colorTextureView null)")
         mc.mainRenderTarget.colorTextureView ?: return logCheckpoint("no-mainview", "runPasses: early return (main colorTextureView null)")
-        logCheckpoint("blit", "runPasses: views ok, blitting ${mask.width}x${mask.height}")
+        logCheckpoint("passes", "runPasses: views ok, compositing ${mask.width}x${mask.height}")
         scheduleMaskReadback(mask)
 
         try {
@@ -200,16 +264,7 @@ object BurningHandsRenderer {
                 putFloat(module.strength)
             }
 
-            // 1. Blit: put the captured hands back onto the main framebuffer (they were
-            // redirected into the mask during vanilla's flush). Alpha-blended 1:1 copy.
-            mc.mainRenderTarget.createRenderPass({ "BurningHands Blit" }, useDepthAttachment = false)
-                .use { pass ->
-                    pass.setPipeline(ClientRenderPipelines.BurnBlit)
-                    pass.bindTexture("MaskSampler", maskView, linearSampler)
-                    pass.draw(0, 6)
-                }
-
-            // 2. Glow: hand mask -> glow buffer.
+            // 1. Glow: hand mask -> glow buffer.
             glow.createRenderPass({ "BurningHands Glow" }).use { pass ->
                 pass.setPipeline(ClientRenderPipelines.BurnGlow)
                 pass.bindTexture("HandSampler", maskView, linearSampler)
@@ -218,7 +273,7 @@ object BurningHandsRenderer {
                 pass.draw(0, 6)
             }
 
-            // 3. Trail: previous trail + glow -> next trail (ping-pong).
+            // 2. Trail: previous trail + glow -> next trail (ping-pong).
             val previousTrail = trails[if (writeTrailA) 1 else 0]
             val nextTrail = trails[if (writeTrailA) 0 else 1]
             val previousTrailView = previousTrail.colorTextureView ?: return
@@ -234,7 +289,7 @@ object BurningHandsRenderer {
                 pass.draw(0, 6)
             }
 
-            // 4. Composite: glow + trail additively onto the main framebuffer (color-only pass).
+            // 3. Composite: glow + trail additively onto the main framebuffer (color-only pass).
             mc.mainRenderTarget.createRenderPass({ "BurningHands Composite" }, useDepthAttachment = false)
                 .use { pass ->
                     pass.setPipeline(ClientRenderPipelines.BurnComposite)
@@ -271,6 +326,7 @@ object BurningHandsRenderer {
     @JvmStatic
     fun release() {
         reset()
+        submitStorage.clear()
         maskTarget?.destroyBuffers()
         maskTarget = null
         glowTarget?.destroyBuffers()

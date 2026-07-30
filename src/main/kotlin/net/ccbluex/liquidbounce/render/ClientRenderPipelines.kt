@@ -538,25 +538,6 @@ object ClientRenderPipelines {
         withDepthStencilState(optional())
     }
 
-    /**
-     * BurningHands: 1:1 blit of the hand-mask capture back onto the main framebuffer.
-     * PREMULTIPLIED alpha (ONE/ONE_MINUS_SRC_ALPHA): the mask was alpha-composited over
-     * transparent black during the redirected vanilla flush, so its RGB is already
-     * premultiplied — this reproduces the original content exactly, including translucent
-     * pixels (glint, translucent items). NO BurnData UBO (the blit shader only samples
-     * the mask).
-     */
-    @JvmField
-    val BurnBlit = newPipeline("burninghands/burn_blit") {
-        withVertexShader(ClientShaders.Vertex.BurnBlit)
-        withFragmentShader(ClientShaders.Fragment.BurnBlit)
-        withVertexFormat(DefaultVertexFormat.EMPTY, VertexFormat.Mode.TRIANGLES)
-        withSampler("MaskSampler")
-        withCull(false)
-        withColorTargetState(ColorTargetState(BlendFunction.TRANSLUCENT_PREMULTIPLIED_ALPHA))
-        withDepthStencilState(optional())
-    }
-
     @JvmField
     val BurnGlow = newPipeline("burninghands/burn_glow") {
         withVertexShader(ClientShaders.Vertex.BurnGlow)
