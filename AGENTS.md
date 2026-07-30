@@ -38,12 +38,28 @@ build/deploy workflow changes.
   render-only). Capture: `MixinGameRendererBurningHands` submits a second, identical
   `renderHandsWithItems` copy (same PoseStack — push/pop guarded — same light) into a
   PRIVATE `SubmitNodeStorage`; after vanilla's own hand rasterization (`endBatch` in
-  `renderLevel`), a private `FeatureRenderDispatcher` + `endBatch` flushes it into an
-  offscreen mask FBO via `RenderSystem.outputColorTextureOverride` (vanilla's OWN hand
-  rasterization ignores the override in this runtime — the module's own flush honors
-  it), then glow→trail→composite passes.
+  `renderLevel` — verified the ONLY such invoke in that method), a private
+  `FeatureRenderDispatcher` + `endBatch` flushes it into an offscreen mask FBO via
+  `RenderSystem.outputColorTextureOverride`, then glow→trail→composite passes.
+  **The flush MUST set the model-view to the camera rotation matrix R** (=
+  `CameraRenderState.viewRotationMatrix`, the `positionMatrix` parameter of
+  `renderItemInHand`, stashed by the mixin at the submit). `renderItemInHand` bakes R⁻¹
+  into the hand pose and compensates with `modelViewStack.mul(R)`, but pops that push
+  right after the submit — long before anything rasterizes. Without R the captured hands
+  keep an uncancelled R⁻¹ and sit locked to the WORLD, coinciding with the real hands
+  only at yaw 180 / pitch 0 (where R is the identity). Do NOT try to read the model-view
+  at the rasterization point instead: it is the identity there (measured in game), which
+  is why the earlier stash-at-`endBatch` approach was a silent no-op.
   Shaders: `shaders/burninghands/`, pipelines `BurnGlow/BurnTrail/BurnComposite`,
-  UBO `BURN_DATA`.
+  UBO `BURN_DATA`. Perf-critical invariants: the glow pass is the expensive one (6 rings
+  x 12 dirs = 72 samples/px), so it early-outs on a 16-tap probe over its own maximum
+  reach (`GlowParams.x * 1.12`) — widen the probe, not the reach, if the halo ever shows
+  holes. Glow and trail render at `RenderScale` (default 0.5) of the window while
+  `Screen.xy` in the UBO stays the FULL window size, so every shader offset remains in
+  screen pixels and the effect keeps its on-screen size at any scale; the mask stays
+  full-res for the sharp silhouette gate. `FireParams.w` carries the FireColor ALPHA
+  (overall opacity, applied ONLY in the composite — the trail target accumulates across
+  frames and would compound it); Strength is read from `GlowParams.y`.
 - `render/clickgui/LeetClickGuiScreen.kt` — native ClickGUI, single ~2400-line
   file, see its section (encoding gotchas inside).
 - `movement/inventorymove/InventoryMoveGuiBypass.kt` — syntax GuiMove port;
