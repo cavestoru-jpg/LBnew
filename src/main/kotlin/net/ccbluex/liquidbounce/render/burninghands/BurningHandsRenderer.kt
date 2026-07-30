@@ -328,11 +328,14 @@ object BurningHandsRenderer {
                 putFloat(module.flameHeight)
                 putFloat(module.speed)
                 putFloat(module.trailStrength)
-                // FireParams
+                // FireParams (w = FireColor's alpha: overall effect opacity, applied once in
+                // the composite pass — the trail target accumulates across frames, so scaling
+                // it there would compound. The slot previously held a duplicate of Strength,
+                // which the composite now reads from GlowParams.y instead.)
                 putFloat(fire.r / 255.0f)
                 putFloat(fire.g / 255.0f)
                 putFloat(fire.b / 255.0f)
-                putFloat(module.strength)
+                putFloat(fire.a / 255.0f)
             }
 
             // 1. Glow: hand mask -> glow buffer.

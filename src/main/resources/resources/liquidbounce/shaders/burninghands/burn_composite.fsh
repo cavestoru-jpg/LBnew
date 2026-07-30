@@ -35,6 +35,11 @@ void main() {
     float trailVisibility = clamp(0.88 + objectEdge * 0.32, 0.0, 1.0) * fireGate;
     vec3 effect = trail.rgb * trailVisibility * TrailParams.w * 0.86;
     float glowAlpha = clamp(glow.a * (0.94 + objectEdge * 0.32) * fireGate, 0.0, 0.76);
-    effect += glow.rgb * glowAlpha * (0.72 + FireParams.a * 0.26);
+    // GlowParams.y is Strength — FireParams.a used to be a duplicate of it and now carries
+    // the fire colour's alpha instead.
+    effect += glow.rgb * glowAlpha * (0.72 + GlowParams.y * 0.26);
+    // Overall opacity from the fire colour's alpha. The blend is additive, so scaling the
+    // colour scales the visible intensity; applied here only, so the trail cannot compound it.
+    effect *= clamp(FireParams.a, 0.0, 1.0);
     outColor = vec4(clamp(effect, 0.0, 1.0), 0.0);
 }
