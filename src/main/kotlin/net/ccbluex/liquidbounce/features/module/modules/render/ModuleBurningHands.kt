@@ -53,6 +53,15 @@ object ModuleBurningHands : ClientModule("BurningHands", ModuleCategories.RENDER
 
     val fillHands by boolean("FillHands", false)
 
+    /**
+     * Resolution of the glow and trail targets, as a fraction of the window size. The glow
+     * pass is by far the most expensive one (72 samples per pixel), and both passes produce
+     * soft, low-frequency output that survives being upscaled by the composite's linear
+     * sampler. Halving this quarters their pixel count. The hand mask stays at full
+     * resolution — the composite reads it for the sharp silhouette gate.
+     */
+    val renderScale by float("RenderScale", 0.5f, 0.25f..1f)
+
     override fun onEnabled() {
         BurningHandsRenderer.reset()
     }

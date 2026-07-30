@@ -48,6 +48,23 @@ vec3 itemColor(vec3 color) {
 void main() {
     vec2 texelSize = 1.0 / max(Screen.xy, vec2(1.0));
     float centerAlpha = texture(MaskSampler, uv).a;
+
+    // Cheap rejection. The sampling loop below reaches at most GlowParams.x * 1.12 pixels
+    // (ring scale <= 1 times the 0.90 + warp * 0.22 jitter), so a pixel with no mask coverage
+    // inside that disc cannot accumulate any energy. The hands cover a few percent of the
+    // screen, so this discards the vast majority of pixels for 17 taps instead of 144.
+    float probe = centerAlpha;
+    for (int i = 0; i < 8; i++) {
+        float probeAngle = float(i) / 8.0 * TAU;
+        vec2 probeDir = vec2(cos(probeAngle), sin(probeAngle)) * texelSize * GlowParams.x;
+        probe = max(probe, texture(MaskSampler, uv + probeDir * 0.55).a);
+        probe = max(probe, texture(MaskSampler, uv + probeDir * 1.12).a);
+    }
+    if (probe < 0.004) {
+        outColor = vec4(0.0);
+        return;
+    }
+
     float outsideMask = 1.0 - smoothstep(0.015, 0.22, centerAlpha);
     float flowTime = Screen.z * GlowParams.z;
     float energy = 0.0;
