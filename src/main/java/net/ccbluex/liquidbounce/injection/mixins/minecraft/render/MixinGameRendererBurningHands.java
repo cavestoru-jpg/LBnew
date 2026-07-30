@@ -32,19 +32,25 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * projection, model-view, pose, light) is bit-correct by construction — no pose stashing,
  * no re-submission, no private dispatcher.
  *
- * {@code RenderType#draw} honors {@code RenderSystem.outputColorTextureOverride} /
- * {@code outputDepthTextureOverride} when rasterizing buffered meshes, so redirecting the
- * output around vanilla's hand flush captures everything it draws:
+ * Key mechanic (verified in 26.1.2 bytecode): {@code RenderType#draw} honors
+ * {@code RenderSystem.outputColorTextureOverride}/{@code outputDepthTextureOverride}, BUT
+ * {@code FeatureRenderDispatcher.renderAllFeatures()} and every feature renderer contain
+ * ZERO {@code endBatch} calls — they only build meshes into the shared buffer source and
+ * clear the submit storage. The actual rasterization of the hand submits happens at the
+ * {@code MultiBufferSource$BufferSource.endBatch()} invoke in {@code renderLevel} that
+ * FOLLOWS the {@code renderAllFeatures} call. Therefore the override window must span
+ * BOTH invokes:
  *
- * 1. BEFORE the {@code renderAllFeatures} invoke in {@code renderLevel} (the hand flush):
- *    clear HAND_MASK and point the overrides at it. Vanilla then rasterizes the hand submit
- *    nodes into the mask with its own guaranteed-correct state. (The storage at that point
- *    can also contain screen-effect submits — nausea/portal/fire overlays; they land in the
- *    mask too and are blitted back 1:1 by the blit pass, which is visually identical.)
- * 2. AFTER the invoke: restore the overrides to null (the following vanilla
- *    {@code endBatch} and the rest of the frame render normally).
- * 3. AFTER the {@code endBatch} invoke: run the passes — blit the mask back onto the main
- *    framebuffer (hands reappear on screen), then glow -> trail -> composite.
+ * 1. BEFORE the {@code renderAllFeatures} invoke: clear HAND_MASK and point the overrides
+ *    at it. Vanilla then builds the hand meshes (storage cleared) and rasterizes them at
+ *    the following {@code endBatch} — into HAND_MASK, with vanilla's own matrices.
+ *    (Anything else pending in the buffer source at that point — screen effects, glint,
+ *    leftover world meshes — lands in the mask too and is blitted back 1:1, which is
+ *    visually identical: alpha compositing over transparent black is exactly reproduced
+ *    by the blit's premultiplied-alpha blend.)
+ * 2. AFTER the {@code endBatch} invoke: restore the overrides to null, then run the
+ *    passes — blit the mask back onto the main framebuffer (hands reappear on screen),
+ *    then glow -> trail -> composite.
  */
 @Mixin(GameRenderer.class)
 public abstract class MixinGameRendererBurningHands {
@@ -58,20 +64,15 @@ public abstract class MixinGameRendererBurningHands {
     }
 
     @Inject(method = "renderLevel", at = @At(value = "INVOKE",
-            target = "Lnet/minecraft/client/renderer/feature/FeatureRenderDispatcher;renderAllFeatures()V",
-            shift = At.Shift.AFTER))
-    private void liquidbounce$burningHandsEndCapture(DeltaTracker deltaTracker, CallbackInfo ci) {
-        BurningHandsRenderer.endMaskCapture();
-    }
-
-    @Inject(method = "renderLevel", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/client/renderer/MultiBufferSource$BufferSource;endBatch()V",
             shift = At.Shift.AFTER))
-    private void liquidbounce$burningHandsComposite(DeltaTracker deltaTracker, CallbackInfo ci) {
+    private void liquidbounce$burningHandsEndCaptureAndComposite(DeltaTracker deltaTracker, CallbackInfo ci) {
+        // The hand meshes were just rasterized into HAND_MASK (overrides were still set).
+        BurningHandsRenderer.endMaskCapture();
         if (!BurningHandsRenderer.canCapture()) {
             return;
         }
-        // Vanilla's hands are captured in the mask: blit them back, then glow -> trail -> composite.
+        // Blit the captured hands back onto the screen, then glow -> trail -> composite.
         BurningHandsRenderer.runPasses();
     }
 }

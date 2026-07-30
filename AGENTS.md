@@ -36,10 +36,12 @@ build/deploy workflow changes.
 - `render/ModuleBurningHands.kt` + `render/burninghands/BurningHandsRenderer.kt` —
   Burning Hands fire glow/trail around first-person hands (exploit-client port,
   render-only). Capture-by-redirect: `MixinGameRendererBurningHands` points
-  `RenderSystem.outputColorTextureOverride` at an offscreen mask FBO around vanilla's
-  OWN `renderAllFeatures` hand flush in `renderLevel` (bit-correct capture state by
-  construction), then blits the mask back 1:1 (`burn_blit`, alpha-blended) and runs
-  glow→trail→composite passes.
+  `RenderSystem.outputColorTextureOverride` at an offscreen mask FBO BEFORE vanilla's
+  `renderAllFeatures` in `renderLevel` and clears it AFTER the following `endBatch` —
+  the window must cover BOTH because `renderAllFeatures` only builds meshes (zero
+  endBatch calls in FeatureRenderDispatcher/feature renderers); rasterization happens
+  at `bufferSource.endBatch()`. Then blits the mask back 1:1 (`burn_blit`,
+  premultiplied-alpha) and runs glow→trail→composite passes.
   Shaders: `shaders/burninghands/`, pipelines `BurnGlow/BurnTrail/BurnComposite`,
   UBO `BURN_DATA`.
 - `render/clickgui/LeetClickGuiScreen.kt` — native ClickGUI, single ~2400-line
