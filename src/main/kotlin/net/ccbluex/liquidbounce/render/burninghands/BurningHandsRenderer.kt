@@ -18,6 +18,7 @@
  */
 package net.ccbluex.liquidbounce.render.burninghands
 
+import com.mojang.blaze3d.buffers.GpuBuffer
 import com.mojang.blaze3d.pipeline.TextureTarget
 import com.mojang.blaze3d.systems.RenderSystem
 import com.mojang.blaze3d.textures.FilterMode
@@ -25,10 +26,12 @@ import net.ccbluex.liquidbounce.features.module.modules.render.ModuleBurningHand
 import net.ccbluex.liquidbounce.render.ClientRenderPipelines
 import net.ccbluex.liquidbounce.render.ClientUniformDefine
 import net.ccbluex.liquidbounce.render.createRenderPass
+import net.ccbluex.liquidbounce.utils.client.gpuDevice
 import net.ccbluex.liquidbounce.utils.client.logger
 import net.ccbluex.liquidbounce.utils.client.mc
 import net.ccbluex.liquidbounce.utils.render.clearColor
 import net.ccbluex.liquidbounce.utils.render.clearColorAndDepth
+import net.ccbluex.liquidbounce.utils.render.mapBuffer
 import net.ccbluex.liquidbounce.utils.render.writeStd140
 
 /**
@@ -157,6 +160,7 @@ object BurningHandsRenderer {
         val glowView = glow.colorTextureView ?: return logCheckpoint("no-glowview", "runPasses: early return (glow colorTextureView null)")
         mc.mainRenderTarget.colorTextureView ?: return logCheckpoint("no-mainview", "runPasses: early return (main colorTextureView null)")
         logCheckpoint("blit", "runPasses: views ok, blitting ${mask.width}x${mask.height}")
+        scheduleMaskReadback(mask)
 
         try {
             if (!trailValid) {
@@ -285,6 +289,83 @@ object BurningHandsRenderer {
             maskTarget = TextureTarget("LiquidBounce BurningHands HandMask", width, height, true)
         }
         return maskTarget!!
+    }
+
+    /**
+     * TEMPORARY diagnostic: one-shot GPU readback of the mask color texture right after
+     * vanilla's redirected flush. Logs the texture format, dimensions, alpha coverage and
+     * max RGB — proves whether the hands actually landed in the mask (coverage > 0),
+     * whether they landed without alpha (maxAlpha == 0 but maxRGB > 0), or whether the
+     * mask is genuinely empty (all zeros).
+     */
+    private fun scheduleMaskReadback(mask: TextureTarget) {
+        if (checkpointsLogged.contains("readback")) {
+            return
+        }
+        val texture = mask.colorTexture ?: return
+        checkpointsLogged.add("readback")
+
+        val width = mask.width
+        val height = mask.height
+        val format = texture.format
+        val buffer = try {
+            gpuDevice.createBuffer(
+                { "LiquidBounce BurningHands Readback" },
+                GpuBuffer.USAGE_MAP_READ or GpuBuffer.USAGE_COPY_DST,
+                width.toLong() * height.toLong() * 4L,
+            )
+        } catch (t: Throwable) {
+            logCheckpoint("readback-fail", "mask readback buffer creation failed: $t")
+            return
+        }
+
+        try {
+            gpuDevice.createCommandEncoder().copyTextureToBuffer(texture, buffer, 0L, {
+                try {
+                    buffer.mapBuffer(true, false).use { view ->
+                        val data = view.data()
+                        var covered = 0
+                        var total = 0
+                        var maxAlpha = 0
+                        var maxRgb = 0
+                        val stride = 16
+                        var y = 0
+                        while (y < height) {
+                            var x = 0
+                            while (x < width) {
+                                val idx = (y * width + x) * 4
+                                if (idx + 3 < data.limit()) {
+                                    val r = data.get(idx).toInt() and 0xFF
+                                    val g = data.get(idx + 1).toInt() and 0xFF
+                                    val b = data.get(idx + 2).toInt() and 0xFF
+                                    val a = data.get(idx + 3).toInt() and 0xFF
+                                    if (a > maxAlpha) maxAlpha = a
+                                    val rgbMax = maxOf(r, g, b)
+                                    if (rgbMax > maxRgb) maxRgb = rgbMax
+                                    if (a > 3) covered++
+                                    total++
+                                }
+                                x += stride
+                            }
+                            y += stride
+                        }
+                        val pct = if (total > 0) 100.0 * covered / total else 0.0
+                        logger.info(
+                            "[BurningHands] mask readback: format=$format ${width}x$height, " +
+                                "sampled=$total, alpha>3 px=$covered (${"%.1f".format(pct)}%), " +
+                                "maxAlpha=$maxAlpha, maxRGB=$maxRgb"
+                        )
+                    }
+                } catch (t: Throwable) {
+                    logger.info("[BurningHands] mask readback mapping failed: $t")
+                } finally {
+                    buffer.close()
+                }
+            }, 0)
+        } catch (t: Throwable) {
+            buffer.close()
+            logCheckpoint("readback-enqueue-fail", "mask readback enqueue failed: $t")
+        }
     }
 
     /**
