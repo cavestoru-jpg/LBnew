@@ -46,6 +46,7 @@ import net.ccbluex.liquidbounce.utils.movement.getDegreesRelativeToView
 import net.ccbluex.liquidbounce.utils.movement.getDirectionalInputForDegrees
 import net.ccbluex.liquidbounce.utils.navigation.pathing.cost.NavCaps
 import net.ccbluex.liquidbounce.utils.navigation.pathing.move.NavMove
+import net.ccbluex.liquidbounce.utils.navigation.pathing.route.NavMountSteering
 import net.ccbluex.liquidbounce.utils.navigation.pathing.world.NavBlockClass
 import net.ccbluex.liquidbounce.utils.navigation.pathing.world.NavWorld
 import net.minecraft.core.BlockPos
@@ -538,15 +539,15 @@ class GroundExecutor(
     private fun requestRotation(rotation: Rotation) {
         val target = rotations.toRotationTarget(rotation, considerInventory = false)
 
-        // A ridden animal is steered by the rider's real head yaw. A silent rotation only changes
-        // what the server is told, so the horse keeps following the untouched camera and walks
-        // wherever the player happens to be looking. Riding is one of the cases where the camera
-        // genuinely has to turn — which is also what a person riding a horse does.
-        val effective = if (player.isPassenger && !target.movementCorrection.usesVisibleCamera()) {
-            visibleCameraVariantOf(target)
-        } else {
-            target
-        }
+        // A ridden animal is steered by the rider's real head yaw, so a silent rotation - which only
+        // changes what the server is told - leaves it following the untouched camera. The mixin on
+        // the mount's own steering fixes that without disturbing the view; only when it is switched
+        // off does the camera itself have to turn.
+        val needsVisibleCamera = player.isPassenger &&
+            !NavMountSteering.enabled &&
+            !target.movementCorrection.usesVisibleCamera()
+
+        val effective = if (needsVisibleCamera) visibleCameraVariantOf(target) else target
 
         RotationManager.setRotationTarget(effective, Priority.IMPORTANT_FOR_USAGE_1, owner)
     }

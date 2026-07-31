@@ -31,6 +31,7 @@ import net.ccbluex.liquidbounce.utils.navigation.pathing.NavService
 import net.ccbluex.liquidbounce.utils.navigation.pathing.cost.NavCaps
 import net.ccbluex.liquidbounce.utils.navigation.pathing.exec.NavHotbar
 import net.ccbluex.liquidbounce.utils.navigation.pathing.route.NavMount
+import net.ccbluex.liquidbounce.utils.navigation.pathing.route.NavMountSteering
 import net.ccbluex.liquidbounce.utils.navigation.pathing.world.NavWorld
 import net.minecraft.world.level.block.Blocks
 
@@ -63,6 +64,16 @@ object ModuleNav : ClientModule("Nav", ModuleCategories.MOVEMENT) {
      * exist yet.
      */
     private val useMounts by boolean("UseMounts", true)
+
+    /**
+     * Steer a ridden animal without moving the camera.
+     *
+     * Vanilla takes a mount's direction from the rider's real head yaw, so the alternative is
+     * dragging the player's view around for the whole journey. Off falls back to exactly that.
+     */
+    private val silentMountSteering by boolean("SilentMountSteering", true).onChanged {
+        NavMountSteering.enabled = it && enabled
+    }
 
     /** How much detour is worth taking to avoid one hazardous block, in ticks. */
     private val hazardAversion by int("HazardAversion", 60, 0..400, "ticks")
@@ -118,6 +129,8 @@ object ModuleNav : ClientModule("Nav", ModuleCategories.MOVEMENT) {
     @Suppress("unused")
     private val toggleHandler = handler<ModuleToggleEvent> { event ->
         if (event.moduleName != name) return@handler
+
+        NavMountSteering.enabled = event.enabled && silentMountSteering
 
         if (event.enabled) {
             // Keep the block cache warm for as long as the module is on. It fills asynchronously
