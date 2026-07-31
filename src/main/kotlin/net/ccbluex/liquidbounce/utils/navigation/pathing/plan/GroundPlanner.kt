@@ -76,17 +76,16 @@ class GroundPlanner(
 
     /** Can a two-block-tall body occupy the column whose feet are at this position? */
     private fun bodyFits(x: Int, y: Int, z: Int): Boolean =
-        NavBlockClass.isPassable(source.navClass(x, y, z)) &&
-            NavBlockClass.isPassable(source.navClass(x, y + 1, z))
+        NavStandingSpot.bodyFits(source, x, y, z)
 
-    /** Can the player hold this position, whether by standing, floating or hanging on? */
-    private fun canOccupy(x: Int, y: Int, z: Int): Boolean {
-        if (!bodyFits(x, y, z)) return false
-        val feetClass = source.navClass(x, y, z)
-        if (feetClass == NavBlockClass.CLIMBABLE) return true
-        if (caps.allowSwim && feetClass == NavBlockClass.WATER) return true
-        return NavBlockClass.isStandable(source.navClass(x, y - 1, z))
-    }
+    /**
+     * Can the player hold this position, whether by standing, floating or hanging on?
+     *
+     * Shared with everything that resolves a user's target into a reachable goal, so the two can
+     * never drift into disagreeing about what counts as a place to stand.
+     */
+    private fun canOccupy(x: Int, y: Int, z: Int): Boolean =
+        NavStandingSpot.canOccupy(source, x, y, z, caps.allowSwim)
 
     /** Cost of entering a position on foot, including terrain and hazards. */
     private fun enterCost(x: Int, y: Int, z: Int): Double = NavCostModel.stepCost(

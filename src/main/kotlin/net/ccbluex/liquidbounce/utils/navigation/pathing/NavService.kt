@@ -45,6 +45,8 @@ import net.ccbluex.liquidbounce.utils.navigation.pathing.exec.NavExecStatus
 import net.ccbluex.liquidbounce.utils.navigation.pathing.exec.NavPath
 import net.ccbluex.liquidbounce.utils.navigation.pathing.goal.NavGoal
 import net.ccbluex.liquidbounce.utils.navigation.pathing.plan.GroundPlanner
+import net.ccbluex.liquidbounce.utils.navigation.pathing.plan.NavBlockSource
+import net.ccbluex.liquidbounce.utils.navigation.pathing.plan.NavStandingSpot
 import net.ccbluex.liquidbounce.utils.navigation.pathing.plan.asBlockSource
 import net.ccbluex.liquidbounce.utils.navigation.pathing.search.NavSearch
 import net.ccbluex.liquidbounce.utils.navigation.pathing.search.NavSearchLimits
@@ -256,25 +258,25 @@ object NavService : EventListener {
      * which looks identical whether the goal is walled off or simply not a place a body fits. This
      * answers that question directly instead of leaving it to be inferred from expansion counts.
      */
-    fun describeOccupancy(pos: BlockPos): String {
-        val below = NavWorld.navClassAt(pos.x, pos.y - 1, pos.z)
-        val feet = NavWorld.navClassAt(pos.x, pos.y, pos.z)
-        val head = NavWorld.navClassAt(pos.x, pos.y + 1, pos.z)
-
-        val reasons = buildList {
-            if (!NavBlockClass.isPassable(feet)) add("feet blocked by ${NavBlockClass.nameOf(feet)}")
-            if (!NavBlockClass.isPassable(head)) add("head blocked by ${NavBlockClass.nameOf(head)}")
-            val supported = NavBlockClass.isStandable(below) ||
-                feet == NavBlockClass.CLIMBABLE ||
-                feet == NavBlockClass.WATER
-            if (!supported) add("nothing to stand on (${NavBlockClass.nameOf(below)} below)")
-        }
-
-        return if (reasons.isEmpty()) "standable" else reasons.joinToString("; ")
-    }
+    fun describeOccupancy(pos: BlockPos): String =
+        NavStandingSpot.describe(worldSource, pos.x, pos.y, pos.z, allowSwim = true)
 
     /** True when a player could hold this position, as the planner sees it. */
-    fun isOccupiable(pos: BlockPos): Boolean = describeOccupancy(pos) == "standable"
+    fun isOccupiable(pos: BlockPos): Boolean =
+        NavStandingSpot.canOccupy(worldSource, pos.x, pos.y, pos.z, allowSwim = true)
+
+    /**
+     * Moves a requested position to the nearest one a player can actually occupy.
+     *
+     * Pointing at the ground resolves upward onto it; pointing into mid-air resolves downward onto
+     * whatever is holding weight. A goal the planner cannot satisfy is worse than a slightly moved
+     * one, because the search can only reject it after exhausting everything reachable.
+     */
+    fun resolveStandingSpot(target: BlockPos): BlockPos =
+        NavStandingSpot.resolve(worldSource, target, allowSwim = true)
+
+    /** Reads the shared cache directly; the one-chunk cursor is not worth it for occasional lookups. */
+    private val worldSource = NavBlockSource { x, y, z -> NavWorld.packedAt(x, y, z) }
 
     // -----------------------------------------------------------------------
     //  Searching
