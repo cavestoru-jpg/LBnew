@@ -26,7 +26,9 @@ import net.ccbluex.liquidbounce.features.module.modules.movement.nav.ModuleNav
 import net.ccbluex.liquidbounce.utils.block.state
 import net.ccbluex.liquidbounce.utils.client.chat
 import net.ccbluex.liquidbounce.utils.client.markAsError
+import net.ccbluex.liquidbounce.utils.client.player
 import net.ccbluex.liquidbounce.utils.client.world
+import net.ccbluex.liquidbounce.utils.navigation.pathing.world.NavWorld
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.ccbluex.liquidbounce.utils.navigation.pathing.NavService
 import net.ccbluex.liquidbounce.utils.navigation.pathing.NavStatus
@@ -112,6 +114,17 @@ object CommandNav : Command.Factory {
         .handler {
             chat("§b[Nav] §7status §f${NavService.status}")
             NavService.currentGoal?.let { chat("§b[Nav] §7goal §f${it.describe()}") }
+
+            // A cold or half-filled cache looks identical to "unreachable" from the outside, so it
+            // is worth being able to tell them apart at a glance.
+            val here = player.blockPosition()
+            chat(
+                "§b[Nav] §7cache §f${NavWorld.loadedChunkCount}§7 chunks, " +
+                    "§f%.1f§7 MB, here: %s".format(
+                        NavWorld.denseBytes() / (1024.0 * 1024.0),
+                        if (NavWorld.isLoaded(here.x, here.z)) "§aloaded" else "§cmissing",
+                    ),
+            )
 
             val path = NavService.currentPath
             if (path == null) {

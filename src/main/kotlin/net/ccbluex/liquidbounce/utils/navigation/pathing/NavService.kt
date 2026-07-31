@@ -175,6 +175,9 @@ object NavService : EventListener {
     /** Weighted-A* multiplier, taken from the requesting module's settings. */
     private var heuristicWeight = DEFAULT_HEURISTIC_WEIGHT
 
+    /** Consecutive attempts deferred because the block cache was not filled in yet. */
+    private var cacheWaits = 0
+
     // -----------------------------------------------------------------------
     //  Public API
     // -----------------------------------------------------------------------
@@ -253,6 +256,23 @@ object NavService : EventListener {
         cancelSearch()
         status = NavStatus.CALCULATING
 
+        // The block cache fills on background workers after we subscribe. Searching before the
+        // player's own surroundings are in it reads unloaded space in every direction and concludes
+        // we are walled in — which looks exactly like a perfectly ordinary destination being
+        // rejected as unreachable.
+        if (!isCacheReadyAroundPlayer()) {
+            cacheWaits++
+            if (cacheWaits > MAX_CACHE_WAITS) {
+                cacheWaits = 0
+                finishUnreachable()
+                return
+            }
+            replanRequested = true
+            replanCooldown = CACHE_WAIT_COOLDOWN
+            return
+        }
+        cacheWaits = 0
+
         // Snapshot everything the search needs while we are still on the main thread.
         val start = player.blockPosition().asLong()
         val snapshotCaps = caps
@@ -289,6 +309,23 @@ object NavService : EventListener {
             ),
             isFrontier = ::isOnLoadedFrontier,
         )
+    }
+
+    /**
+     * Is the cache filled in far enough around the player to plan from?
+     *
+     * Checks the player's own chunk and its four neighbours. That is enough to tell a cache that is
+     * still filling from one that genuinely ends at the edge of the loaded world.
+     */
+    private fun isCacheReadyAroundPlayer(): Boolean {
+        val position = player.blockPosition()
+        val x = position.x
+        val z = position.z
+        return NavWorld.isLoaded(x, z) &&
+            NavWorld.isLoaded(x + CHUNK, z) &&
+            NavWorld.isLoaded(x - CHUNK, z) &&
+            NavWorld.isLoaded(x, z + CHUNK) &&
+            NavWorld.isLoaded(x, z - CHUNK)
     }
 
     /**
@@ -505,4 +542,12 @@ object NavService : EventListener {
 
     /** Ticks of improvement that count as real progress. */
     private const val PROGRESS_EPSILON = 0.5
+
+    /** Ticks between checks while the block cache is still filling. */
+    private const val CACHE_WAIT_COOLDOWN = 2
+
+    /** Roughly five seconds of waiting before accepting that the cache is not going to fill. */
+    private const val MAX_CACHE_WAITS = 50
+
+    private const val CHUNK = 16
 }

@@ -30,6 +30,7 @@ import net.ccbluex.liquidbounce.utils.client.player
 import net.ccbluex.liquidbounce.utils.navigation.pathing.NavService
 import net.ccbluex.liquidbounce.utils.navigation.pathing.cost.NavCaps
 import net.ccbluex.liquidbounce.utils.navigation.pathing.exec.NavHotbar
+import net.ccbluex.liquidbounce.utils.navigation.pathing.world.NavWorld
 import net.minecraft.world.level.block.Blocks
 
 /**
@@ -90,12 +91,29 @@ object ModuleNav : ClientModule("Nav", ModuleCategories.MOVEMENT) {
     /** Weighted-A* multiplier for requests made through this module. */
     fun heuristicWeight(): Double = greediness.toDouble()
 
+    /** Whether this module is currently holding the navigation cache open. */
+    private var holdingWorld = false
+
     @Suppress("unused")
     private val toggleHandler = handler<ModuleToggleEvent> { event ->
-        // Turning the module off has to abandon the route, or the player keeps walking with no way
-        // to stop it.
-        if (event.moduleName == name && !event.enabled) {
+        if (event.moduleName != name) return@handler
+
+        if (event.enabled) {
+            // Keep the block cache warm for as long as the module is on. It fills asynchronously
+            // after subscribing, and a route planned against a half-filled cache sees unloaded
+            // space everywhere and concludes the player is walled in.
+            if (!holdingWorld) {
+                NavWorld.acquire()
+                holdingWorld = true
+            }
+        } else {
+            // Turning the module off has to abandon the route, or the player keeps walking with no
+            // way to stop it.
             NavService.stop()
+            if (holdingWorld) {
+                NavWorld.release()
+                holdingWorld = false
+            }
         }
     }
 
