@@ -76,6 +76,22 @@ data class NavCaps(
     val allowSwim: Boolean = true,
 
     /**
+     * Ticks per block of travel, when something other than the player's own legs is moving them.
+     *
+     * Set when riding: a horse outruns a sprint, and pricing its route at walking speed would make
+     * the search prefer routes a rider would never take. Null means travel on foot.
+     */
+    val travelTicksPerBlock: Double? = null,
+
+    /**
+     * How many blocks of height a single step may gain.
+     *
+     * One for a player. A horse clears far more, which changes routing substantially — terrain that
+     * forces a long detour on foot is a straight line on horseback.
+     */
+    val maxStepUp: Int = 1,
+
+    /**
      * How strongly to steer around hazards.
      *
      * Applied as an additive tick penalty rather than an outright ban, so a route still exists when
@@ -86,7 +102,26 @@ data class NavCaps(
 
     /** Base ticks for one block of ordinary ground travel under these capabilities. */
     val groundTicksPerBlock: Double
-        get() = if (canSprint) NavTiming.SPRINT_PER_BLOCK else NavTiming.WALK_PER_BLOCK
+        get() = travelTicksPerBlock ?: if (canSprint) NavTiming.SPRINT_PER_BLOCK else NavTiming.WALK_PER_BLOCK
+
+    /**
+     * Cheapest a block of travel can possibly cost under these capabilities.
+     *
+     * Every admissible heuristic is distance multiplied by this. The goals are written against
+     * walking, so anything faster has to tell the search to scale their estimates down — see
+     * [heuristicScale]. Getting this wrong does not fail loudly; it silently costs optimality.
+     */
+    val minCostPerBlock: Double
+        get() = groundTicksPerBlock * NavTiming.FASTEST_TERRAIN_MULTIPLIER
+
+    /**
+     * Factor to apply to a goal's estimate so it stays admissible under these capabilities.
+     *
+     * One for a player on foot, below one for anything quicker. Never above one: over-scaling an
+     * estimate is exactly the overestimation that breaks A*.
+     */
+    val heuristicScale: Double
+        get() = (minCostPerBlock / NavTiming.MIN_COST_PER_BLOCK).coerceAtMost(1.0)
 
     /** True when the route may change the world in any way. */
     val canMutate: Boolean get() = allowBreak || allowPlace

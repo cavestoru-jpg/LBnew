@@ -112,14 +112,24 @@ class GroundPlanner(
         }
     }
 
+    /**
+     * Steps up onto a higher neighbour, by one block or by several.
+     *
+     * A player only ever manages one, but a horse clears far more, and that changes routing
+     * substantially: terrain that forces a long detour on foot is a straight line on horseback. The
+     * climb has to be clear the whole way, since the body passes through every level of the
+     * departing column on the way up.
+     */
     private fun addAscend(x: Int, y: Int, z: Int, nx: Int, nz: Int, direction: Int, out: NavEdgeBuffer) {
-        // Headroom above the *current* column is what the jump actually needs; without it we would
-        // clip our head and never leave the ground.
-        if (!NavBlockClass.isPassable(source.navClass(x, y + 2, z))) return
-        if (!canOccupy(nx, y + 1, nz)) return
+        for (rise in 1..caps.maxStepUp) {
+            // Headroom over the departing column is what the jump actually needs; without it we
+            // clip our head and never leave the ground.
+            if (!NavBlockClass.isPassable(source.navClass(x, y + rise + 1, z))) return
+            if (!canOccupy(nx, y + rise, nz)) continue
 
-        val cost = enterCost(nx, y + 1, nz) + NavCostModel.ascendPenalty()
-        out.add(pack(nx, y + 1, nz), cost, NavMove.encode(NavMove.ASCEND, direction))
+            val cost = enterCost(nx, y + rise, nz) + NavCostModel.ascendPenalty() * rise
+            out.add(pack(nx, y + rise, nz), cost, NavMove.encode(NavMove.ASCEND, direction))
+        }
     }
 
     /**

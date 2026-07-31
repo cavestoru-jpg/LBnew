@@ -350,6 +350,9 @@ object NavService : EventListener {
             limits = NavSearchLimits(
                 maxIterations = MAX_ITERATIONS,
                 heuristicWeight = weight,
+                // Goals estimate in walking time; anything faster has to scale them down or the
+                // estimate becomes an overestimate and the search stops being optimal.
+                heuristicScale = caps.heuristicScale,
                 timeoutNanos = SEARCH_TIMEOUT_NANOS,
             ),
             isFrontier = ::isOnLoadedFrontier,

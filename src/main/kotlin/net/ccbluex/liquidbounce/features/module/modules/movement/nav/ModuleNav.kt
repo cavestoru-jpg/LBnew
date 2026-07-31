@@ -30,6 +30,7 @@ import net.ccbluex.liquidbounce.utils.client.player
 import net.ccbluex.liquidbounce.utils.navigation.pathing.NavService
 import net.ccbluex.liquidbounce.utils.navigation.pathing.cost.NavCaps
 import net.ccbluex.liquidbounce.utils.navigation.pathing.exec.NavHotbar
+import net.ccbluex.liquidbounce.utils.navigation.pathing.route.NavMount
 import net.ccbluex.liquidbounce.utils.navigation.pathing.world.NavWorld
 import net.minecraft.world.level.block.Blocks
 
@@ -55,6 +56,14 @@ object ModuleNav : ClientModule("Nav", ModuleCategories.MOVEMENT) {
 
     private val allowSwim by boolean("Swim", true)
 
+    /**
+     * Plan around whatever the player is already riding.
+     *
+     * Only affects a mount they are on: walking over to find one is the router's job and does not
+     * exist yet.
+     */
+    private val useMounts by boolean("UseMounts", true)
+
     /** How much detour is worth taking to avoid one hazardous block, in ticks. */
     private val hazardAversion by int("HazardAversion", 60, 0..400, "ticks")
 
@@ -73,20 +82,32 @@ object ModuleNav : ClientModule("Nav", ModuleCategories.MOVEMENT) {
      *
      * Must be called on the main thread — it counts real items and measures the real tool.
      */
-    fun buildCaps(): NavCaps = NavCaps(
-        canSprint = sprint,
-        allowParkour = allowParkour,
-        maxParkourGap = maxParkourGap,
-        allowBreak = allowBreak,
-        allowPlace = allowPlace,
-        placeableBlocks = if (allowPlace) NavHotbar.buildingBlockCount() else 0,
-        breakTicksPerHardness = NavHotbar.breakTicksPerHardness(Blocks.STONE.defaultBlockState()),
-        allowFallDamage = allowFallDamage,
-        maxFallBlocks = maxFall,
-        health = player.health.toDouble(),
-        allowSwim = allowSwim,
-        hazardAversion = hazardAversion.toDouble(),
-    )
+    fun buildCaps(): NavCaps {
+        // Riding changes almost everything: speed, how much height a step clears, and whether
+        // touching the world is even possible. Read once here rather than anywhere near the search.
+        val mount = if (useMounts) NavMount.of(player.vehicle) else null
+        val riding = mount != null
+
+        return NavCaps(
+            canSprint = sprint,
+            allowParkour = allowParkour && !riding,
+            maxParkourGap = maxParkourGap,
+            allowBreak = allowBreak && !riding,
+            allowPlace = allowPlace && !riding,
+            placeableBlocks = if (allowPlace && !riding) NavHotbar.buildingBlockCount() else 0,
+            breakTicksPerHardness = NavHotbar.breakTicksPerHardness(Blocks.STONE.defaultBlockState()),
+            allowFallDamage = allowFallDamage,
+            maxFallBlocks = maxFall,
+            health = player.health.toDouble(),
+            allowSwim = allowSwim,
+            hazardAversion = hazardAversion.toDouble(),
+            travelTicksPerBlock = mount?.ticksPerBlock,
+            maxStepUp = mount?.maxStepUp ?: 1,
+        )
+    }
+
+    /** What the player is currently riding, if the module is set to make use of it. */
+    fun currentMount(): NavMount? = if (useMounts) NavMount.of(player.vehicle) else null
 
     /** Weighted-A* multiplier for requests made through this module. */
     fun heuristicWeight(): Double = greediness.toDouble()

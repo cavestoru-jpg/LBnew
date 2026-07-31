@@ -71,6 +71,16 @@ data class NavSearchLimits(
      */
     val heuristicWeight: Double = 1.0,
 
+    /**
+     * Factor applied to every goal estimate, to keep it admissible for the mode being planned.
+     *
+     * Goals are written against a player on foot. Anything faster — a horse, a boat — makes edges
+     * cheaper than those estimates assume, which turns the heuristic into an overestimate and
+     * quietly costs optimality. Scaling here keeps the goals themselves free of any notion of who
+     * is doing the travelling. Must not exceed one.
+     */
+    val heuristicScale: Double = 1.0,
+
     /** Wall-clock budget in nanoseconds, or [Long.MAX_VALUE] for none. */
     val timeoutNanos: Long = Long.MAX_VALUE,
 
@@ -83,6 +93,7 @@ data class NavSearchLimits(
     init {
         require(maxIterations > 0) { "maxIterations must be positive" }
         require(heuristicWeight >= 1.0) { "heuristicWeight must be at least 1.0" }
+        require(heuristicScale > 0.0 && heuristicScale <= 1.0) { "heuristicScale must be in (0, 1]" }
     }
 
     companion object {
@@ -208,7 +219,8 @@ object NavSearch {
         val edges = workspace.edges
 
         val startId = arena.obtain(start)
-        val startH = goal.heuristic(BlockPos.getX(start), BlockPos.getY(start), BlockPos.getZ(start))
+        val startH = limits.heuristicScale *
+            goal.heuristic(BlockPos.getX(start), BlockPos.getY(start), BlockPos.getZ(start))
         arena.gScore[startId] = 0.0
         arena.hScore[startId] = startH
         arena.state[startId] = NavNodeArena.OPEN
@@ -270,7 +282,7 @@ object NavSearch {
 
                 var neighborH = arena.hScore[neighborId]
                 if (neighborH == Double.POSITIVE_INFINITY) {
-                    neighborH = goal.heuristic(
+                    neighborH = limits.heuristicScale * goal.heuristic(
                         BlockPos.getX(neighborPos),
                         BlockPos.getY(neighborPos),
                         BlockPos.getZ(neighborPos),
