@@ -175,6 +175,16 @@ class GroundExecutor(
     private fun driveCurrentMove(event: MovementInputEvent): NavExecStatus {
         val target = path.centerAt(moveIndex + 1)
 
+        // A boat overrides the move kind entirely. It cannot jump, climb, dig or build, and on water
+        // the planner emits swim moves — which are driven from the player's own yaw and so would
+        // never reach the hull-relative steering below. Every kind reduces to the same thing: point
+        // the hull at the next waypoint and go.
+        val boat = player.vehicle as? AbstractBoat
+        if (boat != null) {
+            steerBoat(event, boat, target)
+            return advanceIfReached(target)
+        }
+
         return when (path.kindAt(moveIndex)) {
             NavMove.WALK, NavMove.DIAGONAL -> driveFlatRun(event)
 
@@ -497,12 +507,6 @@ class GroundExecutor(
         target: Vec3,
         nextTarget: Vec3? = path.centerAtOrNull(moveIndex + 2),
     ) {
-        val boat = player.vehicle as? AbstractBoat
-        if (boat != null) {
-            steerBoat(event, boat, target)
-            return
-        }
-
         val position = player.position()
         val relative = target.subtract(position)
         val distance = sqrt(relative.x * relative.x + relative.z * relative.z)
@@ -629,6 +633,19 @@ class GroundExecutor(
     // -----------------------------------------------------------------------
     //  Arrival and overshoot
     // -----------------------------------------------------------------------
+
+    /**
+     * Advances once the waypoint is either reached or already behind us.
+     *
+     * A boat carries far more momentum than a body and cannot stop on a block centre, so requiring
+     * arrival alone would leave it circling a waypoint it has already sailed past.
+     */
+    private fun advanceIfReached(target: Vec3): NavExecStatus {
+        if (!hasArrivedAt(target) && !hasOvershot(target)) return NavExecStatus.RUNNING
+        moveIndex++
+        resetStuck()
+        return if (moveIndex >= path.moveCount) NavExecStatus.FINISHED else NavExecStatus.RUNNING
+    }
 
     private fun advanceIfArrived(target: Vec3): NavExecStatus {
         if (!hasArrivedAt(target)) return NavExecStatus.RUNNING
