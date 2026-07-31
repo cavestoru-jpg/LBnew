@@ -51,6 +51,7 @@ import net.ccbluex.liquidbounce.utils.navigation.pathing.world.NavBlockClass
 import net.ccbluex.liquidbounce.utils.navigation.pathing.world.NavWorld
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
+import net.minecraft.world.entity.Entity
 import net.minecraft.world.phys.BlockHitResult
 import net.minecraft.world.phys.Vec3
 import kotlin.math.abs
@@ -103,6 +104,20 @@ class GroundExecutor(
 
     /** Cursor into the navigation cache, used by the line-of-sight checks that smooth the route. */
     private val reader = NavWorld.reader()
+
+    /**
+     * The entity whose physics actually govern travel.
+     *
+     * While riding, that is the animal: a passenger's own `onGround` is never updated and its
+     * velocity stays near zero, so reading them off the player makes a mounted route look
+     * permanently airborne and motionless. Landing would never be detected and every waypoint
+     * would look like it had been overshot.
+     */
+    private val mover: Entity get() = player.vehicle ?: player
+
+    private fun isOnGround(): Boolean = mover.onGround()
+
+    private fun velocity(): Vec3 = mover.deltaMovement
 
     /** True while surfacing for air, which suspends the route. */
     private var breathing = false
@@ -166,7 +181,7 @@ class GroundExecutor(
             NavMove.ASCEND -> {
                 steer(event, target)
                 // Jump only once we are close enough that the hitbox will clear the step.
-                if (horizontalDistanceTo(target) < ASCEND_JUMP_DISTANCE && player.onGround()) {
+                if (horizontalDistanceTo(target) < ASCEND_JUMP_DISTANCE && isOnGround()) {
                     event.jump = true
                 }
                 advanceIfArrived(target)
@@ -256,7 +271,7 @@ class GroundExecutor(
     private fun hasLandedAt(target: Vec3): Boolean {
         val position = player.position()
         if (position.y > target.y + DROP_LANDED_TOLERANCE) return false
-        if (!player.onGround()) return false
+        if (!isOnGround()) return false
         // Beyond this the drop went somewhere the route did not intend, and drift detection should
         // ask for a new one rather than us pretending it worked.
         return horizontalDistanceSq(position, target) < DROP_LANDING_RADIUS * DROP_LANDING_RADIUS
@@ -322,7 +337,7 @@ class GroundExecutor(
         steer(event, target)
         // Sprint is what makes the jump reach; take off from the last solid block.
         wantSprint = caps.canSprint
-        if (player.onGround() && horizontalDistanceTo(target) > PARKOUR_MIN_JUMP_DISTANCE) {
+        if (isOnGround() && horizontalDistanceTo(target) > PARKOUR_MIN_JUMP_DISTANCE) {
             event.jump = true
         }
         return advanceIfArrived(target)
@@ -360,11 +375,11 @@ class GroundExecutor(
         working = true
 
         // Jump first, then place into the gap underneath at the top of the arc.
-        if (player.onGround()) {
+        if (isOnGround()) {
             event.jump = true
             return NavExecStatus.RUNNING
         }
-        if (player.deltaMovement.y > 0.0) return NavExecStatus.RUNNING
+        if (velocity().y > 0.0) return NavExecStatus.RUNNING
 
         val support = path.blockAt(moveIndex + 1).below()
         if (!placeBlock(support)) return NavExecStatus.RUNNING
@@ -488,7 +503,7 @@ class GroundExecutor(
         var input = getDirectionalInputForDegrees(event.directionalInput, degrees, deadAngle = STEER_DEAD_ANGLE)
 
         val turn = turnAlignment(relative, target, nextTarget)
-        val velocity = player.deltaMovement
+        val velocity = velocity()
         val speedSq = velocity.x * velocity.x + velocity.z * velocity.z
 
         if (turn < HAIRPIN_COS && distance < HAIRPIN_BRAKE_DISTANCE && speedSq > BRAKE_MIN_SPEED * BRAKE_MIN_SPEED) {
@@ -650,7 +665,7 @@ class GroundExecutor(
     /** Is the target behind the direction we are actually travelling, at any distance? */
     private fun isTargetBehind(target: Vec3): Boolean {
         val position = player.position()
-        val velocity = player.deltaMovement
+        val velocity = velocity()
         val speedSq = velocity.x * velocity.x + velocity.z * velocity.z
         if (speedSq < OVERSHOOT_MIN_SPEED * OVERSHOOT_MIN_SPEED) return false
 

@@ -62,11 +62,15 @@ class NavMount(
          */
         private fun horse(horse: AbstractHorse): NavMount {
             val speed = horse.getAttributeValue(Attributes.MOVEMENT_SPEED)
-            val jumpStrength = horse.getAttributeValue(Attributes.JUMP_STRENGTH)
             return NavMount(
                 mode = NavLocomotion.MOUNT,
                 ticksPerBlock = ticksPerBlockFor(speed),
-                maxStepUp = stepUpForJumpStrength(jumpStrength),
+                // Only what the animal clears by walking. Anything higher needs a charged jump —
+                // held for several ticks and then released — which the executor cannot yet perform,
+                // and a route that plans climbs the body cannot make is worse than a longer one: it
+                // fails partway, replans, and tries the same impossible climb again.
+                maxStepUp = stepUpForJumpStrength(horse.getAttributeValue(Attributes.JUMP_STRENGTH))
+                    .coerceAtMost(WALKABLE_STEP_UP),
             )
         }
 
@@ -115,6 +119,15 @@ class NavMount(
 
         /** Even the best horse is not clearing more than this on a block lattice. */
         private const val MAX_STEP_UP = 5
+
+        /**
+         * Height a mount clears by simply walking into it, no jump involved.
+         *
+         * The ceiling on planned climbs until charged jumping is implemented. Lifting it without
+         * that is how a route ends up oscillating: the animal walks to the foot of a climb it
+         * cannot make, the route is abandoned, and the replan proposes the very same climb.
+         */
+        private const val WALKABLE_STEP_UP = 1
 
         // Vanilla's jump-height polynomial for horses.
         private const val HEIGHT_A = -0.1817584952
