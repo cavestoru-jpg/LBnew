@@ -24,8 +24,10 @@ import net.ccbluex.liquidbounce.event.events.SprintEvent
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.modules.world.speedmine.ModuleSpeedMine
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
+import net.ccbluex.liquidbounce.utils.aiming.RotationTarget
 import net.ccbluex.liquidbounce.utils.aiming.RotationsValueGroup
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
+import net.ccbluex.liquidbounce.utils.aiming.features.MovementCorrection
 import net.ccbluex.liquidbounce.utils.block.SwingMode
 import net.ccbluex.liquidbounce.utils.block.doBreak
 import net.ccbluex.liquidbounce.utils.block.doPlacement
@@ -140,6 +142,8 @@ class GroundExecutor(
     }
 
     fun onSprint(event: SprintEvent) {
+        // Sprinting is the rider's own state and does nothing for the animal underneath.
+        if (player.isPassenger) return
         if (!wantSprint || !event.directionalInput.isMoving) return
         if (event.source == SprintEvent.Source.MOVEMENT_TICK || event.source == SprintEvent.Source.INPUT) {
             event.sprint = true
@@ -532,12 +536,38 @@ class GroundExecutor(
     }
 
     private fun requestRotation(rotation: Rotation) {
-        RotationManager.setRotationTarget(
-            rotations.toRotationTarget(rotation, considerInventory = false),
-            Priority.IMPORTANT_FOR_USAGE_1,
-            owner,
-        )
+        val target = rotations.toRotationTarget(rotation, considerInventory = false)
+
+        // A ridden animal is steered by the rider's real head yaw. A silent rotation only changes
+        // what the server is told, so the horse keeps following the untouched camera and walks
+        // wherever the player happens to be looking. Riding is one of the cases where the camera
+        // genuinely has to turn — which is also what a person riding a horse does.
+        val effective = if (player.isPassenger && !target.movementCorrection.usesVisibleCamera()) {
+            visibleCameraVariantOf(target)
+        } else {
+            target
+        }
+
+        RotationManager.setRotationTarget(effective, Priority.IMPORTANT_FOR_USAGE_1, owner)
     }
+
+    /**
+     * The same target, but driving the real camera.
+     *
+     * Rebuilt field by field rather than by adding an override to [RotationsValueGroup], because
+     * that method is overridden elsewhere and widening its signature would break those callers for
+     * the sake of one consumer.
+     */
+    private fun visibleCameraVariantOf(target: RotationTarget) = RotationTarget(
+        target.rotation,
+        target.entity,
+        target.processors,
+        target.ticksUntilReset,
+        target.resetThreshold,
+        target.considerInventory,
+        MovementCorrection.CHANGE_LOOK,
+        target.whenReached,
+    )
 
     // -----------------------------------------------------------------------
     //  Arrival and overshoot
