@@ -22,6 +22,7 @@ package net.ccbluex.liquidbounce.utils.navigation.pathing.world
 import net.ccbluex.liquidbounce.test.MinecraftBootstrap
 import net.minecraft.world.level.block.Blocks
 import net.minecraft.world.level.block.state.BlockState
+import net.minecraft.world.level.block.state.properties.BlockStateProperties
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -162,6 +163,44 @@ class NavBlockClassTest {
         assertEquals(NavBlockClass.HAZARD, navClassOf(Blocks.POWDER_SNOW.defaultBlockState()))
         assertEquals(NavBlockClass.HAZARD, navClassOf(Blocks.SWEET_BERRY_BUSH.defaultBlockState()))
         assertEquals(NavBlockClass.HAZARD, navClassOf(Blocks.WITHER_ROSE.defaultBlockState()))
+    }
+
+    @Test
+    fun `an open door is a doorway and a closed one is a wall`() {
+        // Treating every door as blocking regardless of state seals the player inside any building
+        // they are standing in, and a search can only discover that by exhausting the interior.
+        val door = Blocks.OAK_DOOR.defaultBlockState()
+        val closed = door.setValue(BlockStateProperties.OPEN, false)
+        val open = door.setValue(BlockStateProperties.OPEN, true)
+
+        assertEquals(NavBlockClass.DOOR_LIKE, navClassOf(closed))
+        assertFalse(NavBlockClass.isPassable(navClassOf(closed)))
+        assertTrue(NavBlockClass.isPassable(navClassOf(open)), "an open door must be walkable through")
+    }
+
+    @Test
+    fun `an open trapdoor is passable and a closed one is not`() {
+        val trapdoor = Blocks.OAK_TRAPDOOR.defaultBlockState()
+
+        assertFalse(NavBlockClass.isPassable(navClassOf(trapdoor.setValue(BlockStateProperties.OPEN, false))))
+        assertTrue(NavBlockClass.isPassable(navClassOf(trapdoor.setValue(BlockStateProperties.OPEN, true))))
+    }
+
+    @Test
+    fun `fences and walls block movement without being steppable over`() {
+        assertEquals(NavBlockClass.BLOCKING_TALL, navClassOf(Blocks.OAK_FENCE.defaultBlockState()))
+        assertEquals(NavBlockClass.BLOCKING_TALL, navClassOf(Blocks.COBBLESTONE_WALL.defaultBlockState()))
+        assertEquals(NavBlockClass.BLOCKING_TALL, navClassOf(Blocks.OAK_FENCE_GATE.defaultBlockState()))
+        assertFalse(NavBlockClass.isPassable(NavBlockClass.BLOCKING_TALL))
+    }
+
+    @Test
+    fun `ladders and vines are climbable without depending on bound tags`() {
+        // Recognised by block type, so classification is right even in the window after joining a
+        // server when tag data has not arrived yet.
+        assertEquals(NavBlockClass.CLIMBABLE, navClassOf(Blocks.LADDER.defaultBlockState()))
+        assertEquals(NavBlockClass.CLIMBABLE, navClassOf(Blocks.VINE.defaultBlockState()))
+        assertEquals(NavBlockClass.CLIMBABLE, navClassOf(Blocks.SCAFFOLDING.defaultBlockState()))
     }
 
     @Test

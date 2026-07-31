@@ -24,7 +24,16 @@ import net.minecraft.tags.BlockTags
 import net.minecraft.world.level.EmptyBlockGetter
 import net.minecraft.world.level.block.BaseFireBlock
 import net.minecraft.world.level.block.Blocks
+import net.minecraft.world.level.block.DoorBlock
+import net.minecraft.world.level.block.FenceBlock
+import net.minecraft.world.level.block.FenceGateBlock
+import net.minecraft.world.level.block.LadderBlock
+import net.minecraft.world.level.block.ScaffoldingBlock
+import net.minecraft.world.level.block.TrapDoorBlock
+import net.minecraft.world.level.block.VineBlock
+import net.minecraft.world.level.block.WallBlock
 import net.minecraft.world.level.block.state.BlockState
+import net.minecraft.world.level.block.state.properties.BlockStateProperties
 import net.minecraft.world.level.material.Fluids
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.ln
@@ -191,6 +200,28 @@ object NavBlockClass {
     /** Is this cell known, i.e. backed by a chunk we have actually received? */
     fun isKnown(navClass: Int): Boolean = navClass != UNKNOWN
 
+    /** Readable name, for diagnostics. */
+    @Suppress("CyclomaticComplexMethod")
+    fun nameOf(navClass: Int): String = when (navClass) {
+        AIR -> "air"
+        WATER -> "water"
+        LAVA -> "lava"
+        CLIMBABLE -> "climbable"
+        COBWEB -> "cobweb"
+        HAZARD -> "hazard"
+        SOLID_FULL -> "solid"
+        SOLID_TOP_HALF -> "half-slab"
+        CARPET_LIKE -> "carpet"
+        BLOCKING_TALL -> "fence"
+        DOOR_LIKE -> "door"
+        SLOW -> "slow"
+        FAST -> "ice"
+        HAZARD_SOLID -> "solid-hazard"
+        OTHER_SOLID -> "other-solid"
+        UNKNOWN -> "UNLOADED"
+        else -> "?$navClass"
+    }
+
     // -----------------------------------------------------------------------
     //  Classification
     // -----------------------------------------------------------------------
@@ -236,18 +267,40 @@ object NavBlockClass {
         // Tag- and identity-based classes first: these must win over geometry, either because the
         // real shape depends on neighbouring blocks or because the navigation meaning is not
         // derivable from the bounding box at all.
-        if (state.`is`(BlockTags.CLIMBABLE)) return CLIMBABLE
+        if (isClimbable(state)) return CLIMBABLE
         if (state.`is`(Blocks.COBWEB)) return COBWEB
         if (isSolidHazard(state)) return HAZARD_SOLID
         if (isPassableHazard(state)) return HAZARD
-        if (state.`is`(BlockTags.FENCES) || state.`is`(BlockTags.WALLS) || state.`is`(BlockTags.FENCE_GATES)) {
-            return BLOCKING_TALL
+
+        val block = state.block
+        if (block is FenceBlock || block is WallBlock || block is FenceGateBlock) return BLOCKING_TALL
+        if (block is DoorBlock || block is TrapDoorBlock) {
+            // An open door is a doorway, not a wall. Classifying every door as blocking regardless
+            // of its state seals the player inside any building they happen to be standing in, and
+            // the search can only report that by exhausting the entire interior first.
+            return if (state.getValueOrElse(BlockStateProperties.OPEN, false)) AIR else DOOR_LIKE
         }
-        if (state.`is`(BlockTags.DOORS) || state.`is`(BlockTags.TRAPDOORS)) return DOOR_LIKE
+
         if (isSlow(state)) return SLOW
         if (isFast(state)) return FAST
 
         return classifyGeometry(state)
+    }
+
+    /**
+     * Ladders, vines, scaffolding and the rest.
+     *
+     * Recognised by block type first and only then by tag. Tags arrive from the server and are
+     * unbound until they do, so leaning on them alone means every block is misclassified during the
+     * window right after joining — and misclassified silently, since a tag lookup on unbound data
+     * simply answers "no".
+     */
+    private fun isClimbable(state: BlockState): Boolean {
+        val block = state.block
+        return block is LadderBlock ||
+            block is VineBlock ||
+            block is ScaffoldingBlock ||
+            state.`is`(BlockTags.CLIMBABLE)
     }
 
     /** Damaging blocks you stand on or bump into rather than walk through. */

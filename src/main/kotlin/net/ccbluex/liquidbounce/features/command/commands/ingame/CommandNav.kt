@@ -23,11 +23,10 @@ import net.ccbluex.liquidbounce.features.command.Command
 import net.ccbluex.liquidbounce.features.command.builder.CommandBuilder
 import net.ccbluex.liquidbounce.features.command.builder.ParameterBuilder
 import net.ccbluex.liquidbounce.features.module.modules.movement.nav.ModuleNav
-import net.ccbluex.liquidbounce.utils.block.state
 import net.ccbluex.liquidbounce.utils.client.chat
 import net.ccbluex.liquidbounce.utils.client.markAsError
 import net.ccbluex.liquidbounce.utils.client.player
-import net.ccbluex.liquidbounce.utils.client.world
+import net.ccbluex.liquidbounce.utils.navigation.pathing.world.NavBlockClass
 import net.ccbluex.liquidbounce.utils.navigation.pathing.world.NavWorld
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.ccbluex.liquidbounce.utils.navigation.pathing.NavService
@@ -54,6 +53,52 @@ object CommandNav : Command.Factory {
         .subcommand(gotoSubcommand())
         .subcommand(stopSubcommand())
         .subcommand(infoSubcommand())
+        .subcommand(probeSubcommand())
+        .build()
+
+    /**
+     * Reports what the planner sees at a position, and whether a body fits there.
+     *
+     * An unreachable goal and a goal that is merely not standable produce the same outcome from a
+     * search — it has to exhaust everything reachable either way — so this asks the question
+     * directly rather than leaving it to be guessed from expansion counts.
+     */
+    private fun probeSubcommand() = CommandBuilder
+        .begin("probe")
+        .parameter(coordinate("x"))
+        .parameter(coordinate("y"))
+        .parameter(coordinate("z"))
+        .handler {
+            val pos = when {
+                args.size >= 3 -> BlockPos(args[0] as Int, args[1] as Int, args[2] as Int)
+                else -> NavService.crosshairBlock() ?: run {
+                    chat(markAsError("Usage: .nav probe [x y z], or look at a block"), command)
+                    return@handler
+                }
+            }
+
+            chat("§b[Nav] §7probe §f${pos.x} ${pos.y} ${pos.z}")
+            chat("§b[Nav] §7  chunk §f${if (NavWorld.isLoaded(pos.x, pos.z)) "§aloaded" else "§cnot loaded"}")
+            for (offset in 1 downTo -1) {
+                val at = pos.above(offset)
+                val label = when (offset) {
+                    1 -> "head"
+                    0 -> "feet"
+                    else -> "below"
+                }
+                val packed = NavWorld.packedAt(at.x, at.y, at.z)
+                chat(
+                    "§b[Nav] §7  $label §f${NavBlockClass.nameOf(NavBlockClass.navClassOf(packed))}" +
+                        "§7 (dig ${NavBlockClass.digBucketOf(packed)})",
+                )
+            }
+
+            val verdict = NavService.describeOccupancy(pos)
+            chat(
+                if (verdict == "standable") "§b[Nav] §7  verdict §astandable"
+                else "§b[Nav] §7  verdict §c$verdict",
+            )
+        }
         .build()
 
     private fun gotoSubcommand() = CommandBuilder
@@ -88,12 +133,17 @@ object CommandNav : Command.Factory {
                 heuristicWeight = ModuleNav.heuristicWeight(),
                 onArrive = { chat("§b[Nav] §aArrived.") },
                 onFailed = { status ->
-                    chat(
-                        when (status) {
-                            NavStatus.UNREACHABLE -> "§b[Nav] §cNo route to the goal."
-                            else -> "§b[Nav] §cNavigation failed."
-                        },
-                    )
+                    if (status == NavStatus.UNREACHABLE) {
+                        // Say which of the two it was, rather than making it look like one thing.
+                        val verdict = NavService.describeOccupancy(target)
+                        if (verdict == "standable") {
+                            chat("§b[Nav] §cNo route to §f${target.x} ${target.y} ${target.z}§c — it is walled off.")
+                        } else {
+                            chat("§b[Nav] §cCannot stand at §f${target.x} ${target.y} ${target.z}§c: $verdict")
+                        }
+                    } else {
+                        chat("§b[Nav] §cNavigation failed.")
+                    }
                 },
             )
             chat("§b[Nav] §7Heading to §f${target.x} ${target.y} ${target.z}§7.")
@@ -162,15 +212,12 @@ object CommandNav : Command.Factory {
     private fun standingSpotFor(aimed: BlockPos): BlockPos {
         var candidate = aimed
         repeat(MAX_STAND_LIFT) {
-            val feet = candidate.state
-            val head = candidate.above().state
-            val standable = feet != null && head != null &&
-                feet.getCollisionShape(world, candidate).isEmpty &&
-                head.getCollisionShape(world, candidate.above()).isEmpty
-            if (standable) return candidate
+            // Asks the planner rather than the world: the two can disagree, and a goal the planner
+            // will not accept is one the search can only reject after exhausting everything.
+            if (NavService.isOccupiable(candidate)) return candidate
             candidate = candidate.above()
         }
-        return candidate
+        return aimed
     }
 
     private fun coordinate(name: String) = ParameterBuilder
