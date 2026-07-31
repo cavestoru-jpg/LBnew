@@ -124,6 +124,14 @@ class GroundExecutor(
     /** True while surfacing for air, which suspends the route. */
     private var breathing = false
 
+    /**
+     * Whether the boat is under way rather than coming about.
+     *
+     * Kept across ticks so the decision has hysteresis: without it the boat stutters in and out of
+     * thrust whenever its heading error sits near the threshold.
+     */
+    private var boatCruising = false
+
     /** How far along the route we are, 0..1, for the debug overlay. */
     val progress: Float
         get() = if (path.moveCount == 0) 1f else moveIndex.toFloat() / path.moveCount
@@ -542,13 +550,31 @@ class GroundExecutor(
         val relative = target.subtract(player.position())
         val offBy = Mth.wrapDegrees(yawToward(relative) - boat.yRot)
 
-        // Yaw grows clockwise, and the right key is what increases the boat's, so a positive error
+        // The turn keys accelerate the boat's rotation rather than setting it, and that rotation
+        // bleeds off only slowly - about a tenth per tick, so releasing the key still leaves roughly
+        // nine times the current rate left to turn through. Steering on the present error alone
+        // therefore always overshoots and then corrects back, which is the weaving. Aim at where the
+        // heading will actually come to rest instead.
+        val turnRate = Mth.wrapDegrees(boat.yRot - boat.yRotO)
+        val settlingError = offBy - turnRate * BOAT_TURN_SETTLE
+
+        // Yaw grows clockwise and the right key is what increases the boat's, so a positive error
         // is corrected by steering right.
-        val turnRight = offBy > BOAT_ALIGNED_DEGREES
-        val turnLeft = offBy < -BOAT_ALIGNED_DEGREES
+        val turnRight = settlingError > BOAT_ALIGNED_DEGREES
+        val turnLeft = settlingError < -BOAT_ALIGNED_DEGREES
+
+        // Turn on the spot, then travel. Thrusting mid-turn drags the boat through a wide arc it
+        // never settles out of; stopping to come about is both faster and far steadier. The two
+        // thresholds give it hysteresis so it does not stutter between the two at the boundary.
+        val absError = abs(offBy)
+        boatCruising = if (boatCruising) {
+            absError < BOAT_KEEP_THRUST_DEGREES
+        } else {
+            absError < BOAT_START_THRUST_DEGREES
+        }
 
         event.directionalInput = DirectionalInput(
-            forwards = abs(offBy) < BOAT_THRUST_DEGREES,
+            forwards = boatCruising,
             backwards = false,
             left = turnLeft,
             right = turnRight,
@@ -860,10 +886,22 @@ class GroundExecutor(
         const val SWIM_RISE_THRESHOLD = 0.3
 
         /** Close enough to the heading that steering further would just weave. */
-        const val BOAT_ALIGNED_DEGREES = 4.0f
+        const val BOAT_ALIGNED_DEGREES = 3.0f
 
-        /** Only push a boat forward once it is roughly pointed the right way; it turns better slow. */
-        const val BOAT_THRUST_DEGREES = 60.0f
+        /**
+         * How much further a boat turns after the key is released, as a multiple of its current
+         * turn rate.
+         *
+         * Its rotation decays by about a tenth each tick, so the tail sums to roughly nine times
+         * whatever it is turning at now. Ignoring that is what makes bang-bang steering weave.
+         */
+        const val BOAT_TURN_SETTLE = 9.0f
+
+        /** Come about first: only start moving once the heading is genuinely lined up. */
+        const val BOAT_START_THRUST_DEGREES = 10.0f
+
+        /** Keep going through this much error before stopping to turn again, so it does not stutter. */
+        const val BOAT_KEEP_THRUST_DEGREES = 30.0f
 
         /** Surface once under three seconds of air remain. */
         const val AIR_LOW_THRESHOLD = 60
