@@ -189,8 +189,19 @@ class GroundExecutor(
         // the hull at the next waypoint and go.
         val boat = player.vehicle as? AbstractBoat
         if (boat != null) {
-            steerBoat(event, boat, target)
-            return advanceIfReached(target)
+            // A boat turns far too slowly to be handed one block-centre waypoint at a time: the
+            // route's ninety-degree corners are shapes it cannot trace. Aiming at the furthest
+            // waypoint still in open water turns the lattice into the long straights it actually
+            // sails well.
+            val through = furthestOpenWaterWaypoint()
+            steerBoat(event, boat, path.centerAt(through + 1))
+
+            if (!hasArrivedAt(path.centerAt(through + 1)) && !hasOvershot(path.centerAt(through + 1))) {
+                return NavExecStatus.RUNNING
+            }
+            moveIndex = through + 1
+            resetStuck()
+            return if (moveIndex >= path.moveCount) NavExecStatus.FINISHED else NavExecStatus.RUNNING
         }
 
         return when (path.kindAt(moveIndex)) {
@@ -574,7 +585,7 @@ class GroundExecutor(
         }
 
         event.directionalInput = DirectionalInput(
-            forwards = boatCruising,
+            forwards = boatCruising && !shouldCoastIntoTurn(boat, target),
             backwards = false,
             left = turnLeft,
             right = turnRight,
@@ -584,6 +595,77 @@ class GroundExecutor(
         // The camera does not steer a boat, but pointing it along the route keeps the view sensible
         // and the server-side rotation consistent with where we are going.
         requestRotation(Rotation(yawToward(relative), 0f))
+    }
+
+    /**
+     * Should thrust be released so the boat arrives at a turn already slowing?
+     *
+     * A boat glides a long way after the key is let go — its speed decays about as slowly as its
+     * rotation does. Arriving at a corner still under power means sailing straight past it and then
+     * fighting back, so the throttle comes off early whenever a real turn is waiting at the
+     * waypoint ahead.
+     */
+    private fun shouldCoastIntoTurn(boat: AbstractBoat, target: Vec3): Boolean {
+        val next = path.centerAtOrNull(moveIndex + 2) ?: return false
+
+        val turn = abs(
+            Mth.wrapDegrees(
+                yawToward(next.subtract(target)) - yawToward(target.subtract(player.position())),
+            ),
+        )
+        if (turn < BOAT_COAST_TURN_DEGREES) return false
+
+        // Distance the hull will still cover on momentum alone, from the same geometric decay the
+        // rotation uses.
+        val speed = sqrt(boat.deltaMovement.x * boat.deltaMovement.x + boat.deltaMovement.z * boat.deltaMovement.z)
+        val glide = speed * BOAT_GLIDE_TICKS
+        return horizontalDistanceTo(target) < glide
+    }
+
+    /**
+     * Index of the furthest waypoint reachable in a straight line over open water.
+     *
+     * The water equivalent of the level-run smoothing walking uses, and for a stronger reason: a
+     * body can afford to trace corners, a boat cannot turn tightly enough to.
+     */
+    private fun furthestOpenWaterWaypoint(): Int {
+        val from = player.position()
+        var best = moveIndex
+
+        var probe = moveIndex + 1
+        while (probe < path.moveCount && probe - moveIndex < BOAT_LOOKAHEAD) {
+            if (!isOpenWaterLine(from, path.centerAt(probe + 1), path.yAt(probe + 1))) break
+            best = probe
+            probe++
+        }
+        return best
+    }
+
+    /** Is the straight line between two points clear water the whole way across the hull's width? */
+    private fun isOpenWaterLine(from: Vec3, to: Vec3, y: Int): Boolean {
+        val dx = to.x - from.x
+        val dz = to.z - from.z
+        val distance = sqrt(dx * dx + dz * dz)
+        if (distance < 1.0E-3) return true
+
+        val radius = caps.bodyColumnRadius
+        val steps = (distance / SMOOTHING_SAMPLE_STEP).toInt() + 1
+        for (step in 1..steps) {
+            val t = step.toDouble() / steps
+            val sampleX = Math.floor(from.x + dx * t).toInt()
+            val sampleZ = Math.floor(from.z + dz * t).toInt()
+
+            for (offsetX in -radius..radius) {
+                for (offsetZ in -radius..radius) {
+                    // A hull needs a clear surface, not something to stand on, so the test is
+                    // passability rather than the walkable-column check the ground planner uses.
+                    if (!NavBlockClass.isPassable(reader.navClass(sampleX + offsetX, y, sampleZ + offsetZ))) {
+                        return false
+                    }
+                }
+            }
+        }
+        return true
     }
 
     /** Swims toward [target] in three dimensions, which needs pitch as well as yaw. */
@@ -625,6 +707,20 @@ class GroundExecutor(
     private fun requestRotation(rotation: Rotation) {
         val target = rotations.toRotationTarget(rotation, considerInventory = false)
 
+        // Silent correction does not only hide the rotation, it also rewrites movement input to
+        // compensate for the gap between camera and target. That is right for a body, whose input is
+        // read relative to where it looks - but a boat's left and right are a rudder, not a
+        // sidestep, so any rewriting of them corrupts the steering outright. Strict keeps the
+        // rotation hidden without touching input, which is what a boat needs.
+        if (player.vehicle is AbstractBoat) {
+            RotationManager.setRotationTarget(
+                withCorrection(target, MovementCorrection.STRICT),
+                Priority.IMPORTANT_FOR_USAGE_1,
+                owner,
+            )
+            return
+        }
+
         // A ridden animal is steered by the rider's real head yaw, so a silent rotation - which only
         // changes what the server is told - leaves it following the untouched camera. The mixin on
         // the mount's own steering fixes that without disturbing the view; only when it is switched
@@ -633,26 +729,30 @@ class GroundExecutor(
             !NavMountSteering.enabled &&
             !target.movementCorrection.usesVisibleCamera()
 
-        val effective = if (needsVisibleCamera) visibleCameraVariantOf(target) else target
+        val effective = if (needsVisibleCamera) {
+            withCorrection(target, MovementCorrection.CHANGE_LOOK)
+        } else {
+            target
+        }
 
         RotationManager.setRotationTarget(effective, Priority.IMPORTANT_FOR_USAGE_1, owner)
     }
 
     /**
-     * The same target, but driving the real camera.
+     * The same target under a different movement correction.
      *
      * Rebuilt field by field rather than by adding an override to [RotationsValueGroup], because
      * that method is overridden elsewhere and widening its signature would break those callers for
      * the sake of one consumer.
      */
-    private fun visibleCameraVariantOf(target: RotationTarget) = RotationTarget(
+    private fun withCorrection(target: RotationTarget, correction: MovementCorrection) = RotationTarget(
         target.rotation,
         target.entity,
         target.processors,
         target.ticksUntilReset,
         target.resetThreshold,
         target.considerInventory,
-        MovementCorrection.CHANGE_LOOK,
+        correction,
         target.whenReached,
     )
 
@@ -902,6 +1002,21 @@ class GroundExecutor(
 
         /** Keep going through this much error before stopping to turn again, so it does not stutter. */
         const val BOAT_KEEP_THRUST_DEGREES = 30.0f
+
+        /** Waypoints of open water to merge into one straight leg. */
+        const val BOAT_LOOKAHEAD = 24
+
+        /** A corner sharper than this is worth arriving at slowly. */
+        const val BOAT_COAST_TURN_DEGREES = 25.0
+
+        /**
+         * Ticks of glide left in a boat once thrust is released.
+         *
+         * Its speed bleeds off at much the same rate as its rotation, so a boat under way covers a
+         * surprising distance after the key is let go — far enough to sail straight through a
+         * corner it was supposed to take.
+         */
+        const val BOAT_GLIDE_TICKS = 9.0
 
         /** Surface once under three seconds of air remain. */
         const val AIR_LOW_THRESHOLD = 60
