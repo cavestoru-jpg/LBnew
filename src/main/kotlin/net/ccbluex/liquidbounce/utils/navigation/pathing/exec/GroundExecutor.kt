@@ -124,13 +124,6 @@ class GroundExecutor(
     /** True while surfacing for air, which suspends the route. */
     private var breathing = false
 
-    /**
-     * Whether the boat is under way rather than coming about.
-     *
-     * Kept across ticks so the decision has hysteresis: without it the boat stutters in and out of
-     * thrust whenever its heading error sits near the threshold.
-     */
-    private var boatCruising = false
 
     /** How far along the route we are, 0..1, for the debug overlay. */
     val progress: Float
@@ -189,19 +182,15 @@ class GroundExecutor(
         // the hull at the next waypoint and go.
         val boat = player.vehicle as? AbstractBoat
         if (boat != null) {
-            // A boat turns far too slowly to be handed one block-centre waypoint at a time: the
-            // route's ninety-degree corners are shapes it cannot trace. Aiming at the furthest
-            // waypoint still in open water turns the lattice into the long straights it actually
-            // sails well.
-            val through = furthestOpenWaterWaypoint()
-            steerBoat(event, boat, path.centerAt(through + 1))
+            // Aim at a point a fixed distance ahead along the route rather than at the next block
+            // centre. A boat cannot trace the lattice's right angles, and chasing a nearby waypoint
+            // makes it saw at every one; a lookahead point turns the corner into an arc whose radius
+            // is set by how far ahead we look. The distance grows with speed, because a boat under
+            // way needs a wider berth than one barely moving.
+            val lookahead = BOAT_LOOKAHEAD_BASE + boatSpeed(boat) * BOAT_LOOKAHEAD_PER_SPEED
+            steerBoat(event, boat, pursuitPointAhead(lookahead))
 
-            if (!hasArrivedAt(path.centerAt(through + 1)) && !hasOvershot(path.centerAt(through + 1))) {
-                return NavExecStatus.RUNNING
-            }
-            moveIndex = through + 1
-            resetStuck()
-            return if (moveIndex >= path.moveCount) NavExecStatus.FINISHED else NavExecStatus.RUNNING
+            return advanceIfReached(path.centerAt(moveIndex + 1))
         }
 
         return when (path.kindAt(moveIndex)) {
@@ -574,18 +563,18 @@ class GroundExecutor(
         val turnRight = settlingError > BOAT_ALIGNED_DEGREES
         val turnLeft = settlingError < -BOAT_ALIGNED_DEGREES
 
-        // Turn on the spot, then travel. Thrusting mid-turn drags the boat through a wide arc it
-        // never settles out of; stopping to come about is both faster and far steadier. The two
-        // thresholds give it hysteresis so it does not stutter between the two at the boundary.
-        val absError = abs(offBy)
-        boatCruising = if (boatCruising) {
-            absError < BOAT_KEEP_THRUST_DEGREES
-        } else {
-            absError < BOAT_START_THRUST_DEGREES
-        }
+        // Speed governor rather than a separate stop-and-turn mode. A boat can only hold a curve up
+        // to the speed its turn rate supports, so the allowance falls away as the heading error
+        // grows: full ahead when lined up, and nothing at all near a right angle — which reproduces
+        // coming about on the spot without it being a special case. Sailing through gentle turns
+        // then happens naturally, because gentle turns barely reduce the allowance.
+        val speed = sqrt(
+            boat.deltaMovement.x * boat.deltaMovement.x + boat.deltaMovement.z * boat.deltaMovement.z,
+        )
+        val allowance = 1.0 - (abs(offBy) / BOAT_STANDSTILL_DEGREES).coerceAtMost(1.0)
 
         event.directionalInput = DirectionalInput(
-            forwards = boatCruising && !shouldCoastIntoTurn(boat, target),
+            forwards = speed < BOAT_CRUISE_SPEED * allowance,
             backwards = false,
             left = turnLeft,
             right = turnRight,
@@ -597,75 +586,41 @@ class GroundExecutor(
         requestRotation(Rotation(yawToward(relative), 0f))
     }
 
-    /**
-     * Should thrust be released so the boat arrives at a turn already slowing?
-     *
-     * A boat glides a long way after the key is let go — its speed decays about as slowly as its
-     * rotation does. Arriving at a corner still under power means sailing straight past it and then
-     * fighting back, so the throttle comes off early whenever a real turn is waiting at the
-     * waypoint ahead.
-     */
-    private fun shouldCoastIntoTurn(boat: AbstractBoat, target: Vec3): Boolean {
-        val next = path.centerAtOrNull(moveIndex + 2) ?: return false
-
-        val turn = abs(
-            Mth.wrapDegrees(
-                yawToward(next.subtract(target)) - yawToward(target.subtract(player.position())),
-            ),
-        )
-        if (turn < BOAT_COAST_TURN_DEGREES) return false
-
-        // Distance the hull will still cover on momentum alone, from the same geometric decay the
-        // rotation uses.
-        val speed = sqrt(boat.deltaMovement.x * boat.deltaMovement.x + boat.deltaMovement.z * boat.deltaMovement.z)
-        val glide = speed * BOAT_GLIDE_TICKS
-        return horizontalDistanceTo(target) < glide
-    }
+    private fun boatSpeed(boat: AbstractBoat): Double = sqrt(
+        boat.deltaMovement.x * boat.deltaMovement.x + boat.deltaMovement.z * boat.deltaMovement.z,
+    )
 
     /**
-     * Index of the furthest waypoint reachable in a straight line over open water.
+     * The point [lookahead] blocks along the remaining route, measured by walking its waypoints.
      *
-     * The water equivalent of the level-run smoothing walking uses, and for a stronger reason: a
-     * body can afford to trace corners, a boat cannot turn tightly enough to.
+     * The steering target for a vehicle that cannot pivot on the spot. Chasing the nearest waypoint
+     * makes such a vehicle saw at every corner; chasing a point a set distance ahead turns each
+     * corner into an arc, and the lookahead distance is what sets that arc's radius. Falls back to
+     * the end of the route when there is less than [lookahead] of it left, so the last stretch is
+     * approached directly.
      */
-    private fun furthestOpenWaterWaypoint(): Int {
-        val from = player.position()
-        var best = moveIndex
+    private fun pursuitPointAhead(lookahead: Double): Vec3 {
+        var remaining = lookahead
+        var from = player.position()
 
-        var probe = moveIndex + 1
-        while (probe < path.moveCount && probe - moveIndex < BOAT_LOOKAHEAD) {
-            if (!isOpenWaterLine(from, path.centerAt(probe + 1), path.yAt(probe + 1))) break
-            best = probe
-            probe++
-        }
-        return best
-    }
+        for (index in moveIndex + 1 until path.size) {
+            val waypoint = path.centerAt(index)
+            val segment = sqrt(horizontalDistanceSq(from, waypoint))
 
-    /** Is the straight line between two points clear water the whole way across the hull's width? */
-    private fun isOpenWaterLine(from: Vec3, to: Vec3, y: Int): Boolean {
-        val dx = to.x - from.x
-        val dz = to.z - from.z
-        val distance = sqrt(dx * dx + dz * dz)
-        if (distance < 1.0E-3) return true
-
-        val radius = caps.bodyColumnRadius
-        val steps = (distance / SMOOTHING_SAMPLE_STEP).toInt() + 1
-        for (step in 1..steps) {
-            val t = step.toDouble() / steps
-            val sampleX = Math.floor(from.x + dx * t).toInt()
-            val sampleZ = Math.floor(from.z + dz * t).toInt()
-
-            for (offsetX in -radius..radius) {
-                for (offsetZ in -radius..radius) {
-                    // A hull needs a clear surface, not something to stand on, so the test is
-                    // passability rather than the walkable-column check the ground planner uses.
-                    if (!NavBlockClass.isPassable(reader.navClass(sampleX + offsetX, y, sampleZ + offsetZ))) {
-                        return false
-                    }
-                }
+            if (segment >= remaining) {
+                if (segment < 1.0E-6) return waypoint
+                val ratio = remaining / segment
+                return Vec3(
+                    from.x + (waypoint.x - from.x) * ratio,
+                    waypoint.y,
+                    from.z + (waypoint.z - from.z) * ratio,
+                )
             }
+
+            remaining -= segment
+            from = waypoint
         }
-        return true
+        return path.centerAt(path.size - 1)
     }
 
     /** Swims toward [target] in three dimensions, which needs pitch as well as yaw. */
@@ -997,26 +952,17 @@ class GroundExecutor(
          */
         const val BOAT_TURN_SETTLE = 9.0f
 
-        /** Come about first: only start moving once the heading is genuinely lined up. */
-        const val BOAT_START_THRUST_DEGREES = 10.0f
+        /** Heading error at which the governor allows no speed at all, so the boat turns in place. */
+        const val BOAT_STANDSTILL_DEGREES = 75.0
 
-        /** Keep going through this much error before stopping to turn again, so it does not stutter. */
-        const val BOAT_KEEP_THRUST_DEGREES = 30.0f
+        /** Roughly a boat's flat-out speed on water, in blocks per tick. */
+        const val BOAT_CRUISE_SPEED = 0.4
 
-        /** Waypoints of open water to merge into one straight leg. */
-        const val BOAT_LOOKAHEAD = 24
+        /** Lookahead at a standstill. Sets the tightest arc the boat will be asked to trace. */
+        const val BOAT_LOOKAHEAD_BASE = 3.0
 
-        /** A corner sharper than this is worth arriving at slowly. */
-        const val BOAT_COAST_TURN_DEGREES = 25.0
-
-        /**
-         * Ticks of glide left in a boat once thrust is released.
-         *
-         * Its speed bleeds off at much the same rate as its rotation, so a boat under way covers a
-         * surprising distance after the key is let go — far enough to sail straight through a
-         * corner it was supposed to take.
-         */
-        const val BOAT_GLIDE_TICKS = 9.0
+        /** Extra lookahead per block-per-tick of speed: faster boats need a wider berth. */
+        const val BOAT_LOOKAHEAD_PER_SPEED = 14.0
 
         /** Surface once under three seconds of air remain. */
         const val AIR_LOW_THRESHOLD = 60
