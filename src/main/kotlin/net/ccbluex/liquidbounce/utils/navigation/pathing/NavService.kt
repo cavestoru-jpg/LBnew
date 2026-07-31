@@ -44,6 +44,7 @@ import net.ccbluex.liquidbounce.utils.navigation.pathing.exec.GroundExecutor
 import net.ccbluex.liquidbounce.utils.navigation.pathing.exec.NavExecStatus
 import net.ccbluex.liquidbounce.utils.navigation.pathing.exec.NavPath
 import net.ccbluex.liquidbounce.utils.navigation.pathing.goal.NavGoal
+import net.ccbluex.liquidbounce.utils.navigation.pathing.move.NavMove
 import net.ccbluex.liquidbounce.utils.navigation.pathing.plan.GroundPlanner
 import net.ccbluex.liquidbounce.utils.navigation.pathing.plan.NavBlockSource
 import net.ccbluex.liquidbounce.utils.navigation.pathing.plan.NavStandingSpot
@@ -324,8 +325,22 @@ object NavService : EventListener {
     }
 
     private fun runSearch(start: Long, goal: NavGoal, caps: NavCaps, weight: Double): NavSearchResult {
-        val reader = NavWorld.reader()
-        val planner = GroundPlanner(reader.asBlockSource(), caps)
+        val result = searchWith(start, goal, caps, weight)
+        if (!caps.allowPlace) return result
+
+        // Capabilities only decide whether placing is allowed at all, not how much of it a whole
+        // route adds up to. Setting off across a two-hundred-block bridge with a stack of sixty-four
+        // strands the player halfway over; planning again without placing at least produces a route
+        // that can be finished.
+        val required = NavMove.placementsIn(result.moves)
+        if (required <= caps.placeableBlocks) return result
+
+        logger.debug("Nav: route needs $required blocks but only ${caps.placeableBlocks} are carried; replanning")
+        return searchWith(start, goal, caps.copy(allowPlace = false, placeableBlocks = 0), weight)
+    }
+
+    private fun searchWith(start: Long, goal: NavGoal, caps: NavCaps, weight: Double): NavSearchResult {
+        val planner = GroundPlanner(NavWorld.reader().asBlockSource(), caps)
 
         return NavSearch.search(
             start = start,

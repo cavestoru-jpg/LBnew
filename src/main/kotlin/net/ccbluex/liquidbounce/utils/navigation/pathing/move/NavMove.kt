@@ -131,6 +131,21 @@ object NavMove {
         else -> false
     }
 
+    /** Does executing this kind consume a block from the inventory? */
+    fun consumesBlock(kind: Int): Boolean = when (kind) {
+        PILLAR, PLACE, DIG_UP -> true
+        else -> false
+    }
+
+    /** How many blocks a whole route would have to place to be walked. */
+    fun placementsIn(moves: ByteArray): Int {
+        var total = 0
+        for (move in moves) {
+            if (consumesBlock(kindOf(move))) total++
+        }
+        return total
+    }
+
     /** Human-readable name, for the debug overlay and path rendering. */
     fun nameOf(kind: Int): String = when (kind) {
         WALK -> "walk"

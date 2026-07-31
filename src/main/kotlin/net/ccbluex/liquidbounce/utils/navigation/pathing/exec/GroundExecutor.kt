@@ -22,6 +22,7 @@ package net.ccbluex.liquidbounce.utils.navigation.pathing.exec
 import net.ccbluex.liquidbounce.event.events.MovementInputEvent
 import net.ccbluex.liquidbounce.event.events.SprintEvent
 import net.ccbluex.liquidbounce.features.module.ClientModule
+import net.ccbluex.liquidbounce.features.module.modules.world.speedmine.ModuleSpeedMine
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
 import net.ccbluex.liquidbounce.utils.aiming.RotationsValueGroup
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
@@ -387,6 +388,11 @@ class GroundExecutor(
         if (!caps.allowBreak) return false
 
         working = true
+
+        // Only one dig may be active across the client at a time; starting a second one is the
+        // cross-module conflict SpeedMine's arbitration exists to prevent. Standing still until it
+        // finishes costs a moment, whereas two competing digs cost the block.
+        if (isSomeoneElseDigging(pos)) return false
         NavHotbar.bestDigTool(state)?.let { slot ->
             SilentHotbar.selectSlotSilently(owner, slot, SLOT_RESET_TICKS)
         }
@@ -397,6 +403,19 @@ class GroundExecutor(
         doBreak(BlockHitResult(center, faceToward(center, eye), pos, false), swingMode = SwingMode.DO_NOT_HIDE)
 
         return pos.state?.isAir == true
+    }
+
+    /**
+     * Is another module already mining something other than [pos]?
+     *
+     * SpeedMine reacts to what the player clicks, so the realistic clash is it working on one block
+     * while the route wants another. Both digs would then be live at once, which is exactly the
+     * state its arbitration with AutoCrystal is built to avoid.
+     */
+    private fun isSomeoneElseDigging(pos: BlockPos): Boolean {
+        if (!ModuleSpeedMine.running) return false
+        val other = ModuleSpeedMine.activeDigPos ?: return false
+        return other != pos
     }
 
     /** Places a building block at [pos]. Returns true once something solid is there. */
