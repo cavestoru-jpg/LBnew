@@ -43,6 +43,8 @@ import net.ccbluex.liquidbounce.utils.movement.getDegreesRelativeToView
 import net.ccbluex.liquidbounce.utils.movement.getDirectionalInputForDegrees
 import net.ccbluex.liquidbounce.utils.navigation.pathing.cost.NavCaps
 import net.ccbluex.liquidbounce.utils.navigation.pathing.move.NavMove
+import net.ccbluex.liquidbounce.utils.navigation.pathing.world.NavBlockClass
+import net.ccbluex.liquidbounce.utils.navigation.pathing.world.NavWorld
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
 import net.minecraft.world.phys.BlockHitResult
@@ -95,6 +97,9 @@ class GroundExecutor(
     /** Set while mining or building, when standing still is the correct thing to be doing. */
     private var working = false
 
+    /** Cursor into the navigation cache, used by the line-of-sight checks that smooth the route. */
+    private val reader = NavWorld.reader()
+
     /** True while surfacing for air, which suspends the route. */
     private var breathing = false
 
@@ -113,6 +118,8 @@ class GroundExecutor(
     fun tick(event: MovementInputEvent): NavExecStatus {
         wantSprint = false
         working = false
+        // Chunks can be swapped out under a long-lived cursor; a tick is a cheap enough granularity.
+        reader.invalidate()
 
         if (moveIndex >= path.moveCount) return NavExecStatus.FINISHED
 
@@ -146,9 +153,9 @@ class GroundExecutor(
         val target = path.centerAt(moveIndex + 1)
 
         return when (path.kindAt(moveIndex)) {
-            NavMove.WALK, NavMove.DIAGONAL, NavMove.DESCEND, NavMove.FALL -> {
-                steerAndAdvance(event, target)
-            }
+            NavMove.WALK, NavMove.DIAGONAL -> driveFlatRun(event)
+
+            NavMove.DESCEND, NavMove.FALL -> steerAndAdvance(event, target)
 
             NavMove.ASCEND -> {
                 steer(event, target)
@@ -186,6 +193,88 @@ class GroundExecutor(
         steer(event, target)
         return advanceIfArrived(target)
     }
+
+    /**
+     * Walks a run of level steps by heading for the furthest one still in clear line of sight.
+     *
+     * A route is a chain of block centres, and steering at each in turn makes the player trace the
+     * staircase the grid produced — a visible zigzag with a turn at every block, which is both slow
+     * and unmistakably robotic. Aiming at the far end of a straight run instead cuts the corners,
+     * so an open diagonal is walked as one smooth line.
+     *
+     * It also removes the stutter after a drop: rather than turning back for a waypoint momentum
+     * carried us past, we simply pick the next one that is genuinely ahead.
+     */
+    private fun driveFlatRun(event: MovementInputEvent): NavExecStatus {
+        val through = furthestReachableInRun()
+        val target = path.centerAt(through + 1)
+
+        // The turn that matters is the one at the far end of the smoothed segment, not at the
+        // waypoints we are cutting across.
+        steer(event, target, path.centerAtOrNull(through + 2))
+
+        if (!hasArrivedAt(target) && !hasOvershot(target)) return NavExecStatus.RUNNING
+
+        moveIndex = through + 1
+        resetStuck()
+        return if (moveIndex >= path.moveCount) NavExecStatus.FINISHED else NavExecStatus.RUNNING
+    }
+
+    /**
+     * Index of the last move in the current level run whose destination we can walk to in a
+     * straight line, starting from [moveIndex].
+     */
+    private fun furthestReachableInRun(): Int {
+        val runY = path.yAt(moveIndex + 1)
+        val from = player.position()
+        var best = moveIndex
+
+        var probe = moveIndex + 1
+        while (probe < path.moveCount && probe - moveIndex < MAX_LOOKAHEAD) {
+            val kind = path.kindAt(probe)
+            if (kind != NavMove.WALK && kind != NavMove.DIAGONAL) break
+            if (path.yAt(probe + 1) != runY) break
+            if (!isStraightWalkable(from, path.centerAt(probe + 1), runY)) break
+            best = probe
+            probe++
+        }
+        return best
+    }
+
+    /**
+     * Can the player walk the straight line between two points without clipping anything?
+     *
+     * Samples the segment and checks the four block columns the 0.6-wide hitbox can touch at each
+     * sample: feet clear, head clear, something to stand on. Reads come from the navigation cache,
+     * so this is a handful of array accesses rather than collision queries.
+     */
+    private fun isStraightWalkable(from: Vec3, to: Vec3, runY: Int): Boolean {
+        val dx = to.x - from.x
+        val dz = to.z - from.z
+        val distance = sqrt(dx * dx + dz * dz)
+        if (distance < 1.0E-3) return true
+
+        val steps = (distance / SMOOTHING_SAMPLE_STEP).toInt() + 1
+        for (step in 1..steps) {
+            val t = step.toDouble() / steps
+            val sampleX = from.x + dx * t
+            val sampleZ = from.z + dz * t
+
+            for (cornerX in CORNER_OFFSETS) {
+                for (cornerZ in CORNER_OFFSETS) {
+                    val blockX = Math.floor(sampleX + cornerX).toInt()
+                    val blockZ = Math.floor(sampleZ + cornerZ).toInt()
+                    if (!isColumnWalkable(blockX, runY, blockZ)) return false
+                }
+            }
+        }
+        return true
+    }
+
+    private fun isColumnWalkable(x: Int, y: Int, z: Int): Boolean =
+        NavBlockClass.isPassable(reader.navClass(x, y, z)) &&
+            NavBlockClass.isPassable(reader.navClass(x, y + 1, z)) &&
+            NavBlockClass.isStandable(reader.navClass(x, y - 1, z))
 
     private fun drivePakour(event: MovementInputEvent, target: Vec3): NavExecStatus {
         steer(event, target)
@@ -326,7 +415,11 @@ class GroundExecutor(
      * Sprint is withheld on anything but a long, roughly straight run, and forward is released
      * entirely only for a genuine hairpin taken at speed — braking on gentle turns just stalls.
      */
-    private fun steer(event: MovementInputEvent, target: Vec3) {
+    private fun steer(
+        event: MovementInputEvent,
+        target: Vec3,
+        nextTarget: Vec3? = path.centerAtOrNull(moveIndex + 2),
+    ) {
         val position = player.position()
         val relative = target.subtract(position)
         val distance = sqrt(relative.x * relative.x + relative.z * relative.z)
@@ -334,7 +427,7 @@ class GroundExecutor(
         val degrees = getDegreesRelativeToView(relative, player.yRot)
         var input = getDirectionalInputForDegrees(event.directionalInput, degrees, deadAngle = STEER_DEAD_ANGLE)
 
-        val turn = turnAlignment(relative, target)
+        val turn = turnAlignment(relative, target, nextTarget)
         val velocity = player.deltaMovement
         val speedSq = velocity.x * velocity.x + velocity.z * velocity.z
 
@@ -368,8 +461,8 @@ class GroundExecutor(
      * Cosine of the angle between the leg into [target] and the leg out of it. One means straight
      * on, negative means doubling back.
      */
-    private fun turnAlignment(relative: Vec3, target: Vec3): Double {
-        val next = path.centerAt((moveIndex + 2).coerceAtMost(path.size - 1))
+    private fun turnAlignment(relative: Vec3, target: Vec3, next: Vec3?): Double {
+        if (next == null) return 1.0
         val outX = next.x - target.x
         val outZ = next.z - target.z
         val inMagnitude = sqrt(relative.x * relative.x + relative.z * relative.z)
@@ -415,8 +508,12 @@ class GroundExecutor(
      * Drops waypoints that momentum already carried the player past.
      *
      * Steering back to a block centre that is now behind us produces the stutter that makes a bot
-     * obvious. Only flat walking steps are skipped: jumps, drops and anything that changes the world
-     * have to be executed in order.
+     * obvious — most visibly right after a drop, where the landing throws us a block or so beyond
+     * the waypoint we were aiming at. Besides the overshoot test, a waypoint is abandoned whenever
+     * the one after it is already closer, which is the general "we are past this" condition.
+     *
+     * Only level walking steps are skipped: jumps, drops and anything that changes the world have to
+     * be executed in order.
      */
     private fun skipWaypointsAlreadyPassed() {
         while (moveIndex < path.moveCount) {
@@ -424,10 +521,30 @@ class GroundExecutor(
             if (kind != NavMove.WALK && kind != NavMove.DIAGONAL) return
 
             val target = path.centerAt(moveIndex + 1)
-            if (!hasArrivedAt(target) && !hasOvershot(target)) return
+            val passed = hasArrivedAt(target) || hasOvershot(target) || isNextWaypointCloser()
+            if (!passed) return
             moveIndex++
             resetStuck()
         }
+    }
+
+    /** True when the waypoint after the current one is already the nearer of the two. */
+    private fun isNextWaypointCloser(): Boolean {
+        if (moveIndex + 2 >= path.size) return false
+        // Only meaningful while the run stays level; across a drop the comparison is misleading.
+        if (path.kindAt(moveIndex + 1) != NavMove.WALK && path.kindAt(moveIndex + 1) != NavMove.DIAGONAL) {
+            return false
+        }
+
+        val position = player.position()
+        return horizontalDistanceSq(position, path.centerAt(moveIndex + 2)) <
+            horizontalDistanceSq(position, path.centerAt(moveIndex + 1))
+    }
+
+    private fun horizontalDistanceSq(from: Vec3, to: Vec3): Double {
+        val dx = to.x - from.x
+        val dz = to.z - from.z
+        return dx * dx + dz * dz
     }
 
     private fun hasOvershot(target: Vec3): Boolean {
@@ -528,7 +645,16 @@ class GroundExecutor(
         const val STUCK_MOVEMENT_EPSILON = 0.01
 
         /** Only skip a waypoint we are still near; otherwise we would skip the whole route. */
-        const val OVERSHOOT_MAX_DISTANCE = 1.5
+        const val OVERSHOOT_MAX_DISTANCE = 2.0
+
+        /** Waypoints of a level run to consider merging into one straight line. */
+        const val MAX_LOOKAHEAD = 12
+
+        /** Spacing of line-of-sight samples along a smoothed segment, in blocks. */
+        const val SMOOTHING_SAMPLE_STEP = 0.4
+
+        /** Half-width of the player hitbox, so smoothing checks the corners it can clip. */
+        val CORNER_OFFSETS = doubleArrayOf(-0.31, 0.31)
 
         /** Below this speed the velocity direction is noise, not travel. */
         const val OVERSHOOT_MIN_SPEED = 0.08

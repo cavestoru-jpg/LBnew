@@ -70,6 +70,9 @@ class NavPath(
     /** Centre of the block's footprint at floor level — where the executor actually steers. */
     fun centerAt(index: Int): Vec3 = Vec3(xAt(index) + 0.5, yAt(index).toDouble(), zAt(index) + 0.5)
 
+    /** Like [centerAt], but null past the end, for lookahead that may run off the route. */
+    fun centerAtOrNull(index: Int): Vec3? = if (index in positions.indices) centerAt(index) else null
+
     /** Kind of move `index`, one of the [NavMove] constants. */
     fun kindAt(index: Int): Int = NavMove.kindOf(moves[index])
 

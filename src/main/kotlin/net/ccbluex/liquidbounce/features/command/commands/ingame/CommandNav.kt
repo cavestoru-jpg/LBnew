@@ -23,8 +23,10 @@ import net.ccbluex.liquidbounce.features.command.Command
 import net.ccbluex.liquidbounce.features.command.builder.CommandBuilder
 import net.ccbluex.liquidbounce.features.command.builder.ParameterBuilder
 import net.ccbluex.liquidbounce.features.module.modules.movement.nav.ModuleNav
+import net.ccbluex.liquidbounce.utils.block.state
 import net.ccbluex.liquidbounce.utils.client.chat
 import net.ccbluex.liquidbounce.utils.client.markAsError
+import net.ccbluex.liquidbounce.utils.client.world
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.ccbluex.liquidbounce.utils.navigation.pathing.NavService
 import net.ccbluex.liquidbounce.utils.navigation.pathing.NavStatus
@@ -59,7 +61,7 @@ object CommandNav : Command.Factory {
         .parameter(coordinate("y"))
         .parameter(coordinate("z"))
         .handler {
-            val target = when {
+            val aimed = when {
                 args.size >= 3 -> BlockPos(args[0] as Int, args[1] as Int, args[2] as Int)
                 args.isEmpty() -> NavService.crosshairBlock() ?: run {
                     chat(markAsError("No block under the crosshair"), command)
@@ -70,6 +72,7 @@ object CommandNav : Command.Factory {
                     return@handler
                 }
             }
+            val target = standingSpotFor(aimed)
 
             // The module owns the settings a route is planned under, so it has to be on.
             if (!ModuleNav.enabled) ModuleNav.enabled = true
@@ -131,9 +134,38 @@ object CommandNav : Command.Factory {
         }
         .build()
 
+    /**
+     * Turns a block the player pointed at into the block they should stand in.
+     *
+     * Aiming at the ground gives the solid block itself, and nobody can stand *inside* it — asking
+     * for that always comes back unreachable. It shows up most confusingly with grass and other
+     * plants: they have no collision, so the crosshair ray passes straight through them and reports
+     * the dirt underneath, which looks for all the world like the pathfinder refusing to walk on
+     * grass.
+     *
+     * Climbs at most a couple of blocks, so pointing at the base of a wall does not silently
+     * retarget somewhere far above.
+     */
+    private fun standingSpotFor(aimed: BlockPos): BlockPos {
+        var candidate = aimed
+        repeat(MAX_STAND_LIFT) {
+            val feet = candidate.state
+            val head = candidate.above().state
+            val standable = feet != null && head != null &&
+                feet.getCollisionShape(world, candidate).isEmpty &&
+                head.getCollisionShape(world, candidate.above()).isEmpty
+            if (standable) return candidate
+            candidate = candidate.above()
+        }
+        return candidate
+    }
+
     private fun coordinate(name: String) = ParameterBuilder
         .begin<Int>(name)
         .verifiedBy(ParameterBuilder.INTEGER_VALIDATOR)
         .optional()
         .build()
+
+    /** How far up to look for headroom before giving up and using the position as given. */
+    private const val MAX_STAND_LIFT = 3
 }
