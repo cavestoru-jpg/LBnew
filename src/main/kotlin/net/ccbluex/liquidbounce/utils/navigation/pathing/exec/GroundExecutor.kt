@@ -155,7 +155,7 @@ class GroundExecutor(
         return when (path.kindAt(moveIndex)) {
             NavMove.WALK, NavMove.DIAGONAL -> driveFlatRun(event)
 
-            NavMove.DESCEND, NavMove.FALL -> steerAndAdvance(event, target)
+            NavMove.DESCEND, NavMove.FALL -> driveDrop(event, target)
 
             NavMove.ASCEND -> {
                 steer(event, target)
@@ -218,6 +218,42 @@ class GroundExecutor(
         moveIndex = through + 1
         resetStuck()
         return if (moveIndex >= path.moveCount) NavExecStatus.FINISHED else NavExecStatus.RUNNING
+    }
+
+    /**
+     * Walks off a ledge and rides the drop out.
+     *
+     * Stepping off at speed always carries the player past the landing column — that is just
+     * momentum, not an error. Steering at the target regardless makes the character spin around in
+     * mid-air to chase a point behind it, then walk back, throwing away about a second every ledge.
+     * So once the target is behind us we stop steering at it and simply let the fall finish.
+     *
+     * Landing is judged by height and footing rather than by horizontal distance, because where we
+     * land horizontally is exactly what momentum is allowed to change. Overshooting onto the next
+     * waypoint is fine: the level-run skip picks that up on the following tick.
+     */
+    private fun driveDrop(event: MovementInputEvent, target: Vec3): NavExecStatus {
+        if (isTargetBehind(target)) {
+            releaseInput(event)
+        } else {
+            steer(event, target, path.centerAtOrNull(moveIndex + 2))
+        }
+
+        if (!hasLandedAt(target)) return NavExecStatus.RUNNING
+
+        moveIndex++
+        resetStuck()
+        return if (moveIndex >= path.moveCount) NavExecStatus.FINISHED else NavExecStatus.RUNNING
+    }
+
+    /** Have we come to rest at the height this drop was aiming for? */
+    private fun hasLandedAt(target: Vec3): Boolean {
+        val position = player.position()
+        if (position.y > target.y + DROP_LANDED_TOLERANCE) return false
+        if (!player.onGround()) return false
+        // Beyond this the drop went somewhere the route did not intend, and drift detection should
+        // ask for a new one rather than us pretending it worked.
+        return horizontalDistanceSq(position, target) < DROP_LANDING_RADIUS * DROP_LANDING_RADIUS
     }
 
     /**
@@ -547,17 +583,29 @@ class GroundExecutor(
         return dx * dx + dz * dz
     }
 
+    /**
+     * Is this waypoint behind us, and near enough that skipping it is safe?
+     *
+     * The distance cap matters here: without it, a waypoint far off to one side would count as
+     * "behind" the moment we turned, and the whole route would unravel.
+     */
     private fun hasOvershot(target: Vec3): Boolean {
         val position = player.position()
         val dx = target.x - position.x
         val dz = target.z - position.z
         if (dx * dx + dz * dz > OVERSHOOT_MAX_DISTANCE * OVERSHOOT_MAX_DISTANCE) return false
+        return isTargetBehind(target)
+    }
 
+    /** Is the target behind the direction we are actually travelling, at any distance? */
+    private fun isTargetBehind(target: Vec3): Boolean {
+        val position = player.position()
         val velocity = player.deltaMovement
         val speedSq = velocity.x * velocity.x + velocity.z * velocity.z
         if (speedSq < OVERSHOOT_MIN_SPEED * OVERSHOOT_MIN_SPEED) return false
 
-        // The waypoint is behind the direction we are actually travelling.
+        val dx = target.x - position.x
+        val dz = target.z - position.z
         return dx * velocity.x + dz * velocity.z < 0.0
     }
 
@@ -646,6 +694,12 @@ class GroundExecutor(
 
         /** Only skip a waypoint we are still near; otherwise we would skip the whole route. */
         const val OVERSHOOT_MAX_DISTANCE = 2.0
+
+        /** How close to the target height counts as having finished a drop. */
+        const val DROP_LANDED_TOLERANCE = 0.35
+
+        /** Momentum may carry us this far past a landing column before the drop counts as botched. */
+        const val DROP_LANDING_RADIUS = 2.2
 
         /** Waypoints of a level run to consider merging into one straight line. */
         const val MAX_LOOKAHEAD = 12
