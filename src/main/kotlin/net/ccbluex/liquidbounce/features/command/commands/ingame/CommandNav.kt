@@ -168,6 +168,22 @@ object CommandNav : Command.Factory {
             chat("§b[Nav] §7status §f${NavService.status}")
             NavService.currentGoal?.let { chat("§b[Nav] §7goal §f${it.describe()}") }
 
+            // Settings come from the Nav module, not the old PathFinder one. Showing them here
+            // makes that obvious instead of leaving "why won't it dig" to be guessed at.
+            val caps = ModuleNav.buildCaps()
+            fun flag(name: String, on: Boolean) = if (on) "§a$name" else "§8$name"
+            chat(
+                "§b[Nav] §7caps " + listOf(
+                    flag("sprint", caps.canSprint),
+                    flag("parkour", caps.allowParkour),
+                    flag("break", caps.allowBreak),
+                    flag("place", caps.allowPlace),
+                    flag("swim", caps.allowSwim),
+                    flag("falldmg", caps.allowFallDamage),
+                ).joinToString("§7, ") + "§7 · blocks §f${caps.placeableBlocks}" +
+                    "§7 · break §f%.0f§7 ticks/hardness".format(caps.breakTicksPerHardness),
+            )
+
             // A cold or half-filled cache looks identical to "unreachable" from the outside, so it
             // is worth being able to tell them apart at a glance.
             val here = player.blockPosition()

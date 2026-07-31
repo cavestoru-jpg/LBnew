@@ -201,6 +201,35 @@ class GroundSearchTest {
         )
     }
 
+    @Test
+    fun `a goal buried in solid rock is tunnelled to within a sane budget`() {
+        // Underground goals are the case where the heuristic is least useful: it prices remaining
+        // distance at walking speed while every actual move costs a mining swing, so the search is
+        // tempted to exhaust every cheap detour first. If this needs an implausible iteration budget
+        // then digging routes do not work in practice, whatever the edges say.
+        val size = 48
+        val terrain = NavTestTerrain(size, 24, size, fill = NavBlockClass.SOLID_FULL)
+        // A small pocket of air to stand in.
+        terrain.box(1, floorY + 1, 1, 3, floorY + 2, 3, NavBlockClass.AIR)
+
+        val goal = BlockPos(40, floorY + 1, 40)
+        terrain.box(goal.x, goal.y, goal.z, goal.x, goal.y + 1, goal.z, NavBlockClass.AIR)
+
+        val result = search(
+            terrain,
+            NavCaps(allowBreak = true, breakTicksPerHardness = 100.0),
+            BlockPos(2, floorY + 1, 2),
+            GoalBlock(goal),
+        )
+
+        assertEquals(NavSearchOutcome.GOAL, result.outcome, "failed to tunnel to a buried goal")
+        assertTrue((kindCounts(result)[NavMove.DIG] ?: 0) > 0, "reaching it requires mining")
+        assertTrue(
+            result.expansions < 50_000,
+            "tunnelling took ${result.expansions} expansions, past the service's budget",
+        )
+    }
+
     // -----------------------------------------------------------------------
     //  Building
     // -----------------------------------------------------------------------
