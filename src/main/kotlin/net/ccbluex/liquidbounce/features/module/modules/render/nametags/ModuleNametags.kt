@@ -57,7 +57,9 @@ object ModuleNametags : ClientModule("Nametags", ModuleCategories.RENDER) {
      * space (before projection), so the tag keeps its offset consistently at any distance
      * instead of drifting the way a screen-space shift would.
      */
-    internal val verticalOffset by float("VerticalOffset", 0f, -2f..2f)
+    internal val verticalOffsetValue = float("VerticalOffset", 0f, -2f..2f)
+
+    internal val verticalOffset by verticalOffsetValue
     internal val scale = curve(
         "Scale",
         mutableListOf(Vector2f(0f, 1f), Vector2f(200f, 1f)),

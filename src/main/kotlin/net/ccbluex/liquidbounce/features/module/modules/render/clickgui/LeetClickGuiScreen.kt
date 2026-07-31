@@ -45,6 +45,8 @@ import net.ccbluex.liquidbounce.features.module.ModuleCategory
 import net.ccbluex.liquidbounce.features.module.ModuleManager
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleClickGui
 import net.ccbluex.liquidbounce.features.module.modules.render.WatermarkFont
+import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.preview.VisualsPreview
+import net.ccbluex.liquidbounce.features.module.modules.render.nametags.ModuleNametags
 import net.ccbluex.liquidbounce.render.drawCircle
 import net.ccbluex.liquidbounce.render.drawCustomElement
 import net.ccbluex.liquidbounce.render.drawQuad
@@ -65,6 +67,7 @@ import net.minecraft.client.gui.GuiGraphicsExtractor
 import net.minecraft.client.gui.navigation.ScreenRectangle
 import net.minecraft.client.gui.render.TextureSetup
 import net.minecraft.client.gui.screens.Screen
+import net.minecraft.client.gui.screens.inventory.InventoryScreen
 import net.minecraft.client.input.CharacterEvent
 import net.minecraft.client.input.KeyEvent
 import net.minecraft.client.input.MouseButtonEvent
@@ -200,6 +203,25 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         /** Registry/items pickers: entry row height and max visible rows (then internal scroll). */
         const val REG_ROW_H = 12f
         const val LIST_MAX_ROWS = 8
+
+        /**
+         * Visuals preview window (Render category). [PREVIEW_TUCK] is how far its inner edge
+         * slides UNDER the main window plate so it reads as a panel sitting behind the GUI.
+         */
+        const val PREVIEW_W = 130f
+        const val PREVIEW_TUCK = 14f
+        const val PREVIEW_PAD = 8f
+
+        /**
+         * Stage box. Sized to the figure: a player drawn at [PREVIEW_ENTITY_SIZE] is roughly
+         * 2x that tall, so the box keeps ~12 units of air above and below it. Anything taller
+         * only pushes the toggle strip down the panel.
+         */
+        const val PREVIEW_STAGE_H = 100f
+        const val PREVIEW_ENTITY_SIZE = 38
+        const val PREVIEW_ENTITY_Y = 0f
+        const val PREVIEW_ROW_H = 18f
+        const val PREVIEW_ROW_GAP = 4f
 
         val CATEGORY_DESC = mapOf(
             "Combat" to "Advanced modules for total battlefield control.",
@@ -707,6 +729,12 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         // virtual GUI category: the content pane shows native GUI settings, not module cards
         val guiPane = selectedCategory === GUI_CATEGORY && searchQuery.isBlank()
 
+        // Visuals preview: a detached window beside the GUI. Drawn BEFORE the backdrop so the
+        // main plate overlaps its tucked inner edge (it sits behind the GUI, not inside it).
+        if (selectedCategory === ModuleCategories.RENDER && searchQuery.isBlank()) {
+            drawPreviewWindow(ctx, guiX, guiY, windowW, windowH, mouseX, mouseY)
+        }
+
         // neutral backdrop panel under the whole GUI window
         val pad = 9f
         ctx.drawRoundedRect(
@@ -953,6 +981,97 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
                 searchFocused = true
                 commitEdit()
                 pendingBind = null
+                true
+            } else false
+        }
+    }
+
+    // - Visuals preview window (Render category) -
+
+    /**
+     * Detached preview window beside the main GUI. Drawn BEFORE the backdrop so the main
+     * window plate overlaps its inner edge ([PREVIEW_TUCK]) and it reads as a separate panel
+     * sitting behind the GUI rather than a pane inside it.
+     *
+     * Shows the stand-in player from [VisualsPreview] with the render modules applied, a
+     * quick-toggle strip for every module that draws on players, and the nametag Y offset.
+     * Nothing here scrolls — the window is pinned to the GUI, so all hits are `inScroll=false`.
+     */
+    private fun drawPreviewWindow(
+        ctx: GuiGraphicsExtractor,
+        guiX: Float, guiY: Float, windowW: Float, windowH: Float,
+        mx: Float, my: Float,
+    ) {
+        val pad = 9f
+        val x0 = guiX + windowW + pad - PREVIEW_TUCK
+        val x1 = x0 + PREVIEW_W
+        val y0 = guiY - pad
+        val y1 = guiY + windowH + pad
+        ctx.drawRoundedRect(x0, y0, x1, y1, 12f, Theme.backdrop, Theme.backdropBorder, 1f)
+
+        // content column starts past the tucked-under edge
+        val cx = x0 + PREVIEW_TUCK + PREVIEW_PAD
+        val cw = x1 - PREVIEW_PAD - cx
+        var cy = y0 + PREVIEW_PAD
+
+        val titleH = lineHeight(WatermarkFont.BRAND, FONT_SET)
+        drawText(ctx, WatermarkFont.BRAND, "PREVIEW", cx, cy, FONT_SET, Theme.white.alphaMul(introE))
+        cy += titleH + SET_GAP
+
+        // - stage: the stand-in player, rotated by the cursor like the vanilla inventory -
+        val stageH = PREVIEW_STAGE_H
+        ctx.drawRoundedRect(cx, cy, cx + cw, cy + stageH, CARD_RADIUS, Theme.card, Theme.rowBorder, 1f)
+        VisualsPreview.previewPlayer()?.let { entity ->
+            InventoryScreen.extractEntityInInventoryFollowsMouse(
+                ctx,
+                cx.roundToInt(), cy.roundToInt(),
+                (cx + cw).roundToInt(), (cy + stageH).roundToInt(),
+                PREVIEW_ENTITY_SIZE, PREVIEW_ENTITY_Y, mx, my, entity,
+            )
+        } ?: drawCenteredHint(ctx, "no level", cx, cy, cw, stageH)
+        cy += stageH + SET_GAP
+
+        // - nametag Y offset -
+        cy += drawSlider(ctx, ModuleNametags.verticalOffsetValue, cx, cy, cw)
+        cy += SET_GAP
+
+        // - quick toggles: everything that draws on players -
+        for (module in VisualsPreview.toggleModules) {
+            drawPreviewToggle(ctx, module, cx, cy, cw, mx, my)
+            cy += PREVIEW_ROW_H + PREVIEW_ROW_GAP
+        }
+    }
+
+    private fun drawCenteredHint(ctx: GuiGraphicsExtractor, text: String, x: Float, y: Float, w: Float, h: Float) {
+        val tw = textWidth(WatermarkFont.TEXT, text, FONT_DESC)
+        val th = lineHeight(WatermarkFont.TEXT, FONT_DESC)
+        drawText(ctx, WatermarkFont.TEXT, text, x + (w - tw) / 2f, y + (h - th) / 2f, FONT_DESC, Theme.dim)
+    }
+
+    /** One quick-toggle row: same fill ladder as a module card, plus an accent state dot. */
+    private fun drawPreviewToggle(
+        ctx: GuiGraphicsExtractor, module: ClientModule,
+        x: Float, y: Float, w: Float, mx: Float, my: Float,
+    ) {
+        val hovered = mx >= x && mx <= x + w && my >= y && my <= y + PREVIEW_ROW_H
+        val target = when {
+            module.enabled -> if (hovered) Theme.cardEnabledHover else Theme.cardEnabled
+            else -> if (hovered) Theme.cardHover else Theme.card
+        }
+        val fill = watchColor("preview:fill:${module.name}", target)
+        ctx.drawRoundedRect(x, y, x + w, y + PREVIEW_ROW_H, CARD_RADIUS, fill, Theme.rowBorder, 1f)
+
+        val dot = watchColor("preview:dot:${module.name}", if (module.enabled) Theme.lav else Theme.dim)
+        val cyMid = y + PREVIEW_ROW_H / 2f
+        ctx.drawRoundedRect(x + 7f, cyMid - 2f, x + 11f, cyMid + 2f, 2f, dot, null)
+
+        val nameColor = watchColor("preview:text:${module.name}", if (module.enabled) Theme.white else Theme.desc)
+        val nh = lineHeight(WatermarkFont.TEXT, FONT_CTRL)
+        drawText(ctx, WatermarkFont.TEXT, module.name, x + 17f, cyMid - nh / 2f, FONT_CTRL, nameColor)
+
+        hits += Hit(x, y, x + w, y + PREVIEW_ROW_H, inScroll = false) { button ->
+            if (button == 0) {
+                module.enabled = !module.enabled
                 true
             } else false
         }
