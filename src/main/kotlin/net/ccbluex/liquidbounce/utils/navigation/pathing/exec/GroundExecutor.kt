@@ -51,7 +51,9 @@ import net.ccbluex.liquidbounce.utils.navigation.pathing.world.NavBlockClass
 import net.ccbluex.liquidbounce.utils.navigation.pathing.world.NavWorld
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
+import net.minecraft.util.Mth
 import net.minecraft.world.entity.Entity
+import net.minecraft.world.entity.vehicle.boat.AbstractBoat
 import net.minecraft.world.phys.BlockHitResult
 import net.minecraft.world.phys.Vec3
 import kotlin.math.abs
@@ -495,6 +497,12 @@ class GroundExecutor(
         target: Vec3,
         nextTarget: Vec3? = path.centerAtOrNull(moveIndex + 2),
     ) {
+        val boat = player.vehicle as? AbstractBoat
+        if (boat != null) {
+            steerBoat(event, boat, target)
+            return
+        }
+
         val position = player.position()
         val relative = target.subtract(position)
         val distance = sqrt(relative.x * relative.x + relative.z * relative.z)
@@ -513,6 +521,39 @@ class GroundExecutor(
 
         requestRotation(Rotation(yawToward(relative), 0f))
         wantSprint = caps.canSprint && distance > SPRINT_MIN_DISTANCE && turn > SPRINT_ALIGN_COS
+    }
+
+    /**
+     * Steers a boat, which is nothing like steering a body.
+     *
+     * A boat ignores where its passenger is looking entirely. It turns by the left and right keys,
+     * which feed its own rotation, and it thrusts along its own hull rather than along the camera.
+     * Deriving input from the player's yaw — the right answer for a walking body and for a horse —
+     * therefore drives a boat wherever the camera happens to point, which is exactly the symptom.
+     *
+     * Turning is separated from thrust: a boat pivots far more readily while it is not already
+     * charging forwards, so it lines up first and only then accelerates.
+     */
+    private fun steerBoat(event: MovementInputEvent, boat: AbstractBoat, target: Vec3) {
+        val relative = target.subtract(player.position())
+        val offBy = Mth.wrapDegrees(yawToward(relative) - boat.yRot)
+
+        // Yaw grows clockwise, and the right key is what increases the boat's, so a positive error
+        // is corrected by steering right.
+        val turnRight = offBy > BOAT_ALIGNED_DEGREES
+        val turnLeft = offBy < -BOAT_ALIGNED_DEGREES
+
+        event.directionalInput = DirectionalInput(
+            forwards = abs(offBy) < BOAT_THRUST_DEGREES,
+            backwards = false,
+            left = turnLeft,
+            right = turnRight,
+        )
+        wantSprint = false
+
+        // The camera does not steer a boat, but pointing it along the route keeps the view sensible
+        // and the server-side rotation consistent with where we are going.
+        requestRotation(Rotation(yawToward(relative), 0f))
     }
 
     /** Swims toward [target] in three dimensions, which needs pitch as well as yaw. */
@@ -800,6 +841,12 @@ class GroundExecutor(
 
         /** Rise threshold before adding jump while swimming upward. */
         const val SWIM_RISE_THRESHOLD = 0.3
+
+        /** Close enough to the heading that steering further would just weave. */
+        const val BOAT_ALIGNED_DEGREES = 4.0f
+
+        /** Only push a boat forward once it is roughly pointed the right way; it turns better slow. */
+        const val BOAT_THRUST_DEGREES = 60.0f
 
         /** Surface once under three seconds of air remain. */
         const val AIR_LOW_THRESHOLD = 60
