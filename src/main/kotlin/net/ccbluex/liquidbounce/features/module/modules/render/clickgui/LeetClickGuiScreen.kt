@@ -46,6 +46,7 @@ import net.ccbluex.liquidbounce.features.module.ModuleManager
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleClickGui
 import net.ccbluex.liquidbounce.features.module.modules.render.WatermarkFont
 import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.preview.VisualsPreview
+import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.preview.VisualsPreviewScene
 import net.ccbluex.liquidbounce.features.module.modules.render.nametags.ModuleNametags
 import net.ccbluex.liquidbounce.render.drawCircle
 import net.ccbluex.liquidbounce.render.drawCustomElement
@@ -67,7 +68,6 @@ import net.minecraft.client.gui.GuiGraphicsExtractor
 import net.minecraft.client.gui.navigation.ScreenRectangle
 import net.minecraft.client.gui.render.TextureSetup
 import net.minecraft.client.gui.screens.Screen
-import net.minecraft.client.gui.screens.inventory.InventoryScreen
 import net.minecraft.client.input.CharacterEvent
 import net.minecraft.client.input.KeyEvent
 import net.minecraft.client.input.MouseButtonEvent
@@ -213,15 +213,16 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         const val PREVIEW_PAD = 8f
 
         /**
-         * Stage box. Sized to the figure: a player drawn at [PREVIEW_ENTITY_SIZE] is roughly
-         * 2x that tall, so the box keeps ~12 units of air above and below it. Anything taller
+         * Stage box. Sized to the figure the scene renders: the stand-in fills roughly
+         * three quarters of it, leaving air above and below. Anything taller
          * only pushes the toggle strip down the panel.
          */
         const val PREVIEW_STAGE_H = 100f
-        const val PREVIEW_ENTITY_SIZE = 38
-        const val PREVIEW_ENTITY_Y = 0f
         const val PREVIEW_ROW_H = 18f
         const val PREVIEW_ROW_GAP = 4f
+
+        /** Nametag scale in the preview: the stage is small, the in-world curve is not. */
+        const val PREVIEW_NAMETAG_SCALE = 0.5f
 
         val CATEGORY_DESC = mapOf(
             "Combat" to "Advanced modules for total battlefield control.",
@@ -1018,28 +1019,59 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         drawText(ctx, WatermarkFont.BRAND, "PREVIEW", cx, cy, FONT_SET, Theme.white.alphaMul(introE))
         cy += titleH + SET_GAP
 
-        // - stage: the stand-in player, rotated by the cursor like the vanilla inventory -
+        // - stage: the stand-in player WITH the live render modules applied -
+        // Rendered by VisualsPreviewScene into its own target (the GUI is deferred, the
+        // modules draw immediately - see that class), then blitted here as a GUI element.
         val stageH = PREVIEW_STAGE_H
         ctx.drawRoundedRect(cx, cy, cx + cw, cy + stageH, CARD_RADIUS, Theme.card, Theme.rowBorder, 1f)
-        VisualsPreview.previewPlayer()?.let { entity ->
-            InventoryScreen.extractEntityInInventoryFollowsMouse(
-                ctx,
-                cx.roundToInt(), cy.roundToInt(),
-                (cx + cw).roundToInt(), (cy + stageH).roundToInt(),
-                PREVIEW_ENTITY_SIZE, PREVIEW_ENTITY_Y, mx, my, entity,
-            )
-        } ?: drawCenteredHint(ctx, "no level", cx, cy, cw, stageH)
+        val yaw = ((mx - (cx + cw / 2f)) / cw * 90f).coerceIn(-60f, 60f)
+        val pitch = ((my - (cy + stageH / 2f)) / stageH * 40f).coerceIn(-25f, 25f)
+        val scene = VisualsPreviewScene.render(
+            (cw * density).roundToInt(), (stageH * density).roundToInt(), yaw, pitch,
+        )
+        if (scene != null) {
+            // V is flipped: the scene is rendered with a standard GL projection (row 0 is the
+            // BOTTOM of the image), while the GUI samples v=0 at the top.
+            ctx.drawTexQuad(scene, cx, cy, cx + cw, cy + stageH, u1 = 0f, v1 = 1f, u2 = 1f, v2 = 0f)
+            drawPreviewNametag(ctx, cx, cy, cw, stageH)
+        } else {
+            drawCenteredHint(ctx, "no preview", cx, cy, cw, stageH)
+        }
         cy += stageH + SET_GAP
 
         // - nametag Y offset -
-        cy += drawSlider(ctx, ModuleNametags.verticalOffsetValue, cx, cy, cw)
-        cy += SET_GAP
+        // The strip follows on the strip's own row rhythm, not SET_GAP: the toggles read as
+        // one block hanging directly off the slider.
+        // NOTE: the setting widgets return the ABSOLUTE next Y, not a height - assigning, not
+        // accumulating, is what keeps the strip tight under the slider.
+        cy = drawSlider(ctx, ModuleNametags.verticalOffsetValue, cx, cy, cw) + PREVIEW_ROW_GAP
 
         // - quick toggles: everything that draws on players -
         for (module in VisualsPreview.toggleModules) {
             drawPreviewToggle(ctx, module, cx, cy, cw, mx, my)
             cy += PREVIEW_ROW_H + PREVIEW_ROW_GAP
         }
+    }
+
+    /**
+     * The nametag is NOT part of the offscreen scene: it draws in GUI space, so it is placed
+     * here, over the blitted stage. The anchor is projected with the scene's own matrices
+     * (the module's world path reads the main camera, which the scene does not share) and the
+     * same eye-height + 0.55 + VerticalOffset formula the in-world tag uses — so dragging the
+     * slider moves it here exactly as it moves in game.
+     */
+    private fun drawPreviewNametag(ctx: GuiGraphicsExtractor, x: Float, y: Float, w: Float, h: Float) {
+        if (!ModuleNametags.running) {
+            return
+        }
+        val entity = VisualsPreview.previewPlayer() ?: return
+        val anchorY = entity.getEyeHeight(entity.pose) + 0.55f + ModuleNametags.verticalOffset
+        val at = VisualsPreviewScene.projectToStage(0f, anchorY, 0f, x, y, w, h) ?: return
+        // Clipped to the stage: a tag pushed far up by the offset must not escape the panel.
+        if (at[1] < y - 4f || at[1] > y + h + 4f) {
+            return
+        }
+        ModuleNametags.drawPreviewNametag(ctx, entity, at[0], at[1], PREVIEW_NAMETAG_SCALE)
     }
 
     private fun drawCenteredHint(ctx: GuiGraphicsExtractor, text: String, x: Float, y: Float, w: Float, h: Float) {

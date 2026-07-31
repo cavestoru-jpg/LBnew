@@ -31,6 +31,7 @@ import net.ccbluex.liquidbounce.render.drawLines
 import net.ccbluex.liquidbounce.render.drawLinesWithWidth
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.engine.type.Vec3f
+import net.ccbluex.liquidbounce.render.WorldRenderEnvironment
 import net.ccbluex.liquidbounce.render.renderEnvironmentForWorld
 import net.ccbluex.liquidbounce.utils.combat.EntityTaggingManager
 import net.ccbluex.liquidbounce.utils.entity.RenderedEntities
@@ -38,6 +39,7 @@ import net.ccbluex.liquidbounce.utils.entity.cameraDistanceSq
 import net.ccbluex.liquidbounce.utils.entity.interpolateCurrentPosition
 import net.ccbluex.liquidbounce.utils.math.sq
 import net.ccbluex.liquidbounce.utils.math.toVec3f
+import net.minecraft.world.entity.LivingEntity
 
 /**
  * Tracers module
@@ -102,5 +104,30 @@ object ModuleTracers : ClientModule("Tracers", ModuleCategories.RENDER) {
             }
         }
 
+    }
+
+    /**
+     * Draws this module's tracer for a single entity standing at the CURRENT pose origin, with
+     * [eye] as the line's start — the ClickGUI visuals preview renders in its own scene, whose
+     * camera is not the one [Vec3f.eyeVector] reads, so the caller supplies that point.
+     *
+     * Same colour resolution and same line primitives as the world path, so LineWidth and
+     * ColorMode show up in the preview as they really are.
+     */
+    internal fun WorldRenderEnvironment.drawPreviewTracer(entity: LivingEntity, eye: Vec3f) {
+        val color = if (FriendManager.isFriend(entity)) {
+            Color4b.BLUE
+        } else {
+            EntityTaggingManager.getTag(entity).color ?: modes.activeMode.getColor(entity)
+        }
+
+        val pos = Vec3f(0f, 0f, 0f)
+        val topPos = Vec3f(0f, entity.bbHeight, 0f)
+
+        if (lineWidth == 1.0f) {
+            drawLines(color.argb, eye, pos, pos, topPos)
+        } else {
+            drawLinesWithWidth(color.argb, lineWidth, eye, pos, pos, topPos)
+        }
     }
 }

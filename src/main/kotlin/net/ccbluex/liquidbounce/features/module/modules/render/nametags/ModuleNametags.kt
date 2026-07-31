@@ -129,4 +129,25 @@ object ModuleNametags : ClientModule("Nametags", ModuleCategories.RENDER) {
         return !running || !(state.entity ?: return true).shouldBeShown() || state.isCustom
     }
 
+    /** Reusable state for [drawPreviewNametag] — the preview draws exactly one tag per frame. */
+    private val previewNametag by lazy { NametagRenderState() }
+
+    /**
+     * Draws a real nametag for [entity] at an explicit screen position, for the ClickGUI
+     * visuals preview.
+     *
+     * The world path derives its position from the main camera, which the preview's own scene
+     * does not share — so the caller projects the anchor itself and passes it in. Everything
+     * else (text formatting, equipment row, background, border) is the SAME code the in-world
+     * tag uses, so the preview reflects the live settings.
+     */
+    internal fun drawPreviewNametag(
+        context: GuiGraphicsExtractor,
+        entity: net.minecraft.world.entity.Entity,
+        x: Float, y: Float, scale: Float,
+    ) {
+        previewNametag.update(entity, scale)
+        with(context) { drawNametag(previewNametag, x, y) }
+    }
+
 }
