@@ -1,0 +1,564 @@
+/*
+ * This file is part of LiquidBounce (https://github.com/CCBlueX/LiquidBounce)
+ *
+ * Copyright (c) 2015 - 2026 CCBlueX
+ *
+ * LiquidBounce is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * LiquidBounce is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with LiquidBounce. If not, see <https://www.gnu.org/licenses/>.
+ */
+
+package net.ccbluex.liquidbounce.utils.navigation.pathing.exec
+
+import net.ccbluex.liquidbounce.event.events.MovementInputEvent
+import net.ccbluex.liquidbounce.event.events.SprintEvent
+import net.ccbluex.liquidbounce.features.module.ClientModule
+import net.ccbluex.liquidbounce.utils.aiming.RotationManager
+import net.ccbluex.liquidbounce.utils.aiming.RotationsValueGroup
+import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
+import net.ccbluex.liquidbounce.utils.block.SwingMode
+import net.ccbluex.liquidbounce.utils.block.doBreak
+import net.ccbluex.liquidbounce.utils.block.doPlacement
+import net.ccbluex.liquidbounce.utils.block.state
+import net.ccbluex.liquidbounce.utils.block.targetfinding.BlockOffsetOptions
+import net.ccbluex.liquidbounce.utils.block.targetfinding.BlockPlacementTargetFindingOptions
+import net.ccbluex.liquidbounce.utils.block.targetfinding.CenterTargetPositionFactory
+import net.ccbluex.liquidbounce.utils.block.targetfinding.FaceHandlingOptions
+import net.ccbluex.liquidbounce.utils.block.targetfinding.PlayerLocationOnPlacement
+import net.ccbluex.liquidbounce.utils.block.targetfinding.findBestBlockPlacementTarget
+import net.ccbluex.liquidbounce.utils.client.SilentHotbar
+import net.ccbluex.liquidbounce.utils.client.player
+import net.ccbluex.liquidbounce.utils.kotlin.Priority
+import net.ccbluex.liquidbounce.utils.movement.DirectionalInput
+import net.ccbluex.liquidbounce.utils.movement.getDegreesRelativeToView
+import net.ccbluex.liquidbounce.utils.movement.getDirectionalInputForDegrees
+import net.ccbluex.liquidbounce.utils.navigation.pathing.cost.NavCaps
+import net.ccbluex.liquidbounce.utils.navigation.pathing.move.NavMove
+import net.minecraft.core.BlockPos
+import net.minecraft.core.Direction
+import net.minecraft.world.phys.BlockHitResult
+import net.minecraft.world.phys.Vec3
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.sqrt
+
+/** How following a path ended, or that it has not yet. */
+enum class NavExecStatus {
+    /** Still walking. */
+    RUNNING,
+
+    /** The end of the route was reached. */
+    FINISHED,
+
+    /** Something went wrong and the route should be recalculated. */
+    NEEDS_REPLAN,
+}
+
+/**
+ * Drives the player along a [NavPath], one tick at a time.
+ *
+ * This is the only component in the engine that writes movement input or requests rotations, and it
+ * does so strictly through [MovementInputEvent], [SprintEvent] and [RotationManager] — the player's
+ * velocity is never written directly and no movement packets are forged. Everything here is
+ * something a person could do with a keyboard.
+ *
+ * The steering is deliberately physics-aware rather than a naive "face the waypoint and hold W":
+ * momentum carries a sprinting player well past a block boundary, so the executor skips waypoints
+ * inertia already took it past, eases off before hairpins, and only sprints down runs that are
+ * actually straight. Getting this wrong looks like a bot bouncing off corners.
+ */
+@Suppress("TooManyFunctions")
+class GroundExecutor(
+    private val path: NavPath,
+    private val caps: NavCaps,
+    private val owner: ClientModule,
+    private val rotations: RotationsValueGroup,
+) {
+
+    /** Index of the move currently being executed. */
+    var moveIndex: Int = 0
+        private set
+
+    private var wantSprint = false
+    private var stuckTicks = 0
+    private var lastPosition: Vec3 = player.position()
+
+    /** Set while mining or building, when standing still is the correct thing to be doing. */
+    private var working = false
+
+    /** True while surfacing for air, which suspends the route. */
+    private var breathing = false
+
+    /** How far along the route we are, 0..1, for the debug overlay. */
+    val progress: Float
+        get() = if (path.moveCount == 0) 1f else moveIndex.toFloat() / path.moveCount
+
+    /** The position currently being steered toward, if any. */
+    fun currentTarget(): Vec3? =
+        if (moveIndex < path.moveCount) path.centerAt(moveIndex + 1) else null
+
+    // -----------------------------------------------------------------------
+    //  Tick entry points
+    // -----------------------------------------------------------------------
+
+    fun tick(event: MovementInputEvent): NavExecStatus {
+        wantSprint = false
+        working = false
+
+        if (moveIndex >= path.moveCount) return NavExecStatus.FINISHED
+
+        // Drowning beats any route. Suspend and come up for air.
+        if (maybeSurfaceForAir(event)) {
+            resetStuck()
+            return NavExecStatus.RUNNING
+        }
+
+        skipWaypointsAlreadyPassed()
+        if (moveIndex >= path.moveCount) return NavExecStatus.FINISHED
+
+        val status = driveCurrentMove(event)
+        if (status != NavExecStatus.RUNNING) return status
+
+        return updateStuckDetection()
+    }
+
+    fun onSprint(event: SprintEvent) {
+        if (!wantSprint || !event.directionalInput.isMoving) return
+        if (event.source == SprintEvent.Source.MOVEMENT_TICK || event.source == SprintEvent.Source.INPUT) {
+            event.sprint = true
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    //  Move dispatch
+    // -----------------------------------------------------------------------
+
+    private fun driveCurrentMove(event: MovementInputEvent): NavExecStatus {
+        val target = path.centerAt(moveIndex + 1)
+
+        return when (path.kindAt(moveIndex)) {
+            NavMove.WALK, NavMove.DIAGONAL, NavMove.DESCEND, NavMove.FALL -> {
+                steerAndAdvance(event, target)
+            }
+
+            NavMove.ASCEND -> {
+                steer(event, target)
+                // Jump only once we are close enough that the hitbox will clear the step.
+                if (horizontalDistanceTo(target) < ASCEND_JUMP_DISTANCE && player.onGround()) {
+                    event.jump = true
+                }
+                advanceIfArrived(target)
+            }
+
+            NavMove.PARKOUR -> drivePakour(event, target)
+
+            NavMove.CLIMB -> {
+                steer(event, target)
+                if (target.y > player.y) event.jump = true
+                advanceIfArrived(target)
+            }
+
+            NavMove.SWIM -> {
+                swimToward(event, target)
+                advanceIfArrived(target)
+            }
+
+            NavMove.DIG -> driveDig(event, target)
+            NavMove.DIG_DOWN -> driveDigDown(event, target)
+            NavMove.DIG_UP -> driveDigUp(event, target)
+            NavMove.PILLAR -> drivePillar(event, target)
+            NavMove.PLACE -> drivePlace(event, target)
+
+            else -> steerAndAdvance(event, target)
+        }
+    }
+
+    private fun steerAndAdvance(event: MovementInputEvent, target: Vec3): NavExecStatus {
+        steer(event, target)
+        return advanceIfArrived(target)
+    }
+
+    private fun drivePakour(event: MovementInputEvent, target: Vec3): NavExecStatus {
+        steer(event, target)
+        // Sprint is what makes the jump reach; take off from the last solid block.
+        wantSprint = caps.canSprint
+        if (player.onGround() && horizontalDistanceTo(target) > PARKOUR_MIN_JUMP_DISTANCE) {
+            event.jump = true
+        }
+        return advanceIfArrived(target)
+    }
+
+    // -----------------------------------------------------------------------
+    //  Mining and building
+    // -----------------------------------------------------------------------
+
+    private fun driveDig(event: MovementInputEvent, target: Vec3): NavExecStatus {
+        val destination = path.blockAt(moveIndex + 1)
+        // Clear the head block first: standing under an overhang and mining the floor block leaves
+        // us unable to step in.
+        if (!clearBlock(destination.above())) return NavExecStatus.RUNNING
+        if (!clearBlock(destination)) return NavExecStatus.RUNNING
+
+        return steerAndAdvance(event, target)
+    }
+
+    private fun driveDigDown(event: MovementInputEvent, target: Vec3): NavExecStatus {
+        releaseInput(event)
+        if (!clearBlock(path.blockAt(moveIndex + 1))) return NavExecStatus.RUNNING
+        return advanceIfArrived(target)
+    }
+
+    private fun driveDigUp(event: MovementInputEvent, target: Vec3): NavExecStatus {
+        releaseInput(event)
+        val ceiling = path.blockAt(moveIndex).above().above()
+        if (!clearBlock(ceiling)) return NavExecStatus.RUNNING
+        return drivePillar(event, target)
+    }
+
+    private fun drivePillar(event: MovementInputEvent, target: Vec3): NavExecStatus {
+        releaseInput(event)
+        working = true
+
+        // Jump first, then place into the gap underneath at the top of the arc.
+        if (player.onGround()) {
+            event.jump = true
+            return NavExecStatus.RUNNING
+        }
+        if (player.deltaMovement.y > 0.0) return NavExecStatus.RUNNING
+
+        val support = path.blockAt(moveIndex + 1).below()
+        if (!placeBlock(support)) return NavExecStatus.RUNNING
+
+        return advanceIfArrived(target)
+    }
+
+    private fun drivePlace(event: MovementInputEvent, target: Vec3): NavExecStatus {
+        val support = path.blockAt(moveIndex + 1).below()
+        if (!placeBlock(support)) {
+            working = true
+            return NavExecStatus.RUNNING
+        }
+        return steerAndAdvance(event, target)
+    }
+
+    /**
+     * Mines [pos] until it is gone. Returns true once the way is clear.
+     *
+     * Returns false while still working, or when the block simply cannot be broken — in which case
+     * the route is wrong and the stuck detector will call for a replan.
+     */
+    private fun clearBlock(pos: BlockPos): Boolean {
+        val state = pos.state ?: return false
+        if (state.isAir) return true
+        if (!caps.allowBreak) return false
+
+        working = true
+        NavHotbar.bestDigTool(state)?.let { slot ->
+            SilentHotbar.selectSlotSilently(owner, slot, SLOT_RESET_TICKS)
+        }
+
+        val center = Vec3(pos.x + 0.5, pos.y + 0.5, pos.z + 0.5)
+        val eye = player.eyePosition
+        requestRotation(Rotation.lookingAt(center, eye))
+        doBreak(BlockHitResult(center, faceToward(center, eye), pos, false), swingMode = SwingMode.DO_NOT_HIDE)
+
+        return pos.state?.isAir == true
+    }
+
+    /** Places a building block at [pos]. Returns true once something solid is there. */
+    private fun placeBlock(pos: BlockPos): Boolean {
+        val existing = pos.state
+        if (existing != null && !existing.isAir && !existing.canBeReplaced()) return true
+        if (!caps.allowPlace) return false
+
+        val slot = NavHotbar.buildingBlock() ?: return false
+        working = true
+        SilentHotbar.selectSlotSilently(owner, slot, SLOT_RESET_TICKS)
+
+        val target = findBestBlockPlacementTarget(
+            pos,
+            BlockPlacementTargetFindingOptions(
+                BlockOffsetOptions.Default,
+                FaceHandlingOptions(CenterTargetPositionFactory),
+                stackToPlaceWith = slot.itemStack,
+                PlayerLocationOnPlacement(position = player.position()),
+            ),
+        ) ?: return false
+
+        requestRotation(target.rotation)
+        doPlacement(target.blockHitResult, hand = slot.useHand, swingMode = SwingMode.DO_NOT_HIDE)
+
+        val after = pos.state
+        return after != null && !after.isAir && !after.canBeReplaced()
+    }
+
+    /** Block face closest to the eye, so the break packet carries a plausible hit result. */
+    private fun faceToward(center: Vec3, eye: Vec3): Direction {
+        val dx = eye.x - center.x
+        val dy = eye.y - center.y
+        val dz = eye.z - center.z
+        val ax = abs(dx)
+        val ay = abs(dy)
+        val az = abs(dz)
+        return when {
+            ax >= ay && ax >= az -> if (dx >= 0) Direction.EAST else Direction.WEST
+            ay >= az -> if (dy >= 0) Direction.UP else Direction.DOWN
+            else -> if (dz >= 0) Direction.SOUTH else Direction.NORTH
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    //  Steering
+    // -----------------------------------------------------------------------
+
+    /**
+     * Points the player at [target] and sets the input that gets them there.
+     *
+     * Sprint is withheld on anything but a long, roughly straight run, and forward is released
+     * entirely only for a genuine hairpin taken at speed — braking on gentle turns just stalls.
+     */
+    private fun steer(event: MovementInputEvent, target: Vec3) {
+        val position = player.position()
+        val relative = target.subtract(position)
+        val distance = sqrt(relative.x * relative.x + relative.z * relative.z)
+
+        val degrees = getDegreesRelativeToView(relative, player.yRot)
+        var input = getDirectionalInputForDegrees(event.directionalInput, degrees, deadAngle = STEER_DEAD_ANGLE)
+
+        val turn = turnAlignment(relative, target)
+        val velocity = player.deltaMovement
+        val speedSq = velocity.x * velocity.x + velocity.z * velocity.z
+
+        if (turn < HAIRPIN_COS && distance < HAIRPIN_BRAKE_DISTANCE && speedSq > BRAKE_MIN_SPEED * BRAKE_MIN_SPEED) {
+            input = DirectionalInput.NONE
+        }
+        event.directionalInput = input
+
+        requestRotation(Rotation(yawToward(relative), 0f))
+        wantSprint = caps.canSprint && distance > SPRINT_MIN_DISTANCE && turn > SPRINT_ALIGN_COS
+    }
+
+    /** Swims toward [target] in three dimensions, which needs pitch as well as yaw. */
+    private fun swimToward(event: MovementInputEvent, target: Vec3) {
+        val relative = target.subtract(player.position())
+        val horizontal = sqrt(relative.x * relative.x + relative.z * relative.z)
+        val pitch = (-Math.toDegrees(atan2(relative.y, horizontal))).toFloat().coerceIn(-90f, 90f)
+        requestRotation(Rotation(yawToward(relative), pitch))
+
+        val degrees = getDegreesRelativeToView(relative, player.yRot)
+        event.directionalInput = getDirectionalInputForDegrees(event.directionalInput, degrees, deadAngle = 20f)
+        // Sprinting underwater is what puts the player into the swimming pose, which is much faster.
+        wantSprint = caps.canSprint
+        if (relative.y > SWIM_RISE_THRESHOLD) event.jump = true
+    }
+
+    private fun yawToward(relative: Vec3): Float =
+        Math.toDegrees(atan2(-relative.x, relative.z)).toFloat()
+
+    /**
+     * Cosine of the angle between the leg into [target] and the leg out of it. One means straight
+     * on, negative means doubling back.
+     */
+    private fun turnAlignment(relative: Vec3, target: Vec3): Double {
+        val next = path.centerAt((moveIndex + 2).coerceAtMost(path.size - 1))
+        val outX = next.x - target.x
+        val outZ = next.z - target.z
+        val inMagnitude = sqrt(relative.x * relative.x + relative.z * relative.z)
+        val outMagnitude = sqrt(outX * outX + outZ * outZ)
+        if (inMagnitude < 1.0E-3 || outMagnitude < 1.0E-3) return 1.0
+        return (relative.x * outX + relative.z * outZ) / (inMagnitude * outMagnitude)
+    }
+
+    private fun releaseInput(event: MovementInputEvent) {
+        event.directionalInput = DirectionalInput.NONE
+        wantSprint = false
+    }
+
+    private fun requestRotation(rotation: Rotation) {
+        RotationManager.setRotationTarget(
+            rotations.toRotationTarget(rotation, considerInventory = false),
+            Priority.IMPORTANT_FOR_USAGE_1,
+            owner,
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    //  Arrival and overshoot
+    // -----------------------------------------------------------------------
+
+    private fun advanceIfArrived(target: Vec3): NavExecStatus {
+        if (!hasArrivedAt(target)) return NavExecStatus.RUNNING
+        moveIndex++
+        resetStuck()
+        return if (moveIndex >= path.moveCount) NavExecStatus.FINISHED else NavExecStatus.RUNNING
+    }
+
+    private fun hasArrivedAt(target: Vec3): Boolean {
+        val position = player.position()
+        val dx = target.x - position.x
+        val dz = target.z - position.z
+        if (dx * dx + dz * dz > ARRIVAL_DISTANCE * ARRIVAL_DISTANCE) return false
+        // Vertical tolerance keeps a mid-fall tick from counting as arrival at the block below.
+        return abs(target.y - position.y) < ARRIVAL_HEIGHT
+    }
+
+    /**
+     * Drops waypoints that momentum already carried the player past.
+     *
+     * Steering back to a block centre that is now behind us produces the stutter that makes a bot
+     * obvious. Only flat walking steps are skipped: jumps, drops and anything that changes the world
+     * have to be executed in order.
+     */
+    private fun skipWaypointsAlreadyPassed() {
+        while (moveIndex < path.moveCount) {
+            val kind = path.kindAt(moveIndex)
+            if (kind != NavMove.WALK && kind != NavMove.DIAGONAL) return
+
+            val target = path.centerAt(moveIndex + 1)
+            if (!hasArrivedAt(target) && !hasOvershot(target)) return
+            moveIndex++
+            resetStuck()
+        }
+    }
+
+    private fun hasOvershot(target: Vec3): Boolean {
+        val position = player.position()
+        val dx = target.x - position.x
+        val dz = target.z - position.z
+        if (dx * dx + dz * dz > OVERSHOOT_MAX_DISTANCE * OVERSHOOT_MAX_DISTANCE) return false
+
+        val velocity = player.deltaMovement
+        val speedSq = velocity.x * velocity.x + velocity.z * velocity.z
+        if (speedSq < OVERSHOOT_MIN_SPEED * OVERSHOOT_MIN_SPEED) return false
+
+        // The waypoint is behind the direction we are actually travelling.
+        return dx * velocity.x + dz * velocity.z < 0.0
+    }
+
+    private fun horizontalDistanceTo(target: Vec3): Double {
+        val position = player.position()
+        val dx = target.x - position.x
+        val dz = target.z - position.z
+        return sqrt(dx * dx + dz * dz)
+    }
+
+    // -----------------------------------------------------------------------
+    //  Failure detection
+    // -----------------------------------------------------------------------
+
+    private fun updateStuckDetection(): NavExecStatus {
+        val position = player.position()
+
+        // Mining and building legitimately stand still; that is not being stuck.
+        if (working) {
+            resetStuck()
+            return NavExecStatus.RUNNING
+        }
+
+        if (position.distanceToSqr(lastPosition) < STUCK_MOVEMENT_EPSILON) {
+            stuckTicks++
+            if (stuckTicks >= STUCK_TICKS_LIMIT) {
+                resetStuck()
+                return NavExecStatus.NEEDS_REPLAN
+            }
+        } else {
+            stuckTicks = 0
+        }
+        lastPosition = position
+
+        // Drifting far off the route means the world moved under us, or a jump missed.
+        val target = path.centerAt(moveIndex + 1)
+        val dx = target.x - position.x
+        val dz = target.z - position.z
+        if (dx * dx + dz * dz > DRIFT_LIMIT * DRIFT_LIMIT) return NavExecStatus.NEEDS_REPLAN
+
+        return NavExecStatus.RUNNING
+    }
+
+    private fun resetStuck() {
+        stuckTicks = 0
+        lastPosition = player.position()
+    }
+
+    // -----------------------------------------------------------------------
+    //  Air
+    // -----------------------------------------------------------------------
+
+    /** Returns true while the route is suspended to come up for air. */
+    private fun maybeSurfaceForAir(event: MovementInputEvent): Boolean {
+        val underwater = player.isUnderWater
+        if (!breathing) {
+            if (!underwater || player.airSupply > AIR_LOW_THRESHOLD) return false
+            breathing = true
+        }
+        if (!underwater || player.airSupply >= player.maxAirSupply - 1) {
+            breathing = false
+            return false
+        }
+
+        requestRotation(Rotation(player.yRot, -90f))
+        event.directionalInput = DirectionalInput(forwards = true, backwards = false, left = false, right = false)
+        event.jump = true
+        wantSprint = caps.canSprint
+        working = true
+        return true
+    }
+
+    private companion object {
+        /** Horizontal distance at which a waypoint counts as reached. */
+        const val ARRIVAL_DISTANCE = 0.55
+
+        /** Vertical tolerance for arrival, so a fall in progress is not mistaken for landing. */
+        const val ARRIVAL_HEIGHT = 1.2
+
+        /** Beyond this from the route, something went wrong enough to replan. */
+        const val DRIFT_LIMIT = 2.5
+
+        /** Roughly two seconds of no movement. */
+        const val STUCK_TICKS_LIMIT = 40
+        const val STUCK_MOVEMENT_EPSILON = 0.01
+
+        /** Only skip a waypoint we are still near; otherwise we would skip the whole route. */
+        const val OVERSHOOT_MAX_DISTANCE = 1.5
+
+        /** Below this speed the velocity direction is noise, not travel. */
+        const val OVERSHOOT_MIN_SPEED = 0.08
+
+        const val SPRINT_MIN_DISTANCE = 2.0
+
+        /** cos(45 degrees): sprint only into gentle turns. */
+        const val SPRINT_ALIGN_COS = 0.7
+
+        /** cos(100 degrees): a genuine doubling-back. */
+        const val HAIRPIN_COS = -0.2
+        const val HAIRPIN_BRAKE_DISTANCE = 1.4
+
+        /** Releasing forward below sprint speed stalls rather than brakes. */
+        const val BRAKE_MIN_SPEED = 0.17
+
+        const val STEER_DEAD_ANGLE = 15.0f
+
+        /** Jump this close to the step so the hitbox clears it. */
+        const val ASCEND_JUMP_DISTANCE = 1.2
+
+        /** Take off while there is still gap left to clear. */
+        const val PARKOUR_MIN_JUMP_DISTANCE = 1.0
+
+        /** Rise threshold before adding jump while swimming upward. */
+        const val SWIM_RISE_THRESHOLD = 0.3
+
+        /** Surface once under three seconds of air remain. */
+        const val AIR_LOW_THRESHOLD = 60
+
+        const val SLOT_RESET_TICKS = 4
+    }
+}

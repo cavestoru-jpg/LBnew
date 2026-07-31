@@ -149,6 +149,7 @@ import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleNoClip
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleNoJumpDelay
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleNoPose
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleNoPush
+import net.ccbluex.liquidbounce.features.module.modules.movement.nav.ModuleNav
 import net.ccbluex.liquidbounce.features.module.modules.movement.pathfinder.ModulePathFinder
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleParkour
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleSafeWalk
@@ -635,6 +636,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleTargetStrafe,
             ModuleAnchor,
             ModulePathFinder,
+            ModuleNav,
 
             // Player
             ModuleAntiVoid,
