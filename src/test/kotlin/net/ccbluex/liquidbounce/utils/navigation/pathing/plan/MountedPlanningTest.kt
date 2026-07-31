@@ -212,6 +212,96 @@ class MountedPlanningTest {
     }
 
     // -----------------------------------------------------------------------
+    //  Body size
+    // -----------------------------------------------------------------------
+
+    /** A horse: wide enough that it does not fit where a player does. */
+    private fun wideCaps() = horseCaps().copy(bodyWidth = 1.4, bodyHeight = 1.6)
+
+    @Test
+    fun `a player-sized body occupies a single column`() {
+        assertEquals(0, NavCaps.TRAVEL.bodyColumnRadius)
+        assertEquals(2, NavCaps.TRAVEL.bodyHeightBlocks)
+    }
+
+    @Test
+    fun `a horse-sized body spills into the neighbouring columns`() {
+        // Centred on a block centre, a 1.4-wide body reaches 0.7 either way and so overlaps the
+        // columns on both sides. Checking only the centre one is what let routes be planned into
+        // gaps a horse cannot enter.
+        assertEquals(1, wideCaps().bodyColumnRadius)
+    }
+
+    @Test
+    fun `a wide body does not fit a one-block gap that a player walks through`() {
+        val terrain = flat()
+        // A slot one block wide, walls on both sides.
+        terrain.box(8, floorY + 1, 7, 8, floorY + 2, 7, NavBlockClass.SOLID_FULL)
+        terrain.box(8, floorY + 1, 9, 8, floorY + 2, 9, NavBlockClass.SOLID_FULL)
+
+        assertTrue(
+            NavStandingSpot.canOccupy(terrain, 8, floorY + 1, 8, NavCaps.SAFE),
+            "a player fits the slot",
+        )
+        assertFalse(
+            NavStandingSpot.canOccupy(terrain, 8, floorY + 1, 8, wideCaps()),
+            "a horse does not, and planning it there is why it got stuck against walls",
+        )
+    }
+
+    @Test
+    fun `a wide body cannot reach a spot tucked against a wall`() {
+        val terrain = flat()
+        terrain.box(9, floorY + 1, 8, 9, floorY + 2, 8, NavBlockClass.SOLID_FULL)
+
+        assertTrue(NavStandingSpot.canOccupy(terrain, 8, floorY + 1, 8, NavCaps.SAFE))
+        assertFalse(NavStandingSpot.canOccupy(terrain, 8, floorY + 1, 8, wideCaps()))
+    }
+
+    @Test
+    fun `refusal explains that the body is too wide rather than blaming the column`() {
+        // Its own column is completely clear, so without saying so the rejection is baffling.
+        val terrain = flat()
+        terrain.box(9, floorY + 1, 8, 9, floorY + 2, 8, NavBlockClass.SOLID_FULL)
+
+        val reason = NavStandingSpot.describe(terrain, 8, floorY + 1, 8, wideCaps())
+
+        assertTrue(reason.contains("too wide"), "unhelpful refusal: $reason")
+    }
+
+    @Test
+    fun `a wide body still fits open ground`() {
+        val terrain = flat()
+
+        assertTrue(NavStandingSpot.canOccupy(terrain, 8, floorY + 1, 8, wideCaps()))
+    }
+
+    @Test
+    fun `a route for a wide body never passes through a gap it cannot fit`() {
+        val terrain = flat(size = 24)
+        // A wall across the map with a single one-block doorway, and a three-wide one further along.
+        for (z in 0 until 24) {
+            terrain.box(12, floorY + 1, z, 12, floorY + 3, z, NavBlockClass.SOLID_FULL)
+        }
+        terrain.box(12, floorY + 1, 4, 12, floorY + 2, 4, NavBlockClass.AIR)
+        terrain.box(12, floorY + 1, 17, 12, floorY + 2, 19, NavBlockClass.AIR)
+
+        val result = NavSearch.search(
+            BlockPos.asLong(2, floorY + 1, 4),
+            GoalBlock(BlockPos(20, floorY + 1, 18)),
+            GroundPlanner(terrain, wideCaps()),
+            NavSearchWorkspace(),
+            NavSearchLimits(maxIterations = 200_000, heuristicScale = wideCaps().heuristicScale),
+        )
+
+        assertEquals(NavSearchOutcome.GOAL, result.outcome)
+        assertTrue(
+            result.path.none { BlockPos.getX(it) == 12 && BlockPos.getZ(it) == 4 },
+            "the route squeezed a horse through a one-block doorway",
+        )
+    }
+
+    // -----------------------------------------------------------------------
     //  Helpers
     // -----------------------------------------------------------------------
 

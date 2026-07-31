@@ -259,12 +259,12 @@ object NavService : EventListener {
      * which looks identical whether the goal is walled off or simply not a place a body fits. This
      * answers that question directly instead of leaving it to be inferred from expansion counts.
      */
-    fun describeOccupancy(pos: BlockPos): String =
-        NavStandingSpot.describe(worldSource, pos.x, pos.y, pos.z, allowSwim = true)
+    fun describeOccupancy(pos: BlockPos, caps: NavCaps = this.caps): String =
+        NavStandingSpot.describe(worldSource, pos.x, pos.y, pos.z, caps)
 
-    /** True when a player could hold this position, as the planner sees it. */
-    fun isOccupiable(pos: BlockPos): Boolean =
-        NavStandingSpot.canOccupy(worldSource, pos.x, pos.y, pos.z, allowSwim = true)
+    /** True when the body described by [caps] could hold this position, as the planner sees it. */
+    fun isOccupiable(pos: BlockPos, caps: NavCaps = this.caps): Boolean =
+        NavStandingSpot.canOccupy(worldSource, pos.x, pos.y, pos.z, caps)
 
     /**
      * Moves a requested position to the nearest one a player can actually occupy.
@@ -273,8 +273,8 @@ object NavService : EventListener {
      * whatever is holding weight. A goal the planner cannot satisfy is worse than a slightly moved
      * one, because the search can only reject it after exhausting everything reachable.
      */
-    fun resolveStandingSpot(target: BlockPos): BlockPos =
-        NavStandingSpot.resolve(worldSource, target, allowSwim = true)
+    fun resolveStandingSpot(target: BlockPos, caps: NavCaps = this.caps): BlockPos =
+        NavStandingSpot.resolve(worldSource, target, caps)
 
     /** Reads the shared cache directly; the one-chunk cursor is not worth it for occasional lookups. */
     private val worldSource = NavBlockSource { x, y, z -> NavWorld.packedAt(x, y, z) }

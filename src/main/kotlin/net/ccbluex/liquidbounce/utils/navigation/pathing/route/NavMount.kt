@@ -40,6 +40,18 @@ class NavMount(
 
     /** Height in blocks a single step may gain. */
     val maxStepUp: Int,
+
+    /**
+     * Width of the animal, in blocks.
+     *
+     * A horse is more than twice a player's width, so it does not fit where a player does. Routing
+     * it against a player's footprint plans it through gaps it cannot enter and up to destinations
+     * it cannot physically reach.
+     */
+    val bodyWidth: Double,
+
+    /** Height of the animal, in blocks. */
+    val bodyHeight: Double,
 ) {
     companion object {
 
@@ -50,10 +62,18 @@ class NavMount(
         fun of(vehicle: Entity?): NavMount? = when (vehicle) {
             null -> null
             is AbstractHorse -> horse(vehicle)
-            is AbstractBoat -> BOAT
+            is AbstractBoat -> boat(vehicle)
             is LivingEntity -> genericMount(vehicle)
             else -> null
         }
+
+        private fun boat(boat: AbstractBoat): NavMount = NavMount(
+            mode = NavLocomotion.BOAT,
+            ticksPerBlock = 1.0 / NavLocomotion.BOAT.blocksPerTick,
+            maxStepUp = 1,
+            bodyWidth = boat.bbWidth.toDouble(),
+            bodyHeight = boat.bbHeight.toDouble(),
+        )
 
         /**
          * Horses vary enormously — speed and jump strength are per-animal attributes, and a good
@@ -71,6 +91,8 @@ class NavMount(
                 // fails partway, replans, and tries the same impossible climb again.
                 maxStepUp = stepUpForJumpStrength(horse.getAttributeValue(Attributes.JUMP_STRENGTH))
                     .coerceAtMost(WALKABLE_STEP_UP),
+                bodyWidth = horse.bbWidth.toDouble(),
+                bodyHeight = horse.bbHeight.toDouble(),
             )
         }
 
@@ -78,6 +100,8 @@ class NavMount(
             mode = NavLocomotion.MOUNT,
             ticksPerBlock = ticksPerBlockFor(entity.getAttributeValue(Attributes.MOVEMENT_SPEED)),
             maxStepUp = 1,
+            bodyWidth = entity.bbWidth.toDouble(),
+            bodyHeight = entity.bbHeight.toDouble(),
         )
 
         /**
@@ -103,13 +127,6 @@ class NavMount(
                 HEIGHT_D
             return floor(height).toInt().coerceIn(1, MAX_STEP_UP)
         }
-
-        /** A vanilla boat, which has no attributes to read. */
-        private val BOAT = NavMount(
-            mode = NavLocomotion.BOAT,
-            ticksPerBlock = 1.0 / NavLocomotion.BOAT.blocksPerTick,
-            maxStepUp = 1,
-        )
 
         /** Slowest speed worth pricing; below this the mount is not going anywhere. */
         private const val MIN_SPEED = 0.05

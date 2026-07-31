@@ -19,6 +19,7 @@
 
 package net.ccbluex.liquidbounce.utils.navigation.pathing.plan
 
+import net.ccbluex.liquidbounce.utils.navigation.pathing.cost.NavCaps
 import net.ccbluex.liquidbounce.utils.navigation.pathing.world.NavBlockClass
 import net.minecraft.core.BlockPos
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -43,24 +44,24 @@ class NavStandingSpotTest {
     fun `a spot on the floor is occupiable`() {
         val terrain = flat()
 
-        assertTrue(NavStandingSpot.canOccupy(terrain, 8, floorY + 1, 8, allowSwim = true))
-        assertEquals(NavStandingSpot.STANDABLE, NavStandingSpot.describe(terrain, 8, floorY + 1, 8, true))
+        assertTrue(NavStandingSpot.canOccupy(terrain, 8, floorY + 1, 8, NavCaps.TRAVEL))
+        assertEquals(NavStandingSpot.STANDABLE, NavStandingSpot.describe(terrain, 8, floorY + 1, 8, NavCaps.TRAVEL))
     }
 
     @Test
     fun `a spot inside solid ground is not occupiable`() {
         val terrain = flat()
 
-        assertFalse(NavStandingSpot.canOccupy(terrain, 8, floorY, 8, allowSwim = true))
-        assertTrue(NavStandingSpot.describe(terrain, 8, floorY, 8, true).contains("feet blocked"))
+        assertFalse(NavStandingSpot.canOccupy(terrain, 8, floorY, 8, NavCaps.TRAVEL))
+        assertTrue(NavStandingSpot.describe(terrain, 8, floorY, 8, NavCaps.TRAVEL).contains("feet blocked"))
     }
 
     @Test
     fun `a spot in mid-air is not occupiable and says why`() {
         val terrain = flat()
 
-        assertFalse(NavStandingSpot.canOccupy(terrain, 8, floorY + 10, 8, allowSwim = true))
-        assertTrue(NavStandingSpot.describe(terrain, 8, floorY + 10, 8, true).contains("nothing to stand on"))
+        assertFalse(NavStandingSpot.canOccupy(terrain, 8, floorY + 10, 8, NavCaps.TRAVEL))
+        assertTrue(NavStandingSpot.describe(terrain, 8, floorY + 10, 8, NavCaps.TRAVEL).contains("nothing to stand on"))
     }
 
     @Test
@@ -68,8 +69,8 @@ class NavStandingSpotTest {
         val terrain = NavTestTerrain(16, 40, 16)
         terrain.box(0, 0, 0, 15, 20, 15, NavBlockClass.WATER)
 
-        assertTrue(NavStandingSpot.canOccupy(terrain, 8, 10, 8, allowSwim = true))
-        assertFalse(NavStandingSpot.canOccupy(terrain, 8, 10, 8, allowSwim = false))
+        assertTrue(NavStandingSpot.canOccupy(terrain, 8, 10, 8, NavCaps.TRAVEL))
+        assertFalse(NavStandingSpot.canOccupy(terrain, 8, 10, 8, NavCaps(allowSwim = false)))
     }
 
     @Test
@@ -77,7 +78,7 @@ class NavStandingSpotTest {
         val terrain = NavTestTerrain(16, 40, 16)
         terrain.box(8, 10, 8, 8, 20, 8, NavBlockClass.CLIMBABLE)
 
-        assertTrue(NavStandingSpot.canOccupy(terrain, 8, 15, 8, allowSwim = false))
+        assertTrue(NavStandingSpot.canOccupy(terrain, 8, 15, 8, NavCaps(allowSwim = false)))
     }
 
     // -----------------------------------------------------------------------
@@ -161,7 +162,7 @@ class NavStandingSpotTest {
                 for (y in floorY - 2..floorY + 12) {
                     val requested = BlockPos(x, y, z)
                     val resolved = NavStandingSpot.resolve(terrain, requested)
-                    val ok = NavStandingSpot.canOccupy(terrain, resolved.x, resolved.y, resolved.z, true) ||
+                    val ok = NavStandingSpot.canOccupy(terrain, resolved.x, resolved.y, resolved.z, NavCaps.TRAVEL) ||
                         resolved == requested
                     assertTrue(ok, "resolved $requested to $resolved, which is neither valid nor unchanged")
                 }

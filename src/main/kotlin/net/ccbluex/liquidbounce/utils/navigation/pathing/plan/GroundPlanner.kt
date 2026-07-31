@@ -76,7 +76,7 @@ class GroundPlanner(
 
     /** Can a two-block-tall body occupy the column whose feet are at this position? */
     private fun bodyFits(x: Int, y: Int, z: Int): Boolean =
-        NavStandingSpot.bodyFits(source, x, y, z)
+        NavStandingSpot.bodyFits(source, x, y, z, caps)
 
     /**
      * Can the player hold this position, whether by standing, floating or hanging on?
@@ -85,7 +85,7 @@ class GroundPlanner(
      * never drift into disagreeing about what counts as a place to stand.
      */
     private fun canOccupy(x: Int, y: Int, z: Int): Boolean =
-        NavStandingSpot.canOccupy(source, x, y, z, caps.allowSwim)
+        NavStandingSpot.canOccupy(source, x, y, z, caps)
 
     /** Cost of entering a position on foot, including terrain and hazards. */
     private fun enterCost(x: Int, y: Int, z: Int): Double = NavCostModel.stepCost(

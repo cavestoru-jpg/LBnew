@@ -114,6 +114,8 @@ object ModuleNav : ClientModule("Nav", ModuleCategories.MOVEMENT) {
             hazardAversion = hazardAversion.toDouble(),
             travelTicksPerBlock = mount?.ticksPerBlock,
             maxStepUp = mount?.maxStepUp ?: 1,
+            bodyWidth = mount?.bodyWidth ?: NavCaps.PLAYER_WIDTH,
+            bodyHeight = mount?.bodyHeight ?: NavCaps.PLAYER_HEIGHT,
         )
     }
 

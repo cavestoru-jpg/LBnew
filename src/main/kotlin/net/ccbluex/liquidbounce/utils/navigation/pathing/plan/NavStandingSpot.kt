@@ -19,6 +19,7 @@
 
 package net.ccbluex.liquidbounce.utils.navigation.pathing.plan
 
+import net.ccbluex.liquidbounce.utils.navigation.pathing.cost.NavCaps
 import net.ccbluex.liquidbounce.utils.navigation.pathing.world.NavBlockClass
 import net.minecraft.core.BlockPos
 
@@ -33,17 +34,41 @@ import net.minecraft.core.BlockPos
  */
 object NavStandingSpot {
 
-    /** Does a two-block-tall body fit in this column, ignoring what holds it up? */
-    fun bodyFits(source: NavBlockSource, x: Int, y: Int, z: Int): Boolean =
-        NavBlockClass.isPassable(source.navClass(x, y, z)) &&
-            NavBlockClass.isPassable(source.navClass(x, y + 1, z))
+    /**
+     * Does the body fit here, ignoring what holds it up?
+     *
+     * A player is under a block wide and needs only its own column checked, which is the fast path
+     * and the overwhelmingly common one. Anything wider — a horse is more than twice a player —
+     * overlaps its neighbours, and checking only the centre column plans it into gaps it cannot
+     * enter and up against walls it cannot reach.
+     */
+    fun bodyFits(source: NavBlockSource, x: Int, y: Int, z: Int, caps: NavCaps = NavCaps.TRAVEL): Boolean {
+        val height = caps.bodyHeightBlocks
+        val radius = caps.bodyColumnRadius
 
-    /** Can the player hold this position, whether by standing, floating or hanging on? */
-    fun canOccupy(source: NavBlockSource, x: Int, y: Int, z: Int, allowSwim: Boolean): Boolean {
-        if (!bodyFits(source, x, y, z)) return false
+        if (radius == 0) {
+            for (level in 0 until height) {
+                if (!NavBlockClass.isPassable(source.navClass(x, y + level, z))) return false
+            }
+            return true
+        }
+
+        for (dx in -radius..radius) {
+            for (dz in -radius..radius) {
+                for (level in 0 until height) {
+                    if (!NavBlockClass.isPassable(source.navClass(x + dx, y + level, z + dz))) return false
+                }
+            }
+        }
+        return true
+    }
+
+    /** Can the body hold this position, whether by standing, floating or hanging on? */
+    fun canOccupy(source: NavBlockSource, x: Int, y: Int, z: Int, caps: NavCaps = NavCaps.TRAVEL): Boolean {
+        if (!bodyFits(source, x, y, z, caps)) return false
         val feet = source.navClass(x, y, z)
         if (feet == NavBlockClass.CLIMBABLE) return true
-        if (allowSwim && feet == NavBlockClass.WATER) return true
+        if (caps.allowSwim && feet == NavBlockClass.WATER) return true
         return NavBlockClass.isStandable(source.navClass(x, y - 1, z))
     }
 
@@ -65,32 +90,32 @@ object NavStandingSpot {
     fun resolve(
         source: NavBlockSource,
         target: BlockPos,
-        allowSwim: Boolean = true,
+        caps: NavCaps = NavCaps.TRAVEL,
         maxLift: Int = DEFAULT_MAX_LIFT,
         maxDrop: Int = DEFAULT_MAX_DROP,
     ): BlockPos {
-        if (canOccupy(source, target.x, target.y, target.z, allowSwim)) return target
+        if (canOccupy(source, target.x, target.y, target.z, caps)) return target
 
-        if (bodyFits(source, target.x, target.y, target.z)) {
+        if (bodyFits(source, target.x, target.y, target.z, caps)) {
             for (drop in 1..maxDrop) {
                 val y = target.y - drop
-                if (canOccupy(source, target.x, y, target.z, allowSwim)) return BlockPos(target.x, y, target.z)
+                if (canOccupy(source, target.x, y, target.z, caps)) return BlockPos(target.x, y, target.z)
                 // Stop at the first thing that blocks the body: anything past it is inside terrain
                 // and belongs to a different surface entirely.
-                if (!bodyFits(source, target.x, y, target.z)) break
+                if (!bodyFits(source, target.x, y, target.z, caps)) break
             }
             return target
         }
 
         for (lift in 1..maxLift) {
             val y = target.y + lift
-            if (canOccupy(source, target.x, y, target.z, allowSwim)) return BlockPos(target.x, y, target.z)
+            if (canOccupy(source, target.x, y, target.z, caps)) return BlockPos(target.x, y, target.z)
         }
         return target
     }
 
     /** Why [canOccupy] would refuse, phrased for a human. Returns [STANDABLE] when it would not. */
-    fun describe(source: NavBlockSource, x: Int, y: Int, z: Int, allowSwim: Boolean): String {
+    fun describe(source: NavBlockSource, x: Int, y: Int, z: Int, caps: NavCaps = NavCaps.TRAVEL): String {
         val below = source.navClass(x, y - 1, z)
         val feet = source.navClass(x, y, z)
         val head = source.navClass(x, y + 1, z)
@@ -98,9 +123,14 @@ object NavStandingSpot {
         val reasons = buildList {
             if (!NavBlockClass.isPassable(feet)) add("feet blocked by ${NavBlockClass.nameOf(feet)}")
             if (!NavBlockClass.isPassable(head)) add("head blocked by ${NavBlockClass.nameOf(head)}")
+            // A wide body can be refused with its own column completely clear, which reads as a
+            // baffling rejection unless it is spelled out.
+            if (caps.bodyColumnRadius > 0 && !bodyFits(source, x, y, z, caps)) {
+                add("too wide for the gap (needs ${caps.bodyColumnRadius * 2 + 1} blocks)")
+            }
             val supported = NavBlockClass.isStandable(below) ||
                 feet == NavBlockClass.CLIMBABLE ||
-                (allowSwim && feet == NavBlockClass.WATER)
+                (caps.allowSwim && feet == NavBlockClass.WATER)
             if (!supported) add("nothing to stand on (${NavBlockClass.nameOf(below)} below)")
         }
 

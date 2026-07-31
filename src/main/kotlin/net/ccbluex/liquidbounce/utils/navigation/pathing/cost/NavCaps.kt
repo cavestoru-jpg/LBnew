@@ -19,6 +19,8 @@
 
 package net.ccbluex.liquidbounce.utils.navigation.pathing.cost
 
+import kotlin.math.ceil
+
 /**
  * What the player is allowed and able to do on this route, snapshotted before a search starts.
  *
@@ -92,6 +94,19 @@ data class NavCaps(
     val maxStepUp: Int = 1,
 
     /**
+     * Width of the body being routed, in blocks.
+     *
+     * A player is slim enough to fit any gap the lattice offers, which is why this can be ignored
+     * on foot. A horse is more than twice as wide and simply does not fit where a player does —
+     * planning its route against a player's footprint produces gaps it cannot enter and destinations
+     * it cannot reach.
+     */
+    val bodyWidth: Double = PLAYER_WIDTH,
+
+    /** Height of the body being routed, in blocks. */
+    val bodyHeight: Double = PLAYER_HEIGHT,
+
+    /**
      * How strongly to steer around hazards.
      *
      * Applied as an additive tick penalty rather than an outright ban, so a route still exists when
@@ -126,6 +141,20 @@ data class NavCaps(
     /** True when the route may change the world in any way. */
     val canMutate: Boolean get() = allowBreak || allowPlace
 
+    /**
+     * How many columns to either side of the centre one the body overlaps.
+     *
+     * Zero for anything up to a block wide, which keeps the player's clearance check to the two
+     * reads it has always been. A body centred on a block centre spans `0.5 ± width/2`, so this is
+     * how far past that block it reaches.
+     */
+    val bodyColumnRadius: Int
+        get() = ceil((bodyWidth - 1.0) / 2.0).toInt().coerceAtLeast(0)
+
+    /** Blocks of vertical clearance the body needs. */
+    val bodyHeightBlocks: Int
+        get() = ceil(bodyHeight).toInt().coerceAtLeast(1)
+
     companion object {
         /**
          * Break timing for a bare hand on hardness-1 stone, used when no snapshot of the real
@@ -139,6 +168,12 @@ data class NavCaps(
 
         /** Ticks of detour worth taking to avoid one hazardous cell. */
         const val DEFAULT_HAZARD_AVERSION = 60.0
+
+        /** Vanilla player hitbox width. */
+        const val PLAYER_WIDTH = 0.6
+
+        /** Vanilla player hitbox height. */
+        const val PLAYER_HEIGHT = 1.8
 
         /** Walk anywhere, touch nothing. What a plain travel request wants. */
         @JvmField
