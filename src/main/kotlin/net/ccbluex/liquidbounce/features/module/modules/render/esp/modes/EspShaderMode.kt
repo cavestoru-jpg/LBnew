@@ -18,8 +18,10 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.render.esp.modes
 
+import com.mojang.blaze3d.pipeline.RenderTarget
 import com.mojang.blaze3d.systems.RenderSystem
 import com.mojang.blaze3d.textures.FilterMode
+import com.mojang.blaze3d.vertex.PoseStack
 import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
 import net.ccbluex.liquidbounce.event.events.WorldRenderEvent
 import net.ccbluex.liquidbounce.event.handler
@@ -34,6 +36,8 @@ import net.ccbluex.liquidbounce.render.renderEnvironmentForWorld
 import net.ccbluex.liquidbounce.render.withPositionRelativeToCamera
 import net.ccbluex.liquidbounce.utils.render.putVec4
 import net.ccbluex.liquidbounce.utils.render.writeStd140
+import net.minecraft.world.entity.LivingEntity
+import net.minecraft.world.phys.AABB
 
 /**
  * Hawen-style screen-space shader ESP.
@@ -128,6 +132,24 @@ object EspShaderMode : EspMode.BoxBased("Shader") {
             }
         }
 
+        blurAndComposite(silhouetteRt, blurPyramid, mc.mainRenderTarget, width, height)
+    }
+
+    /**
+     * Steps 2-4 of the effect: Kawase down/up over [pyramid], then the composite of the blurred
+     * result plus the sharp silhouette onto [dest].
+     *
+     * Split out of the render handler so the ClickGUI visuals preview can run the SAME passes
+     * into its own target at its own size — the world path composites onto the main render
+     * target, which the preview must not touch.
+     */
+    private fun blurAndComposite(
+        silhouetteRt: RenderTarget,
+        blurPyramid: KawaseBlurPyramid,
+        dest: RenderTarget,
+        width: Int,
+        height: Int,
+    ) {
         // ── Step 2 & 3: Kawase dual-filter blur ───────────────────────────────
         val levels = Bloom.Blur.levels
         val offset = Bloom.Blur.offset
@@ -196,13 +218,35 @@ object EspShaderMode : EspMode.BoxBased("Shader") {
         // Level 0 of the pyramid holds the final blurred image after upsample.
         val blurredView = blurPyramid.level(0).colorTextureView
 
-        mc.mainRenderTarget.createRenderPass({ "ShaderESP Composite" }).use { pass ->
+        dest.createRenderPass({ "ShaderESP Composite" }).use { pass ->
             pass.setPipeline(ClientRenderPipelines.HawenComposite)
             pass.bindTexture("texture0", blurredView, linearSampler)
             pass.bindTexture("texture1", silhouetteRt.colorTextureView, linearSampler)
             pass.setUniform(ClientUniformDefine.HAWEN_COMPOSITE.uboName, compositeUbo)
             pass.draw(0, 3)
         }
+    }
+
+    /**
+     * Renders this mode for a single entity into [dest], for the ClickGUI visuals preview.
+     *
+     * The caller owns [silhouette] and [pyramid] because both must be sized to the preview
+     * stage rather than the window, and it positions [pose] itself — hence no camera-relative
+     * translation here. The blur and composite are the module's own, so Bloom/Chams settings
+     * apply exactly as in the world.
+     */
+    internal fun renderPreview(
+        entity: LivingEntity,
+        localBox: AABB,
+        pose: PoseStack,
+        silhouette: RenderTarget,
+        pyramid: KawaseBlurPyramid,
+        dest: RenderTarget,
+    ) {
+        renderEnvironmentForWorld(poseStack = pose, renderTarget = silhouette) {
+            drawBox(localBox, faceColor = ModuleESP.getColor(entity).with(a = 255), outlineColor = null)
+        }
+        blurAndComposite(silhouette, pyramid, dest, silhouette.width, silhouette.height)
     }
 
     // ── Lifecycle ─────────────────────────────────────────────────────────────

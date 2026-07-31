@@ -24,6 +24,7 @@ import net.ccbluex.liquidbounce.render.WorldRenderEnvironment
 import net.ccbluex.liquidbounce.render.drawCustomMesh
 import net.ccbluex.liquidbounce.render.engine.type.Rect
 import net.ccbluex.liquidbounce.render.withPositionRelativeToCamera
+import net.ccbluex.liquidbounce.render.withPush
 import net.minecraft.world.phys.Vec3
 
 fun WorldRenderEnvironment.drawLegacy2DMarker(
@@ -41,6 +42,35 @@ fun WorldRenderEnvironment.drawLegacy2DMarker(
         drawLegacy2DRects(backgroundArgb, TOP_BACKGROUND_RECTS)
 
         poseStack.translate(0.0, 21.0 - entityHeight * 12.0, 0.0)
+
+        drawLegacy2DRects(foregroundArgb, BOTTOM_FOREGROUND_RECTS)
+        drawLegacy2DRects(backgroundArgb, BOTTOM_BACKGROUND_RECTS)
+    }
+}
+
+/**
+ * Same marker as [drawLegacy2DMarker], but drawn at the CURRENT pose origin and billboarded
+ * toward an explicitly supplied [yaw] instead of the main camera's.
+ *
+ * The ClickGUI visuals preview renders in its own scene, whose camera is not the one
+ * [WorldRenderEnvironment.camera] exposes — so it can neither translate relative to that
+ * camera nor billboard toward it.
+ */
+fun WorldRenderEnvironment.drawLegacy2DMarkerAt(
+    entityHeight: Double,
+    scale: Float,
+    yaw: Float,
+    foregroundArgb: Int,
+    backgroundArgb: Int,
+) {
+    poseStack.withPush {
+        mulPose(Axis.YP.rotationDegrees(-yaw))
+        scale(-scale, -scale, scale)
+
+        drawLegacy2DRects(foregroundArgb, TOP_FOREGROUND_RECTS)
+        drawLegacy2DRects(backgroundArgb, TOP_BACKGROUND_RECTS)
+
+        translate(0.0, 21.0 - entityHeight * 12.0, 0.0)
 
         drawLegacy2DRects(foregroundArgb, BOTTOM_FOREGROUND_RECTS)
         drawLegacy2DRects(backgroundArgb, BOTTOM_BACKGROUND_RECTS)

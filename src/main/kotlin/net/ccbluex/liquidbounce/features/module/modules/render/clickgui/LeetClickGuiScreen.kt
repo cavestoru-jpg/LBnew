@@ -47,6 +47,8 @@ import net.ccbluex.liquidbounce.features.module.modules.render.ModuleClickGui
 import net.ccbluex.liquidbounce.features.module.modules.render.WatermarkFont
 import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.preview.VisualsPreview
 import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.preview.VisualsPreviewScene
+import net.ccbluex.liquidbounce.features.module.modules.render.esp.ModuleESP
+import net.ccbluex.liquidbounce.features.module.modules.render.esp.modes.Esp2DMode
 import net.ccbluex.liquidbounce.features.module.modules.render.nametags.ModuleNametags
 import net.ccbluex.liquidbounce.render.drawCircle
 import net.ccbluex.liquidbounce.render.drawCustomElement
@@ -1030,9 +1032,14 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             (cw * density).roundToInt(), (stageH * density).roundToInt(), yaw, pitch,
         )
         if (scene != null) {
-            // V is flipped: the scene is rendered with a standard GL projection (row 0 is the
-            // BOTTOM of the image), while the GUI samples v=0 at the top.
-            ctx.drawTexQuad(scene, cx, cy, cx + cw, cy + stageH, u1 = 0f, v1 = 1f, u2 = 1f, v2 = 0f)
+            // The crop window comes from the scene: V is already ordered for the GUI (which
+            // samples v=0 at the top while GL renders row 0 at the bottom), and the U/V span
+            // magnifies the model back to a constant size as the simulated distance grows.
+            val uv = VisualsPreviewScene.stageUv()
+            ctx.drawTexQuad(scene, cx, cy, cx + cw, cy + stageH, u1 = uv[0], v1 = uv[1], u2 = uv[2], v2 = uv[3])
+            // Screen-space modules draw OVER the blitted stage, in GUI space, the same way
+            // they draw over the world.
+            drawPreviewEsp2D(ctx, cx, cy, cw, stageH)
             drawPreviewNametag(ctx, cx, cy, cw, stageH)
         } else {
             drawCenteredHint(ctx, "no preview", cx, cy, cw, stageH)
@@ -1044,6 +1051,11 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         // one block hanging directly off the slider.
         // NOTE: the setting widgets return the ABSOLUTE next Y, not a height - assigning, not
         // accumulating, is what keeps the strip tight under the slider.
+        cy = drawNativeSlider(
+            ctx, "Distance", LeetClickGuiSettings.previewDistance,
+            LeetClickGuiSettings.PREVIEW_DISTANCE_MIN, LeetClickGuiSettings.PREVIEW_DISTANCE_MAX,
+            cx, cy, cw,
+        ) { LeetClickGuiSettings.previewDistance = it } + PREVIEW_ROW_GAP
         cy = drawSlider(ctx, ModuleNametags.verticalOffsetValue, cx, cy, cw) + PREVIEW_ROW_GAP
 
         // - quick toggles: everything that draws on players -
@@ -1051,6 +1063,20 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             drawPreviewToggle(ctx, module, cx, cy, cw, mx, my)
             cy += PREVIEW_ROW_H + PREVIEW_ROW_GAP
         }
+    }
+
+    /**
+     * ESP's 2D mode draws in GUI space from a projected screen rect, so like the nametag it
+     * sits outside the offscreen scene. The rect comes from the scene's own matrices instead
+     * of `WorldToScreen`, which reads the main camera.
+     */
+    private fun drawPreviewEsp2D(ctx: GuiGraphicsExtractor, x: Float, y: Float, w: Float, h: Float) {
+        if (!ModuleESP.running || ModuleESP.modes.activeMode !== Esp2DMode) {
+            return
+        }
+        val entity = VisualsPreview.previewPlayer() ?: return
+        val rect = VisualsPreviewScene.projectBoxToStage(entity, x, y, w, h) ?: return
+        Esp2DMode.drawPreview(ctx, entity, rect)
     }
 
     /**
@@ -1072,6 +1098,44 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             return
         }
         ModuleNametags.drawPreviewNametag(ctx, entity, at[0], at[1], PREVIEW_NAMETAG_SCALE)
+    }
+
+    /**
+     * Compact slider for a NATIVE preview setting (no backing [Value] — this lives in
+     * `clickgui-native.json`, per LEET_STYLE §11). Same block shape as [drawSlider]: value text
+     * in the upper half, track in the lower half, nothing leaking past the row.
+     *
+     * Returns the absolute next Y, matching the convention of the setting widgets.
+     */
+    private fun drawNativeSlider(
+        ctx: GuiGraphicsExtractor, label: String,
+        value: Float, min: Float, max: Float,
+        x: Float, y: Float, w: Float,
+        apply: (Float) -> Unit,
+    ): Float {
+        val nameH = lineHeight(WatermarkFont.TEXT, FONT_CTRL)
+        val rowH = nameH + 7f
+
+        val text = "%.1f".format(value)
+        drawText(ctx, WatermarkFont.TEXT, label, x, y, FONT_CTRL, Theme.desc)
+        val tw = textWidth(WatermarkFont.TEXT, text, FONT_CTRL)
+        drawText(ctx, WatermarkFont.TEXT, text, x + w - tw, y, FONT_CTRL, Theme.white)
+
+        val trackY = y + nameH + 3f
+        val frac = ((value - min) / (max - min)).coerceIn(0f, 1f)
+        ctx.drawRoundedRect(x, trackY, x + w, trackY + 2f, 1f, Theme.track, null)
+        if (frac > 0f) {
+            ctx.drawRoundedRect(x, trackY, x + w * frac, trackY + 2f, 1f, Theme.lav, null)
+        }
+        ctx.drawRoundedRect(x + w * frac - 1.5f, trackY - 1.5f, x + w * frac + 1.5f, trackY + 3.5f, 2f, Theme.knob, null)
+
+        hits += Hit(x, y, x + w, y + rowH, inScroll = false) { button ->
+            if (button == 0) {
+                activeSlider = SliderDrag(x, w) { f -> apply(min + (max - min) * f) }
+                true
+            } else false
+        }
+        return y + rowH
     }
 
     private fun drawCenteredHint(ctx: GuiGraphicsExtractor, text: String, x: Float, y: Float, w: Float, h: Float) {
@@ -3517,6 +3581,8 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         if (click.button() == 0) {
             activeSlider = null
             pointerDrag = null
+            // native-GUI sliders defer their disk write to the end of the drag
+            LeetClickGuiSettings.flushDirty()
         }
         return super.mouseReleased(click)
     }

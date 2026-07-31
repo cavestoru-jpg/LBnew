@@ -49,14 +49,52 @@ object LeetClickGuiSettings {
         "broken" to "Broken",
     )
 
+    /** Camera distance of the visuals preview stage, in blocks. */
+    const val DEFAULT_PREVIEW_DISTANCE = 3.4f
+    const val PREVIEW_DISTANCE_MIN = 1.8f
+    const val PREVIEW_DISTANCE_MAX = 9.0f
+
     private val storageFile: File
         get() = File(ConfigSystem.rootFolder, FILE_NAME)
 
     /** Category tag (lowercase; "gui" for the virtual category) -> icon style id. */
     val iconStyles = mutableMapOf<String, String>()
 
+    private var storedPreviewDistance = DEFAULT_PREVIEW_DISTANCE
+
+    /** Set while a slider drag is in flight, so the disk write happens once, on release. */
+    private var dirty = false
+
     @Volatile
     private var loaded = false
+
+    /**
+     * Camera distance of the visuals preview.
+     *
+     * The setter does NOT hit disk: it is driven by a slider drag and would otherwise write
+     * every frame. It marks the value dirty instead; [flushDirty] persists it when the drag
+     * ends.
+     */
+    var previewDistance: Float
+        get() {
+            ensureLoaded()
+            return storedPreviewDistance.coerceIn(PREVIEW_DISTANCE_MIN, PREVIEW_DISTANCE_MAX)
+        }
+        set(value) {
+            ensureLoaded()
+            val clamped = value.coerceIn(PREVIEW_DISTANCE_MIN, PREVIEW_DISTANCE_MAX)
+            if (clamped != storedPreviewDistance) {
+                storedPreviewDistance = clamped
+                dirty = true
+            }
+        }
+
+    /** Writes out anything the drag-driven setters left pending. */
+    fun flushDirty() {
+        if (!dirty) return
+        dirty = false
+        save()
+    }
 
     /** The icon style chosen for [tag] (any case), validated against [ICON_STYLES]. */
     fun styleFor(tag: String): String {
@@ -92,18 +130,22 @@ object LeetClickGuiSettings {
                 ?: return@runCatching
             iconStyles.clear()
             iconStyles.putAll(raw.iconStyles)
+            storedPreviewDistance = raw.previewDistance
         }.onFailure { logger.error("Failed to load native ClickGUI settings", it) }
     }
 
     @Synchronized
     fun save() {
         runCatching {
-            storageFile.bufferedWriter().use { fileGson.toJson(StoredData(iconStyles), it) }
+            storageFile.bufferedWriter().use {
+                fileGson.toJson(StoredData(iconStyles, storedPreviewDistance), it)
+            }
         }.onFailure { logger.error("Failed to save native ClickGUI settings", it) }
     }
 
     /** JSON payload; future native-GUI settings are added as fields here. */
     private data class StoredData(
         val iconStyles: MutableMap<String, String> = mutableMapOf(),
+        val previewDistance: Float = DEFAULT_PREVIEW_DISTANCE,
     )
 }

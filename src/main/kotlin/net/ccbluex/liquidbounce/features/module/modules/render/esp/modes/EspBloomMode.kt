@@ -28,6 +28,7 @@ import net.ccbluex.liquidbounce.render.drawGradientSides
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.renderEnvironmentForWorld
 import net.ccbluex.liquidbounce.render.withPositionRelativeToCamera
+import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.phys.AABB
 
 /**
@@ -80,6 +81,29 @@ object EspBloomMode : EspMode.BoxBased("Bloom") {
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * Draws this mode for a single entity at the CURRENT pose origin — the ClickGUI visuals
+     * preview positions the pose itself, so there is no camera-relative translation.
+     *
+     * Calls the same Halo/Gradient/Outline drawing the world path calls, so the preview shows
+     * those groups exactly as they are configured.
+     */
+    internal fun WorldRenderEnvironment.drawPreview(entity: LivingEntity, localBox: AABB) {
+        val color = getColor(entity)
+
+        if (Halo.enabled) {
+            drawHalo(localBox, color)
+        }
+
+        if (Gradient.enabled) {
+            drawGradient(localBox, color)
+        }
+
+        if (Outline.enabled) {
+            drawBox(localBox, faceColor = null, outlineColor = color.with(a = Outline.alpha))
         }
     }
 

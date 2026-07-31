@@ -26,6 +26,9 @@ import net.ccbluex.liquidbounce.render.drawHorizontalLine
 import net.ccbluex.liquidbounce.render.drawQuad
 import net.ccbluex.liquidbounce.render.drawVerticalLine
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
+import net.ccbluex.liquidbounce.render.engine.type.Rect
+import net.minecraft.client.gui.GuiGraphicsExtractor
+import net.minecraft.world.entity.LivingEntity
 import net.ccbluex.liquidbounce.render.withPush
 import net.ccbluex.liquidbounce.utils.entity.getActualHealth
 import net.ccbluex.liquidbounce.utils.render.WorldToScreen
@@ -57,11 +60,16 @@ object Esp2DMode : EspMode.BoxBased("2D") {
         tree(HealthBar)
     }
 
-    @Suppress("unused")
-    private val renderHandler = handler<OverlayRenderEvent> { event ->
-        for ((entity, _, _, box) in collectPreparedBoxes(event.tickDelta)) {
-            val rect = WorldToScreen.calculateScreenRect(box) ?: continue
-
+    /**
+     * Draws this mode for ONE entity into an explicit screen [rect].
+     *
+     * Split out of the render handler so the ClickGUI visuals preview can reuse it: the world
+     * path derives the rect from [WorldToScreen] (main camera), the preview projects it with
+     * the matrices of its own scene. Everything below is shared, so both show the same
+     * Fill/Outline/Corner/Border/HealthBar settings.
+     */
+    @Suppress("CyclomaticComplexMethod", "LongMethod")
+    private fun drawEntityRect(context: GuiGraphicsExtractor, entity: LivingEntity, rect: Rect) {
             val color = getColor(entity)
             val baseColor = color.with(a = 50)
             val outlineColor = color.with(a = 255)
@@ -75,7 +83,7 @@ object Esp2DMode : EspMode.BoxBased("2D") {
             val outlineThickness = Outline.thickness / guiScaleFactor
             val borderThickness = Border.thickness / guiScaleFactor
 
-            with(event.context) {
+            with(context) {
                 pose().withPush {
                     translate(minX, minY)
 
@@ -249,7 +257,21 @@ object Esp2DMode : EspMode.BoxBased("2D") {
                     }
                 }
             }
+    }
+
+    @Suppress("unused")
+    private val renderHandler = handler<OverlayRenderEvent> { event ->
+        for ((entity, _, _, box) in collectPreparedBoxes(event.tickDelta)) {
+            val rect = WorldToScreen.calculateScreenRect(box) ?: continue
+            drawEntityRect(event.context, entity, rect)
         }
     }
+
+    /**
+     * Preview entry point: same drawing, but the caller supplies the screen rect because the
+     * ClickGUI visuals preview projects with its own scene's matrices, not the main camera's.
+     */
+    internal fun drawPreview(context: GuiGraphicsExtractor, entity: LivingEntity, rect: Rect) =
+        drawEntityRect(context, entity, rect)
 
 }

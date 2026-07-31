@@ -25,7 +25,11 @@ import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.renderEnvironmentForWorld
 import net.ccbluex.liquidbounce.utils.entity.RenderedEntities
 import net.ccbluex.liquidbounce.utils.entity.interpolateCurrentPosition
+import net.ccbluex.liquidbounce.render.WorldRenderEnvironment
+import net.ccbluex.liquidbounce.render.withPush
 import net.ccbluex.liquidbounce.utils.render.drawLegacy2DMarker
+import net.ccbluex.liquidbounce.utils.render.drawLegacy2DMarkerAt
+import net.minecraft.world.entity.LivingEntity
 
 object EspLegacy2DMode : EspMode("Legacy2D") {
 
@@ -51,6 +55,26 @@ object EspLegacy2DMode : EspMode("Legacy2D") {
                     backgroundArgb = backgroundColor
                 )
             }
+        }
+    }
+
+    /**
+     * Draws this mode's marker for a single entity at the CURRENT pose origin, billboarded
+     * toward [yaw] — the ClickGUI visuals preview has its own camera, so neither the
+     * camera-relative position nor the camera yaw of the world path apply.
+     *
+     * Same marker geometry and the same Scale/YOffset/BackgroundAlpha settings.
+     */
+    internal fun WorldRenderEnvironment.drawPreview(entity: LivingEntity, yaw: Float) {
+        poseStack.withPush {
+            translate(0.0, yOffset.toDouble(), 0.0)
+            drawLegacy2DMarkerAt(
+                entityHeight = entity.boundingBox.ysize,
+                scale = scale,
+                yaw = yaw,
+                foregroundArgb = getColor(entity).argb,
+                backgroundArgb = Color4b.BLACK.with(a = backgroundAlpha).argb,
+            )
         }
     }
 }
