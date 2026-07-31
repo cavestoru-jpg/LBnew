@@ -67,9 +67,34 @@ build/deploy workflow changes.
 - Echo-module ports in `combat/` — see commit "faithfully re-port the seven
   echo modules" for the list.
 - `utils/aiming/features/processors/anglesmooth/impl/MultipointAngleSmooth.kt` —
-  custom spring-damper multipoint rotation mode (edge-diverted hitbox anchors,
-  motion lead, snap-on-arrival); registered in `RotationsValueGroup`, shows up
-  in KillAura's AngleSmooth choices as "Multipoint".
+  custom rotation mode whose path IS the hitbox multipoint chain: raycast-
+  validated constellation (skeleton + N random interior points) → entry point →
+  ordered in-box sweep → edge-biased resting anchor. Speed is per-leg Fitts on
+  that leg's own angle (no global turn speed), smoothness is a jerk-limited
+  velocity state, and every emitted step is bent off the box by a radial
+  `Deviation.outward` + perpendicular `Deviation.perStep` (pulled back to stay
+  hittable while `KeepHittable` is on). Both deviation knobs are in ANGULAR
+  RADII OF THE HITBOX, not degrees — absolute degrees are useless here (a player
+  box spans ~11°x33° at 3 blocks and several times that at melee), which is why
+  the first version's sub-degree offsets never visibly left the box; `MaxAngle`
+  caps the result for point-blank. The deviation is spent INSIDE the attack
+  cooldown (`Deviation.Cooldown`, from `attackStrengthTicker /
+  currentItemAttackStrengthDelay`): full right after a hit, smoothstepped to zero
+  `ReturnTicks` before the weapon is ready, so aiming off the box never turns
+  into missing. Registered in `RotationsValueGroup`,
+  shows up in KillAura's AngleSmooth choices as "Multipoint". Invariants, do NOT
+  regress: the reset path (`rotationTarget.entity == null`) must stay free of
+  deviation and noise or `RotationManager` can never converge and release the
+  silent rotation; the chain is stored as box-relative proportions (absolute
+  points would stop tracking a moving target); rebuilds are rate-limited by
+  `MIN_REBUILD_TICKS` because each one raycasts the whole constellation; lead
+  and safety use RELATIVE velocity (target minus player). `Safety` keeps the
+  anchor off the silhouette of a moving box by requiring per-axis angular slack
+  (4 probes per candidate) — the slack MUST stay per-axis and capped at
+  `MAX_SLACK_FRACTION` of that axis' box radius, since a player box is ~3x
+  taller than wide and one shared motion-derived requirement rejects every
+  candidate horizontally; when nothing is safe it degrades to the most CENTRAL
+  point, never the edge-biased one.
 
 ## Project
 

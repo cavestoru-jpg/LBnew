@@ -16,10 +16,11 @@
  * You should have received a copy of the GNU General Public License
  * along with LiquidBounce. If not, see <https://www.gnu.org/licenses/>.
  */
-
 package net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl
 
 import net.ccbluex.liquidbounce.config.types.group.ModeValueGroup
+import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
+import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug
 import net.ccbluex.liquidbounce.utils.aiming.RotationTarget
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.AngleSmooth
@@ -30,213 +31,1212 @@ import net.ccbluex.liquidbounce.utils.math.firstHit
 import net.ccbluex.liquidbounce.utils.math.fma
 import net.ccbluex.liquidbounce.utils.math.minus
 import net.ccbluex.liquidbounce.utils.math.pointAtProportion
-import net.minecraft.world.entity.Entity
+import net.ccbluex.liquidbounce.utils.math.toDegrees
 import net.minecraft.world.phys.AABB
 import net.minecraft.world.phys.Vec3
 import java.util.concurrent.ThreadLocalRandom
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.ceil
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.log2
+import kotlin.math.max
+import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Multipoint spring smoother (custom, not upstream).
+ * Multipoint — a rotation whose entire structure is the multipoint constellation on the target
+ * hitbox. Nothing here is a "path to the target with humanization sprinkled on top": the points
+ * ARE the path, and the speed is derived from them.
  *
- * Fundamentally different from the factor/step-based smoothers (Linear, Sigmoid, Interpolation,
- * Acceleration) and the path-based ones (Human, Chaotic, Natural, Ai):
+ * **The chain.** Every rebuild samples a dense constellation across the hitbox (a deterministic
+ * skeleton — center, face centers, inset corners — plus [samples] random interior points), raycasts
+ * each one and keeps only the spots that genuinely intersect the box and pass the visibility
+ * predicate. Out of that pool it assembles an ordered chain:
  *
- * - Smoothing is a damped spring (second-order system with angular velocity state) instead of a
- *   per-tick constant/factored step. Velocity continuity gives natural acceleration and a soft,
- *   overshoot-damped settle — no two ticks move at the same speed unless the spring says so.
- * - The aim anchor is a MULTIPOINT constellation on the target hitbox (center, inset corners,
- *   edge-shifted face centers) instead of the single deterministic best point. The anchor is held
- *   as box-relative proportions for a few ticks, so it tracks the moving target without re-rolling
- *   every tick (per-tick re-roll would make the spring never converge).
- * - Anchor scoring includes an edge bias: points away from the hitbox center get a bonus, so the
- *   crosshair is diverted from the torso center (where every client's aim converges) toward the
- *   edges of the box.
- * - Motion lead shifts the anchor by the target's velocity, keeping the aim on the box while the
- *   target strafes.
+ *  1. **Entry** — the validated point closest in angle to where the crosshair currently is. This is
+ *     the big approach flick.
+ *  2. **Sweep** — [chainPoints] intermediate validated points, ordered by angular distance from the
+ *     entry, so the crosshair crawls *across* the hitbox instead of parking on one pixel.
+ *  3. **Anchor** — a random pick from the edge-biased best scores, where the chain comes to rest.
  *
- * Why it barely misses: every anchor candidate is validated with a real raycast
- * ([AABB.firstHit] + [VisibilityPredicate.Outline]) before it can be picked, and once the spring
- * settles within [snapThreshold] the rotation snaps exactly onto the validated hit point. The
- * rotation therefore always ends up looking at a spot that genuinely intersects the hitbox.
+ * Because every waypoint after the entry is a point that already provably hits the box, the whole
+ * late phase of the motion cannot miss — the humanization happens *inside* the hitbox. Candidates
+ * additionally have to hold an angular **slack** to the silhouette ([Safety]) that scales with the
+ * target's relative speed, so the chain never rests on the very edge of a box that is about to move
+ * out from under it.
  *
- * Grim notes: the processor only produces rotations — they go through the RotationManager pipeline
- * (grid-dithered normalization in [RotationManager.update]); deltas are wrapDegrees-based and
- * continuous, no packets are sent from here.
+ * **Speed is built around the multipoints.** There is no global "turn speed" driving the motion.
+ * Each leg of the chain gets its own tick budget from Fitts's law on *that leg's* angular length
+ * (`T = base + scaling·log2(D/W + 1)`, times [sweepScale] for the short in-box legs), and the
+ * per-tick step is the minimum-jerk share of the leg's remaining delta. Long approach leg → fast,
+ * short sweep legs → slow micro-motion. [maxTurnSpeed] is only a safety ceiling.
+ *
+ * **Smoothness** is structural, not cosmetic: the emitted step IS a persistent velocity state, and
+ * that velocity may only change by [jerk] °/t per tick. A speed discontinuity is therefore
+ * impossible regardless of what the chain does — legs hand over to each other with the velocity
+ * carried across, and the chain advances to the next point *before* fully arriving ([arrive]) so
+ * corners are rounded rather than stopped at.
+ *
+ * **Deviation (отводка).** Every emitted mouse movement is bent off the hitbox: a slowly wandering
+ * radial offset pointing *away* from the box center ([Deviation.outward]) plus a per-step nudge
+ * perpendicular to the current motion ([Deviation.perStep]). Both are measured in **angular radii
+ * of the target's hitbox**, not absolute degrees, so `1.0` means "about the silhouette edge"
+ * whether the target is at melee range or across the map — an absolute-degree offset is the whole
+ * box up close and invisible from range. The crosshair therefore never sits on the geometric
+ * optimum and never travels a clean line toward it: the aim error has low-frequency structure
+ * instead of being white and ~zero, which is the cheapest tell there is.
+ * [Deviation.keepHittable] (default on) pulls the total offset back until the ray still intersects
+ * the box, so the deviation is free hitrate-wise; turning it off lets the crosshair genuinely
+ * wander off the hitbox.
+ *
+ * **The deviation is spent inside the attack cooldown** ([Deviation.Cooldown]), which is what keeps
+ * "aims off the hitbox" from meaning "misses". Right after a hit there are ~12 ticks in which no
+ * attack can land wherever the crosshair points, so the offset runs at full there; as the cooldown
+ * fills it is walked back to zero — rate-limited, but never slower than what makes it home in the
+ * ticks remaining — so the strike tick is always taken from the anchor on the hitbox.
+ *
+ * **Noise, everywhere.** Pink (1/f) tremor with a shared cross-axis component and signal-dependent
+ * amplitude, held white micro-jitter, an Ornstein-Uhlenbeck drift, value-noise torque on the
+ * velocity vector, per-tick gaussian noise on the leg pace, and an idle-drift scale so a settled
+ * crosshair is never frame-perfect still.
+ *
+ * Grim notes: this only produces rotations. They go through the normal RotationManager pipeline
+ * (grid-dithered [Rotation.normalize]); all deltas are wrapDegrees-based and continuous, and no
+ * packets are sent from here.
  */
+@Suppress("TooManyFunctions")
 class MultipointAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Multipoint", parent) {
 
-    private val stiffness by floatRange("Stiffness", 0.28f..0.42f, 0.05f..1f)
-    private val damping by floatRange("Damping", 0.72f..0.82f, 0.3f..0.98f)
-    private val maxTurnSpeed by float("MaxTurnSpeed", 60f, 5f..180f, "°/t")
-    private val holdTicks by intRange("HoldTicks", 4..8, 1..20, "ticks")
-    private val edgeBias by float("EdgeBias", 0.35f, 0f..1f)
-    private val edgeMargin by float("EdgeMargin", 0.12f, 0.02f..0.45f)
-    private val leadFactor by float("LeadFactor", 1f, 0f..3f, "ticks")
-    private val snapThreshold by float("SnapThreshold", 1.5f, 0f..5f, "°")
+    // --- Constellation -------------------------------------------------------------------------
 
-    /** Maximum distance of a box-relative proportion point from the box center: sqrt(3)/2. */
-    private val maxCenterDist = sqrt(3.0) / 2.0
+    /** Random interior points sampled per rebuild, on top of the 15-point deterministic skeleton. */
+    private val samples by int("Samples", 40, 8..128, "pts")
 
-    /** How many degrees of score bonus a fully off-center point gets at EdgeBias = 1. */
-    private val edgeBonusScale = 30f
+    /** Intermediate multipoints between the entry point and the resting anchor. */
+    private val chainPoints by intRange("ChainPoints", 2..4, 0..8, "pts")
 
-    private var yawVelocity = 0f
-    private var pitchVelocity = 0f
+    /** Proportion of the box left untouched on each face, so we never aim flush against an edge. */
+    private val edgeMargin by float("EdgeMargin", 0.10f, 0.02f..0.45f)
 
-    private var heldProportions: Vec3? = null
-    private var holdTicksLeft = 0
+    /** Anchor scoring bonus for points away from the box center — biases the rest spot off-center. */
+    private val edgeBias by float("EdgeBias", 0.40f, 0f..1f)
+
+    /** How long the chain rests on its anchor before sweeping to a fresh constellation. */
+    private val holdTicks by intRange("HoldTicks", 5..11, 1..40, "ticks")
+
+    /** Ticks of the target's own velocity the candidate points are shifted by before validation. */
+    private val lead by float("Lead", 1f, 0f..4f, "ticks")
+
+    /** Accept points hidden behind blocks when nothing on the box is currently visible. */
+    private val throughWalls by boolean("ThroughWalls", false)
+
+    /** Angle the resolved aim target must move before the whole chain is rebuilt. */
+    private val regenerateThreshold by float("RegenerateThreshold", 12f, 0f..90f, "°")
+
+    /**
+     * Keeps the chain off the silhouette edge of a *moving* target.
+     *
+     * [edgeMargin] alone cannot do this: it is an inset in box proportions, so it knows nothing
+     * about how fast the target is travelling. A point 10 % in from the corner of a standing player
+     * is perfectly safe and the same point on someone strafing past is a miss, because between the
+     * tick the rotation is computed and the tick the server validates the attack the box has moved
+     * out from under it — and [edgeBias] deliberately pushes the anchor toward exactly that edge.
+     *
+     * So every candidate is instead required to hold a real **angular slack**: rotations offset by
+     * ±slack in yaw and pitch must still intersect the box. The slack itself is derived from how
+     * far the target travels *relative to us* over [ticks], so it grows automatically with the
+     * opponent's speed and shrinks with distance.
+     */
+    private inner class Safety : ToggleableValueGroup(this, "Safety", true) {
+        /**
+         * Ticks of relative target motion an anchor must be able to survive. The aim already tracks
+         * the box every tick (the chain is stored as box-relative proportions), so this only has to
+         * cover the send latency — a rotation set on tick N reaches the wire in tick N+1.
+         */
+        val ticks by float("Ticks", 1.5f, 0f..6f, "ticks")
+
+        /** Angular slack required regardless of motion, so a still target is not aimed at edge-on. */
+        val minAngle by float("MinAngle", 1.5f, 0f..15f, "°")
+    }
+
+    private val safety = tree(Safety())
+
+    // --- Speed, derived from the chain ---------------------------------------------------------
+
+    /** Fitts `a` — baseline duration of a leg regardless of its length. */
+    private val baseTime by floatRange("BaseTime", 1.6f..2.6f, 0.5f..20f, "ticks")
+
+    /** Fitts `b` — how much extra time a longer leg costs (logarithmic in its angle). */
+    private val distanceScaling by float("DistanceScaling", 1.15f, 0f..5f)
+
+    /** Fitts `W` — assumed target angular size; smaller makes long legs proportionally slower. */
+    private val targetWidth by float("TargetWidth", 7f, 1f..45f, "°")
+
+    /** Duration multiplier for the short in-box sweep legs — they are deliberately lazier. */
+    private val sweepScale by float("SweepScale", 1.7f, 0.5f..6f, "×")
+
+    /** Advance to the next multipoint at this fraction of the leg length (rounds the corners). */
+    private val arrive by float("Arrive", 0.28f, 0.05f..0.9f)
+
+    /** Safety ceiling only — the leg budgets, not this, set the actual pace. */
+    private val maxTurnSpeed by float("MaxTurnSpeed", 70f, 5f..180f, "°/t")
+
+    /** Maximum change of the emitted per-tick step. This is what makes the motion C¹ smooth. */
+    private val jerk by float("Jerk", 22f, 1f..180f, "°/t²")
+
+    /** Per-tick gaussian noise on the leg pace, so the velocity profile is never metronomic. */
+    private val speedNoise by floatRange("SpeedNoise", 0.10f..0.30f, 0f..1f)
+
+    // --- Deviation off the hitbox --------------------------------------------------------------
+
+    private inner class Deviation : ToggleableValueGroup(this, "Deviation", true) {
+        /**
+         * Magnitude of the persistent offset pointing away from the hitbox center, measured in
+         * **angular radii of the target's hitbox** rather than absolute degrees.
+         *
+         * Absolute degrees are the wrong unit here: a player box spans ~11° horizontally and ~33°
+         * vertically at 3 blocks but several times that at melee range, so a fixed "0.5°" offset is
+         * a rounding error on the box at any realistic distance — the crosshair never visibly
+         * leaves it. In box radii, `1.0` is roughly the silhouette edge along the offset direction,
+         * so `> 1.0` reliably takes the aim off the hitbox at every distance. Scaling is elliptical
+         * (separate yaw/pitch radii) so it follows the box's actual shape.
+         */
+        val outward by floatRange("Outward", 0.40f..0.90f, 0f..4f, "×box")
+
+        /** Sideways nudge applied to every single emitted movement, also in box radii. */
+        val perStep by float("PerStep", 0.30f, 0f..2f, "×box")
+
+        /**
+         * Absolute ceiling on the total deviation. At point-blank the hitbox spans a huge angle,
+         * and an unclamped box-radius offset would fling the crosshair right off the screen.
+         */
+        val maxAngle by float("MaxAngle", 20f, 0f..90f, "°")
+
+        /** Value-noise rate of the offset's direction and magnitude wander (lower = slower). */
+        val wander by float("Wander", 0.06f, 0.005f..1f)
+
+        /**
+         * How fast the offset itself may change, i.e. how quickly the crosshair swings off the box
+         * and back. The offset is added on top of the jerk-limited step, so without this cap it
+         * would be the one part of the motion that can teleport. When [Cooldown] is on this is only
+         * a floor — the return is always allowed to go faster when it has to beat the cooldown.
+         */
+        val slew by float("Slew", 8f, 0.5f..90f, "°/t")
+
+        /**
+         * Scale the total deviation back until a ray from the deviated rotation still intersects
+         * the hitbox. On = the deviation is hitrate-free; off = the crosshair may leave the box.
+         */
+        val keepHittable by boolean("KeepHittable", true)
+
+        /**
+         * Spends the deviation **inside the weapon's attack cooldown** instead of at random.
+         *
+         * The whole point of aiming off the hitbox is to not look like an aimbot, and the whole
+         * point of an aimbot is to land the hit. Those only conflict if the deviation is active at
+         * the moment the click goes out — so tie it to the cooldown: right after a hit there are
+         * ~12 ticks in which no attack can land no matter where the crosshair points, and the
+         * deviation is free there. As the cooldown fills, the offset is walked back to zero so the
+         * strike tick is always taken from the anchor on the hitbox. Diverted between hits, honest
+         * on the hit.
+         */
+        inner class Cooldown : ToggleableValueGroup(this, "Cooldown", true) {
+            /** Cooldown progress up to which the deviation stays at full, then it ramps home. */
+            val holdUntil by float("HoldUntil", 0.55f, 0f..1f)
+
+            /**
+             * Be fully back on the anchor this many ticks BEFORE the weapon is actually ready.
+             * A rotation set on tick N only reaches the wire in tick N+1's move packet, so a margin
+             * here is what keeps the strike tick clean.
+             */
+            val returnTicks by int("ReturnTicks", 3, 0..20, "ticks")
+        }
+
+        val cooldown = tree(Cooldown())
+    }
+
+    private val deviation = tree(Deviation())
+
+    // --- Noise ---------------------------------------------------------------------------------
+
+    private inner class Tremor : ToggleableValueGroup(this, "Tremor", true) {
+        val yaw by floatRange("Yaw", 0.04f..0.12f, 0f..2f, "°")
+        val pitch by floatRange("Pitch", 0.03f..0.09f, 0f..2f, "°")
+
+        /** 0 = independent per-axis noise, 1 = fully shared — real motor noise is correlated. */
+        val coupling by float("Coupling", 0.50f, 0f..1f)
+
+        /** Harris-Wolpert: tremor amplitude scales with the current speed, vanishing at the settle. */
+        val signalNoise by float("SignalNoise", 0.55f, 0f..1f)
+    }
+
+    private inner class Jitter : ToggleableValueGroup(this, "Jitter", true) {
+        val yaw by floatRange("Yaw", 0f..0.07f, 0f..2f, "°")
+        val pitch by floatRange("Pitch", 0f..0.05f, 0f..2f, "°")
+
+        /** Ticks a sample is held for — holding reads as a drifting hand, not 20 Hz shake. */
+        val interval by intRange("Interval", 1..3, 1..20, "ticks")
+    }
+
+    private inner class Drift : ToggleableValueGroup(this, "Drift", true) {
+        val maxYaw by float("MaxYaw", 0.7f, 0f..10f, "°")
+        val maxPitch by float("MaxPitch", 0.4f, 0f..10f, "°")
+        val step by float("Step", 0.06f, 0.001f..2f, "°")
+        val reversion by float("Reversion", 0.05f, 0f..1f)
+    }
+
+    private inner class Torque : ToggleableValueGroup(this, "Torque", true) {
+        /** Rotation applied to the velocity vector per tick, so the path meanders organically. */
+        val amplitude by float("Amplitude", 0.06f, 0f..0.5f, "rad")
+        val rate by float("Rate", 0.12f, 0.01f..1f)
+
+        /** Below this angle to the waypoint the torque fades out, so it can't push off the box. */
+        val fadeAngle by float("FadeAngle", 6f, 0f..45f, "°")
+    }
+
+    private val tremor = tree(Tremor())
+    private val jitter = tree(Jitter())
+    private val drift = tree(Drift())
+    private val torque = tree(Torque())
+
+    /** Fraction of the noise kept once the chain has come to rest on its anchor. */
+    private val idleDrift by float("IdleDrift", 0.6f, 0f..1f, "×")
+
+    // --- Chain state ---------------------------------------------------------------------------
+
+    /** The multipoint chain, stored as box-relative proportions so it tracks the moving target. */
+    private val chain = ArrayList<Vec3>(MAX_CHAIN)
+    private var waypointIndex = 0
+    private var chainDone = false
+    private var holdLeft = 0
+    private var plannedTarget: Rotation? = null
+
+    private var legTick = 0
+    private var legTicks = 1
+    private var legArrive = ARRIVE_MIN_DEG
+    private var ticksSinceBuild = Int.MAX_VALUE
+
+    // --- Motion state --------------------------------------------------------------------------
+
+    private var velYaw = 0f
+    private var velPitch = 0f
+    private var lastCallAt = 0L
+
+    /** Per-axis angular slack required from the silhouette this tick, see [updateSlack]. */
+    private var slackYaw = 0f
+    private var slackPitch = 0f
+
+    // --- Noise state ---------------------------------------------------------------------------
+
+    private var driftYaw = 0f
+    private var driftPitch = 0f
+
+    /** Last emitted deviation, kept so its change can be rate-limited (see [slewDeviation]). */
+    private var lastDevYaw = 0f
+    private var lastDevPitch = 0f
+    private var heldJitterYaw = 0f
+    private var heldJitterPitch = 0f
+    private var jitterHold = 0
+
+    private val pinkYaw = PinkNoise()
+    private val pinkPitch = PinkNoise()
+    private val pinkCommon = PinkNoise()
+
+    private val noiseTorque = ValueNoise()
+    private val noiseDevDir = ValueNoise()
+    private val noiseDevMag = ValueNoise()
+    private val noiseDevStep = ValueNoise()
 
     override fun process(
         rotationTarget: RotationTarget,
         currentRotation: Rotation,
         targetRotation: Rotation
     ): Rotation {
-        val entity = rotationTarget.entity
+        val rng = ThreadLocalRandom.current()
 
-        // Reset path (or a non-combat consumer without an entity): plain spring, stiffer so the
-        // silent rotation returns to the real rotation quickly and cleanly. RotationManager takes
-        // the final exact step itself once within its resetThreshold.
+        // A gap in processing means the aim was released — do not carry a stale chain into the
+        // next engagement.
+        val now = System.nanoTime()
+        if (now - lastCallAt > STALE_NANOS) {
+            resetState()
+        }
+        lastCallAt = now
+
+        stepDrift(rng)
+
+        // Reset path (or any consumer without an entity, e.g. block placers): no constellation to
+        // build, so glide straight onto the requested rotation with no deviation and no noise —
+        // RotationManager needs this to converge exactly, otherwise the silent rotation can never
+        // be handed back to the player.
+        val entity = rotationTarget.entity
         if (entity == null) {
-            heldProportions = null
-            holdTicksLeft = 0
-            return springStep(currentRotation, targetRotation, stiffnessBoost = 1.5f)
+            clearChain()
+            return plainGlide(currentRotation, targetRotation)
         }
 
         val eyes = player.eyePosition
         val box = entity.boundingBox
 
-        val spot = resolveSpot(eyes, box, entity, currentRotation)
-            // No valid multipoint on the box right now — fall back to the point the
-            // PointTracker resolved, so aim never stalls.
-            ?: return springStep(currentRotation, targetRotation)
+        // Relative, not absolute: what moves the target across our crosshair is how fast it travels
+        // *with respect to us*. Two players strafing in formation need no lead at all.
+        val relative = entity.deltaMovement.subtract(player.deltaMovement)
+        val leadVec = relative.scale(lead.toDouble())
+        updateSlack(eyes, box, relative)
 
-        val target = Rotation.lookingAt(point = spot, from = eyes)
+        ensureChain(eyes, box, leadVec, currentRotation, targetRotation)
 
-        // Snap-on-arrival: once the spring is close enough, land exactly on the validated hit
-        // point. This is what keeps the miss rate near zero — the settled rotation points at a
-        // spot that provably intersects the hitbox.
-        if (currentRotation.angleTo(target) <= snapThreshold) {
-            yawVelocity = 0f
-            pitchVelocity = 0f
-            return target
+        // Nothing on the box is hittable this tick — keep aiming at whatever the PointTracker
+        // resolved so the aim never stalls, but still humanize it.
+        if (chain.isEmpty()) {
+            val moved = stepToward(currentRotation, targetRotation, rng)
+            return humanize(moved, currentRotation, eyes, box, rng, settled = false)
         }
 
-        return springStep(currentRotation, target)
+        advanceChain(currentRotation, eyes, box, leadVec)
+
+        val guide = resolveGuide(eyes, box, leadVec) ?: targetRotation
+        val moved = stepToward(currentRotation, guide, rng)
+        val settled = chainDone && currentRotation.angleTo(guide) <= SETTLE_DEG
+
+        ModuleDebug.debugParameter(this, "ChainSize", chain.size)
+        ModuleDebug.debugParameter(this, "Waypoint", waypointIndex)
+        ModuleDebug.debugParameter(this, "LegTick", "$legTick/$legTicks")
+        ModuleDebug.debugParameter(this, "Settled", settled)
+
+        return humanize(moved, currentRotation, eyes, box, rng, settled)
     }
 
+    // --- Chain ---------------------------------------------------------------------------------
+
     /**
-     * Picks (or re-validates the held) aim anchor on the hitbox. Returns the exact point on the
-     * box surface the raycast hit, or null when nothing on the box is currently hittable.
+     * Rebuilds the chain when there is none, when the resolved aim target jumped further than
+     * [regenerateThreshold] (target switch / big movement), or when the chain has been resting on
+     * its anchor for its full [holdTicks] window — the latter is what keeps the crosshair sweeping
+     * across the hitbox instead of parking on one spot for the whole fight.
      */
-    private fun resolveSpot(eyes: Vec3, box: AABB, entity: Entity, currentRotation: Rotation): Vec3? {
-        val lead = entity.deltaMovement.scale(leadFactor.toDouble())
-
-        val held = heldProportions
-        if (held != null && holdTicksLeft > 0) {
-            holdTicksLeft--
-            val spot = box.pointAtProportion(held.x, held.y, held.z).add(lead)
-            val hit = rayHit(box, eyes, spot)
-            if (hit != null) {
-                return hit
-            }
-            // Held point no longer hittable — re-pick immediately.
+    private fun ensureChain(eyes: Vec3, box: AABB, leadVec: Vec3, current: Rotation, target: Rotation) {
+        if (ticksSinceBuild != Int.MAX_VALUE) {
+            ticksSinceBuild++
         }
 
-        val candidates = candidateProportions().mapNotNull { prop ->
-            val spot = box.pointAtProportion(prop.x, prop.y, prop.z).add(lead)
-            val hit = rayHit(box, eyes, spot) ?: return@mapNotNull null
-            if (!VisibilityPredicate.Outline.isVisible(eyes, hit)) {
-                return@mapNotNull null
-            }
+        val planned = plannedTarget
+        val empty = chain.isEmpty()
+        val stale = empty ||
+            planned == null ||
+            planned.angleTo(target) > regenerateThreshold ||
+            (chainDone && holdLeft <= 0)
 
-            val angleCost = Rotation.lookingAt(point = hit, from = eyes).angleTo(currentRotation)
-            val centerDist = prop.distanceTo(Vec3(0.5, 0.5, 0.5)) / maxCenterDist
-            val score = angleCost - edgeBias * edgeBonusScale * centerDist.toFloat()
-            Triple(prop, hit, score)
+        if (!stale) {
+            return
         }
+
+        // Each rebuild raycasts the whole constellation, so rate-limit it. A live target's aim
+        // point can swing past [regenerateThreshold] on nearly every tick in close combat, and
+        // rebuilding that often would both burn raycasts and hand the motion a new chain before
+        // it ever got to walk the old one.
+        if (!empty && ticksSinceBuild < MIN_REBUILD_TICKS) {
+            return
+        }
+
+        buildChain(eyes, box, leadVec, current)
+        plannedTarget = target
+    }
+
+    private fun buildChain(eyes: Vec3, box: AABB, leadVec: Vec3, current: Rotation) {
+        val candidates = collectCandidates(eyes, box, leadVec, current)
+
+        chain.clear()
+        waypointIndex = 0
+        chainDone = false
+        holdLeft = holdTicks.random()
+        legTick = 0
+        ticksSinceBuild = 0
 
         if (candidates.isEmpty()) {
-            heldProportions = null
-            holdTicksLeft = 0
-            return null
+            // Fallback tracking runs on a one-tick leg, so [profileStep] asks for the whole
+            // remaining delta and the jerk limiter alone shapes the motion. Leaving a stale
+            // budget here would freeze the aim on the first step of an expired profile.
+            legTicks = 1
+            return
         }
 
-        val sorted = candidates.sortedBy { it.third }
-        val window = sorted.subList(0, 3.coerceAtMost(sorted.size))
-        val chosen = window[ThreadLocalRandom.current().nextInt(window.size)]
+        val rng = ThreadLocalRandom.current()
 
-        heldProportions = chosen.first
-        holdTicksLeft = holdTicks.random()
-        return chosen.second
+        // Only points that hold the angular slack may be aimed at. If nothing does (a tiny or very
+        // distant target, or one moving so fast that no part of the box is safe) we degrade to the
+        // full pool but rank by centrality instead of by edge bias — the least bad anchor is the
+        // most central one, never the corner the edge bias would otherwise reach for.
+        val safe = candidates.filter { it.safe }
+        val usable = safe.ifEmpty { candidates }
+        val degraded = safe.isEmpty()
+
+        // Entry: the validated point the crosshair can reach with the smallest turn — this is
+        // where the approach flick lands on the hitbox.
+        val entry = usable.minBy { it.angle }
+
+        // Anchor: random pick out of the best edge-biased scores, so the resting spot shifts every
+        // rebuild instead of being the deterministic geometric optimum.
+        val pool = usable.filter { it !== entry }.ifEmpty { usable }
+        val ranked = if (degraded) pool.sortedBy { it.centerDist } else pool.sortedBy { it.score }
+        val topK = max(MIN_TOP_K, ranked.size / TOP_K_DIVISOR).coerceAtMost(ranked.size)
+        val anchor = ranked[rng.nextInt(topK)]
+
+        // Sweep: intermediate points ordered by angular distance from the entry, so the crosshair
+        // crawls across the box from the entry toward the anchor rather than zig-zagging.
+        val sweepCount = chainPoints.random().coerceAtMost(MAX_CHAIN - 2)
+        val sweep = pool.asSequence()
+            .filter { it !== anchor }
+            .shuffled()
+            .take(sweepCount)
+            .sortedBy { it.rotation.angleTo(entry.rotation) }
+
+        chain += entry.prop
+        sweep.forEach { chain += it.prop }
+        chain += anchor.prop
+
+        startLeg(current, entry.rotation)
+        ModuleDebug.debugParameter(this, "Candidates", candidates.size)
     }
 
     /**
-     * Raycast from [eyes] through [spot] (elongated against fp-precision) onto the box surface.
-     * Returns the hit point when the ray actually intersects the box.
+     * Samples the constellation and keeps only the points that survive a real raycast. Every
+     * candidate is shifted by the target's [leadVec] BEFORE validation, so a point that the lead
+     * would push off the box is simply dropped, and the surviving ones bias toward the leading
+     * side of a strafing opponent.
      */
-    private fun rayHit(box: AABB, eyes: Vec3, spot: Vec3): Vec3? =
-        box.firstHit(eyes, eyes.fma(2.0, spot - eyes))
+    private fun collectCandidates(eyes: Vec3, box: AABB, leadVec: Vec3, current: Rotation): List<Candidate> {
+        val rng = ThreadLocalRandom.current()
+        val margin = edgeMargin.toDouble().coerceIn(MIN_MARGIN, MAX_MARGIN)
+        val far = 1.0 - margin
 
-    /**
-     * The multipoint constellation: box center, 8 corners inset by [edgeMargin] and the 6 face
-     * centers shifted to the same inset — all box-relative proportions, so the anchor tracks the
-     * moving target while held.
-     */
-    private fun candidateProportions(): List<Vec3> {
-        val m = edgeMargin.toDouble()
-        val h = 1.0 - m
+        val proportions = skeleton(margin, far)
+        repeat(samples) {
+            proportions += Vec3(
+                rng.nextDouble(margin, far),
+                rng.nextDouble(margin, far),
+                rng.nextDouble(margin, far),
+            )
+        }
+
+        val visible = ArrayList<Candidate>(proportions.size)
+        val hidden = ArrayList<Candidate>(proportions.size)
+
+        for (prop in proportions) {
+            val spot = box.pointAtProportion(prop.x, prop.y, prop.z).add(leadVec)
+            // Elongate the line so floating-point precision does not bump the hit off the face.
+            val hit = box.firstHit(eyes, eyes.fma(RAY_ELONGATION, spot - eyes)) ?: continue
+
+            val rotation = Rotation.lookingAt(point = hit, from = eyes)
+            val angle = rotation.angleTo(current)
+            val centerDist = (prop.distanceTo(BOX_CENTER) / MAX_CENTER_DIST).toFloat()
+            val candidate = Candidate(
+                prop = prop,
+                rotation = rotation,
+                angle = angle,
+                score = angle - edgeBias * EDGE_BONUS_DEG * centerDist,
+                centerDist = centerDist,
+                safe = hasSlack(rotation, eyes, box),
+            )
+
+            if (VisibilityPredicate.Outline.isVisible(eyes, hit)) {
+                visible += candidate
+            } else {
+                hidden += candidate
+            }
+        }
+
+        return visible.ifEmpty { if (throughWalls) hidden else emptyList() }
+    }
+
+    /** Deterministic part of the constellation: center, the six face centers, the eight corners. */
+    private fun skeleton(margin: Double, far: Double): MutableList<Vec3> {
         val c = 0.5
-
-        return listOf(
+        return mutableListOf(
             Vec3(c, c, c),
-            Vec3(m, m, m), Vec3(m, m, h), Vec3(m, h, m), Vec3(m, h, h),
-            Vec3(h, m, m), Vec3(h, m, h), Vec3(h, h, m), Vec3(h, h, h),
-            Vec3(m, c, c), Vec3(h, c, c),
-            Vec3(c, m, c), Vec3(c, h, c),
-            Vec3(c, c, m), Vec3(c, c, h),
+            Vec3(margin, c, c), Vec3(far, c, c),
+            Vec3(c, margin, c), Vec3(c, far, c),
+            Vec3(c, c, margin), Vec3(c, c, far),
+            Vec3(margin, margin, margin), Vec3(margin, margin, far),
+            Vec3(margin, far, margin), Vec3(margin, far, far),
+            Vec3(far, margin, margin), Vec3(far, margin, far),
+            Vec3(far, far, margin), Vec3(far, far, far),
         )
     }
 
     /**
-     * One tick of the damped spring: velocity integrates the remaining delta and decays by
-     * [damping]; the step is capped by [maxTurnSpeed]. The spring stiffens with distance so far
-     * targets are reached fast while close targets settle softly.
+     * Advances to the next multipoint once the crosshair is within the leg's arrive threshold (or
+     * the leg ran out of budget). Advancing *before* fully arriving is what rounds the corner —
+     * the velocity carries over into the next leg instead of decaying to zero at every point.
      */
-    private fun springStep(current: Rotation, target: Rotation, stiffnessBoost: Float = 1f): Rotation {
-        val delta = current.rotationDeltaTo(target)
-        val distanceFactor = 0.7f + 0.6f * (delta.length() / 90f).coerceIn(0f, 1f)
-        val stiffness = stiffness.random() * stiffnessBoost * distanceFactor
-        val damping = damping.random()
+    private fun advanceChain(current: Rotation, eyes: Vec3, box: AABB, leadVec: Vec3) {
+        if (chainDone && holdLeft > 0) {
+            holdLeft--
+        }
 
-        yawVelocity = ((yawVelocity + delta.deltaYaw * stiffness) * damping)
-            .coerceIn(-maxTurnSpeed, maxTurnSpeed)
-        pitchVelocity = ((pitchVelocity + delta.deltaPitch * stiffness) * damping)
-            .coerceIn(-maxTurnSpeed, maxTurnSpeed)
+        // The lead can push a held point off the box (its ray then misses entirely). Drop the
+        // chain so the next tick rebuilds instead of freezing on an unreachable waypoint.
+        val guide = resolveGuide(eyes, box, leadVec) ?: run {
+            clearChain()
+            return
+        }
+        val reached = current.angleTo(guide) <= legArrive
 
-        return Rotation(current.yaw + yawVelocity, current.pitch + pitchVelocity)
+        if (waypointIndex < chain.lastIndex) {
+            if (reached || legTick >= legTicks) {
+                waypointIndex++
+                startLeg(current, resolveGuide(eyes, box, leadVec) ?: guide)
+                return
+            }
+        } else if (reached) {
+            chainDone = true
+        }
+
+        legTick++
+    }
+
+    /** The live rotation of the current multipoint, re-resolved so it tracks the moving hitbox. */
+    private fun resolveGuide(eyes: Vec3, box: AABB, leadVec: Vec3): Rotation? {
+        val prop = chain.getOrNull(waypointIndex) ?: return null
+        val spot = box.pointAtProportion(prop.x, prop.y, prop.z).add(leadVec)
+        val hit = box.firstHit(eyes, eyes.fma(RAY_ELONGATION, spot - eyes)) ?: return null
+        return Rotation.lookingAt(point = hit, from = eyes)
     }
 
     /**
-     * Stateless worst-case estimate (slowest spring settings) used by KillAura's ON_TICK gate.
+     * Gives the new leg its own tick budget from Fitts's law on *its own* angular length. This is
+     * where "speed is built around the multipoints" actually happens: the pace of every tick is a
+     * share of a budget that only the point spacing decided.
      */
-    override fun calculateTicks(currentRotation: Rotation, targetRotation: Rotation): Int {
-        var current = currentRotation
-        var yawVel = 0f
-        var pitchVel = 0f
-        val stiffness = stiffness.start
-        val damping = damping.start
+    private fun startLeg(current: Rotation, guide: Rotation) {
+        val angle = current.angleTo(guide)
+        val sweepLeg = waypointIndex > 0
 
-        var ticks = 0
-        while (!current.approximatelyEquals(targetRotation) && ticks < 80) {
-            val delta = current.rotationDeltaTo(targetRotation)
-            yawVel = (yawVel + delta.deltaYaw * stiffness) * damping
-            pitchVel = (pitchVel + delta.deltaPitch * stiffness) * damping
-            current = Rotation(current.yaw + yawVel, current.pitch + pitchVel)
-            ticks++
+        legTicks = fittsTicks(angle, if (sweepLeg) sweepScale else 1f)
+        legArrive = if (waypointIndex >= chain.lastIndex) {
+            // Land properly on the resting anchor instead of stopping short of it.
+            ARRIVE_MIN_DEG
+        } else {
+            max(ARRIVE_MIN_DEG, angle * arrive)
+        }
+        legTick = 0
+    }
+
+    /** `T = (base + scaling·log2(D/W + 1)) · scale`, floored by what [maxTurnSpeed] can cover. */
+    private fun fittsTicks(angle: Float, scale: Float): Int {
+        val index = log2(angle / targetWidth.coerceAtLeast(MIN_WIDTH) + 1f)
+        val duration = (baseTime.random() + distanceScaling * index) * scale
+        val physical = ceil(angle / maxTurnSpeed).toInt()
+        return max(duration.roundToInt(), max(1, physical))
+    }
+
+    private fun clearChain() {
+        chain.clear()
+        waypointIndex = 0
+        chainDone = false
+        holdLeft = 0
+        legTick = 0
+        legTicks = 1
+        legArrive = ARRIVE_MIN_DEG
+        plannedTarget = null
+        ticksSinceBuild = Int.MAX_VALUE
+    }
+
+    // --- Motion --------------------------------------------------------------------------------
+
+    /**
+     * One tick of motion toward [guide]. The desired step is the minimum-jerk share of the leg's
+     * *live* remaining delta (so it keeps tracking a moving waypoint), the velocity may only move
+     * toward it by [jerk], and the result is capped, torqued and clamped so it never passes the
+     * waypoint.
+     */
+    private fun stepToward(current: Rotation, guide: Rotation, rng: ThreadLocalRandom): Rotation {
+        val delta = current.rotationDeltaTo(guide)
+        val pace = (1f + rng.nextGaussian().toFloat() * speedNoise.random()).coerceAtLeast(MIN_PACE)
+
+        val desiredYaw = profileStep(delta.deltaYaw, legTick, legTicks) * pace
+        val desiredPitch = profileStep(delta.deltaPitch, legTick, legTicks) * pace
+
+        val maxChange = jerk
+        velYaw += (desiredYaw - velYaw).coerceIn(-maxChange, maxChange)
+        velPitch += (desiredPitch - velPitch).coerceIn(-maxChange, maxChange)
+
+        applyTorque(rng, current.angleTo(guide))
+
+        val speed = hypot(velYaw, velPitch)
+        if (speed > maxTurnSpeed) {
+            val scale = maxTurnSpeed / speed
+            velYaw *= scale
+            velPitch *= scale
         }
 
-        return ticks
+        // Never step past the waypoint. Writing the clamped value back into the velocity keeps the
+        // state honest — the velocity is always exactly what was emitted last tick.
+        velYaw = clampStep(velYaw, delta.deltaYaw)
+        velPitch = clampStep(velPitch, delta.deltaPitch)
+
+        ModuleDebug.debugParameter(this, "Speed", hypot(velYaw, velPitch))
+
+        return Rotation(current.yaw + velYaw, (current.pitch + velPitch).coerceIn(-90f, 90f))
+    }
+
+    /**
+     * Exponential approach used on the reset/no-entity path. Still jerk-limited and capped so the
+     * hand-off stays smooth, but free of deviation and noise so it converges exactly — which is
+     * what [net.ccbluex.liquidbounce.utils.aiming.RotationManager] needs to release the override.
+     */
+    private fun plainGlide(current: Rotation, target: Rotation): Rotation {
+        val delta = current.rotationDeltaTo(target)
+        val desiredYaw = delta.deltaYaw * RESET_GAIN
+        val desiredPitch = delta.deltaPitch * RESET_GAIN
+
+        val maxChange = jerk
+        velYaw += (desiredYaw - velYaw).coerceIn(-maxChange, maxChange)
+        velPitch += (desiredPitch - velPitch).coerceIn(-maxChange, maxChange)
+
+        val speed = hypot(velYaw, velPitch)
+        if (speed > maxTurnSpeed) {
+            val scale = maxTurnSpeed / speed
+            velYaw *= scale
+            velPitch *= scale
+        }
+
+        velYaw = clampStep(velYaw, delta.deltaYaw)
+        velPitch = clampStep(velPitch, delta.deltaPitch)
+
+        return Rotation(current.yaw + velYaw, (current.pitch + velPitch).coerceIn(-90f, 90f))
+    }
+
+    /**
+     * The share of [remaining] to cover this tick under the minimum-jerk profile
+     * `s(t) = 10t³ − 15t⁴ + 6t⁵` — the velocity bell of a human reach. Re-aimed at the live
+     * remaining delta every tick, so a moving waypoint is tracked without replanning. Past the
+     * budget it asks for the whole remainder; the jerk limiter still smooths the landing.
+     */
+    private fun profileStep(remaining: Float, tick: Int, total: Int): Float {
+        if (total <= 0 || tick >= total) {
+            return remaining
+        }
+
+        val from = minJerk(tick.toFloat() / total)
+        val to = minJerk((tick + 1).toFloat() / total)
+        val outstanding = 1f - from
+        return if (outstanding < PROFILE_EPS) remaining else remaining * (to - from) / outstanding
+    }
+
+    private fun minJerk(t: Float): Float = t * t * t * (10f - 15f * t + 6f * t * t)
+
+    private fun clampStep(step: Float, remaining: Float): Float =
+        if (remaining == 0f) 0f else step.coerceIn(-abs(remaining), abs(remaining))
+
+    /** Rotates the velocity vector by a slow value-noise angle, faded out near the waypoint. */
+    private fun applyTorque(rng: ThreadLocalRandom, angleToGuide: Float) {
+        if (!torque.enabled || torque.amplitude <= 0f) {
+            return
+        }
+
+        val fade = if (torque.fadeAngle > 0f) (angleToGuide / torque.fadeAngle).coerceIn(0f, 1f) else 1f
+        val theta = torque.amplitude * noiseTorque.next(rng, torque.rate) * fade
+        if (theta == 0f) {
+            return
+        }
+
+        val cs = cos(theta)
+        val sn = sin(theta)
+        val y = velYaw
+        val p = velPitch
+        velYaw = y * cs - p * sn
+        velPitch = y * sn + p * cs
+    }
+
+    // --- Deviation & noise ---------------------------------------------------------------------
+
+    private fun humanize(
+        moved: Rotation,
+        current: Rotation,
+        eyes: Vec3,
+        box: AABB,
+        rng: ThreadLocalRandom,
+        settled: Boolean
+    ): Rotation {
+        var offsetYaw = 0f
+        var offsetPitch = 0f
+
+        if (deviation.enabled) {
+            val boxCenter = Rotation.lookingAt(point = box.center, from = eyes)
+            val (yawRadius, pitchRadius) = boxAngularRadii(eyes, box)
+            val (rawYaw, rawPitch) = deviationOffset(moved, boxCenter, yawRadius, pitchRadius, rng)
+
+            // Spend the deviation in the cooldown window and walk it home before the strike tick.
+            val scale = cooldownScale()
+            val (devYaw, devPitch) = slewDeviation(rawYaw * scale, rawPitch * scale)
+
+            offsetYaw += devYaw
+            offsetPitch += devPitch
+
+            ModuleDebug.debugParameter(this, "CooldownScale", scale)
+            ModuleDebug.debugParameter(this, "DeviationDeg", hypot(devYaw, devPitch))
+        } else {
+            lastDevYaw = 0f
+            lastDevPitch = 0f
+        }
+
+        val (noiseYaw, noisePitch) = noiseOffset(rng, settled)
+        offsetYaw += noiseYaw
+        offsetPitch += noisePitch
+
+        ModuleDebug.debugParameter(this, "OffsetYaw", offsetYaw)
+        ModuleDebug.debugParameter(this, "OffsetPitch", offsetPitch)
+
+        if (deviation.enabled && deviation.keepHittable) {
+            return withHittableOffset(moved, offsetYaw, offsetPitch, eyes, box)
+        }
+
+        return applyOffset(moved, offsetYaw, offsetPitch)
+    }
+
+    /**
+     * The deviation off the hitbox, in two parts, both expressed in **angular radii of the box**
+     * (see [Deviation.outward]) and only converted to degrees at the very end:
+     *  - a **radial** offset pointing away from the box center, its direction swung by a slow
+     *    value-noise angle and its magnitude wandering inside [Deviation.outward];
+     *  - a **per-step** nudge perpendicular to this tick's movement, so every individual mouse
+     *    movement is bent rather than only the resting position.
+     */
+    private fun deviationOffset(
+        moved: Rotation,
+        boxCenter: Rotation,
+        yawRadius: Float,
+        pitchRadius: Float,
+        rng: ThreadLocalRandom
+    ): Pair<Float, Float> {
+        val radial = boxCenter.rotationDeltaTo(moved)
+        val length = radial.length()
+
+        // Away from the box center; when we sit exactly on it, pick a noise-driven direction.
+        val dirYaw: Float
+        val dirPitch: Float
+        if (length < DIR_EPS) {
+            val angle = noiseDevDir.next(rng, deviation.wander) * PI.toFloat()
+            dirYaw = cos(angle)
+            dirPitch = sin(angle)
+        } else {
+            dirYaw = radial.deltaYaw / length
+            dirPitch = radial.deltaPitch / length
+        }
+
+        // Swing the radial direction so the offset is not perfectly outward every tick.
+        val swing = noiseDevDir.next(rng, deviation.wander) * DEV_DIR_SPREAD
+        val cs = cos(swing)
+        val sn = sin(swing)
+        val outYaw = dirYaw * cs - dirPitch * sn
+        val outPitch = dirYaw * sn + dirPitch * cs
+
+        val wander = (noiseDevMag.next(rng, deviation.wander) + 1f) * 0.5f
+        val magnitude = deviation.outward.random() * (DEV_MAG_FLOOR + (1f - DEV_MAG_FLOOR) * wander)
+
+        // Perpendicular to the motion while the chain is moving. Once it has settled the speed is
+        // ~0 and there is no motion to be perpendicular to, so fall back to the tangent of the
+        // radial direction — otherwise the per-step nudge silently switches off exactly when the
+        // crosshair is resting on the target, which is when it matters most.
+        val speed = hypot(velYaw, velPitch)
+        val perpYaw: Float
+        val perpPitch: Float
+        if (speed > DIR_EPS) {
+            perpYaw = -velPitch / speed
+            perpPitch = velYaw / speed
+        } else {
+            perpYaw = -outPitch
+            perpPitch = outYaw
+        }
+        val nudge = deviation.perStep * noiseDevStep.next(rng, PER_STEP_RATE)
+
+        var offsetYaw = (outYaw * magnitude + perpYaw * nudge) * yawRadius
+        var offsetPitch = (outPitch * magnitude + perpPitch * nudge) * pitchRadius
+
+        val total = hypot(offsetYaw, offsetPitch)
+        if (deviation.maxAngle > 0f && total > deviation.maxAngle) {
+            val scale = deviation.maxAngle / total
+            offsetYaw *= scale
+            offsetPitch *= scale
+        }
+
+        return offsetYaw to offsetPitch
+    }
+
+    /**
+     * How much of the deviation the attack cooldown currently affords, in `[0, 1]`.
+     *
+     * Full while the cooldown is fresh (no click can land there whatever the crosshair does), then
+     * smoothstepped down to zero as it fills, offset by [Cooldown.returnTicks] so we are already
+     * home a few ticks before the weapon is actually ready. A weapon that is ready — or an item
+     * with no meaningful attack delay — affords nothing: a hit could land on any tick, so the aim
+     * stays honest.
+     */
+    private fun cooldownScale(): Float {
+        val cooldown = deviation.cooldown
+        if (!cooldown.enabled) {
+            return 1f
+        }
+
+        val delay = player.currentItemAttackStrengthDelay
+        if (delay <= 0f) {
+            return 0f
+        }
+
+        val progress = (player.attackStrengthTicker + cooldown.returnTicks) / delay
+        val hold = cooldown.holdUntil
+        return when {
+            progress <= hold -> 1f
+            progress >= 1f -> 0f
+            else -> {
+                val t = (progress - hold) / (1f - hold).coerceAtLeast(PROFILE_EPS)
+                1f - t * t * (3f - 2f * t)
+            }
+        }
+    }
+
+    /**
+     * Rate-limits the change of the deviation itself, so the swing off the hitbox and the return
+     * are movements rather than teleports (the offset is added on top of the jerk-limited step, so
+     * without this it would be the one part of the motion that can jump).
+     *
+     * With [Cooldown] on, [Deviation.slew] is only a floor: the allowed rate is raised to whatever
+     * clears the pending offset within the ticks left before the weapon is ready. A lazy slew would
+     * otherwise still leave the crosshair off the box on the strike tick — exactly the miss this
+     * whole mechanism exists to prevent.
+     */
+    private fun slewDeviation(targetYaw: Float, targetPitch: Float): Pair<Float, Float> {
+        val slew = if (deviation.cooldown.enabled) {
+            max(deviation.slew, hypot(lastDevYaw, lastDevPitch) / ticksUntilReady())
+        } else {
+            deviation.slew
+        }
+
+        lastDevYaw += (targetYaw - lastDevYaw).coerceIn(-slew, slew)
+        lastDevPitch += (targetPitch - lastDevPitch).coerceIn(-slew, slew)
+        return lastDevYaw to lastDevPitch
+    }
+
+    /** Ticks left until the deviation has to be home, i.e. [Cooldown.returnTicks] before ready. */
+    private fun ticksUntilReady(): Float {
+        val delay = player.currentItemAttackStrengthDelay
+        if (delay <= 0f) {
+            return 1f
+        }
+        return (delay - player.attackStrengthTicker - deviation.cooldown.returnTicks)
+            .coerceAtLeast(1f)
+    }
+
+    /**
+     * Angular half-size of the target hitbox as seen from [eyes], separately for yaw and pitch.
+     * This is the unit the deviation is measured in, so `1.0 ×box` lands roughly on the silhouette
+     * edge at any distance instead of being a fixed number of degrees that means "the whole box"
+     * up close and "nothing at all" from range.
+     */
+    private fun boxAngularRadii(eyes: Vec3, box: AABB): Pair<Float, Float> {
+        val distance = eyes.distanceTo(box.center).coerceAtLeast(MIN_BOX_DISTANCE)
+        val horizontal = max(box.xsize, box.zsize) * 0.5
+        val vertical = box.ysize * 0.5
+        return atan2(horizontal, distance).toDegrees().toFloat() to
+            atan2(vertical, distance).toDegrees().toFloat()
+    }
+
+    private fun noiseOffset(rng: ThreadLocalRandom, settled: Boolean): Pair<Float, Float> {
+        var yaw = 0f
+        var pitch = 0f
+
+        if (tremor.enabled) {
+            // Harris-Wolpert: noise variance tracks the control signal, so the tremor shrinks
+            // exactly when the crosshair is settling and precision matters.
+            val scale = ((1f - tremor.signalNoise) +
+                tremor.signalNoise * (hypot(velYaw, velPitch) / SIGNAL_REF_SPEED)).coerceIn(0f, 2f)
+            val common = pinkCommon.next()
+            yaw += pinkMix(pinkYaw, common) * tremor.yaw.random() * scale
+            pitch += pinkMix(pinkPitch, common) * tremor.pitch.random() * scale
+        }
+
+        if (jitter.enabled) {
+            advanceJitter(rng)
+            yaw += heldJitterYaw
+            pitch += heldJitterPitch
+        }
+
+        yaw += driftYaw
+        pitch += driftPitch
+
+        val scale = if (settled) idleDrift else 1f
+        return (yaw * scale) to (pitch * scale)
+    }
+
+    private fun advanceJitter(rng: ThreadLocalRandom) {
+        if (jitterHold > 0) {
+            jitterHold--
+            return
+        }
+
+        heldJitterYaw = rng.nextGaussian().toFloat() * jitter.yaw.random()
+        heldJitterPitch = rng.nextGaussian().toFloat() * jitter.pitch.random()
+        jitterHold = (jitter.interval.random() - 1).coerceAtLeast(0)
+    }
+
+    /** Ornstein-Uhlenbeck walk — a slow, mean-reverting offset with correlated structure. */
+    private fun stepDrift(rng: ThreadLocalRandom) {
+        if (!drift.enabled) {
+            driftYaw = 0f
+            driftPitch = 0f
+            return
+        }
+
+        driftYaw = ((1f - drift.reversion) * driftYaw + rng.nextGaussian().toFloat() * drift.step)
+            .coerceIn(-drift.maxYaw, drift.maxYaw)
+        driftPitch = ((1f - drift.reversion) * driftPitch + rng.nextGaussian().toFloat() * drift.step)
+            .coerceIn(-drift.maxPitch, drift.maxPitch)
+    }
+
+    private fun pinkMix(axis: PinkNoise, common: Float): Float {
+        val c = tremor.coupling
+        return axis.next() * (1f - c) + common * c
+    }
+
+    private fun applyOffset(rotation: Rotation, yaw: Float, pitch: Float): Rotation =
+        Rotation(rotation.yaw + yaw, (rotation.pitch + pitch).coerceIn(-90f, 90f))
+
+    /**
+     * Halves the offset until the deviated rotation still holds the safety slack, so the deviation
+     * costs nothing hitrate-wise. Note this requires slack rather than a bare hit: pulling back
+     * only until the ray *just* clips the box would park the crosshair on the silhouette, which is
+     * the exact position a moving target slips out of. Gives up on the offset entirely rather than
+     * emitting a rotation that misses.
+     */
+    private fun withHittableOffset(
+        moved: Rotation,
+        yaw: Float,
+        pitch: Float,
+        eyes: Vec3,
+        box: AABB
+    ): Rotation {
+        var scale = 1f
+        repeat(PULLBACK_STEPS) {
+            val candidate = applyOffset(moved, yaw * scale, pitch * scale)
+            if (hasSlack(candidate, eyes, box) && hitsBox(candidate, eyes, box)) {
+                return candidate
+            }
+            scale *= 0.5f
+        }
+        return moved
+    }
+
+    private fun hitsBox(rotation: Rotation, eyes: Vec3, box: AABB): Boolean =
+        box.firstHit(eyes, eyes.fma(HIT_PROBE_DISTANCE, rotation.directionVector)) != null
+
+    /**
+     * Recomputes the per-axis angular slack an anchor must hold this tick: whatever the target
+     * covers relative to us over [Safety.ticks], as an angle at the current distance, floored by
+     * [Safety.minAngle] — then capped at [MAX_SLACK_FRACTION] of that axis' box radius.
+     *
+     * The cap is what makes this usable, and it has to be per axis. A player box is roughly three
+     * times taller than it is wide (~5.7° vs ~16.7° of angular radius at 3 blocks), so a single
+     * shared requirement derived from motion — easily 10°+ against someone strafing — is satisfiable
+     * vertically and impossible horizontally, and every candidate would be rejected. Asking instead
+     * for "at most half the room this axis actually has" degrades into a plain stay-in-the-middle
+     * rule when the target is too fast to fully compensate for, which is the correct fallback.
+     */
+    private fun updateSlack(eyes: Vec3, box: AABB, relative: Vec3) {
+        if (!safety.enabled) {
+            slackYaw = 0f
+            slackPitch = 0f
+            return
+        }
+
+        val distance = eyes.distanceTo(box.center).coerceAtLeast(MIN_BOX_DISTANCE)
+        val travel = relative.length() * safety.ticks
+        val motion = atan2(travel, distance).toDegrees().toFloat()
+        val wanted = max(safety.minAngle, motion)
+
+        val (yawRadius, pitchRadius) = boxAngularRadii(eyes, box)
+        slackYaw = wanted.coerceAtMost(yawRadius * MAX_SLACK_FRACTION)
+        slackPitch = wanted.coerceAtMost(pitchRadius * MAX_SLACK_FRACTION)
+
+        ModuleDebug.debugParameter(this, "SlackWanted", wanted)
+        ModuleDebug.debugParameter(this, "SlackYaw", slackYaw)
+        ModuleDebug.debugParameter(this, "SlackPitch", slackPitch)
+    }
+
+    /**
+     * True when [rotation] can be nudged by the current slack in either direction on both axes and
+     * still intersect the box — i.e. it is not sitting on the silhouette.
+     *
+     * Four probes are enough: a point near one edge fails the probe pushing toward it, and a corner
+     * point fails both a yaw and a pitch probe, so corners are rejected without testing diagonals.
+     */
+    private fun hasSlack(rotation: Rotation, eyes: Vec3, box: AABB): Boolean {
+        if (slackYaw <= 0f && slackPitch <= 0f) {
+            return true
+        }
+
+        return probe(rotation.yaw + slackYaw, rotation.pitch, eyes, box) &&
+            probe(rotation.yaw - slackYaw, rotation.pitch, eyes, box) &&
+            probe(rotation.yaw, rotation.pitch + slackPitch, eyes, box) &&
+            probe(rotation.yaw, rotation.pitch - slackPitch, eyes, box)
+    }
+
+    private fun probe(yaw: Float, pitch: Float, eyes: Vec3, box: AABB): Boolean =
+        hitsBox(Rotation(yaw, pitch.coerceIn(-90f, 90f)), eyes, box)
+
+    // --- Lifecycle -----------------------------------------------------------------------------
+
+    private fun resetState() {
+        clearChain()
+        velYaw = 0f
+        velPitch = 0f
+        jitterHold = 0
+        heldJitterYaw = 0f
+        heldJitterPitch = 0f
+        lastDevYaw = 0f
+        lastDevPitch = 0f
+    }
+
+    /**
+     * Worst-case journey estimate for KillAura's ON_TICK gate: the approach leg at the slowest
+     * base time plus the full sweep budget, so the aim is never late.
+     */
+    override fun calculateTicks(currentRotation: Rotation, targetRotation: Rotation): Int {
+        val distance = currentRotation.angleTo(targetRotation)
+        val index = log2(distance / targetWidth.coerceAtLeast(MIN_WIDTH) + 1f)
+        val approach = baseTime.endInclusive + distanceScaling * index
+        val sweep = chainPoints.last * baseTime.endInclusive * sweepScale
+        val physical = ceil(distance / maxTurnSpeed).toInt()
+
+        return max(ceil(approach + sweep).toInt(), physical).coerceIn(1, MAX_TICKS)
+    }
+
+    private class Candidate(
+        val prop: Vec3,
+        val rotation: Rotation,
+        val angle: Float,
+        val score: Float,
+        /** Distance from the box center, normalized to `[0, 1]`. */
+        val centerDist: Float,
+        /** Whether this point holds the required angular slack to the silhouette. */
+        val safe: Boolean,
+    )
+
+    /**
+     * Voss-McCartney pink noise: sums rows refreshed at geometrically halving rates, giving a 1/f
+     * spectrum — the signature of physiological tremor, where a plain RNG is flat-white and reads
+     * as machine-generated to a frequency-domain classifier.
+     */
+    private class PinkNoise(private val octaves: Int = PINK_OCTAVES) {
+        private val rows = FloatArray(octaves)
+        private var runningSum = 0f
+        private var counter = 0
+        private val norm = sqrt(octaves / 3f)
+
+        init {
+            val rng = ThreadLocalRandom.current()
+            for (i in rows.indices) {
+                rows[i] = rng.nextFloat() * 2f - 1f
+                runningSum += rows[i]
+            }
+        }
+
+        fun next(): Float {
+            counter++
+            val row = Integer.numberOfTrailingZeros(counter).coerceAtMost(rows.size - 1)
+            val sample = ThreadLocalRandom.current().nextFloat() * 2f - 1f
+            runningSum += sample - rows[row]
+            rows[row] = sample
+            return runningSum / norm
+        }
+    }
+
+    /**
+     * 1-D interpolated value noise: smootherstep between random lattice values, drawing a fresh one
+     * whenever the phase crosses an integer. Broadband, so unlike a sine it has no single spectral
+     * spike to fingerprint. Output is roughly in [-1, 1].
+     */
+    private class ValueNoise {
+        private var current = 0.0
+        private var next = 0.0
+        private var fraction = 0.0
+        private var seeded = false
+
+        fun next(rng: ThreadLocalRandom, step: Float): Float {
+            if (!seeded) {
+                current = rng.nextDouble() * 2.0 - 1.0
+                next = rng.nextDouble() * 2.0 - 1.0
+                seeded = true
+            }
+
+            fraction += step.toDouble()
+            while (fraction >= 1.0) {
+                fraction -= 1.0
+                current = next
+                next = rng.nextDouble() * 2.0 - 1.0
+            }
+
+            val t = fraction
+            val s = t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+            return (current + (next - current) * s).toFloat()
+        }
+    }
+
+    private companion object {
+        val BOX_CENTER: Vec3 = Vec3(0.5, 0.5, 0.5)
+
+        /** Largest possible distance of a box-relative proportion from the box center. */
+        val MAX_CENTER_DIST: Double = sqrt(3.0) / 2.0
+
+        /** Degrees of scoring bonus a fully off-center point gets at EdgeBias = 1. */
+        const val EDGE_BONUS_DEG = 30f
+
+        const val MIN_MARGIN = 0.02
+        const val MAX_MARGIN = 0.45
+        const val RAY_ELONGATION = 2.0
+        const val MIN_TOP_K = 3
+        const val TOP_K_DIVISOR = 6
+        const val MAX_CHAIN = 10
+
+        /** Minimum ticks between two constellation rebuilds (each one raycasts every candidate). */
+        const val MIN_REBUILD_TICKS = 2
+
+        const val ARRIVE_MIN_DEG = 0.6f
+        const val SETTLE_DEG = 1.0f
+        const val MIN_WIDTH = 0.5f
+        const val MIN_PACE = 0.15f
+        const val PROFILE_EPS = 1e-4f
+        const val MAX_TICKS = 80
+
+        /** Gain of the exponential approach used on the reset path. */
+        const val RESET_GAIN = 0.45f
+
+        const val DIR_EPS = 1e-3f
+
+        /** Half-width (radians) of the swing applied to the radial deviation direction. */
+        const val DEV_DIR_SPREAD = 1.0f
+        const val DEV_MAG_FLOOR = 0.35f
+        const val PER_STEP_RATE = 0.35f
+
+        /** Floor on the eye-to-box distance, so the angular radii stay finite at point-blank. */
+        const val MIN_BOX_DISTANCE = 0.5
+
+        /** Never demand more slack than this share of an axis' box radius (see [updateSlack]). */
+        const val MAX_SLACK_FRACTION = 0.5f
+
+        const val SIGNAL_REF_SPEED = 20f
+        const val PINK_OCTAVES = 5
+
+        /** Ray length used to test whether a deviated rotation still intersects the hitbox. */
+        const val HIT_PROBE_DISTANCE = 8.0
+
+        const val PULLBACK_STEPS = 6
+
+        /** Processing gap after which the chain and motion state are considered stale. */
+        const val STALE_NANOS = 250_000_000L
     }
 
 }
