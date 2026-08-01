@@ -65,6 +65,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.backtrack.ModuleB
 import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.ModuleCriticals
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.ModuleCrystalAura
 import net.ccbluex.liquidbounce.features.module.modules.combat.elytratarget.ModuleElytraTarget
+import net.ccbluex.liquidbounce.features.module.modules.combat.spearelytratarget.ModuleSpearElytraTarget
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura
 import net.ccbluex.liquidbounce.features.module.modules.combat.tpaura.ModuleTpAura
 import net.ccbluex.liquidbounce.features.module.modules.combat.velocity.ModuleVelocity
@@ -570,6 +571,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleItemScroller,
             ModuleBetterChat,
             ModuleElytraTarget,
+            ModuleSpearElytraTarget,
             ModuleMacros,
             ModuleMiddleClickAction,
             ModuleInventoryTracker,

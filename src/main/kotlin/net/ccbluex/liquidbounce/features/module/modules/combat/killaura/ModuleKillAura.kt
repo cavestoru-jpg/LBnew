@@ -249,8 +249,10 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
     // unless we're in the post-attack recovery window that lets the player sprint briefly
     // between hits. Sprint is stopped via the SprintEvent handler (vanilla movement-tick
     // path) — no explicit STOP_SPRINTING packet is sent directly before the attack.
+    // Gated on isControlling, not running: ElytraTarget counts as running the moment it is enabled
+    // (including on foot), and testing that would disable crit sprint control on the ground too.
     val shouldBlockSprinting
-        get() = !ModuleElytraTarget.running
+        get() = !ModuleElytraTarget.isControlling
             && criticalsSelectionMode != CriticalsSelectionMode.IGNORE
             && !player.onGround()
             && targetTracker.target != null
