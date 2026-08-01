@@ -94,7 +94,14 @@ build/deploy workflow changes.
   `MAX_SLACK_FRACTION` of that axis' box radius, since a player box is ~3x
   taller than wide and one shared motion-derived requirement rejects every
   candidate horizontally; when nothing is safe it degrades to the most CENTRAL
-  point, never the edge-biased one.
+  point, never the edge-biased one. Speed randomization is non-stationary and
+  per-axis (`Identity`: session pace/axis balance + warmup-fatigue walk +
+  per-leg gains, plus `LegSkew`) — do NOT collapse it back to one shared pace,
+  that makes the trajectory a straight diagonal and the trace fit one fixed
+  distribution. `Shaping` (per-axis accel/decel knees), `Orbit` (Lissajous
+  aim-point wander, must keep the Safety slack) and `LowDeltaFilter` are ported
+  from Catlean's AdvanceRotation; `LowDeltaFilter.Replace` MUST stay below
+  `SETTLE_DEG` or the chain never counts as arrived.
 
 ## Project
 
