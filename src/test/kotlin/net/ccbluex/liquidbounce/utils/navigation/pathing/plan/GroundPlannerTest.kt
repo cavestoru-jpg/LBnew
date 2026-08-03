@@ -384,17 +384,60 @@ class GroundPlannerTest {
         assertTrue(edgesOfKind(buffer, NavMove.CLIMB).size == 2)
     }
 
+    /** A pool sixteen wide with its surface at [surfaceY]. */
+    private fun pool(surfaceY: Int): NavTestTerrain = NavTestTerrain(16, 20, 16).apply {
+        floor(floorY)
+        box(0, floorY + 1, 0, 15, surfaceY, 15, NavBlockClass.WATER)
+    }
+
     @Test
-    fun `swimming replaces walking and reaches all six directions`() {
-        val terrain = NavTestTerrain(16, 20, 16)
-        terrain.floor(floorY)
-        terrain.box(0, floorY + 1, 0, 15, floorY + 6, 15, NavBlockClass.WATER)
-        val planner = GroundPlanner(terrain, NavCaps(allowSwim = true))
+    fun `swimming replaces walking and reaches every direction along the surface`() {
+        val surfaceY = floorY + 6
+        val planner = GroundPlanner(pool(surfaceY), NavCaps(allowSwim = true))
+
+        val buffer = expand(planner, 8, surfaceY, 8)
+
+        // Eight compass directions and nothing else: no diving, and no climbing out into open air.
+        // The diagonals matter more here than on land, because a swimmer has no run of level steps
+        // for the executor to smooth — a four-connected lattice is swum exactly as planned.
+        assertTrue(
+            edgesOfKind(buffer, NavMove.SWIM).size == 8,
+            "expected the eight compass directions, got ${edgesOfKind(buffer, NavMove.SWIM).size}",
+        )
+        assertTrue(edgesOfKind(buffer, NavMove.WALK).isEmpty(), "a swimming player is not walking")
+    }
+
+    @Test
+    fun `a submerged swimmer is only ever offered the way up`() {
+        // Being under water is not a place to travel through, it is a place to leave. Surface
+        // swimming is the same speed and costs no air, so there is never a reason to plan a route
+        // through the depths — only a way back out of them.
+        val surfaceY = floorY + 6
+        val planner = GroundPlanner(pool(surfaceY), NavCaps(allowSwim = true))
 
         val buffer = expand(planner, 8, floorY + 3, 8)
+        val swims = edgesOfKind(buffer, NavMove.SWIM)
 
-        assertTrue(edgesOfKind(buffer, NavMove.SWIM).size == 6, "four cardinals plus up and down")
-        assertTrue(edgesOfKind(buffer, NavMove.WALK).isEmpty(), "a swimming player is not walking")
+        assertTrue(swims.size == 1, "expected one move, upward, got ${swims.size}")
+        assertTrue(BlockPos.asLong(8, floorY + 4, 8) in destinations(buffer), "the one move should rise")
+    }
+
+    @Test
+    fun `a swimmer can climb out onto the bank`() {
+        // Every other move from water leads to more water, and a body that is swimming gets no
+        // walking moves — so without this a route can enter a lake and never leave it.
+        val surfaceY = floorY + 6
+        val terrain = pool(surfaceY)
+        // A shore along one edge, its top level with the water.
+        terrain.box(15, floorY + 1, 0, 15, surfaceY, 15, NavBlockClass.SOLID_FULL)
+
+        val planner = GroundPlanner(terrain, NavCaps(allowSwim = true))
+        val buffer = expand(planner, 14, surfaceY, 8)
+
+        assertTrue(
+            BlockPos.asLong(15, surfaceY + 1, 8) in destinations(buffer),
+            "should be able to climb out onto the bank",
+        )
     }
 
     // -----------------------------------------------------------------------

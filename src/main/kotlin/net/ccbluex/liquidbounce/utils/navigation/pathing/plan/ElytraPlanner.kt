@@ -33,6 +33,17 @@ class ElytraRoute(
 
     /** Whether the last point is the goal, or the flight has to be re-planned from there. */
     val reachedGoal: Boolean,
+
+    /**
+     * Whether this route was searched through walls rather than drawn across open sky.
+     *
+     * The two are flown differently, and the difference is not cosmetic. An open-sky route carries
+     * an altitude profile built from a height map that a long flight can outrun, so the executor
+     * watches for terrain and climbs over what the profile missed. A route searched through
+     * enclosed space has no such gap to cover — and there, climbing at whatever appears ahead means
+     * climbing into the ceiling.
+     */
+    val enclosed: Boolean = false,
 ) {
     val isEmpty: Boolean get() = waypoints.size < 2
 
@@ -66,51 +77,85 @@ object ElytraPlanner {
      * Plans a glide, or returns null when the terrain is not open enough to fly blind through.
      *
      * @param clearance blocks to keep above the terrain
+     * @param ceiling exclusive upper bound of buildable Y; a profile that needs more sky than the
+     *   dimension has is refused rather than planned and then bounced off the roof
      */
+    @Suppress("LongParameterList")
     fun planOpenSky(
         source: NavBlockSource,
         from: BlockPos,
         to: BlockPos,
         surfaceAt: (Int, Int) -> Int,
         clearance: Int = DEFAULT_CLEARANCE,
+        ceiling: Int = Int.MAX_VALUE,
     ): ElytraRoute? {
         val dx = (to.x - from.x).toDouble()
         val dz = (to.z - from.z).toDouble()
         val distance = sqrt(dx * dx + dz * dz)
-        if (distance < MIN_WORTHWHILE_DISTANCE) return null
+        if (distance < MIN_WORTHWHILE_DISTANCE) {
+            lastRefusal = "too short to fly (${distance.toInt()} blocks)"
+            return null
+        }
 
         val steps = ceil(distance / WAYPOINT_SPACING).toInt().coerceAtLeast(1)
         val waypoints = ArrayList<Vec3>(steps + 1)
+
+        // Height carried into the unknown. Most of a long flight is planned over ground nobody has
+        // seen yet, and that is the part the whole exercise is for.
+        var held = MIN_CRUISE_ALTITUDE
+        var blindFrom = -1
 
         for (step in 0..steps) {
             val t = step.toDouble() / steps
             val x = from.x + dx * t
             val z = from.z + dz * t
 
-            val altitude = cruiseAltitude(x, z, dx / distance, dz / distance, surfaceAt, clearance)
-            if (!isOpenSkyBetween(source, x, z, altitude)) return null
+            val ground = highestGroundAhead(x, z, dx / distance, dz / distance, surfaceAt)
+            val altitude = if (ground == Int.MIN_VALUE) {
+                // Nothing known here. Hold what the last known ground asked for rather than
+                // dropping to the floor of the range: the terrain does not stop at the render
+                // distance, and a profile that does plans a straight line through the next hill.
+                if (blindFrom < 0) blindFrom = step
+                held
+            } else {
+                blindFrom = -1
+                max(ground + clearance, MIN_CRUISE_ALTITUDE).also { held = it }
+            }
+
+            // A dimension whose ground is close to its roof — the Nether — cannot hold a cruise
+            // above its terrain at all, and pretending otherwise plans a flight into bedrock.
+            if (altitude > ceiling - HEADROOM) {
+                lastRefusal = "needs y=$altitude, ceiling is $ceiling"
+                return null
+            }
+            if (!isOpenSkyBetween(source, x, z, altitude)) {
+                lastRefusal = "roof over ${x.toInt()} ${z.toInt()} at y=$altitude"
+                return null
+            }
 
             waypoints.add(Vec3(x + 0.5, altitude.toDouble(), z + 0.5))
         }
 
         // Come down onto the goal at the end rather than sailing over it at cruise height.
         waypoints.add(Vec3(to.x + 0.5, to.y.toDouble(), to.z + 0.5))
+
+        lastRefusal = null
+        lastBlindFrom = if (blindFrom < 0) -1 else blindFrom
         return ElytraRoute(waypoints, reachedGoal = true)
     }
 
     /**
-     * Height to hold at a point, from the highest ground within the look-ahead window.
+     * Highest ground within the look-ahead window, or [Int.MIN_VALUE] when none of it is known.
      *
      * The window only looks forward: a glider trades height for speed and cannot climb on command,
      * so the profile has to start rising long before the obstacle rather than when it is underneath.
      */
-    private fun cruiseAltitude(
+    private fun highestGroundAhead(
         x: Double,
         z: Double,
         dirX: Double,
         dirZ: Double,
         surfaceAt: (Int, Int) -> Int,
-        clearance: Int,
     ): Int {
         var highest = Int.MIN_VALUE
         var ahead = 0.0
@@ -121,9 +166,23 @@ object ElytraPlanner {
             if (surface != Int.MIN_VALUE) highest = max(highest, surface)
             ahead += TERRAIN_SAMPLE_STEP
         }
-        if (highest == Int.MIN_VALUE) return MIN_CRUISE_ALTITUDE
-        return max(highest + clearance, MIN_CRUISE_ALTITUDE)
+        return highest
     }
+
+    /**
+     * Why the last call refused, or null when it did not.
+     *
+     * For `.nav fly`, which exists because "the route was not planned" and "the route was planned
+     * and the take-off failed" look identical from the cockpit.
+     */
+    @Volatile
+    var lastRefusal: String? = null
+        private set
+
+    /** Waypoint index from which the last plan was flying blind, or -1 if it never was. */
+    @Volatile
+    var lastBlindFrom: Int = -1
+        private set
 
     /**
      * Is there genuinely open air at the cruise height here?
@@ -166,4 +225,7 @@ object ElytraPlanner {
 
     /** How much clear air above the cruise height counts as open sky. */
     private const val CEILING_PROBE_HEIGHT = 12
+
+    /** Air to leave between the cruise height and the top of the world. */
+    private const val HEADROOM = 4
 }

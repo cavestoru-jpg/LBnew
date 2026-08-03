@@ -22,19 +22,26 @@ package net.ccbluex.liquidbounce.features.command.commands.ingame
 import net.ccbluex.liquidbounce.features.command.Command
 import net.ccbluex.liquidbounce.features.command.builder.CommandBuilder
 import net.ccbluex.liquidbounce.features.command.builder.ParameterBuilder
-import net.ccbluex.liquidbounce.features.module.modules.movement.pathfinder.ModulePathFinder
+import net.ccbluex.liquidbounce.features.module.modules.movement.nav.ModuleNav
 import net.ccbluex.liquidbounce.utils.client.chat
 import net.ccbluex.liquidbounce.utils.client.markAsError
-import net.ccbluex.liquidbounce.utils.navigation.pathfinder.PathManager
-import net.ccbluex.liquidbounce.utils.navigation.pathfinder.goal.GoalBlock
+import net.ccbluex.liquidbounce.utils.kotlin.Priority
+import net.ccbluex.liquidbounce.utils.navigation.pathing.NavService
+import net.ccbluex.liquidbounce.utils.navigation.pathing.NavStatus
+import net.ccbluex.liquidbounce.utils.navigation.pathing.goal.GoalBlock
 import net.minecraft.core.BlockPos
 
 /**
- * PathFinder goto command.
+ * Walk somewhere.
  *
- * Usage:
- *   .goto             — navigate to the block under crosshair
- *   .goto <x> <y> <z> — navigate to the given coordinates
+ * ```
+ * .goto             to the block under the crosshair
+ * .goto <x> <y> <z>
+ * ```
+ *
+ * The same engine as `.nav goto`, on purpose: this is the short name people already have in their
+ * fingers, not a second way of doing it. Everything beyond going somewhere — stopping, diagnosing,
+ * probing a position — lives under `.nav`.
  */
 object CommandGoto : Command.Factory {
 
@@ -43,37 +50,15 @@ object CommandGoto : Command.Factory {
             .begin("goto")
             .alias("path")
             .requiresIngame()
-            .parameter(
-                ParameterBuilder.begin<Int>("x")
-                    .verifiedBy(ParameterBuilder.INTEGER_VALIDATOR)
-                    .optional()
-                    .build()
-            )
-            .parameter(
-                ParameterBuilder.begin<Int>("y")
-                    .verifiedBy(ParameterBuilder.INTEGER_VALIDATOR)
-                    .optional()
-                    .build()
-            )
-            .parameter(
-                ParameterBuilder.begin<Int>("z")
-                    .verifiedBy(ParameterBuilder.INTEGER_VALIDATOR)
-                    .optional()
-                    .build()
-            )
+            .parameter(coordinate("x"))
+            .parameter(coordinate("y"))
+            .parameter(coordinate("z"))
             .handler {
-                val goal = when {
-                    args.size >= 3 -> {
-                        val x = args[0] as Int
-                        val y = args[1] as Int
-                        val z = args[2] as Int
-                        GoalBlock(BlockPos(x, y, z))
-                    }
-                    args.isEmpty() -> {
-                        PathManager.crosshairBlockGoal() ?: run {
-                            chat(markAsError("No block under crosshair"), command)
-                            return@handler
-                        }
+                val aimed = when {
+                    args.size >= 3 -> BlockPos(args[0] as Int, args[1] as Int, args[2] as Int)
+                    args.isEmpty() -> NavService.crosshairBlock() ?: run {
+                        chat(markAsError("No block under the crosshair"), command)
+                        return@handler
                     }
                     else -> {
                         chat(markAsError("Usage: .goto [x y z]"), command)
@@ -81,14 +66,51 @@ object CommandGoto : Command.Factory {
                     }
                 }
 
-                if (!ModulePathFinder.enabled) {
-                    ModulePathFinder.enabled = true
+                val target = NavService.resolveStandingSpot(aimed)
+                if (target != aimed) {
+                    chat(
+                        "§b[Nav] §7Nothing to stand on at §f${aimed.x} ${aimed.y} ${aimed.z}§7, " +
+                            "using §f${target.y}§7.",
+                    )
                 }
 
-                PathManager.goto(
-                    goal = goal,
-                    config = ModulePathFinder.buildConfig(),
+                // The module owns the settings a route is planned under, so it has to be on.
+                if (!ModuleNav.enabled) ModuleNav.enabled = true
+
+                NavService.request(
+                    owner = ModuleNav,
+                    goal = GoalBlock(target),
+                    caps = ModuleNav.buildCaps(),
+                    rotations = ModuleNav.rotations,
+                    priority = Priority.NORMAL,
+                    heuristicWeight = ModuleNav.heuristicWeight(),
+                    onArrive = { chat("§b[Nav] §aArrived.") },
+                    onFailed = { status -> chat(describeFailure(status, target)) },
                 )
+                chat("§b[Nav] §7Heading to §f${target.x} ${target.y} ${target.z}§7.")
             }
             .build()
+
+    /**
+     * Says which kind of "no" it was.
+     *
+     * A search that cannot reach its goal has to exhaust everything reachable before it can say so,
+     * and that looks identical whether the place is walled off or simply not somewhere a body fits.
+     */
+    private fun describeFailure(status: NavStatus, target: BlockPos): String {
+        if (status != NavStatus.UNREACHABLE) return "§b[Nav] §cNavigation failed."
+
+        val verdict = NavService.describeOccupancy(target)
+        return if (verdict == "standable") {
+            "§b[Nav] §cNo route to §f${target.x} ${target.y} ${target.z}§c — it is walled off."
+        } else {
+            "§b[Nav] §cCannot stand at §f${target.x} ${target.y} ${target.z}§c: $verdict"
+        }
+    }
+
+    private fun coordinate(name: String) = ParameterBuilder
+        .begin<Int>(name)
+        .verifiedBy(ParameterBuilder.INTEGER_VALIDATOR)
+        .optional()
+        .build()
 }

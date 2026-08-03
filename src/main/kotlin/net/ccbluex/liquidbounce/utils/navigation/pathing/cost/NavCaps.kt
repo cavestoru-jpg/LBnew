@@ -19,6 +19,7 @@
 
 package net.ccbluex.liquidbounce.utils.navigation.pathing.cost
 
+import net.ccbluex.liquidbounce.utils.navigation.pathing.exec.NavBridgeStyle
 import kotlin.math.ceil
 
 /**
@@ -78,6 +79,32 @@ data class NavCaps(
     val allowSwim: Boolean = true,
 
     /**
+     * May the route take to the air?
+     *
+     * Set only when flying is both wanted and possible: the setting is on *and* a serviceable wing
+     * is actually worn. Whether it is worth it for a particular journey is the router's decision,
+     * not this flag's.
+     */
+    val allowElytra: Boolean = false,
+
+    /**
+     * Firework rockets carried where they can be reached in flight.
+     *
+     * A glide without rockets is a one-way trade of height for distance, so this is what decides
+     * whether a flight can climb to its cruising altitude at all.
+     */
+    val fireworks: Int = 0,
+
+    /**
+     * May a flight be searched through space with a roof on it — the Nether, a cave system?
+     *
+     * Separate from [allowElytra] because it is a different proposition. Open sky is a straight
+     * line over terrain the route can simply stay above; enclosed flight threads a searched course
+     * between walls, where being wrong means meeting one.
+     */
+    val allowEnclosedFlight: Boolean = true,
+
+    /**
      * Ticks per block of travel, when something other than the player's own legs is moving them.
      *
      * Set when riding: a horse outruns a sprint, and pricing its route at walking speed would make
@@ -105,6 +132,42 @@ data class NavCaps(
 
     /** Height of the body being routed, in blocks. */
     val bodyHeight: Double = PLAYER_HEIGHT,
+
+    /**
+     * May a long search look at the terrain at the scale of rooms first?
+     *
+     * On by default, and worth being able to switch off: the coarse map is guidance, and comparing a
+     * route with and without it is how the guidance is judged.
+     */
+    val allowHierarchy: Boolean = true,
+
+    /**
+     * What breaking one block is worth avoiding, in ticks, beyond the time it takes.
+     *
+     * Mining is often the quickest way through and almost never the one a player wants: a sharp
+     * tool goes through soft ground faster than a step, so priced on the clock alone a route will
+     * dig the floor rather than walk down off it. This is the price of the durability and of the
+     * hole — set it to zero to get a pure stopwatch, or high to make digging a last resort.
+     */
+    val digAversion: Double = DEFAULT_DIG_AVERSION,
+
+    /**
+     * What placing one block is worth avoiding, in ticks, beyond the four it takes to swing.
+     *
+     * The mirror of [digAversion], and needed for the same reason: on the clock alone, throwing a
+     * block across a one-block dip is cheaper than stepping down into it and back out, so a route
+     * with blocks in its pocket will pave every ditch it meets rather than walk through it.
+     */
+    val placeAversion: Double = DEFAULT_PLACE_AVERSION,
+
+    /**
+     * How the executor builds across a gap.
+     *
+     * Carried here rather than read from a module so that every consumer — a travel command, an
+     * autofarm, a combat follow — can choose for itself whether the route is allowed to be quick
+     * about it or has to be certain.
+     */
+    val bridgeStyle: NavBridgeStyle = NavBridgeStyle.SNEAK,
 
     /**
      * How strongly to steer around hazards.
@@ -141,6 +204,9 @@ data class NavCaps(
     /** True when the route may change the world in any way. */
     val canMutate: Boolean get() = allowBreak || allowPlace
 
+    /** True when a glide is available at all: a wing to fly and rockets to fly it with. */
+    val canFly: Boolean get() = allowElytra && fireworks > 0 && travelTicksPerBlock == null
+
     /**
      * How many columns to either side of the centre one the body overlaps.
      *
@@ -168,6 +234,23 @@ data class NavCaps(
 
         /** Ticks of detour worth taking to avoid one hazardous cell. */
         const val DEFAULT_HAZARD_AVERSION = 60.0
+
+        /**
+         * Ticks of detour worth taking to leave one block standing.
+         *
+         * About eight blocks of walking. Digging still wins where it genuinely is a shortcut —
+         * through a hill rather than round it — and loses everywhere it was only winning on the
+         * technicality that a shovel is faster than a footstep.
+         */
+        const val DEFAULT_DIG_AVERSION = 30.0
+
+        /**
+         * Ticks of detour worth taking to keep one block in the pocket.
+         *
+         * The same eight blocks of walking as [DEFAULT_DIG_AVERSION]. Bridging a real gap still
+         * wins, because the alternative there is not walking round — it is not arriving.
+         */
+        const val DEFAULT_PLACE_AVERSION = 30.0
 
         /** Vanilla player hitbox width. */
         const val PLAYER_WIDTH = 0.6

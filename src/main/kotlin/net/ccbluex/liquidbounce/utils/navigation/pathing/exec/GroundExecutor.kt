@@ -24,7 +24,6 @@ import net.ccbluex.liquidbounce.event.events.SprintEvent
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.modules.world.speedmine.ModuleSpeedMine
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
-import net.ccbluex.liquidbounce.utils.aiming.RotationTarget
 import net.ccbluex.liquidbounce.utils.aiming.RotationsValueGroup
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.aiming.features.MovementCorrection
@@ -33,6 +32,7 @@ import net.ccbluex.liquidbounce.utils.block.doBreak
 import net.ccbluex.liquidbounce.utils.block.doPlacement
 import net.ccbluex.liquidbounce.utils.block.state
 import net.ccbluex.liquidbounce.utils.block.targetfinding.BlockOffsetOptions
+import net.ccbluex.liquidbounce.utils.block.targetfinding.BlockPlacementTarget
 import net.ccbluex.liquidbounce.utils.block.targetfinding.BlockPlacementTargetFindingOptions
 import net.ccbluex.liquidbounce.utils.block.targetfinding.CenterTargetPositionFactory
 import net.ccbluex.liquidbounce.utils.block.targetfinding.FaceHandlingOptions
@@ -40,44 +40,41 @@ import net.ccbluex.liquidbounce.utils.block.targetfinding.PlayerLocationOnPlacem
 import net.ccbluex.liquidbounce.utils.block.targetfinding.findBestBlockPlacementTarget
 import net.ccbluex.liquidbounce.utils.client.SilentHotbar
 import net.ccbluex.liquidbounce.utils.client.player
+import net.ccbluex.liquidbounce.utils.entity.PlayerSimulationCache
+import net.ccbluex.liquidbounce.utils.entity.SimulatedPlayer
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.ccbluex.liquidbounce.utils.movement.DirectionalInput
 import net.ccbluex.liquidbounce.utils.movement.getDegreesRelativeToView
 import net.ccbluex.liquidbounce.utils.movement.getDirectionalInputForDegrees
+import net.ccbluex.liquidbounce.utils.navigation.pathing.NavDebug
 import net.ccbluex.liquidbounce.utils.navigation.pathing.cost.NavCaps
 import net.ccbluex.liquidbounce.utils.navigation.pathing.move.NavMove
+import net.ccbluex.liquidbounce.utils.navigation.pathing.plan.asBlockSource
 import net.ccbluex.liquidbounce.utils.navigation.pathing.route.NavMountSteering
-import net.ccbluex.liquidbounce.utils.navigation.pathing.world.NavBlockClass
 import net.ccbluex.liquidbounce.utils.navigation.pathing.world.NavWorld
+import net.ccbluex.liquidbounce.utils.raytracing.traceFromPlayer
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
 import net.minecraft.util.Mth
 import net.minecraft.world.entity.Entity
 import net.minecraft.world.entity.vehicle.boat.AbstractBoat
+import net.minecraft.world.level.ClipContext
 import net.minecraft.world.phys.BlockHitResult
+import net.minecraft.world.phys.HitResult
 import net.minecraft.world.phys.Vec3
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.sin
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sqrt
-
-/** How following a path ended, or that it has not yet. */
-enum class NavExecStatus {
-    /** Still walking. */
-    RUNNING,
-
-    /** The end of the route was reached. */
-    FINISHED,
-
-    /** Something went wrong and the route should be recalculated. */
-    NEEDS_REPLAN,
-}
 
 /**
  * Drives the player along a [NavPath], one tick at a time.
  *
- * This is the only component in the engine that writes movement input or requests rotations, and it
- * does so strictly through [MovementInputEvent], [SprintEvent] and [RotationManager] — the player's
- * velocity is never written directly and no movement packets are forged. Everything here is
+ * Everything it does goes through [MovementInputEvent], [SprintEvent] and [RotationManager] — the
+ * player's velocity is never written directly and no movement packets are forged. Everything here is
  * something a person could do with a keyboard.
  *
  * The steering is deliberately physics-aware rather than a naive "face the waypoint and hold W":
@@ -91,7 +88,7 @@ class GroundExecutor(
     private val caps: NavCaps,
     private val owner: ClientModule,
     private val rotations: RotationsValueGroup,
-) {
+) : NavExecutor {
 
     /** Index of the move currently being executed. */
     var moveIndex: Int = 0
@@ -101,11 +98,35 @@ class GroundExecutor(
     private var stuckTicks = 0
     private var lastPosition: Vec3 = player.position()
 
+    /** Keys held last tick. Only used to settle ties, so the body does not flutter between two. */
+    private var steeredInput: DirectionalInput = DirectionalInput.NONE
+
+    /** Move index at the far end of the level run currently being steered at; see [latchedRunEnd]. */
+    private var runTarget = -1
+
+    /** Consecutive ticks the line to [runTarget] has failed to check out. */
+    private var runTargetDoubts = 0
+
     /** Set while mining or building, when standing still is the correct thing to be doing. */
     private var working = false
 
+    /**
+     * Ticks spent on the move currently being executed.
+     *
+     * The route's backstop. Standing still is caught by the stuck detector, but plenty of ways of
+     * getting nowhere involve moving: a drop that lands just outside its landing radius, a dig that
+     * never completes, a placement whose aim never arrives, a body grinding along a wall. All of
+     * them used to end in the executor quietly working at an impossible move for as long as the
+     * player was willing to watch. A move that has taken far longer than any move of its kind should
+     * is a wrong plan, and the answer to a wrong plan is a new one.
+     */
+    private var moveTicks = 0
+
     /** Cursor into the navigation cache, used by the line-of-sight checks that smooth the route. */
     private val reader = NavWorld.reader()
+
+    /** The same cursor as a plain block source, which is all [NavRouteLine] needs of it. */
+    private val blocks = reader.asBlockSource()
 
     /**
      * The entity whose physics actually govern travel.
@@ -124,9 +145,13 @@ class GroundExecutor(
     /** True while surfacing for air, which suspends the route. */
     private var breathing = false
 
+    /** Ticks spent surfacing without the air supply improving, and the best it has reached. */
+    private var breathTicks = 0
+    private var bestAir = 0
+
 
     /** How far along the route we are, 0..1, for the debug overlay. */
-    val progress: Float
+    override val progress: Float
         get() = if (path.moveCount == 0) 1f else moveIndex.toFloat() / path.moveCount
 
     /** The position currently being steered toward, if any. */
@@ -137,18 +162,22 @@ class GroundExecutor(
     //  Tick entry points
     // -----------------------------------------------------------------------
 
-    fun tick(event: MovementInputEvent): NavExecStatus {
+    override fun tick(event: MovementInputEvent): NavExecStatus {
         wantSprint = false
         working = false
         // Chunks can be swapped out under a long-lived cursor; a tick is a cheap enough granularity.
         reader.invalidate()
 
         if (moveIndex >= path.moveCount) return NavExecStatus.FINISHED
+        moveTicks++
 
-        // Drowning beats any route. Suspend and come up for air.
+        // Drowning beats any route. Suspend and come up for air — but surfacing is not always
+        // possible, and a route that has us holding jump against a ceiling with no air left is a
+        // route to replace, not one to persevere with.
         if (maybeSurfaceForAir(event)) {
-            resetStuck()
-            return NavExecStatus.RUNNING
+            stuckTicks = 0
+            lastPosition = player.position()
+            return if (isDrowningInPlace()) NavExecStatus.NEEDS_REPLAN else NavExecStatus.RUNNING
         }
 
         skipWaypointsAlreadyPassed()
@@ -160,7 +189,7 @@ class GroundExecutor(
         return updateStuckDetection()
     }
 
-    fun onSprint(event: SprintEvent) {
+    override fun onSprint(event: SprintEvent) {
         // Sprinting is the rider's own state and does nothing for the animal underneath.
         if (player.isPassenger) return
         if (!wantSprint || !event.directionalInput.isMoving) return
@@ -200,8 +229,7 @@ class GroundExecutor(
 
             NavMove.ASCEND -> {
                 steer(event, target)
-                // Jump only once we are close enough that the hitbox will clear the step.
-                if (horizontalDistanceTo(target) < ASCEND_JUMP_DISTANCE && isOnGround()) {
+                if (isOnGround() && shouldJumpUpStep(target, event.directionalInput)) {
                     event.jump = true
                 }
                 advanceIfArrived(target)
@@ -247,14 +275,15 @@ class GroundExecutor(
      * carried us past, we simply pick the next one that is genuinely ahead.
      */
     private fun driveFlatRun(event: MovementInputEvent): NavExecStatus {
-        val through = furthestReachableInRun()
+        val through = latchedRunEnd()
         val target = path.centerAt(through + 1)
 
         // The turn that matters is the one at the far end of the smoothed segment, not at the
         // waypoints we are cutting across.
         steer(event, target, path.centerAtOrNull(through + 2))
 
-        if (!hasArrivedAt(target) && !hasOvershot(target)) return NavExecStatus.RUNNING
+        val reached = hasOvershot(target) || (hasArrivedAt(target) && canStartLegFrom(through + 1))
+        if (!reached) return NavExecStatus.RUNNING
 
         moveIndex = through + 1
         resetStuck()
@@ -298,69 +327,121 @@ class GroundExecutor(
     }
 
     /**
-     * Index of the last move in the current level run whose destination we can walk to in a
-     * straight line, starting from [moveIndex].
+     * The end of the run being steered at, held steady once it has been chosen.
+     *
+     * The straight-line test is a sampled one, and beside a drop it is a knife edge: a body walking
+     * a diagonal along a cliff top puts a hitbox corner over the void every time it crosses a block
+     * boundary, so the answer flickers between "the node ten ahead" and "the node right here" from
+     * one tick to the next. The steering follows the target, the head follows the steering, and the
+     * player watches the character spin on the spot — which is exactly what it was reported doing.
+     *
+     * So a target, once chosen, is kept. It is extended freely, abandoned instantly when the route
+     * moves on or the run ends, and given up on a short grace period when the line to it stops
+     * checking out — long enough to outlast the flicker, short enough to notice a wall.
      */
-    private fun furthestReachableInRun(): Int {
-        val runY = path.yAt(moveIndex + 1)
-        val from = player.position()
-        var best = moveIndex
+    private fun latchedRunEnd(): Int {
+        val furthest = NavRouteLine.endOfRun(path, blocks, moveIndex, player.position())
 
-        var probe = moveIndex + 1
-        while (probe < path.moveCount && probe - moveIndex < MAX_LOOKAHEAD) {
-            val kind = path.kindAt(probe)
-            if (kind != NavMove.WALK && kind != NavMove.DIAGONAL) break
-            if (path.yAt(probe + 1) != runY) break
-            if (!isStraightWalkable(from, path.centerAt(probe + 1), runY)) break
-            best = probe
-            probe++
+        if (furthest >= runTarget || !isWithinCurrentRun(runTarget)) {
+            runTarget = furthest
+            runTargetDoubts = 0
+            return furthest
         }
-        return best
+
+        runTargetDoubts++
+        if (runTargetDoubts > RUN_LATCH_GRACE) {
+            runTarget = furthest
+            runTargetDoubts = 0
+            return furthest
+        }
+        return runTarget
     }
 
-    /**
-     * Can the player walk the straight line between two points without clipping anything?
-     *
-     * Samples the segment and checks the four block columns the 0.6-wide hitbox can touch at each
-     * sample: feet clear, head clear, something to stand on. Reads come from the navigation cache,
-     * so this is a handful of array accesses rather than collision queries.
-     */
-    private fun isStraightWalkable(from: Vec3, to: Vec3, runY: Int): Boolean {
-        val dx = to.x - from.x
-        val dz = to.z - from.z
-        val distance = sqrt(dx * dx + dz * dz)
-        if (distance < 1.0E-3) return true
+    /** Is this move still part of the level run we are walking, and still ahead of us? */
+    private fun isWithinCurrentRun(through: Int): Boolean {
+        if (through <= moveIndex || through >= path.moveCount) return false
 
-        val steps = (distance / SMOOTHING_SAMPLE_STEP).toInt() + 1
-        for (step in 1..steps) {
-            val t = step.toDouble() / steps
-            val sampleX = from.x + dx * t
-            val sampleZ = from.z + dz * t
-
-            for (cornerX in CORNER_OFFSETS) {
-                for (cornerZ in CORNER_OFFSETS) {
-                    val blockX = Math.floor(sampleX + cornerX).toInt()
-                    val blockZ = Math.floor(sampleZ + cornerZ).toInt()
-                    if (!isColumnWalkable(blockX, runY, blockZ)) return false
-                }
-            }
+        val runY = path.yAt(moveIndex + 1)
+        for (probe in moveIndex..through) {
+            val kind = path.kindAt(probe)
+            if (kind != NavMove.WALK && kind != NavMove.DIAGONAL) return false
+            if (path.yAt(probe + 1) != runY) return false
         }
         return true
     }
 
-    private fun isColumnWalkable(x: Int, y: Int, z: Int): Boolean =
-        NavBlockClass.isPassable(reader.navClass(x, y, z)) &&
-            NavBlockClass.isPassable(reader.navClass(x, y + 1, z)) &&
-            NavBlockClass.isStandable(reader.navClass(x, y - 1, z))
+    private fun isStraightWalkable(from: Vec3, to: Vec3, runY: Int): Boolean =
+        NavRouteLine.isStraightWalkable(blocks, from, to, runY)
 
+    /**
+     * Jumps a gap, taking off when the physics says the jump lands rather than when a distance
+     * threshold says it might.
+     *
+     * A rule of thumb cannot decide this. Whether a jump clears four blocks depends on the speed
+     * already built up, on whether the sprint has kicked in, on the exact fraction of a block the
+     * body is from the edge — and being a tick early or late is the difference between the far side
+     * and the bottom of the ravine. The client can simulate its own physics, so the question is put
+     * to it directly: jump this tick, and see where the body comes down.
+     */
     private fun drivePakour(event: MovementInputEvent, target: Vec3): NavExecStatus {
         steer(event, target)
         // Sprint is what makes the jump reach; take off from the last solid block.
         wantSprint = caps.canSprint
-        if (isOnGround() && horizontalDistanceTo(target) > PARKOUR_MIN_JUMP_DISTANCE) {
+
+        if (isOnGround() && jumpWouldLandOn(target, event.directionalInput)) {
             event.jump = true
         }
         return advanceIfArrived(target)
+    }
+
+    /**
+     * Is this the tick to jump for a step up?
+     *
+     * A distance threshold cannot answer this either. It fires at a fixed radius from the block's
+     * *centre*, which for a diagonal step is most of a block further out than for a straight one, so
+     * one of the two is always wrong — and a jump begun early comes down against the face of the
+     * step, which is a stall dressed up as a jump. The physics is asked instead: jump this tick, and
+     * see whether the body ends up on the step.
+     *
+     * The distance is kept as a gate rather than as the rule, so the jump can only ever happen later
+     * than it used to. The second way out is being pressed against the step already: standing there
+     * not jumping is the one answer that is certainly wrong.
+     */
+    private fun shouldJumpUpStep(target: Vec3, input: DirectionalInput): Boolean {
+        if (horizontalDistanceTo(target) > ASCEND_JUMP_DISTANCE) return false
+        return jumpWouldLandOn(target, input) || player.horizontalCollision
+    }
+
+    /**
+     * Simulates a jump from here and reports whether it puts us on [target].
+     *
+     * Cheap enough to ask every tick while approaching: a couple of dozen ticks of one body, over
+     * the handful of ticks a run-up lasts.
+     */
+    private fun jumpWouldLandOn(target: Vec3, input: DirectionalInput): Boolean {
+        val simulation = SimulatedPlayer.fromClientPlayer(
+            SimulatedPlayer.SimulatedPlayerInput(
+                input,
+                jumping = true,
+                sprinting = wantSprint && caps.canSprint,
+                sneaking = false,
+            ),
+        )
+
+        repeat(JUMP_SIMULATION_TICKS) {
+            simulation.tick()
+
+            // Only interested in where it first comes back down.
+            if (!simulation.onGround) return@repeat
+
+            val landed = simulation.pos
+            if (Math.abs(landed.y - target.y) > JUMP_LANDING_HEIGHT) return false
+
+            val dx = landed.x - target.x
+            val dz = landed.z - target.z
+            return dx * dx + dz * dz <= JUMP_LANDING_RADIUS * JUMP_LANDING_RADIUS
+        }
+        return false
     }
 
     // -----------------------------------------------------------------------
@@ -377,9 +458,30 @@ class GroundExecutor(
         return steerAndAdvance(event, target)
     }
 
+    /**
+     * Mines the floor and drops into the hole.
+     *
+     * Dropping in is not automatic and was being taken for granted. The hole is one block wide and
+     * the body is 0.6 across, so it only goes in from the middle: standing at the lip with a third
+     * of the hitbox over the neighbour, the body rests on that neighbour and mines a hole it never
+     * enters. The route then counts it as arrived — 0.55 blocks of tolerance is wider than the ledge
+     * it is stuck on — and walks off to do the next move from a block it never left.
+     */
     private fun driveDigDown(event: MovementInputEvent, target: Vec3): NavExecStatus {
+        val hole = path.blockAt(moveIndex + 1)
+        if (!clearBlock(hole)) {
+            NavDebug.say("dig down: mining $hole")
+            releaseInput(event)
+            return NavExecStatus.RUNNING
+        }
+
+        if (player.y > target.y + DIG_DOWN_ENTERED) {
+            NavDebug.say("dig down: dropping in, ${offsetFrom(hole)} from centre")
+            settleOver(event, target)
+            return NavExecStatus.RUNNING
+        }
+
         releaseInput(event)
-        if (!clearBlock(path.blockAt(moveIndex + 1))) return NavExecStatus.RUNNING
         return advanceIfArrived(target)
     }
 
@@ -390,31 +492,437 @@ class GroundExecutor(
         return drivePillar(event, target)
     }
 
+    /**
+     * Builds one block upward and stands on it.
+     *
+     * The order matters more here than anywhere else in the executor, and getting it wrong is what
+     * makes a bot leave blocks in places nobody asked for:
+     *
+     * 1. **Aim first, and wait for the aim to land.** A placement is resolved against the face the
+     *    server believes we are looking at, and a silently requested rotation takes a few ticks to
+     *    get there. Sending the placement in the same tick means it is judged against wherever we
+     *    were looking before — up the route, more often than not, which is precisely how a block
+     *    ends up over the player's head instead of under their feet.
+     * 2. **Then jump**, already looking down at the spot.
+     * 3. **Place only once the body has left the space.** The block goes exactly where the feet
+     *    were, so placing before clearing it is placing inside ourselves, which the server refuses.
+     */
     private fun drivePillar(event: MovementInputEvent, target: Vec3): NavExecStatus {
-        releaseInput(event)
         working = true
 
-        // Jump first, then place into the gap underneath at the top of the arc.
+        val support = path.blockAt(moveIndex + 1).below()
+        // Already built — most often because this is the tick after a successful placement.
+        if (isSupported(support)) return advanceIfArrived(target)
+
+        // Asked for first so the head is already on its way down while the feet are still walking:
+        // the aim takes a few ticks to reach the server, and there is no reason to spend them
+        // standing still.
+        val placement = aimForPlacement(support)
+        if (placement == null) {
+            // Out of blocks, or nowhere to place from. Standing still until the deadline replans is
+            // the honest thing to do — and the keys have to be dropped, or the player's own input
+            // walks the body away while the route thinks it is building.
+            releaseInput(event)
+            NavDebug.say("pillar: nothing to build $support with")
+            return NavExecStatus.RUNNING
+        }
+
+        // Into the column, and settled, before the jump. The block goes exactly where the feet are,
+        // so the manoeuvre is wrong from anywhere else — and a move begins while the body is still
+        // more than half a block short of its node, which here means still crossing from the last
+        // one. Jumping from there carries it out of the column: it comes down beside the block it
+        // just made, with a third of the hitbox on the neighbour, standing on nothing it planned.
+        if (isOnGround() && !jumpWouldComeBackDownOver(support) && moveTicks < SETTLE_PATIENCE) {
+            NavDebug.say("pillar: onto $support, ${offsetFrom(support)} from centre")
+            settleOver(event, Vec3(support.x + 0.5, player.y, support.z + 0.5))
+            return NavExecStatus.RUNNING
+        }
+
+        releaseInput(event)
+        if (!isReadyToPlace(placement)) {
+            NavDebug.say("pillar: waiting for the aim to reach the server")
+            return NavExecStatus.RUNNING
+        }
+
         if (isOnGround()) {
+            NavDebug.say("pillar: jumping from ${offsetFrom(support)} off centre")
             event.jump = true
             return NavExecStatus.RUNNING
         }
+
+        // Past the top of the arc and clear of the block's own space.
         if (velocity().y > 0.0) return NavExecStatus.RUNNING
+        if (player.y < support.y + 1.0) return NavExecStatus.RUNNING
 
-        val support = path.blockAt(moveIndex + 1).below()
-        if (!placeBlock(support)) return NavExecStatus.RUNNING
-
+        if (!commitPlacement(placement)) return NavExecStatus.RUNNING
         return advanceIfArrived(target)
     }
 
+    /**
+     * Lays a block into the gap ahead and walks onto it.
+     *
+     * Same rule as pillaring about aiming before placing, for the same reason — but nothing has to
+     * be jumped over, since the block goes beside us rather than beneath us.
+     */
+    /**
+     * Lays a block into the gap ahead and walks onto it.
+     *
+     * The whole difficulty of bridging is one piece of geometry: the block goes against the *side*
+     * of the block we are standing on, and that face cannot be seen from on top of it. Every ray
+     * from eyes above the surface down to a point on the side face crosses the surface first, so
+     * standing in the middle and looking down hits our own footing every time — and a placement
+     * aimed there puts the block on top of us instead of out in front, which is precisely what it
+     * was doing.
+     *
+     * So the body has to hang over the edge before it can build from it. Sneaking is what makes
+     * that safe: vanilla will let the hitbox overhang a drop as long as part of it is still
+     * supported, and refuses to walk off. From out there the face is in plain view, and the block
+     * goes where the route asked.
+     */
+    /**
+     * Bridges across a gap: backing out over the drop and building under our own feet.
+     *
+     * This is the one manoeuvre in the engine that has to be done the way people do it, because the
+     * geometry leaves no alternative. The block goes against the *side* of the block we are standing
+     * on, and no ray from eyes above that block can reach that face — the surface we are stood on is
+     * in the way of every one of them. The face only comes into view once the eyes have passed
+     * beyond the edge, and then it lies *behind* us.
+     *
+     * Hence: look back and down at the face, sneak so the drop cannot take us, and walk out over it
+     * — which, with the head turned round like that, is the back key. Sneaking makes the position
+     * stable rather than a moment to be timed: the body can stand at the limit of its overhang
+     * indefinitely with the face in plain view, place, and step onto what it placed.
+     *
+     * Three earlier attempts got this wrong in ways worth remembering. Aiming from atop the block
+     * hit its top face instead, putting the block beside the player rather than in the gap. Walking
+     * out forwards left a window about one tick wide, which is how two blocks got built and the
+     * third step went into the void. And taking the block we stand on from the player's own
+     * position — rather than from the route — made it change the moment we overhung the edge, which
+     * is exactly when it must not: the aim flipped between the face behind and the node ahead every
+     * tick, and the head shook instead of the block appearing.
+     */
     private fun drivePlace(event: MovementInputEvent, target: Vec3): NavExecStatus {
         val support = path.blockAt(moveIndex + 1).below()
-        if (!placeBlock(support)) {
-            working = true
+        if (isSupported(support)) return steerAndAdvance(event, target)
+
+        working = true
+        if (caps.bridgeStyle == NavBridgeStyle.GOD_BRIDGE) return godBridge(event, target, support)
+
+        wantSprint = false
+
+        // From the route, never from where the body happens to be. Leaning out over the edge changes
+        // which block the player's coordinates fall in, and an anchor that moves halfway through the
+        // manoeuvre takes the aim with it.
+        val anchor = path.blockAt(moveIndex).below()
+        val placement = bridgePlacement(anchor, support)
+        if (placement == null) {
+            // The route says we should be standing somewhere we are not. Walk to it — silently, with
+            // no rotation of our own, so nothing fights whatever else is aiming.
+            walkTowards(event, path.centerAt(moveIndex))
             return NavExecStatus.RUNNING
         }
-        return steerAndAdvance(event, target)
+
+        // Sneak for the part that is actually over the drop, and no earlier. Held from the first
+        // step it costs most of the walking speed for nothing: while the body is still squarely on
+        // its block there is nothing to fall off, and vanilla's refusal to walk a sneaking player
+        // over an edge only has to be in force for the last third of a block.
+        event.sneak = overhangPast(anchor, support) > SNEAK_FROM_OVERHANG
+        // Without smoothing: a placement aim that arrives over half a second is a placement that
+        // does not happen, and this one turns the head through most of a half-circle.
+        requestRotationInstantly(placement.rotation)
+
+        if (isLookingAt(placement) && commitBridge(placement, support)) {
+            return steerAndAdvance(event, target)
+        }
+
+        // Keep backing out until the edge brings the face into view. The direction is worked out
+        // from the route rather than assumed, so a head turned backwards produces the back key by
+        // itself — and it stays right whichever way the body happens to be facing.
+        val towards = Vec3(support.x + 0.5, player.y, support.z + 0.5).subtract(player.position())
+        val degrees = getDegreesRelativeToView(towards, player.yRot)
+        event.directionalInput = getDirectionalInputForDegrees(event.directionalInput, degrees, deadAngle = 0f)
+        return NavExecStatus.RUNNING
     }
+
+    /**
+     * The godbridge: keep sprinting forwards and build underneath without ever slowing down.
+     *
+     * The stance is the whole trick, and it is copied from this client's own
+     * `ScaffoldGodBridgeTechnique` rather than derived: face back along the route, turn forty-five
+     * degrees to the side that puts the face in reach, and hold the nose at 75.7 degrees. Looking
+     * along the diagonal is what stretches the moment in which the block below is clickable from
+     * about one tick into something a sprinting body can actually hit.
+     *
+     * Nothing here is aimed at a face chosen in advance. The stance decides what the crosshair
+     * finds, and any face is fair as long as clicking it fills the cell the route wants filled —
+     * which is also the check that keeps the block out of the wrong place.
+     */
+    private fun godBridge(event: MovementInputEvent, target: Vec3, support: BlockPos): NavExecStatus {
+        val anchor = path.blockAt(moveIndex).below()
+        if (!isSupported(anchor)) {
+            walkTowards(event, path.centerAt(moveIndex))
+            return NavExecStatus.RUNNING
+        }
+
+        requestRotationInstantly(godBridgeStance(anchor, support))
+
+        // Forwards, at speed. Slowing down is the one thing this technique is for avoiding.
+        walkTowards(event, Vec3(support.x + 0.5, player.y, support.z + 0.5))
+        wantSprint = caps.canSprint
+
+        if (clickWhateverFills(support)) return steerAndAdvance(event, target)
+
+        // The next tick would step off with nothing under it and nothing placed: jump. A jump keeps
+        // the body over the edge for another tick, and a tick is all this needs.
+        if (isOnGround() && isSteppingOffNextTick()) event.jump = true
+
+        return NavExecStatus.RUNNING
+    }
+
+    /**
+     * The godbridge stance for travelling from [anchor] towards [support].
+     *
+     * Straight from `ScaffoldGodBridgeTechnique.getRotationForStraightInput`, including the choice
+     * of side: which diagonal has the face in reach depends on which side of a block boundary the
+     * body is standing on, and getting it backwards aims at thin air.
+     */
+    private fun godBridgeStance(anchor: BlockPos, support: BlockPos): Rotation {
+        val travel = Math.toDegrees(
+            atan2((anchor.x - support.x).toDouble(), (support.z - anchor.z).toDouble()),
+        ).toFloat()
+        val facingBack = Mth.wrapDegrees(travel + 180f)
+
+        val radians = Math.toRadians(facingBack.toDouble())
+        var onRightSide = Math.floor(player.x + cos(radians) * 0.5) != Math.floor(player.x) ||
+            Math.floor(player.z + sin(radians) * 0.5) != Math.floor(player.z)
+
+        // Leaning off the block with nothing ahead flips which diagonal reaches the face.
+        val ahead = BlockPos(
+            Math.floor(player.x + cos(radians) * GODBRIDGE_LOOKAHEAD).toInt(),
+            Math.floor(player.y).toInt(),
+            Math.floor(player.z + sin(radians) * GODBRIDGE_LOOKAHEAD).toInt(),
+        )
+        if (!isSupported(player.blockPosition().below()) && !isSupported(ahead.below())) {
+            onRightSide = !onRightSide
+        }
+
+        return Rotation(facingBack + if (onRightSide) 45f else -45f, GODBRIDGE_PITCH)
+    }
+
+    /**
+     * Clicks whatever the crosshair is on, but only when doing so fills [support].
+     *
+     * The stance picks the face, not us, so the guard is on the outcome instead: a click that would
+     * put the block anywhere other than where the route wants it is simply not sent.
+     */
+    private fun clickWhateverFills(support: BlockPos): Boolean {
+        val trace = traceFromPlayer(
+            rotation = RotationManager.serverRotation,
+            block = ClipContext.Block.OUTLINE,
+        )
+        if (trace.type != HitResult.Type.BLOCK) return false
+        if (trace.blockPos.relative(trace.direction) != support) return false
+
+        val slot = NavHotbar.buildingBlock() ?: return false
+        SilentHotbar.selectSlotSilently(owner, slot, SLOT_RESET_TICKS)
+        doPlacement(trace, hand = slot.useHand, swingMode = SwingMode.DO_NOT_HIDE)
+
+        return isSupported(support)
+    }
+
+    /** Would the next tick take the body off the edge it is standing on? */
+    private fun isSteppingOffNextTick(): Boolean =
+        PlayerSimulationCache.getSimulationForLocalPlayer().getSnapshotAt(1).clipLedged
+
+    /**
+     * How far past the edge of [anchor] the body has backed, in blocks. Negative before the edge.
+     *
+     * Measured from the route's own anchor rather than from whichever block the player's
+     * coordinates currently fall in — that one changes exactly when we start to overhang, which is
+     * the moment this has to stay still.
+     */
+    private fun overhangPast(anchor: BlockPos, support: BlockPos): Double {
+        val stepX = support.x - anchor.x
+        val stepZ = support.z - anchor.z
+        val travelled = (player.x - (anchor.x + 0.5)) * stepX + (player.z - (anchor.z + 0.5)) * stepZ
+        return travelled - 0.5
+    }
+
+    /**
+     * Sets the keys that move towards a point, without asking for a rotation of its own.
+     *
+     * For the manoeuvres that aim at something other than where they are going — a bridge looking
+     * back at a face, a pillar looking down at its own feet. The keys are still chosen by trying
+     * them, because the reason to be walking somewhere precisely is exactly when guessing at the
+     * keys is least affordable.
+     */
+    private fun walkTowards(event: MovementInputEvent, point: Vec3, sprinting: Boolean = false) {
+        steeredInput = if (player.isPassenger) {
+            val relative = point.subtract(player.position())
+            val degrees = getDegreesRelativeToView(relative, player.yRot)
+            getDirectionalInputForDegrees(event.directionalInput, degrees, deadAngle = 0f)
+        } else {
+            NavSteering.bestInput(player.position(), point, sprinting, steeredInput)
+        }
+        event.directionalInput = steeredInput
+    }
+
+    /**
+     * Walks onto a spot precisely, and then stands still on it.
+     *
+     * For the two things a route does that a block boundary decides: filling the cell under one's
+     * own feet, and dropping into a hole one block wide. Arrival is measured at 0.55 blocks, which
+     * is deliberately generous for walking and hopeless for these — at that distance a third of the
+     * hitbox is over the neighbouring block, which is enough to be standing on it.
+     *
+     * The last fraction of a block is coasted rather than walked, because a body steered at a point
+     * it is already on top of dances around it: friction takes a tenth of the speed each tick and
+     * gets there on its own.
+     */
+    private fun settleOver(event: MovementInputEvent, point: Vec3) {
+        if (horizontalDistanceTo(point) < COLUMN_SETTLE_RADIUS) {
+            releaseInput(event)
+            return
+        }
+        walkTowards(event, point)
+        wantSprint = false
+    }
+
+    /**
+     * Would a jump from here, with nothing held, come back down with the whole body inside [column]?
+     *
+     * One question in place of two badly chosen thresholds. It is false while the body is still
+     * approaching the column, and false while it is over the column but carrying enough speed to be
+     * taken out of it before it lands — which is the same thing the jump has to be sure of, asked of
+     * the physics that will decide it.
+     *
+     * "Inside" is asked of the body and not of the point between its feet, which is the mistake the
+     * first version of this made: a position test of `floor(x) == column.x` is satisfied a hair from
+     * the boundary, with a third of the hitbox on the neighbouring block — which is the exact state
+     * being guarded against, so the guard passed precisely when it was needed.
+     */
+    private fun jumpWouldComeBackDownOver(column: BlockPos): Boolean {
+        val simulation = SimulatedPlayer.fromClientPlayer(
+            SimulatedPlayer.SimulatedPlayerInput(
+                DirectionalInput.NONE,
+                jumping = true,
+                sprinting = false,
+                sneaking = false,
+            ),
+        )
+
+        repeat(JUMP_SIMULATION_TICKS) {
+            simulation.tick()
+            if (!simulation.onGround) return@repeat
+            return isBodyWithin(column, simulation.pos)
+        }
+        return false
+    }
+
+    /** How far the body is from the middle of a block, rounded for the trace. */
+    private fun offsetFrom(column: BlockPos): String {
+        val dx = player.x - (column.x + 0.5)
+        val dz = player.z - (column.z + 0.5)
+        return String.format("%.2f", sqrt(dx * dx + dz * dz))
+    }
+
+    /**
+     * Is the whole hitbox inside this one block's footprint?
+     *
+     * A body is 0.6 across and a block is 1.0, so there is a fifth of a block of daylight either
+     * side of the middle and no more. Every manoeuvre that fills, enters or stands on a single cell
+     * needs this rather than "which block is the midpoint in".
+     */
+    private fun isBodyWithin(column: BlockPos, position: Vec3): Boolean =
+        abs(position.x - (column.x + 0.5)) <= COLUMN_FIT_RADIUS &&
+            abs(position.z - (column.z + 0.5)) <= COLUMN_FIT_RADIUS
+
+    /**
+     * The click that turns the side of [anchor] into a block at [support], or null when the two are
+     * not neighbours to build between.
+     *
+     * Aimed a little below the middle of the face: high enough to clear the lip we are leaning over,
+     * low enough that the ray lands squarely on the face rather than grazing its top edge.
+     */
+    private fun bridgePlacement(anchor: BlockPos, support: BlockPos): BridgePlacement? {
+        if (anchor.y != support.y) return null
+        val stepX = support.x - anchor.x
+        val stepZ = support.z - anchor.z
+        if (Math.abs(stepX) + Math.abs(stepZ) != 1) return null
+        if (!isSupported(anchor)) return null
+
+        val face = Direction.getApproximateNearest(stepX.toDouble(), 0.0, stepZ.toDouble())
+        val hit = Vec3(
+            anchor.x + 0.5 + stepX * 0.5,
+            anchor.y + FACE_AIM_HEIGHT,
+            anchor.z + 0.5 + stepZ * 0.5,
+        )
+
+        return BridgePlacement(anchor, face, hit, Rotation.lookingAt(hit, player.eyePosition))
+    }
+
+    /** A hand-built placement: which block to click, on which face, and where exactly. */
+    private class BridgePlacement(
+        val block: BlockPos,
+        val face: Direction,
+        val hit: Vec3,
+        val rotation: Rotation,
+    )
+
+    /** Does the server's view of where we are looking actually land on that face? */
+    private fun isLookingAt(placement: BridgePlacement): Boolean {
+        val trace = traceFromPlayer(
+            rotation = RotationManager.serverRotation,
+            block = ClipContext.Block.OUTLINE,
+        )
+        return trace.type == HitResult.Type.BLOCK &&
+            trace.blockPos == placement.block &&
+            trace.direction == placement.face
+    }
+
+    /** Clicks the face. Returns true once the gap has a floor. */
+    private fun commitBridge(placement: BridgePlacement, support: BlockPos): Boolean {
+        val slot = NavHotbar.buildingBlock() ?: return false
+        SilentHotbar.selectSlotSilently(owner, slot, SLOT_RESET_TICKS)
+
+        doPlacement(
+            BlockHitResult(placement.hit, placement.face, placement.block, false),
+            hand = slot.useHand,
+            swingMode = SwingMode.DO_NOT_HIDE,
+        )
+        return isSupported(support)
+    }
+
+    /** Is there something at this position to stand on? */
+    private fun isSupported(pos: BlockPos): Boolean {
+        val state = pos.state ?: return false
+        return !state.isAir && !state.canBeReplaced()
+    }
+
+    /**
+     * Is the placement worth sending yet?
+     *
+     * Waiting for the server to see us looking at the face is what puts the block where the route
+     * asked rather than wherever the old rotation pointed. But the wait cannot be unbounded: a
+     * rotation held by something else, or a face the trace disagrees about, would otherwise stop the
+     * route dead. After a few ticks we click anyway — a placement the server may argue with beats a
+     * player standing still.
+     */
+    private fun isReadyToPlace(target: BlockPlacementTarget): Boolean =
+        isAimedAtPlacement(target) || moveTicks >= AIM_WAIT_TICKS
+
+    /**
+     * Would a click land on the face we intend, as the server currently sees us?
+     *
+     * Asked of [RotationManager.serverRotation] rather than of the angles we requested, because
+     * that is the rotation the placement will be judged against — the one already on the wire. A
+     * rotation that is still swinging towards the block resolves the click against whatever it
+     * passes over on the way, and the block appears there instead.
+     */
+    private fun isAimedAtPlacement(target: BlockPlacementTarget): Boolean =
+        target.doesCrosshairTargetMatchRequirements(
+            traceFromPlayer(rotation = RotationManager.serverRotation, block = ClipContext.Block.OUTLINE),
+        )
 
     /**
      * Mines [pos] until it is gone. Returns true once the way is clear.
@@ -458,14 +966,19 @@ class GroundExecutor(
         return other != pos
     }
 
-    /** Places a building block at [pos]. Returns true once something solid is there. */
-    private fun placeBlock(pos: BlockPos): Boolean {
-        val existing = pos.state
-        if (existing != null && !existing.isAir && !existing.canBeReplaced()) return true
-        if (!caps.allowPlace) return false
+    /**
+     * Works out how a block would be placed at [pos], holds the block, and starts turning to it.
+     *
+     * Split from the placement itself on purpose. A face is only worth clicking once the server
+     * agrees we are looking at it, and that takes a few ticks of turning — so the aim is requested
+     * here, every tick, and the click waits for [isAimReached].
+     *
+     * Returns null when there is nothing to place with or nowhere to place from.
+     */
+    private fun aimForPlacement(pos: BlockPos): BlockPlacementTarget? {
+        if (!caps.allowPlace) return null
 
-        val slot = NavHotbar.buildingBlock() ?: return false
-        working = true
+        val slot = NavHotbar.buildingBlock() ?: return null
         SilentHotbar.selectSlotSilently(owner, slot, SLOT_RESET_TICKS)
 
         val target = findBestBlockPlacementTarget(
@@ -476,13 +989,19 @@ class GroundExecutor(
                 stackToPlaceWith = slot.itemStack,
                 PlayerLocationOnPlacement(position = player.position()),
             ),
-        ) ?: return false
+        ) ?: return null
 
         requestRotation(target.rotation)
-        doPlacement(target.blockHitResult, hand = slot.useHand, swingMode = SwingMode.DO_NOT_HIDE)
+        return target
+    }
 
-        val after = pos.state
-        return after != null && !after.isAir && !after.canBeReplaced()
+    /** Clicks the face worked out by [aimForPlacement]. Returns true once the block is there. */
+    private fun commitPlacement(target: BlockPlacementTarget): Boolean {
+        val slot = NavHotbar.buildingBlock() ?: return false
+        val pos = target.blockHitResult.blockPos.relative(target.blockHitResult.direction)
+
+        doPlacement(target.blockHitResult, hand = slot.useHand, swingMode = SwingMode.DO_NOT_HIDE)
+        return isSupported(pos)
     }
 
     /** Block face closest to the eye, so the break packet carries a plausible hit result. */
@@ -507,32 +1026,149 @@ class GroundExecutor(
     /**
      * Points the player at [target] and sets the input that gets them there.
      *
-     * Sprint is withheld on anything but a long, roughly straight run, and forward is released
-     * entirely only for a genuine hairpin taken at speed — braking on gentle turns just stalls.
+     * The choice of keys is made by [NavSteering], which tries them against the client's own physics
+     * rather than picking whichever one points nearest — see there for why the obvious way slides.
+     * What is decided here is everything that needs to know about the *route* rather than about the
+     * body: whether this is a corner to brake into, whether the ground ahead is worth sprinting on,
+     * and which line the body is supposed to be tracking in the first place.
+     *
+     * [from] is the start of that line. Legs are walked, not teleported between, and steering only
+     * at the far end lets a body that has drifted sideways stay drifted for the rest of the leg.
      */
     private fun steer(
         event: MovementInputEvent,
         target: Vec3,
         nextTarget: Vec3? = path.centerAtOrNull(moveIndex + 2),
+        from: Vec3 = path.centerAt(moveIndex),
     ) {
         val position = player.position()
         val relative = target.subtract(position)
         val distance = sqrt(relative.x * relative.x + relative.z * relative.z)
 
-        val degrees = getDegreesRelativeToView(relative, player.yRot)
-        var input = getDirectionalInputForDegrees(event.directionalInput, degrees, deadAngle = STEER_DEAD_ANGLE)
-
         val turn = turnAlignment(relative, target, nextTarget)
         val velocity = velocity()
         val speedSq = velocity.x * velocity.x + velocity.z * velocity.z
 
-        if (turn < HAIRPIN_COS && distance < HAIRPIN_BRAKE_DISTANCE && speedSq > BRAKE_MIN_SPEED * BRAKE_MIN_SPEED) {
-            input = DirectionalInput.NONE
-        }
-        event.directionalInput = input
+        val hairpin = turn < HAIRPIN_COS &&
+            distance < HAIRPIN_BRAKE_DISTANCE &&
+            speedSq > BRAKE_MIN_SPEED * BRAKE_MIN_SPEED
 
-        requestRotation(Rotation(yawToward(relative), 0f))
-        wantSprint = caps.canSprint && distance > SPRINT_MIN_DISTANCE && turn > SPRINT_ALIGN_COS
+        // Coming to a halt takes ground, and a body at sprint speed carries the best part of three
+        // blocks after the key comes up. Anything the route wants done standing still — mining,
+        // building, or simply arriving — has to be braked for before it arrives, not when.
+        val braking = distanceToNextStandstill() <= brakingDistance()
+
+        // Decided before the keys are chosen rather than after, because it changes the answer: a
+        // sprint covers half again as much ground in the ticks the prediction looks at.
+        val sprint = !braking &&
+            !hairpin &&
+            !isApproachingBridge() &&
+            caps.canSprint &&
+            distance > SPRINT_MIN_DISTANCE &&
+            turn > SPRINT_ALIGN_COS
+
+        steeredInput = when {
+            braking || hairpin -> DirectionalInput.NONE
+
+            // A rider's own physics are not what is moving, so simulating them predicts nothing.
+            // A mount is steered the plain way: point the head, hold the key nearest the heading.
+            player.isPassenger -> getDirectionalInputForDegrees(
+                event.directionalInput,
+                getDegreesRelativeToView(relative, player.yRot),
+                deadAngle = STEER_DEAD_ANGLE,
+            )
+
+            else -> NavSteering.bestInput(from, target, sprint, steeredInput)
+        }
+
+        event.directionalInput = steeredInput
+        lookAlongRoute(relative)
+        wantSprint = sprint
+    }
+
+    /**
+     * Points the head some way down the route rather than at the waypoint being walked to.
+     *
+     * A waypoint is a point, and the direction to a point a hand's breadth away is meaningless: the
+     * last few ticks of every leg have the yaw swinging through tens of degrees over nothing, and on
+     * a lattice staircase — where consecutive legs are at right angles — that reads as a character
+     * spinning on the spot. Looking at a point a few blocks along instead gives a heading that turns
+     * as the route turns and is steady everywhere else, which is also simply what a person does.
+     *
+     * The keys are unaffected: they are chosen against the line by [NavSteering], not against the
+     * heading. [relative] is the fallback for the end of the route, where there is nothing further
+     * along to look at.
+     */
+    private fun lookAlongRoute(relative: Vec3) {
+        val ahead = pursuitPointAhead(LOOK_AHEAD_DISTANCE).subtract(player.position())
+        val heading = if (ahead.x * ahead.x + ahead.z * ahead.z > MIN_HEADING_SQ) ahead else relative
+
+        if (heading.x * heading.x + heading.z * heading.z <= MIN_HEADING_SQ) return
+        requestRotation(Rotation(yawToward(heading), 0f))
+    }
+
+    /**
+     * How far the body will still travel if the keys come up now.
+     *
+     * Ground friction takes about nine per cent of the horizontal speed each tick, so the remaining
+     * slide is that speed times roughly ten. Priced a little shorter than the full stop on purpose:
+     * the aim is to arrive at the block rather than to halt one short of it.
+     */
+    private fun brakingDistance(): Double {
+        val velocity = velocity()
+        return sqrt(velocity.x * velocity.x + velocity.z * velocity.z) * BRAKE_SLIDE_PER_SPEED
+    }
+
+    /**
+     * Distance along the route to the next thing that has to be done standing still.
+     *
+     * Mining, building and the end of the journey all need the body stopped where the route said,
+     * and every one of them used to be approached at a sprint and overshot. Only a short way ahead
+     * is examined: past that the answer cannot matter yet, and the route may not even survive.
+     */
+    private fun distanceToNextStandstill(): Double {
+        var total = 0.0
+        var from = player.position()
+
+        val horizon = min(path.size - 1, moveIndex + STOP_LOOKAHEAD)
+        for (index in moveIndex + 1..horizon) {
+            val point = path.centerAt(index)
+            total += sqrt(horizontalDistanceSq(from, point))
+            from = point
+
+            // The move leaving this position is the one that would have to start from a standstill.
+            if (index < path.moveCount && needsStandstill(path.kindAt(index))) return total
+        }
+
+        // Running off the end of the lookahead is only a stop if it is the end of the route.
+        return if (horizon == path.size - 1) total else Double.POSITIVE_INFINITY
+    }
+
+    /**
+     * Moves that have to begin from a standstill.
+     *
+     * Bridging is not among them any more. It wants to be walked into at a steady pace, because the
+     * block goes down in a window that opens as the body crosses the edge — braking to a halt for
+     * every block is both slower and no safer, and it is what made bridging look like a machine
+     * shuffling to a corner. Sprinting into one is still wrong, and that is handled separately.
+     */
+    private fun needsStandstill(kind: Int): Boolean = when (kind) {
+        NavMove.DIG, NavMove.DIG_DOWN, NavMove.DIG_UP, NavMove.PILLAR -> true
+        else -> false
+    }
+
+    /**
+     * Is there a bridge close enough ahead that arriving at a sprint would overshoot its window?
+     *
+     * A sprint crosses the third of a block the placement lives in inside one tick. Walking into it
+     * keeps the timing comfortable without stopping for it.
+     */
+    private fun isApproachingBridge(): Boolean {
+        val horizon = min(path.moveCount - 1, moveIndex + BRIDGE_SPRINT_LOOKAHEAD)
+        for (index in moveIndex..horizon) {
+            if (path.kindAt(index) == NavMove.PLACE) return true
+        }
+        return false
     }
 
     /**
@@ -623,11 +1259,33 @@ class GroundExecutor(
         return path.centerAt(path.size - 1)
     }
 
-    /** Swims toward [target] in three dimensions, which needs pitch as well as yaw. */
+    /**
+     * Swims toward [target] in three dimensions, along the surface wherever the route allows it.
+     *
+     * Vanilla's rule for the swimming pose is asymmetric, and the whole technique lives in that
+     * asymmetry: it *starts* only with the eyes under water, and then *keeps* going as long as any
+     * part of the body is in water. So a crossing dips once to get going and rides the surface
+     * afterwards — full swimming speed with the head out, where the air supply is not being spent.
+     * Swimming the same lake a couple of blocks lower is the same distance at the same speed, and
+     * arrives out of breath.
+     */
     private fun swimToward(event: MovementInputEvent, target: Vec3) {
         val relative = target.subtract(player.position())
         val horizontal = sqrt(relative.x * relative.x + relative.z * relative.z)
-        val pitch = (-Math.toDegrees(atan2(relative.y, horizontal))).toFloat().coerceIn(-90f, 90f)
+        var pitch = (-Math.toDegrees(atan2(relative.y, horizontal))).toFloat().coerceIn(-90f, 90f)
+
+        // Only override the aim when the route is not itself asking us to go down.
+        if (relative.y > -SWIM_DEPTH_EPSILON) {
+            if (!player.isSwimming) {
+                // The one dip that starts the pose.
+                pitch = max(pitch, SUBMERGE_PITCH)
+            } else if (player.isUnderWater) {
+                // Back up to the surface, still swimming, no longer breathing water.
+                pitch = min(pitch, SURFACE_PITCH)
+                event.jump = true
+            }
+        }
+
         requestRotation(Rotation(yawToward(relative), pitch))
 
         val degrees = getDegreesRelativeToView(relative, player.yRot)
@@ -659,6 +1317,17 @@ class GroundExecutor(
         wantSprint = false
     }
 
+    /**
+     * Asks for a rotation that has to be there now rather than eventually.
+     *
+     * Only for building against a face — see [withoutSmoothing]. Everywhere else the owner's
+     * humanised aiming is exactly what is wanted.
+     */
+    private fun requestRotationInstantly(rotation: Rotation) {
+        val target = rotations.toRotationTarget(rotation, considerInventory = false)
+        RotationManager.setRotationTarget(target.withoutSmoothing(), Priority.IMPORTANT_FOR_USAGE_1, owner)
+    }
+
     private fun requestRotation(rotation: Rotation) {
         val target = rotations.toRotationTarget(rotation, considerInventory = false)
 
@@ -669,7 +1338,7 @@ class GroundExecutor(
         // rotation hidden without touching input, which is what a boat needs.
         if (player.vehicle is AbstractBoat) {
             RotationManager.setRotationTarget(
-                withCorrection(target, MovementCorrection.STRICT),
+                target.withCorrection(MovementCorrection.STRICT),
                 Priority.IMPORTANT_FOR_USAGE_1,
                 owner,
             )
@@ -685,31 +1354,13 @@ class GroundExecutor(
             !target.movementCorrection.usesVisibleCamera()
 
         val effective = if (needsVisibleCamera) {
-            withCorrection(target, MovementCorrection.CHANGE_LOOK)
+            target.withCorrection(MovementCorrection.CHANGE_LOOK)
         } else {
             target
         }
 
         RotationManager.setRotationTarget(effective, Priority.IMPORTANT_FOR_USAGE_1, owner)
     }
-
-    /**
-     * The same target under a different movement correction.
-     *
-     * Rebuilt field by field rather than by adding an override to [RotationsValueGroup], because
-     * that method is overridden elsewhere and widening its signature would break those callers for
-     * the sake of one consumer.
-     */
-    private fun withCorrection(target: RotationTarget, correction: MovementCorrection) = RotationTarget(
-        target.rotation,
-        target.entity,
-        target.processors,
-        target.ticksUntilReset,
-        target.resetThreshold,
-        target.considerInventory,
-        correction,
-        target.whenReached,
-    )
 
     // -----------------------------------------------------------------------
     //  Arrival and overshoot
@@ -730,9 +1381,35 @@ class GroundExecutor(
 
     private fun advanceIfArrived(target: Vec3): NavExecStatus {
         if (!hasArrivedAt(target)) return NavExecStatus.RUNNING
+        if (!canStartLegFrom(moveIndex + 1)) return NavExecStatus.RUNNING
         moveIndex++
         resetStuck()
         return if (moveIndex >= path.moveCount) NavExecStatus.FINISHED else NavExecStatus.RUNNING
+    }
+
+    /**
+     * Could the leg after this waypoint actually be started from where the body is standing?
+     *
+     * Arrival is judged with a radius, so "arrived" routinely means standing at the edge of a block
+     * rather than in it. Turning from there is what wedges a player on an inside corner: in a
+     * one-wide corridor — which is what a dug route is — the turn begins while half the hitbox is
+     * still in the block behind, and that half meets the corner. The body then grinds along the
+     * wall while the executor insists it is walking.
+     *
+     * So the next leg has to be clear from here before we commit to it; otherwise we keep walking
+     * into the block we are in, which puts the body in the middle where the turn fits.
+     *
+     * Only asked of level walking legs, and only on foot. A jump, a drop, a dig or a placement is
+     * driven by its own rules and has no reason to present a clear straight line at all.
+     */
+    private fun canStartLegFrom(index: Int): Boolean {
+        if (index >= path.moveCount) return true
+        if (!isOnGround()) return true
+
+        val kind = path.kindAt(index)
+        if (kind != NavMove.WALK && kind != NavMove.DIAGONAL) return true
+
+        return isStraightWalkable(player.position(), path.centerAt(index + 1), path.yAt(index + 1))
     }
 
     private fun hasArrivedAt(target: Vec3): Boolean {
@@ -761,7 +1438,12 @@ class GroundExecutor(
             if (kind != NavMove.WALK && kind != NavMove.DIAGONAL) return
 
             val target = path.centerAt(moveIndex + 1)
-            val passed = hasArrivedAt(target) || hasOvershot(target) || isNextWaypointCloser()
+            // Momentum past a waypoint is a fact and skipping it is right regardless; merely being
+            // near one is not, and committing to the next leg from the edge of a block is how a
+            // turn clips the corner.
+            val passed = hasOvershot(target) ||
+                isNextWaypointCloser() ||
+                (hasArrivedAt(target) && canStartLegFrom(moveIndex + 1))
             if (!passed) return
             moveIndex++
             resetStuck()
@@ -777,8 +1459,14 @@ class GroundExecutor(
         }
 
         val position = player.position()
-        return horizontalDistanceSq(position, path.centerAt(moveIndex + 2)) <
-            horizontalDistanceSq(position, path.centerAt(moveIndex + 1))
+        val next = path.centerAt(moveIndex + 2)
+        if (horizontalDistanceSq(position, next) >= horizontalDistanceSq(position, path.centerAt(moveIndex + 1))) {
+            return false
+        }
+
+        // Nearer is not the same as reachable. Round the inside of a corner the next waypoint is
+        // nearer while the line to it runs through the corner block.
+        return canStartLegFrom(moveIndex + 1)
     }
 
     private fun horizontalDistanceSq(from: Vec3, to: Vec3): Double {
@@ -827,10 +1515,13 @@ class GroundExecutor(
     private fun updateStuckDetection(): NavExecStatus {
         val position = player.position()
 
-        // Mining and building legitimately stand still; that is not being stuck.
+        // Mining and building legitimately stand still, so the position-based detector has nothing
+        // to say about them — but standing still for ever is still failure, which is what the move
+        // deadline below is for.
         if (working) {
-            resetStuck()
-            return NavExecStatus.RUNNING
+            stuckTicks = 0
+            lastPosition = position
+            return moveDeadline()
         }
 
         if (position.distanceToSqr(lastPosition) < STUCK_MOVEMENT_EPSILON) {
@@ -850,11 +1541,30 @@ class GroundExecutor(
         val dz = target.z - position.z
         if (dx * dx + dz * dz > DRIFT_LIMIT * DRIFT_LIMIT) return NavExecStatus.NEEDS_REPLAN
 
-        return NavExecStatus.RUNNING
+        return moveDeadline()
+    }
+
+    /**
+     * Abandons a move that has taken far longer than any move of its kind should.
+     *
+     * The catch-all for getting nowhere while still technically doing something: landing a drop just
+     * outside its landing radius, mining a block that will not break, scraping along a wall towards
+     * a waypoint the body cannot reach. None of those look like being stuck, and all of them mean
+     * the plan is wrong.
+     */
+    private fun moveDeadline(): NavExecStatus {
+        val limit = when (path.kindAt(moveIndex)) {
+            // Mining is genuinely slow, and how slow depends on the tool and the block.
+            NavMove.DIG, NavMove.DIG_DOWN, NavMove.DIG_UP -> DIG_DEADLINE_TICKS
+            NavMove.PILLAR, NavMove.PLACE -> BUILD_DEADLINE_TICKS
+            else -> MOVE_DEADLINE_TICKS
+        }
+        return if (moveTicks > limit) NavExecStatus.NEEDS_REPLAN else NavExecStatus.RUNNING
     }
 
     private fun resetStuck() {
         stuckTicks = 0
+        moveTicks = 0
         lastPosition = player.position()
     }
 
@@ -868,10 +1578,22 @@ class GroundExecutor(
         if (!breathing) {
             if (!underwater || player.airSupply > AIR_LOW_THRESHOLD) return false
             breathing = true
+            breathTicks = 0
+            bestAir = player.airSupply
         }
         if (!underwater || player.airSupply >= player.maxAirSupply - 1) {
             breathing = false
             return false
+        }
+
+        // Swimming up only works when there is somewhere up to go. Under a ceiling — an underwater
+        // tunnel, a flooded cave — this presses jump into rock until the player drowns, so the one
+        // thing it must not do is keep at it silently.
+        if (player.airSupply > bestAir) {
+            bestAir = player.airSupply
+            breathTicks = 0
+        } else {
+            breathTicks++
         }
 
         requestRotation(Rotation(player.yRot, -90f))
@@ -881,6 +1603,9 @@ class GroundExecutor(
         working = true
         return true
     }
+
+    /** Are we out of air and getting no closer to any? */
+    private fun isDrowningInPlace(): Boolean = breathTicks > BREATH_DEADLINE_TICKS
 
     private companion object {
         /** Horizontal distance at which a waypoint counts as reached. */
@@ -896,6 +1621,56 @@ class GroundExecutor(
         const val STUCK_TICKS_LIMIT = 40
         const val STUCK_MOVEMENT_EPSILON = 0.01
 
+        /**
+         * Ticks a single placement may take before the route is called wrong.
+         *
+         * Generous — a placement waits on a rotation that may be smoothed over a second, and on a
+         * jump — but finite, because building is exactly where standing still looks like working.
+         */
+        const val BUILD_DEADLINE_TICKS = 60
+
+        /**
+         * Ticks to wait for the rotation to arrive before placing anyway.
+         *
+         * Short. The wait buys the block landing on the face the route chose; it is not worth a
+         * stalled route when something else is holding the rotation.
+         */
+        const val AIM_WAIT_TICKS = 10
+
+        /** Any ordinary move — a step, a jump, a drop — that takes three seconds has gone wrong. */
+        const val MOVE_DEADLINE_TICKS = 60
+
+        /** The godbridge's pitch. Not a round number, and not one to round. */
+        const val GODBRIDGE_PITCH = 75.7f
+
+        /** How far ahead the stance looks when deciding which diagonal reaches the face. */
+        const val GODBRIDGE_LOOKAHEAD = 0.6
+
+        /**
+         * Overhang at which the safety sneak comes on, in blocks before the edge.
+         *
+         * A third of a block of margin: sneak has to be held on the tick the movement is applied,
+         * and backing out at a walk covers about a fifth of a block in one. Earlier than this only
+         * costs speed, later is a step into the gap.
+         */
+        const val SNEAK_FROM_OVERHANG = -0.35
+
+        /**
+         * Height on the side face the bridge aims at, above the block's own base.
+         *
+         * Below the middle. Higher grazes the lip we are leaning over and lands on the top face
+         * instead — which is how a bridge turns into a block placed beside the player.
+         */
+        const val FACE_AIM_HEIGHT = 0.35
+
+        /**
+         * Mining is allowed ten seconds.
+         *
+         * Long enough for a bare hand on stone, which is the slowest thing a route plans for; a
+         * block that has not given way by then is one the plan was wrong about.
+         */
+        const val DIG_DEADLINE_TICKS = 200
+
         /** Only skip a waypoint we are still near; otherwise we would skip the whole route. */
         const val OVERSHOOT_MAX_DISTANCE = 2.0
 
@@ -905,14 +1680,25 @@ class GroundExecutor(
         /** Momentum may carry us this far past a landing column before the drop counts as botched. */
         const val DROP_LANDING_RADIUS = 2.2
 
-        /** Waypoints of a level run to consider merging into one straight line. */
-        const val MAX_LOOKAHEAD = 12
+        /**
+         * Ticks the line to a latched run target may fail its check before it is given up.
+         *
+         * The failure this rides out is a sampling one — a hitbox corner passing over a drop for a
+         * tick or two as the body crosses a block boundary. A wall does not go away again, so a
+         * fifth of a second costs a brush against it and buys a steady heading everywhere else.
+         */
+        const val RUN_LATCH_GRACE = 4
 
-        /** Spacing of line-of-sight samples along a smoothed segment, in blocks. */
-        const val SMOOTHING_SAMPLE_STEP = 0.4
+        /**
+         * How far down the route the head looks, in blocks.
+         *
+         * Far enough that arriving at a waypoint barely moves it, near enough that a corner is
+         * turned into rather than anticipated out of existence.
+         */
+        const val LOOK_AHEAD_DISTANCE = 3.0
 
-        /** Half-width of the player hitbox, so smoothing checks the corners it can clip. */
-        val CORNER_OFFSETS = doubleArrayOf(-0.31, 0.31)
+        /** Below this, a heading vector is shorter than the noise in the position that made it. */
+        const val MIN_HEADING_SQ = 0.04
 
         /** Below this speed the velocity direction is noise, not travel. */
         const val OVERSHOOT_MIN_SPEED = 0.08
@@ -929,16 +1715,87 @@ class GroundExecutor(
         /** Releasing forward below sprint speed stalls rather than brakes. */
         const val BRAKE_MIN_SPEED = 0.17
 
-        const val STEER_DEAD_ANGLE = 15.0f
+        /**
+         * Blocks of slide per block-per-tick of speed once the keys come up.
+         *
+         * Ground friction leaves about ninety-one per cent of the speed each tick, so the full
+         * slide is a little over ten times it — nearly three blocks from a sprint. Seven is used
+         * here rather than ten because the goal is to arrive at the block with almost nothing left,
+         * not to stop short of it and then creep the rest of the way.
+         */
+        const val BRAKE_SLIDE_PER_SPEED = 7.0
 
-        /** Jump this close to the step so the hitbox clears it. */
+        /** Nodes ahead to look for something that has to be done standing still. */
+        const val STOP_LOOKAHEAD = 24
+
+        /** Nodes ahead a bridge suppresses sprinting from. */
+        const val BRIDGE_SPRINT_LOOKAHEAD = 3
+
+        /**
+         * Heading error tolerated before the input is changed to correct it, in degrees.
+         *
+         * Tight. The eight keyboard directions already quantise the answer to within a couple of
+         * dozen degrees, and adding a wide dead band on top means small errors are not corrected at
+         * all — they accumulate until the body is off the line, then snap back. On open ground that
+         * reads as weaving; on a one-block ledge it reads as falling off.
+         */
+        const val STEER_DEAD_ANGLE = 5.0f
+
+        /** No jump for a step further away than this, whatever the simulation says. */
         const val ASCEND_JUMP_DISTANCE = 1.2
 
-        /** Take off while there is still gap left to clear. */
-        const val PARKOUR_MIN_JUMP_DISTANCE = 1.0
+        /**
+         * Furthest the middle of a 0.6-wide body can be from the middle of a block and still be
+         * entirely on it. Half a block less half a body.
+         */
+        const val COLUMN_FIT_RADIUS = 0.2
+
+        /**
+         * How near the middle of a block the settling walk aims to stop.
+         *
+         * Inside [COLUMN_FIT_RADIUS] with a little to spare, so a tick of coasting does not put the
+         * body back outside it. Tighter would be dancing on the spot.
+         */
+        const val COLUMN_SETTLE_RADIUS = 0.15
+
+        /** Blocks below the lip at which a dug hole counts as entered rather than stood beside. */
+        const val DIG_DOWN_ENTERED = 0.3
+
+        /**
+         * Ticks spent walking onto a spot before the manoeuvre goes ahead from where it is.
+         *
+         * A second. Getting it right is worth waiting for and is not worth waiting for forever: if
+         * the body cannot settle on the block in that time something else is wrong with the plan,
+         * and a placement made from slightly the wrong place at least ends the move — after which
+         * the drift and deadline checks can have their say.
+         */
+        const val SETTLE_PATIENCE = 20
+
+        /**
+         * Ticks of jump to simulate before giving up on it landing anywhere useful.
+         *
+         * A sprint jump is airborne for about twelve; the rest is margin for one that starts from a
+         * height and comes down further away.
+         */
+        const val JUMP_SIMULATION_TICKS = 24
+
+        /** How near the landing has to be to the block we aimed at, horizontally. */
+        const val JUMP_LANDING_RADIUS = 0.75
+
+        /** And how near in height, so landing on something else entirely does not count. */
+        const val JUMP_LANDING_HEIGHT = 0.6
 
         /** Rise threshold before adding jump while swimming upward. */
         const val SWIM_RISE_THRESHOLD = 0.3
+
+        /** Below this the route is genuinely taking us down, and the surface rules stand aside. */
+        const val SWIM_DEPTH_EPSILON = 0.5
+
+        /** Nose-down attitude for the one dip that starts the swimming pose. */
+        const val SUBMERGE_PITCH = 30f
+
+        /** Nose-up attitude that brings the head back out while the pose carries on. */
+        const val SURFACE_PITCH = -20f
 
         /** Close enough to the heading that steering further would just weave. */
         const val BOAT_ALIGNED_DEGREES = 3.0f
@@ -966,6 +1823,15 @@ class GroundExecutor(
 
         /** Surface once under three seconds of air remain. */
         const val AIR_LOW_THRESHOLD = 60
+
+        /**
+         * Ticks of swimming upward with nothing to show for it before the route is blamed.
+         *
+         * Short, because the whole budget is short: surfacing begins with three seconds of air in
+         * hand. A second and a half of rising without gaining any of it back means there is a
+         * ceiling, and the answer to a ceiling is a different route rather than more jumping.
+         */
+        const val BREATH_DEADLINE_TICKS = 30
 
         const val SLOT_RESET_TICKS = 4
     }

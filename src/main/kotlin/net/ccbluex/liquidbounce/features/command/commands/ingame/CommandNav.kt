@@ -31,7 +31,9 @@ import net.ccbluex.liquidbounce.utils.navigation.pathing.world.NavWorld
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.ccbluex.liquidbounce.utils.navigation.pathing.NavService
 import net.ccbluex.liquidbounce.utils.navigation.pathing.NavStatus
+import net.ccbluex.liquidbounce.utils.navigation.pathing.exec.NavFireworks
 import net.ccbluex.liquidbounce.utils.navigation.pathing.goal.GoalBlock
+import net.ccbluex.liquidbounce.utils.navigation.pathing.hier.NavSectionGraph
 import net.minecraft.core.BlockPos
 
 /**
@@ -42,6 +44,8 @@ import net.minecraft.core.BlockPos
  * .nav goto <x> <y> <z>
  * .nav stop
  * .nav info            status and search statistics
+ * .nav probe <x> <y> <z>   what the planner sees at a position
+ * .nav fly <x> <y> <z>     whether a journey would be flown, and why not
  * ```
  */
 object CommandNav : Command.Factory {
@@ -54,6 +58,35 @@ object CommandNav : Command.Factory {
         .subcommand(stopSubcommand())
         .subcommand(infoSubcommand())
         .subcommand(probeSubcommand())
+        .subcommand(flySubcommand())
+        .build()
+
+    /**
+     * Reports whether a journey would be flown, and why not when it would not.
+     *
+     * A refused flight is silent by design — the request falls back to walking — so from the ground
+     * "it will not fly there" looks exactly like "it cannot go there". This asks the router and the
+     * glide planner directly and plans nothing.
+     */
+    private fun flySubcommand() = CommandBuilder
+        .begin("fly")
+        .parameter(coordinate("x"))
+        .parameter(coordinate("y"))
+        .parameter(coordinate("z"))
+        .handler {
+            val target = when {
+                args.size >= 3 -> BlockPos(args[0] as Int, args[1] as Int, args[2] as Int)
+                else -> NavService.crosshairBlock() ?: run {
+                    chat(markAsError("Usage: .nav fly [x y z], or look at a block"), command)
+                    return@handler
+                }
+            }
+
+            chat("§b[Nav] §7flight to §f${target.x} ${target.y} ${target.z}")
+            for (line in NavService.explainFlight(target, ModuleNav.buildCaps())) {
+                chat("§b[Nav] §7  $line")
+            }
+        }
         .build()
 
     /**
@@ -168,8 +201,8 @@ object CommandNav : Command.Factory {
             chat("§b[Nav] §7status §f${NavService.status}")
             NavService.currentGoal?.let { chat("§b[Nav] §7goal §f${it.describe()}") }
 
-            // Settings come from the Nav module, not the old PathFinder one. Showing them here
-            // makes that obvious instead of leaving "why won't it dig" to be guessed at.
+            // What a route would actually be planned under, spelled out — otherwise "why won't it
+            // dig" is a question that can only be answered by reading the module's settings.
             val caps = ModuleNav.buildCaps()
             fun flag(name: String, on: Boolean) = if (on) "§a$name" else "§8$name"
             chat(
@@ -180,7 +213,9 @@ object CommandNav : Command.Factory {
                     flag("place", caps.allowPlace),
                     flag("swim", caps.allowSwim),
                     flag("falldmg", caps.allowFallDamage),
+                    flag("elytra", caps.allowElytra),
                 ).joinToString("§7, ") + "§7 · blocks §f${caps.placeableBlocks}" +
+                    "§7 · rockets §f${caps.fireworks}" +
                     "§7 · break §f%.0f§7 ticks/hardness".format(caps.breakTicksPerHardness),
             )
 
@@ -195,15 +230,40 @@ object CommandNav : Command.Factory {
                     ),
             )
 
+            val flight = NavService.currentFlight
+            if (flight != null) {
+                chat(
+                    "§b[Nav] §7flight §f${flight.waypoints.size}§7 points, §f%.0f§7 blocks, %s§7, %s"
+                        .format(
+                            flight.length,
+                            if (flight.reachedGoal) "§areaches the goal" else "§epartial",
+                            if (flight.enclosed) "§dsearched" else "§bopen sky",
+                        ),
+                )
+                // Distinguishes "the flight never asked for thrust" from "it asked and got none",
+                // which look identical from the ground.
+                chat(
+                    "§b[Nav] §7rockets §f${NavService.rocketsUsed}§7 lit, " +
+                        "§f${NavFireworks.readyCount()}§7 to hand, §f${NavFireworks.count()}§7 carried",
+                )
+            }
+
             val path = NavService.currentPath
-            if (path == null) {
+            if (path == null && flight == null) {
                 chat("§b[Nav] §7no active route")
-            } else {
+            } else if (path != null) {
                 chat(
                     "§b[Nav] §7route §f${path.size}§7 nodes, cost §f%.0f§7 ticks, %s"
                         .format(path.totalCost, if (path.reachedGoal) "§areaches the goal" else "§epartial"),
                 )
                 chat("§b[Nav] §7moves §f${path.describeComposition()}")
+            }
+
+            NavService.lastCorridor?.let { corridor ->
+                chat(
+                    "§b[Nav] §7corridor §f${corridor.points.size}§7 points, §f%.0f§7 blocks · " +
+                        "§f${NavSectionGraph.cachedSections}§7 pockets cached".format(corridor.length),
+                )
             }
 
             NavService.lastSearch?.let { search ->

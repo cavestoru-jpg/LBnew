@@ -65,6 +65,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.backtrack.ModuleB
 import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.ModuleCriticals
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.ModuleCrystalAura
 import net.ccbluex.liquidbounce.features.module.modules.combat.elytratarget.ModuleElytraTarget
+import net.ccbluex.liquidbounce.features.module.modules.combat.spearelytratarget.ModuleSpearElytraTarget
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura
 import net.ccbluex.liquidbounce.features.module.modules.combat.tpaura.ModuleTpAura
 import net.ccbluex.liquidbounce.features.module.modules.combat.velocity.ModuleVelocity
@@ -122,6 +123,7 @@ import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleItemScroller
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleMacros
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleMiddleClickAction
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleNotifier
+import net.ccbluex.liquidbounce.features.module.modules.misc.ModulePvpHelper
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModulePacketLogger
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleSpammer
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleTargetLock
@@ -150,7 +152,6 @@ import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleNoJumpDel
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleNoPose
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleNoPush
 import net.ccbluex.liquidbounce.features.module.modules.movement.nav.ModuleNav
-import net.ccbluex.liquidbounce.features.module.modules.movement.pathfinder.ModulePathFinder
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleParkour
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleSafeWalk
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleSneak
@@ -571,12 +572,14 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleItemScroller,
             ModuleBetterChat,
             ModuleElytraTarget,
+            ModuleSpearElytraTarget,
             ModuleMacros,
             ModuleMiddleClickAction,
             ModuleInventoryTracker,
             ModuleNameProtect,
             ModuleTextFieldProtect,
             ModuleNotifier,
+            ModulePvpHelper,
             ModuleSpammer,
             ModuleAutoAccount,
             ModuleTeams,
@@ -635,7 +638,6 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleSpider,
             ModuleTargetStrafe,
             ModuleAnchor,
-            ModulePathFinder,
             ModuleNav,
 
             // Player

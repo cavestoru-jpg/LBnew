@@ -229,25 +229,107 @@ class GroundPlanner(
         }
     }
 
+    /**
+     * Swimming, which happens on the surface and nowhere else.
+     *
+     * Vanilla starts the swimming pose with the eyes under water and keeps it while any part of the
+     * body is in water, so a crossing dips once and is then swum along the top at full speed for no
+     * air at all. That makes a submerged route strictly worse than a surface one — same distance,
+     * same speed, and a drowning clock running — so the search is not offered it. Depth belongs to
+     * the single dip the executor makes to get going, not to the plan.
+     *
+     * A swimmer who is already under, having fallen in or waded off a shelf, gets exactly one move:
+     * upward. That is how they rejoin the surface, and it is the only reason to be down there.
+     */
     private fun addSwimMoves(x: Int, y: Int, z: Int, out: NavEdgeBuffer) {
-        for (direction in NavMove.CARDINALS) {
-            val nx = x + NavMove.OFFSET_X[direction]
-            val nz = z + NavMove.OFFSET_Z[direction]
-            if (!bodyFits(nx, y, nz)) continue
-            out.add(pack(nx, y, nz), swimCost(nx, y, nz), NavMove.encode(NavMove.SWIM, direction))
+        if (!isSurfaceWater(x, y, z)) {
+            if (bodyFits(x, y + 1, z)) {
+                out.add(pack(x, y + 1, z), swimCost(x, y + 1, z), NavMove.encode(NavMove.SWIM, NavMove.VERTICAL))
+            }
+            return
         }
 
-        // Surfacing and diving. Both are ordinary swims, just along the vertical axis.
-        if (bodyFits(x, y + 1, z)) {
-            out.add(pack(x, y + 1, z), swimCost(x, y + 1, z), NavMove.encode(NavMove.SWIM, NavMove.VERTICAL))
+        for (direction in NavMove.CARDINALS) {
+            addSurfaceSwim(x, y, z, direction, diagonal = false, out)
         }
-        if (bodyFits(x, y - 1, z)) {
-            out.add(pack(x, y - 1, z), swimCost(x, y - 1, z), NavMove.encode(NavMove.SWIM, NavMove.VERTICAL))
+
+        // Diagonals matter more in water than on land: a swimmer has no run of level steps for the
+        // executor to smooth into a straight line, so a four-connected lattice is swum exactly as
+        // planned — a staircase across the lake, at nine ticks a block.
+        for (direction in NavMove.DIAGONALS) {
+            val dx = NavMove.OFFSET_X[direction]
+            val dz = NavMove.OFFSET_Z[direction]
+            // The same corner rule as on foot: a body cannot squeeze between two blocks, and being
+            // in water does not make it any thinner.
+            if (!bodyFits(x + dx, y, z) || !bodyFits(x, y, z + dz)) continue
+            addSurfaceSwim(x, y, z, direction, diagonal = true, out)
+        }
+
+        addWadeOutMoves(x, y, z, out)
+    }
+
+    /**
+     * One swim edge in a direction, following the water level up or down a step if it changes.
+     *
+     * Rivers and shorelines are not flat: the surface drops a block over a weir and rises against a
+     * bank, and a swimmer follows it without ever going under. Level first, then either neighbour.
+     */
+    private fun addSurfaceSwim(x: Int, y: Int, z: Int, direction: Int, diagonal: Boolean, out: NavEdgeBuffer) {
+        val nx = x + NavMove.OFFSET_X[direction]
+        val nz = z + NavMove.OFFSET_Z[direction]
+
+        for (rise in SURFACE_STEPS) {
+            val ny = y + rise
+            if (!isSurfaceWater(nx, ny, nz) || !bodyFits(nx, ny, nz)) continue
+
+            val cost = swimCost(nx, ny, nz) * if (diagonal) NavTiming.DIAGONAL_MULTIPLIER else 1.0
+            out.add(pack(nx, ny, nz), cost, NavMove.encode(NavMove.SWIM, direction))
+            return
         }
     }
 
-    private fun swimCost(x: Int, y: Int, z: Int): Double =
-        NavTiming.SWIM_PER_BLOCK + NavCostModel.hazardPenalty(source.navClass(x, y, z), caps)
+    /**
+     * Climbing out onto the bank.
+     *
+     * Without it a route can swim into a lake and never leave it: every other move from a water cell
+     * leads to more water, and walking moves are not generated for a body that is swimming.
+     */
+    private fun addWadeOutMoves(x: Int, y: Int, z: Int, out: NavEdgeBuffer) {
+        for (direction in NavMove.CARDINALS) {
+            val nx = x + NavMove.OFFSET_X[direction]
+            val nz = z + NavMove.OFFSET_Z[direction]
+
+            for (rise in 0..1) {
+                val ny = y + rise
+                if (source.navClass(nx, ny, nz) == NavBlockClass.WATER) continue
+                if (!canOccupy(nx, ny, nz)) continue
+
+                out.add(
+                    pack(nx, ny, nz),
+                    NavTiming.SWIM_PER_BLOCK + enterCost(nx, ny, nz),
+                    NavMove.encode(NavMove.SWIM, direction),
+                )
+                break
+            }
+        }
+    }
+
+    /** Water with something other than more water above it — the layer a swimmer rides. */
+    private fun isSurfaceWater(x: Int, y: Int, z: Int): Boolean =
+        source.navClass(x, y, z) == NavBlockClass.WATER &&
+            source.navClass(x, y + 1, z) != NavBlockClass.WATER
+
+    /**
+     * Cost of swimming into a cell.
+     *
+     * The only submerged cells a route ever contains are the ones on the way back up out of deep
+     * water, and those are still priced for the air they cost.
+     */
+    private fun swimCost(x: Int, y: Int, z: Int): Double {
+        val submerged = source.navClass(x, y + 1, z) == NavBlockClass.WATER
+        val depth = if (submerged) NavCostModel.SUBMERGED_PENALTY else 0.0
+        return NavTiming.SWIM_PER_BLOCK + depth + NavCostModel.hazardPenalty(source.navClass(x, y, z), caps)
+    }
 
     // -----------------------------------------------------------------------
     //  Parkour
@@ -382,7 +464,26 @@ class GroundPlanner(
         if (NavBlockClass.isFluid(navClass) || navClass == NavBlockClass.UNKNOWN) {
             return Double.POSITIVE_INFINITY
         }
+        // Nor is it enough that the block itself is dry: a block is also a wall, and taking it out
+        // opens whatever it was holding back. Lava behind a stone face does not announce itself
+        // until the moment the pick goes through, and by then the tunnel — and the player standing
+        // in it — is where the lava is going.
+        if (touchesFluid(x, y, z)) return Double.POSITIVE_INFINITY
+
         return NavCostModel.breakCost(NavBlockClass.digBucketOf(packed), caps)
+    }
+
+    /**
+     * Does anything wet or molten touch this block?
+     *
+     * All six sides, because a fluid flows down as readily as sideways and the one above is the
+     * worst of them: break the floor of a pool and it comes down the hole.
+     */
+    private fun touchesFluid(x: Int, y: Int, z: Int): Boolean {
+        for (side in FLUID_PROBE) {
+            if (NavBlockClass.isFluid(source.navClass(x + side[0], y + side[1], z + side[2]))) return true
+        }
+        return false
     }
 
     private fun pack(x: Int, y: Int, z: Int): Long = BlockPos.asLong(x, y, z)
@@ -395,5 +496,20 @@ class GroundPlanner(
          * up on a column. Deep enough to find the water at the bottom of a ravine.
          */
         const val MAX_SEARCHED_DROP = 32
+
+        /**
+         * Heights a surface swim edge will look for the water level at, in order of preference.
+         *
+         * Level first, then a step up or down — enough to follow a river over a weir or up against
+         * a bank without ever putting the head under.
+         */
+        val SURFACE_STEPS = intArrayOf(0, 1, -1)
+
+        /** The six sides checked for fluid before a block is allowed to be broken. */
+        val FLUID_PROBE = arrayOf(
+            intArrayOf(1, 0, 0), intArrayOf(-1, 0, 0),
+            intArrayOf(0, 1, 0), intArrayOf(0, -1, 0),
+            intArrayOf(0, 0, 1), intArrayOf(0, 0, -1),
+        )
     }
 }

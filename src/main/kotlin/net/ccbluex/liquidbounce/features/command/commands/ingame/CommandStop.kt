@@ -16,15 +16,15 @@
  * You should have received a copy of the GNU General Public License
  * along with LiquidBounce. If not, see <https://www.gnu.org/licenses/>.
  */
-
 package net.ccbluex.liquidbounce.features.command.commands.ingame
 
 import net.ccbluex.liquidbounce.features.command.Command
 import net.ccbluex.liquidbounce.features.command.builder.CommandBuilder
-import net.ccbluex.liquidbounce.utils.navigation.pathfinder.PathManager
+import net.ccbluex.liquidbounce.utils.client.chat
+import net.ccbluex.liquidbounce.utils.navigation.pathing.NavService
 
 /**
- * Stop the active pathfinder navigation.
+ * Stops whatever the navigation engine is doing.
  */
 object CommandStop : Command.Factory {
 
@@ -33,7 +33,8 @@ object CommandStop : Command.Factory {
             .begin("stop")
             .requiresIngame()
             .handler {
-                PathManager.stop()
+                NavService.stop()
+                chat("§b[Nav] §7Stopped.")
             }
             .build()
 }

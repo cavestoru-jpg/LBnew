@@ -114,6 +114,42 @@ class ElytraPlannerTest {
         assertNotNull(plan(source = unloaded), "unknown air should not block a flight")
     }
 
+    /**
+     * The case the elytra mode exists for: nearly the whole flight is over ground nobody has seen.
+     *
+     * The height map ends at the render distance, so a profile that falls back to its own floor out
+     * there plans a straight line at sea level over terrain that is not at sea level. Holding the
+     * last height that meant something is the only honest answer until the chunks arrive — and they
+     * do arrive, well before the aircraft does, which is what the in-flight rebuild is for.
+     */
+    @Test
+    fun `height is held across ground that has not been received`() {
+        val knownUntil = 200
+        val mountainous: (Int, Int) -> Int = { x, _ -> if (x <= knownUntil) 180 else Int.MIN_VALUE }
+
+        val route = plan(surface = mountainous, to = BlockPos(4000, 70, 0))!!
+
+        val blind = route.waypoints.dropLast(1).filter { it.x > knownUntil + ElytraPlanner.DEFAULT_CLEARANCE }
+        assertTrue(blind.isNotEmpty(), "expected most of a 4000-block flight to be over unknown ground")
+        assertTrue(
+            blind.all { it.y >= 180 + ElytraPlanner.DEFAULT_CLEARANCE },
+            "dropped to ${blind.minOf { it.y }} once the map ran out, below the last known ground at 180",
+        )
+    }
+
+    @Test
+    fun `a dimension with no sky to spare refuses the flight`() {
+        // The Nether: its ground is a hundred blocks under its own roof, so there is no height at
+        // which a blind straight line is safe. Planning one anyway flies into bedrock.
+        val route = ElytraPlanner.planOpenSky(
+            openSky, BlockPos(0, 70, 0), BlockPos(600, 70, 0),
+            surfaceAt = { _, _ -> 110 },
+            ceiling = 128,
+        )
+
+        assertNull(route, "cruise clearance does not fit under the roof")
+    }
+
     @Test
     fun `flying above the nether roof counts as open sky`() {
         // The roof is solid, but a flight held above it has nothing overhead, which is exactly the

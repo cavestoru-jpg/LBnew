@@ -169,13 +169,38 @@ object NavCostModel {
     fun breakCost(digBucket: Int, caps: NavCaps): Double {
         if (!caps.allowBreak) return Double.POSITIVE_INFINITY
         if (digBucket >= NavBlockClass.DIG_UNBREAKABLE) return Double.POSITIVE_INFINITY
+
         val hardness = NavBlockClass.bucketToHardness(digBucket)
-        return max(MIN_BREAK_TICKS, hardness * caps.breakTicksPerHardness)
+        val time = max(MIN_BREAK_TICKS, hardness * caps.breakTicksPerHardness)
+
+        // Time is not the whole price of a block. A good tool goes through dirt in a couple of
+        // ticks — less than a single walking step — so a model that counts only the clock will
+        // cheerfully mine the floor out from under itself rather than step down off it, and tunnel
+        // through a hillside it could have walked round. What that costs is durability and a hole
+        // in someone's world, neither of which a stopwatch measures, so it is charged here.
+        return time + caps.digAversion
     }
 
-    /** Ticks to place one block, or infinity when the route may not place. */
+    /**
+     * Ticks to place one block, or infinity when the route may not place.
+     *
+     * Carries the same surcharge as breaking one, and for the same reason: four ticks of animation
+     * is all the clock sees, so a route will happily bridge over a one-block dip rather than step
+     * down into it and out again. That block came out of somebody's inventory and is now part of
+     * the landscape, and neither of those is free.
+     */
     fun placeCost(caps: NavCaps): Double =
-        if (caps.allowPlace) NavTiming.PLACE else Double.POSITIVE_INFINITY
+        if (caps.allowPlace) NavTiming.PLACE + caps.placeAversion else Double.POSITIVE_INFINITY
+
+    /**
+     * Extra ticks charged for swimming a block with the head under water.
+     *
+     * Not a speed difference — submerged and surface swimming are equally quick — but a cost all
+     * the same, because the submerged one is paid for in air. Two blocks of swimming per block of
+     * depth: enough that a crossing always prefers the surface, and little enough that a route
+     * still ducks under an overhang or down to something it actually wants.
+     */
+    const val SUBMERGED_PENALTY = 6.0
 
     // -----------------------------------------------------------------------
     //  Tuning constants
@@ -202,6 +227,15 @@ object NavCostModel {
     /** Even an instantly-breakable block costs a tick of swing. */
     private const val MIN_BREAK_TICKS = 1.0
 
-    private const val GRAVITY_BLOCKS_PER_SECOND_SQUARED = 9.8
+    /**
+     * Minecraft's gravity, not Earth's.
+     *
+     * A falling body gains about 0.08 blocks per tick each tick, which is 32 blocks per second
+     * squared — over three times the 9.8 this constant used to hold. That mistake made every drop
+     * look about eighty per cent slower than it is, and the cost model reads drops against walking:
+     * a one-block step down was priced at nearly thirteen ticks, so stepping down into a dip and
+     * back out of it cost more than bridging straight over it, and the route bridged.
+     */
+    private const val GRAVITY_BLOCKS_PER_SECOND_SQUARED = 32.0
     private const val TICKS_PER_SECOND = 20.0
 }

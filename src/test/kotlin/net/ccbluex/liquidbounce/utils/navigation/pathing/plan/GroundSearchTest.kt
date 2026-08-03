@@ -92,6 +92,160 @@ class GroundSearchTest {
         )
     }
 
+    @Test
+    fun `a step down is taken rather than the floor mined out from under us`() {
+        // A sharp tool goes through soft ground in less time than a footstep takes, so priced on
+        // the clock alone the shortest way down one block is to mine the one you are standing on.
+        // It is also a wasted tool and a hole in someone's world, which is what the dig aversion is
+        // there to price.
+        val terrain = corridor()
+        // A ledge: the far half of the corridor is a block lower, with a soft floor to stand on.
+        terrain.box(20, floorY, 0, 39, floorY, 6, NavBlockClass.AIR)
+        terrain.box(20, floorY - 1, 0, 39, floorY - 1, 6, NavBlockClass.SOLID_FULL, digBucket = 1)
+
+        val result = search(
+            terrain, diggingCaps(),
+            BlockPos(1, floorY + 1, 3),
+            GoalBlock(BlockPos(38, floorY, 3)),
+        )
+
+        assertEquals(NavSearchOutcome.GOAL, result.outcome)
+        assertTrue(
+            result.moves.none { NavMove.mutatesWorld(NavMove.kindOf(it)) },
+            "should have walked off the ledge: ${kindCounts(result)}",
+        )
+    }
+
+    @Test
+    fun `digging still wins when it is a real shortcut rather than a technicality`() {
+        // The aversion must not turn into a ban: through a hill is still better than round it when
+        // round it is far enough.
+        val terrain = corridor(sizeZ = 3)
+        terrain.box(20, floorY + 1, 0, 21, floorY + 2, 2, NavBlockClass.SOLID_FULL, digBucket = 1)
+
+        val result = search(
+            terrain, diggingCaps(),
+            BlockPos(1, floorY + 1, 1),
+            GoalBlock(BlockPos(38, floorY + 1, 1)),
+        )
+
+        assertEquals(NavSearchOutcome.GOAL, result.outcome)
+        assertTrue(
+            result.moves.any { NavMove.kindOf(it) == NavMove.DIG },
+            "a wall with no way round has to be dug: ${kindCounts(result)}",
+        )
+    }
+
+    @Test
+    fun `a wall with water behind it is left alone`() {
+        // A block is also a dam. Breaking the last dry one lets whatever it was holding back into
+        // the tunnel — and into the player standing in it — which the block's own hardness says
+        // nothing about.
+        val terrain = corridor(sizeZ = 3)
+        terrain.box(20, floorY + 1, 0, 20, floorY + 2, 2, NavBlockClass.SOLID_FULL)
+        terrain.box(21, floorY + 1, 0, 21, floorY + 2, 2, NavBlockClass.WATER)
+
+        val result = search(
+            terrain, diggingCaps(),
+            BlockPos(1, floorY + 1, 1),
+            GoalBlock(BlockPos(38, floorY + 1, 1)),
+        )
+
+        assertNotEquals(
+            NavSearchOutcome.GOAL,
+            result.outcome,
+            "should refuse rather than open the wall into the water: ${kindCounts(result)}",
+        )
+    }
+
+    @Test
+    fun `dry rock is still dug through`() {
+        // The fluid rule must not turn into a ban on mining: the same wall without the water behind
+        // it is an ordinary obstacle.
+        val terrain = corridor(sizeZ = 3)
+        terrain.box(20, floorY + 1, 0, 20, floorY + 2, 2, NavBlockClass.SOLID_FULL)
+
+        val result = search(
+            terrain, diggingCaps(),
+            BlockPos(1, floorY + 1, 1),
+            GoalBlock(BlockPos(38, floorY + 1, 1)),
+        )
+
+        assertEquals(NavSearchOutcome.GOAL, result.outcome)
+        assertTrue(result.moves.any { NavMove.kindOf(it) == NavMove.DIG })
+    }
+
+    @Test
+    fun `a one-block dip is stepped through rather than paved over`() {
+        // Four ticks of swing is all a placement costs on the clock, and stepping down and back up
+        // costs more than that — so a route with blocks in its pocket used to bridge every ditch it
+        // met. The block came out of an inventory and stayed in the landscape, neither of which the
+        // stopwatch can see.
+        val terrain = corridor()
+        terrain.box(20, floorY, 0, 20, floorY, 6, NavBlockClass.AIR)
+        terrain.box(20, floorY - 1, 0, 20, floorY - 1, 6, NavBlockClass.SOLID_FULL)
+
+        val result = search(
+            terrain, NavCaps(allowPlace = true, placeableBlocks = 64),
+            BlockPos(1, floorY + 1, 3),
+            GoalBlock(BlockPos(38, floorY + 1, 3)),
+        )
+
+        assertEquals(NavSearchOutcome.GOAL, result.outcome)
+        assertTrue(
+            result.moves.none { NavMove.mutatesWorld(NavMove.kindOf(it)) },
+            "should have walked down and up again: ${kindCounts(result)}",
+        )
+    }
+
+    @Test
+    fun `a real gap is still bridged`() {
+        // The aversion must not become a ban: where there is no way round, the block goes down.
+        //
+        // Six blocks wide, because a narrower one is not a real gap — the planner jumps anything up
+        // to four, and jumping is both quicker and free.
+        val terrain = corridor(sizeZ = 3)
+        terrain.box(20, floorY, 0, 25, floorY, 2, NavBlockClass.AIR)
+
+        val result = search(
+            terrain, NavCaps(allowPlace = true, placeableBlocks = 64),
+            BlockPos(1, floorY + 1, 1),
+            GoalBlock(BlockPos(38, floorY + 1, 1)),
+        )
+
+        assertEquals(NavSearchOutcome.GOAL, result.outcome)
+        assertTrue(
+            result.moves.any { NavMove.kindOf(it) == NavMove.PLACE },
+            "a gap with nothing under it has to be bridged: ${kindCounts(result)}",
+        )
+    }
+
+    @Test
+    fun `a lake is crossed along its surface rather than through the middle of it`() {
+        // Swimming is the same speed at any depth, so on time alone the search has no reason to
+        // prefer one. Air is the difference: it is only spent with the head under, and a crossing
+        // planned two blocks down arrives out of breath for nothing.
+        val terrain = NavTestTerrain(30, 20, 8)
+        terrain.floor(floorY)
+        terrain.box(0, floorY + 1, 0, 29, floorY + 8, 7, NavBlockClass.WATER)
+
+        val surface = floorY + 8
+        val result = search(
+            terrain, NavCaps(allowSwim = true),
+            BlockPos(1, surface, 3),
+            GoalBlock(BlockPos(28, surface, 3)),
+        )
+
+        assertEquals(NavSearchOutcome.GOAL, result.outcome)
+        for (index in result.path.indices) {
+            assertEquals(
+                surface,
+                BlockPos.getY(result.path[index]),
+                "the crossing dived to ${BlockPos.getY(result.path[index])} instead of staying up",
+            )
+        }
+    }
+
     // -----------------------------------------------------------------------
     //  Walk versus dig, decided by cost alone
     // -----------------------------------------------------------------------
@@ -173,9 +327,13 @@ class GroundSearchTest {
     fun `a slow tool tips the decision back toward walking around`() {
         // Same terrain, same permissions - only the tool differs. The route changes because the
         // cost model actually reflects how long mining will take.
-        val terrain = corridor(sizeX = 40, sizeZ = 7)
-        terrain.box(20, floorY + 1, 0, 20, floorY + 3, 5, NavBlockClass.SOLID_FULL)
-        terrain.box(20, floorY + 1, 6, 20, floorY + 2, 6, NavBlockClass.AIR)
+        //
+        // The way round is deliberately a long one. Every block broken now carries a fixed price
+        // beyond the seconds it takes — see NavCaps.digAversion — so a short detour beats digging
+        // whatever the tool, and it takes a real detour for the tool to be the deciding factor.
+        val terrain = corridor(sizeX = 40, sizeZ = 44)
+        terrain.box(20, floorY + 1, 0, 20, floorY + 3, 42, NavBlockClass.SOLID_FULL)
+        terrain.box(20, floorY + 1, 43, 20, floorY + 2, 43, NavBlockClass.AIR)
 
         val withFastTool = search(
             terrain, NavCaps(allowBreak = true, breakTicksPerHardness = 1.0),

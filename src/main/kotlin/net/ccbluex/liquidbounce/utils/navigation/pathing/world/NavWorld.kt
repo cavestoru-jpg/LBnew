@@ -20,6 +20,7 @@
 package net.ccbluex.liquidbounce.utils.navigation.pathing.world
 
 import net.ccbluex.liquidbounce.utils.block.ChunkScanner
+import net.ccbluex.liquidbounce.utils.navigation.pathing.hier.NavSectionGraph
 import net.minecraft.core.BlockPos
 import net.minecraft.world.level.ChunkPos
 import net.minecraft.world.level.block.state.BlockState
@@ -118,6 +119,19 @@ object NavWorld : ChunkScanner.BlockChangeSubscriber {
     /** Number of cached chunks. */
     val loadedChunkCount: Int get() = chunks.size
 
+    /**
+     * Exclusive upper bound of buildable Y in the current dimension, or [Int.MAX_VALUE] while
+     * nothing has been cached yet.
+     *
+     * Recorded as chunks arrive rather than read from the level, so a planner on the search thread
+     * can ask how much sky there is without touching the client. It is what stops a flight being
+     * planned at a cruising height the dimension does not have — the Nether, whose ground is its
+     * own roof, is the case that matters.
+     */
+    @Volatile
+    var buildCeiling: Int = Int.MAX_VALUE
+        private set
+
     /** Total heap held by dense sections, in bytes. Uniform sections cost nothing. */
     fun denseBytes(): Long = chunks.values.sumOf { it.denseBytes().toLong() }
 
@@ -126,7 +140,9 @@ object NavWorld : ChunkScanner.BlockChangeSubscriber {
     // -----------------------------------------------------------------------
 
     override fun chunkUpdate(chunk: LevelChunk) {
-        chunks[chunk.pos.pack()] = NavChunk.fromLevelChunk(chunk)
+        val navChunk = NavChunk.fromLevelChunk(chunk)
+        chunks[chunk.pos.pack()] = navChunk
+        buildCeiling = navChunk.maxY
     }
 
     override fun recordBlock(pos: BlockPos, state: BlockState, cleared: Boolean) {
@@ -135,14 +151,20 @@ object NavWorld : ChunkScanner.BlockChangeSubscriber {
         val packed = NavBlockClass.classifyCached(state)
         chunk.set(pos.x, pos.y, pos.z, packed)
         chunk.updateSurfaceAfterSet(pos.x, pos.y, pos.z, NavBlockClass.navClassOf(packed))
+        // One block can join or split a whole pocket of standing room, and a stale pocket sends the
+        // coarse layer confidently down a corridor that no longer exists.
+        NavSectionGraph.invalidate(pos.x, pos.y, pos.z)
     }
 
     override fun clearChunk(pos: ChunkPos) {
         chunks.remove(pos.pack())
+        NavSectionGraph.invalidateColumn(pos.x, pos.z)
     }
 
     override fun clearAllChunks() {
         chunks.clear()
+        buildCeiling = Int.MAX_VALUE
+        NavSectionGraph.clear()
     }
 }
 

@@ -25,7 +25,9 @@ import net.ccbluex.liquidbounce.utils.inventory.Slots
 import net.ccbluex.liquidbounce.utils.inventory.findBestToolToMineBlock
 import net.ccbluex.liquidbounce.utils.item.getDestroySpeedWithEnchantment
 import net.ccbluex.liquidbounce.utils.item.isFullBlock
+import net.minecraft.world.entity.EquipmentSlot
 import net.minecraft.world.item.BlockItem
+import net.minecraft.world.item.Items
 import net.minecraft.world.level.block.FallingBlock
 import net.minecraft.world.level.block.state.BlockState
 import kotlin.math.ceil
@@ -62,6 +64,19 @@ object NavHotbar {
         if (stack.isEmpty || !stack.isFullBlock()) return@sumOf 0
         val block = (stack.item as? BlockItem)?.block
         if (block == null || block is FallingBlock) 0 else stack.count
+    }
+
+    /**
+     * Is a wing worn and fit to fly?
+     *
+     * One durability point from breaking counts as no wing at all: taking off on it means the glide
+     * ends the moment it snaps, which is the worst possible moment for it to happen.
+     */
+    fun wearingElytra(): Boolean {
+        if (player.isCreative) return false
+
+        val chest = player.getItemBySlot(EquipmentSlot.CHEST)
+        return chest.item === Items.ELYTRA && !chest.nextDamageWillBreak()
     }
 
     /**

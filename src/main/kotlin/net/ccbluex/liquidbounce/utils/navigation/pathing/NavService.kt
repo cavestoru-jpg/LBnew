@@ -40,15 +40,24 @@ import net.ccbluex.liquidbounce.utils.client.player
 import net.ccbluex.liquidbounce.utils.kotlin.EventPriorityConvention.CRITICAL_MODIFICATION
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.ccbluex.liquidbounce.utils.navigation.pathing.cost.NavCaps
+import net.ccbluex.liquidbounce.utils.navigation.pathing.exec.ElytraExecutor
 import net.ccbluex.liquidbounce.utils.navigation.pathing.exec.GroundExecutor
 import net.ccbluex.liquidbounce.utils.navigation.pathing.exec.NavExecStatus
+import net.ccbluex.liquidbounce.utils.navigation.pathing.exec.NavExecutor
 import net.ccbluex.liquidbounce.utils.navigation.pathing.exec.NavPath
 import net.ccbluex.liquidbounce.utils.navigation.pathing.goal.NavGoal
+import net.ccbluex.liquidbounce.utils.navigation.pathing.hier.GuidedGoal
+import net.ccbluex.liquidbounce.utils.navigation.pathing.hier.NavCorridor
+import net.ccbluex.liquidbounce.utils.navigation.pathing.hier.NavSectionGraph
 import net.ccbluex.liquidbounce.utils.navigation.pathing.move.NavMove
+import net.ccbluex.liquidbounce.utils.navigation.pathing.plan.ElytraPlanner
+import net.ccbluex.liquidbounce.utils.navigation.pathing.plan.ElytraRoute
+import net.ccbluex.liquidbounce.utils.navigation.pathing.plan.EnclosedFlightPlanner
 import net.ccbluex.liquidbounce.utils.navigation.pathing.plan.GroundPlanner
 import net.ccbluex.liquidbounce.utils.navigation.pathing.plan.NavBlockSource
 import net.ccbluex.liquidbounce.utils.navigation.pathing.plan.NavStandingSpot
 import net.ccbluex.liquidbounce.utils.navigation.pathing.plan.asBlockSource
+import net.ccbluex.liquidbounce.utils.navigation.pathing.route.NavRouter
 import net.ccbluex.liquidbounce.utils.navigation.pathing.search.NavSearch
 import net.ccbluex.liquidbounce.utils.navigation.pathing.search.NavSearchLimits
 import net.ccbluex.liquidbounce.utils.navigation.pathing.search.NavSearchResult
@@ -57,7 +66,9 @@ import net.ccbluex.liquidbounce.utils.navigation.pathing.world.NavBlockClass
 import net.ccbluex.liquidbounce.utils.navigation.pathing.world.NavWorld
 import net.minecraft.core.BlockPos
 import net.minecraft.world.phys.BlockHitResult
+import net.minecraft.world.phys.Vec3
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.hypot
 
 /** What the navigation service is currently doing. */
 enum class NavStatus {
@@ -108,6 +119,31 @@ class NavHandle internal constructor(
 }
 
 /**
+ * What a planning pass produced: a walking route, or a glide.
+ *
+ * The two are kept apart rather than flattened into one node space, which is the whole reason each
+ * mode can be planned by something that understands it — a lattice of standable blocks for walking,
+ * a line with an altitude profile for flying.
+ */
+private sealed interface NavPlan {
+
+    /** A route through the block lattice. */
+    class Ground(val result: NavSearchResult) : NavPlan
+
+    /** A glide across open sky. */
+    class Flight(val route: ElytraRoute) : NavPlan
+
+    /**
+     * Nothing to change: carry on with what is already being flown.
+     *
+     * For the refresh of a flight that could not be re-planned this time round — a roof came over
+     * the line, or the terrain ahead is not known yet. The alternative is a lattice search from the
+     * cockpit, which cannot produce anything usable from mid-air and costs a full timeout to say so.
+     */
+    object Unchanged : NavPlan
+}
+
+/**
  * The engine's front door: everything that wants to walk somewhere goes through here.
  *
  * The previous engine's `PathManager` was a singleton wired directly to one module — it refused to
@@ -125,10 +161,29 @@ object NavService : EventListener {
     var status: NavStatus = NavStatus.IDLE
         private set
 
-    /** The route currently being followed, exposed for rendering and diagnostics. */
+    /** The walking route currently being followed, exposed for rendering and diagnostics. */
     @Volatile
     var currentPath: NavPath? = null
         private set
+
+    /** The glide currently being flown, if this leg is being flown rather than walked. */
+    @Volatile
+    var currentFlight: ElytraRoute? = null
+        private set
+
+    /** Rockets the current glide has lit, for the debug overlay. */
+    val rocketsUsed: Int get() = (executor as? ElytraExecutor)?.rocketsUsed ?: 0
+
+    /** How far along the current leg the executor has got, 0..1, for the route rendering. */
+    val routeProgress: Float get() = executor?.progress ?: 0f
+
+    /** The coarse route the last search was steered along, if it had one. */
+    @Volatile
+    var lastCorridor: NavCorridor? = null
+        private set
+
+    /** Destination [lastCorridor] was built for, so it is not reused for somewhere else. */
+    private var corridorTarget: BlockPos? = null
 
     /** Where we are trying to get to. */
     @Volatile
@@ -156,7 +211,16 @@ object NavService : EventListener {
     private var onArrive: (() -> Unit)? = null
     private var onFailed: ((NavStatus) -> Unit)? = null
 
-    private var executor: GroundExecutor? = null
+    private var executor: NavExecutor? = null
+
+    /** Where the current glide left the ground, so a flight that achieved nothing can be spotted. */
+    private var flightStart: Vec3? = null
+
+    /** Ticks left before flying is considered again, after one that went nowhere. */
+    private var flightSuppression = 0
+
+    /** Ticks since the flight plan was last rebuilt against newly arrived chunks. */
+    private var flightRefreshTicks = 0
 
     private var searchScope = newScope()
     private var searchJob: Job? = null
@@ -239,7 +303,11 @@ object NavService : EventListener {
         activeHandle = null
         executor = null
         currentPath = null
+        currentFlight = null
         currentGoal = null
+        lastCorridor = null
+        corridorTarget = null
+        flightStart = null
         onArrive = null
         onFailed = null
         replanRequested = false
@@ -279,13 +347,65 @@ object NavService : EventListener {
     /** Reads the shared cache directly; the one-chunk cursor is not worth it for occasional lookups. */
     private val worldSource = NavBlockSource { x, y, z -> NavWorld.packedAt(x, y, z) }
 
+    /**
+     * Why a journey to [target] would or would not be flown, in the order the engine asks.
+     *
+     * Flying is the one strategy whose refusal is invisible: the route falls back to walking and
+     * everything downstream looks like an ordinary ground plan, so "it will not fly there" and "it
+     * cannot plan there at all" arrive as the same silence. Every gate is reported rather than the
+     * first failing one, because the interesting case is usually the second reason.
+     */
+    fun explainFlight(target: BlockPos, caps: NavCaps = this.caps): List<String> {
+        val here = player.blockPosition()
+        val distance = hypot((target.x - here.x).toDouble(), (target.z - here.z).toDouble())
+
+        val lines = mutableListOf(
+            "distance ${distance.toInt()} blocks, need ${NavRouter.MIN_FLIGHT_DISTANCE.toInt()}",
+            "elytra ${yesNo(caps.allowElytra)}, rockets ${caps.fireworks} (need ${NavRouter.MIN_ROCKETS})",
+        )
+        if (flightSuppression > 0) {
+            lines += "§csuppressed for ${flightSuppression} more ticks after a flight that went nowhere"
+        }
+        lines += "router says ${if (NavRouter.preferFlight(distance, caps)) "§afly" else "§cwalk"}" +
+            "§7 (fly ${NavRouter.estimateFlightTicks(distance).toInt()} ticks," +
+            " walk ${NavRouter.estimateWalkTicks(distance, caps).toInt()})"
+
+        val reader = NavWorld.reader()
+        val route = ElytraPlanner.planOpenSky(
+            source = reader.asBlockSource(),
+            from = here,
+            to = target,
+            surfaceAt = { x, z -> reader.surfaceY(x, z) },
+            ceiling = NavWorld.buildCeiling,
+        )
+
+        lines += if (route != null) {
+            val altitudes = route.waypoints.map { it.y.toInt() }
+            val blind = ElytraPlanner.lastBlindFrom
+            "§aopen sky: ${route.waypoints.size} waypoints, y ${altitudes.min()}..${altitudes.max()}" +
+                if (blind >= 0) "§7, blind from waypoint $blind" else "§7, all over known ground"
+        } else {
+            "§copen sky refused: ${ElytraPlanner.lastRefusal}"
+        }
+
+        return lines
+    }
+
+    private fun yesNo(value: Boolean) = if (value) "§ayes§7" else "§cno§7"
+
     // -----------------------------------------------------------------------
     //  Searching
     // -----------------------------------------------------------------------
 
     private fun startSearch(goal: NavGoal) {
         cancelSearch()
-        status = NavStatus.CALCULATING
+
+        // Rebuilding the plan of a flight already under way must not interrupt it: the executor is
+        // only ticked while FOLLOWING, and a search takes several ticks to come back — which would
+        // leave the aircraft unattended once every refresh.
+        if (!(player.isFallFlying && executor is ElytraExecutor)) {
+            status = NavStatus.CALCULATING
+        }
 
         // The block cache fills on background workers after we subscribe. Searching before the
         // player's own surroundings are in it reads unloaded space in every direction and concludes
@@ -308,12 +428,14 @@ object NavService : EventListener {
         val start = player.blockPosition().asLong()
         val snapshotCaps = caps
         val weight = heuristicWeight
+        val flightTarget = flightTargetFor(goal)
+        val airborne = player.isFallFlying && executor is ElytraExecutor
 
         searchJob = searchScope.launch {
             searching.set(true)
             try {
-                val result = runSearch(start, goal, snapshotCaps, weight)
-                mc.execute { onSearchFinished(result) }
+                val plan = runSearch(start, goal, snapshotCaps, weight, flightTarget, airborne)
+                mc.execute { onSearchFinished(plan) }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -324,8 +446,119 @@ object NavService : EventListener {
         }
     }
 
-    private fun runSearch(start: Long, goal: NavGoal, caps: NavCaps, weight: Double): NavSearchResult {
-        val result = searchWith(start, goal, caps, weight)
+    /**
+     * Plans the next leg, on the search thread.
+     *
+     * A glide is tried first when the router asked for one, and falls through to walking when the
+     * planner refuses — which it does whenever the sky above the line is not genuinely open, since
+     * flying blind through enclosed space is flying into rock.
+     */
+    private fun runSearch(
+        start: Long,
+        goal: NavGoal,
+        caps: NavCaps,
+        weight: Double,
+        flightTarget: BlockPos?,
+        airborne: Boolean,
+    ): NavPlan {
+        if (flightTarget != null) {
+            planFlight(start, flightTarget, caps)?.takeIf { !it.isEmpty }?.let { return NavPlan.Flight(it) }
+        }
+
+        // Nothing a lattice of standable blocks has to say applies from up here, and finding that
+        // out costs a whole search timeout. Keep flying what we have; the ground gets its turn at
+        // the far end, where there is ground.
+        if (airborne) return NavPlan.Unchanged
+
+        return NavPlan.Ground(runGroundSearch(start, goal, caps, weight))
+    }
+
+    /**
+     * Routes a glide to the destination, or null when it cannot be flown.
+     *
+     * Open sky first, because when it applies it is both the cheaper answer and the better one: a
+     * straight line with an altitude profile, drawn from a height map, costs a few hundred samples.
+     * It refuses whenever there is a roof over the route, and only then is the three-dimensional
+     * search worth its expansions.
+     *
+     * One reader serves every block read and every surface height, so the whole plan comes out of a
+     * single chunk cursor rather than a hash lookup per sample.
+     */
+    private fun planFlight(start: Long, target: BlockPos, caps: NavCaps): ElytraRoute? {
+        val reader = NavWorld.reader()
+        val source = reader.asBlockSource()
+        val from = BlockPos(BlockPos.getX(start), BlockPos.getY(start), BlockPos.getZ(start))
+
+        // A destination beyond the render distance is a guess about its height — nobody typing
+        // coordinates knows the ground level there, and nothing local can tell them. Once the
+        // chunk has arrived the guess is replaced by the real surface, which is the difference
+        // between landing on the hill and flying into it.
+        val landing = if (NavWorld.isLoaded(target.x, target.z)) {
+            NavStandingSpot.resolve(source, target, caps)
+        } else {
+            target
+        }
+
+        ElytraPlanner.planOpenSky(
+            source = source,
+            from = from,
+            to = landing,
+            surfaceAt = { x, z -> reader.surfaceY(x, z) },
+            ceiling = NavWorld.buildCeiling,
+        )?.let { return it }
+
+        if (!caps.allowEnclosedFlight) return null
+
+        return EnclosedFlightPlanner.plan(
+            source = source,
+            from = from,
+            to = landing,
+            workspace = workspace,
+            timeoutNanos = SEARCH_TIMEOUT_NANOS,
+        )
+    }
+
+    /**
+     * Looks at the terrain at the scale of rooms before searching it block by block.
+     *
+     * Only for journeys long enough to be worth it. Over a short distance the detailed search is
+     * already looking at the whole problem, and building the coarse map would be pure overhead; over
+     * a long one, the coarse map is the difference between routing around a mountain and expanding
+     * every block on its near face first.
+     *
+     * A corridor is only ever guidance. When this returns nothing — no standing room at either end,
+     * pockets it cannot join, budget exhausted — the search runs exactly as it did before.
+     */
+    private fun guideFor(goal: NavGoal, start: Long, caps: NavCaps): NavGoal {
+        if (!caps.allowHierarchy) return goal
+
+        val target = goal.targetPosition() ?: return goal
+        val from = BlockPos(BlockPos.getX(start), BlockPos.getY(start), BlockPos.getZ(start))
+        if (from.distSqr(target) < MIN_GUIDED_DISTANCE * MIN_GUIDED_DISTANCE) return goal
+
+        // A corridor is advice about the shape of the terrain, and advice does not go stale from
+        // age — only from being somewhere else. Rebuilding it on every replan is what makes a route
+        // pause: replans come thick and fast while digging or building, and every block placed
+        // invalidates the pockets around it, so each one re-floods sections that had not changed in
+        // any way that mattered.
+        val reusable = lastCorridor
+        if (reusable != null &&
+            corridorTarget == target &&
+            reusable.detourFrom(from.x, from.y, from.z) < CORRIDOR_REUSE_RADIUS
+        ) {
+            return GuidedGoal(goal, reusable)
+        }
+
+        val corridor = NavSectionGraph.route(NavWorld.reader().asBlockSource(), from, target, caps) ?: return goal
+        lastCorridor = corridor
+        corridorTarget = target
+        return GuidedGoal(goal, corridor)
+    }
+
+    private fun runGroundSearch(start: Long, goal: NavGoal, caps: NavCaps, weight: Double): NavSearchResult {
+        val guided = guideFor(goal, start, caps)
+
+        val result = searchWith(start, guided, caps, weight)
         if (!caps.allowPlace) return result
 
         // Capabilities only decide whether placing is allowed at all, not how much of it a whole
@@ -336,7 +569,7 @@ object NavService : EventListener {
         if (required <= caps.placeableBlocks) return result
 
         logger.debug("Nav: route needs $required blocks but only ${caps.placeableBlocks} are carried; replanning")
-        return searchWith(start, goal, caps.copy(allowPlace = false, placeableBlocks = 0), weight)
+        return searchWith(start, guided, caps.copy(allowPlace = false, placeableBlocks = 0), weight)
     }
 
     private fun searchWith(start: Long, goal: NavGoal, caps: NavCaps, weight: Double): NavSearchResult {
@@ -391,9 +624,76 @@ object NavService : EventListener {
             !NavWorld.isLoaded(x, z - 1)
     }
 
-    private fun onSearchFinished(result: NavSearchResult) {
+    /**
+     * Where a glide would be aimed for this goal, or null when this leg is one to walk.
+     *
+     * Called on the main thread, because it reads the player and the capability snapshot.
+     *
+     * Already being airborne overrides everything the router would otherwise say. A replan that
+     * came in mid-flight has to produce another flight: the lattice search only knows places a body
+     * can stand, so asking it from the sky comes back as "unreachable" and strands us gliding with
+     * no route at all.
+     */
+    private fun flightTargetFor(goal: NavGoal): BlockPos? {
+        val target = goal.targetPosition() ?: return null
+        if (player.isFallFlying) return target
+
+        if (flightSuppression > 0 || !caps.allowElytra) return null
+
+        val here = player.blockPosition()
+        val distance = hypot((target.x - here.x).toDouble(), (target.z - here.z).toDouble())
+        return if (NavRouter.preferFlight(distance, caps)) target else null
+    }
+
+    private fun onSearchFinished(plan: NavPlan) {
         if (status == NavStatus.IDLE) return
 
+        when (plan) {
+            is NavPlan.Ground -> onGroundPlan(plan.result)
+            is NavPlan.Flight -> onFlightPlan(plan.route)
+            // The flight we are on stands. Back to FOLLOWING, since asking put us in CALCULATING.
+            NavPlan.Unchanged -> status = NavStatus.FOLLOWING
+        }
+    }
+
+    private fun onFlightPlan(route: ElytraRoute) {
+        // A flight already under way takes the new plan rather than being replaced by it. Building a
+        // fresh executor in mid-air would throw away the phase, the rocket count and the touchdown
+        // decision — and would start the whole flight again from a take-off it is long past.
+        val flying = executor as? ElytraExecutor
+        if (flying != null && flying.refresh(route)) {
+            currentFlight = route
+            status = NavStatus.FOLLOWING
+            return
+        }
+
+        val owner = activeHandle?.owner
+        val rotationGroup = rotations
+        if (owner == null || rotationGroup == null) {
+            status = NavStatus.IDLE
+            return
+        }
+
+        currentPath = null
+        currentFlight = route
+        flightStart = player.position()
+        executor = ElytraExecutor(route, owner, rotationGroup)
+        status = NavStatus.FOLLOWING
+    }
+
+    private fun onGroundPlan(result: NavSearchResult) {
+        // A walking route cannot begin in mid-air. If the planner declined to route a glide from up
+        // here — a mountain came into view, or the goal moved somewhere unflyable — the glide we are
+        // already on is the only thing that can put us back on the ground, so let it finish its
+        // landing and plan again from there. Swapping in a ground route now would hand the executor
+        // a route starting at a block with no floor, which comes back as "unreachable" while the
+        // player is still in the sky with nothing flying them.
+        if (player.isFallFlying && executor is ElytraExecutor) {
+            status = NavStatus.FOLLOWING
+            return
+        }
+
+        currentFlight = null
         lastSearch = result
         val goal = currentGoal ?: return
 
@@ -459,6 +759,7 @@ object NavService : EventListener {
     private fun onSearchFailed(error: Throwable) {
         logger.error("Navigation search failed", error)
         currentPath = null
+        currentFlight = null
         executor = null
         status = NavStatus.FAILED
         onFailed?.invoke(NavStatus.FAILED)
@@ -466,6 +767,7 @@ object NavService : EventListener {
 
     private fun finishUnreachable() {
         currentPath = null
+        currentFlight = null
         executor = null
         status = NavStatus.UNREACHABLE
         onFailed?.invoke(NavStatus.UNREACHABLE)
@@ -473,7 +775,26 @@ object NavService : EventListener {
         activeHandle = null
     }
 
+    /**
+     * Records that a glide is over, and stops trying to fly if it accomplished nothing.
+     *
+     * A take-off that fails, or a flight that drops back down where it started, would otherwise be
+     * planned again the moment we land — and again after that, burning a rocket each time. Standing
+     * the strategy down for a while lets the ground engine cover the distance instead.
+     */
+    private fun noteFlightEnded() {
+        val start = flightStart ?: return
+        flightStart = null
+        currentFlight = null
+
+        if (player.position().distanceTo(start) < MIN_USEFUL_FLIGHT) {
+            flightSuppression = FLIGHT_SUPPRESSION_TICKS
+        }
+    }
+
     private fun onArrivedAtRouteEnd() {
+        noteFlightEnded()
+
         val goal = currentGoal
         val position = player.blockPosition()
 
@@ -493,6 +814,32 @@ object NavService : EventListener {
         executor = null
         status = NavStatus.CALCULATING
         stalledReplans = 0
+        replanRequested = true
+    }
+
+    /**
+     * Rebuilds the flight plan every so often while airborne.
+     *
+     * This is what makes flying anywhere beyond the render distance mean anything. The altitude
+     * profile is drawn from a height map that ends where the loaded world does, so at the moment of
+     * take-off the whole far half of a long flight is planned over ground nobody has seen — and
+     * without this, it is still being flown on that plan when the ground arrives. Chunks stream in
+     * ahead of the aircraft faster than it covers them, so a rebuild every couple of seconds means
+     * the profile always knows the terrain the guidance is about to meet.
+     *
+     * Cheap: a few hundred height-map reads, on the search thread, for a plan that is otherwise a
+     * straight line. The executor keeps flying the old one until the new one lands.
+     */
+    private fun askForFlightRefresh() {
+        if (status != NavStatus.FOLLOWING || currentFlight == null || !player.isFallFlying) {
+            flightRefreshTicks = 0
+            return
+        }
+
+        flightRefreshTicks++
+        if (flightRefreshTicks < FLIGHT_REFRESH_TICKS) return
+
+        flightRefreshTicks = 0
         replanRequested = true
     }
 
@@ -530,7 +877,10 @@ object NavService : EventListener {
 
     @Suppress("unused")
     private val replanHandler = tickHandler {
+        if (flightSuppression > 0) flightSuppression--
         if (status == NavStatus.IDLE) return@tickHandler
+
+        askForFlightRefresh()
 
         if (replanCooldown > 0) {
             replanCooldown--
@@ -552,7 +902,13 @@ object NavService : EventListener {
         when (active.tick(event)) {
             NavExecStatus.RUNNING -> Unit
             NavExecStatus.FINISHED -> onArrivedAtRouteEnd()
-            NavExecStatus.NEEDS_REPLAN -> replanRequested = true
+            NavExecStatus.NEEDS_REPLAN -> {
+                // A glide asking for a new plan has already come back down, and it did so without
+                // getting anywhere — otherwise it would have finished. Count it as a flight that
+                // failed, or the next plan proposes the very same take-off.
+                noteFlightEnded()
+                replanRequested = true
+            }
         }
     }
 
@@ -596,6 +952,38 @@ object NavService : EventListener {
 
     /** Roughly five seconds of waiting before accepting that the cache is not going to fill. */
     private const val MAX_CACHE_WAITS = 50
+
+    /**
+     * Shortest journey worth building a coarse map for.
+     *
+     * Below this the detailed search already has the whole problem in view, and the map would be
+     * overhead spent to describe terrain that is about to be searched exhaustively anyway.
+     */
+    private const val MIN_GUIDED_DISTANCE = 96.0
+
+    /**
+     * How far from its corridor a route may stray before the coarse map is worth building again.
+     *
+     * Generous. Wandering a few dozen blocks off — round a building, down into a ravine — does not
+     * change which side of the mountain the destination is on, and that is all the corridor is
+     * there to say.
+     */
+    private const val CORRIDOR_REUSE_RADIUS = 64.0
+
+    /** Blocks a glide has to cover to have been worth the rockets it burned. */
+    private const val MIN_USEFUL_FLIGHT = 48.0
+
+    /** Half a minute on foot after a flight that went nowhere, before trying to fly again. */
+    private const val FLIGHT_SUPPRESSION_TICKS = 600
+
+    /**
+     * Ticks between rebuilds of a flight plan in the air.
+     *
+     * A second and a half. A boosted glide covers something like a hundred blocks in that time,
+     * comfortably less than the render distance, so the profile is never asked about terrain that
+     * arrived after it was drawn.
+     */
+    private const val FLIGHT_REFRESH_TICKS = 30
 
     private const val CHUNK = 16
 }

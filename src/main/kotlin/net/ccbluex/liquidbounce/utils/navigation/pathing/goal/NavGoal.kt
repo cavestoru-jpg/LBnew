@@ -48,6 +48,15 @@ interface NavGoal {
     /** Human-readable description for the debug overlay and chat. */
     fun describe(): String
 
+    /**
+     * The single position this goal is centred on, or null when it has none.
+     *
+     * The router needs somewhere concrete to aim a leg at — a glide is a line with an altitude
+     * profile along it, and a goal that is only a predicate over the world does not give it one.
+     * Such goals simply never get a flight, which costs nothing but a longer walk.
+     */
+    fun targetPosition(): BlockPos? = null
+
     fun isGoal(pos: BlockPos): Boolean = isGoal(pos.x, pos.y, pos.z)
 
     fun heuristic(pos: BlockPos): Double = heuristic(pos.x, pos.y, pos.z)
@@ -89,6 +98,8 @@ class GoalBlock(private val x: Int, private val y: Int, private val z: Int) : Na
 
     override fun heuristic(x: Int, y: Int, z: Int): Double =
         travelHeuristic(this.x - x, this.y - y, this.z - z)
+
+    override fun targetPosition(): BlockPos = BlockPos(x, y, z)
 
     override fun describe(): String = "block ($x, $y, $z)"
 }
@@ -147,6 +158,8 @@ class GoalNear(
         return distance * NavTiming.MIN_COST_PER_BLOCK
     }
 
+    override fun targetPosition(): BlockPos = BlockPos(x, y, z)
+
     override fun describe(): String = "within $radius of ($x, $y, $z)"
 }
 
@@ -184,6 +197,8 @@ class GoalAdjacentTo(
         if (distance <= 0.0) return 0.0
         return distance * NavTiming.MIN_COST_PER_BLOCK
     }
+
+    override fun targetPosition(): BlockPos = BlockPos(x, y, z)
 
     override fun describe(): String = "reach of ($x, $y, $z)"
 
