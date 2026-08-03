@@ -33,6 +33,7 @@ import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.event.sequenceHandler
 import net.ccbluex.liquidbounce.event.tickUntil
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAimbot
+import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAnchorOptimizer
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoAnchor
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoAnchor2
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoCart
@@ -487,6 +488,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
         val builtin = arrayOf(
             // Combat
             ModuleAimbot,
+            ModuleAnchorOptimizer,
             ModuleAutoAnchor,
             ModuleAutoAnchor2,
             ModuleAutoArmor,
