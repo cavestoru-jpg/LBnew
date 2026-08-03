@@ -15,10 +15,36 @@
         snappingEnabled
     } from "./clickgui_store";
     import {setItem} from "../../integration/persistent_storage";
+    import {hasFeature} from "../../skins/skin";
+    import {groupModules} from "../../skins/module_groups";
 
     export let category: string;
     export let modules: TModule[];
     export let panelIndex: number;
+
+    // Skins that ask for it split the panel into named groups with a tab strip. Everything
+    // else gets the stock flat list — `groupModules` returns a single group, and a single
+    // group renders without a strip or a caption.
+    $: groups = hasFeature("panel-groups")
+        ? groupModules(category, modules)
+        : [{name: category, modules}];
+    $: isGrouped = groups.length > 1;
+
+    let groupHeaders: HTMLElement[] = [];
+    let activeGroup = 0;
+
+    // Groups are recomputed whenever the module list changes, and a group can disappear
+    // once its last module is hidden by a search filter.
+    $: if (activeGroup >= groups.length) {
+        activeGroup = 0;
+    }
+
+    function selectGroup(index: number) {
+        activeGroup = index;
+        // Groups are all rendered in one scroller rather than filtered, so a module is
+        // never hidden behind an unselected tab — the tab just brings its block into view.
+        groupHeaders[index]?.scrollIntoView({behavior: "smooth", block: "start"});
+    }
 
     let panelElement: HTMLElement;
     let modulesElement: HTMLElement;
@@ -215,14 +241,34 @@
         </button>
     </div>
 
+    {#if isGrouped}
+        <div class="panel-groups" class:expanded={panelConfig.expanded}>
+            {#each groups as group, index (group.name)}
+                <button
+                        class="panel-group-tab"
+                        class:active={index === activeGroup}
+                        on:click={() => selectGroup(index)}
+                        type="button"
+                >
+                    {group.name}
+                </button>
+            {/each}
+        </div>
+    {/if}
+
     <div
             class="modules"
             class:expanded={panelConfig.expanded}
             on:scroll={handleModulesScroll}
             bind:this={modulesElement}
     >
-        {#each modules as {name, enabled, description, aliases} (name)}
-            <Module {name} {enabled} {description} {aliases}/>
+        {#each groups as group, index (group.name)}
+            {#if isGrouped}
+                <div class="group-caption" bind:this={groupHeaders[index]}>{group.name}</div>
+            {/if}
+            {#each group.modules as {name, enabled, description, aliases} (name)}
+                <Module {name} {enabled} {description} {aliases}/>
+            {/each}
         {/each}
     </div>
 </div>
@@ -255,6 +301,35 @@
       color: var(--clickgui-text-color);
       font-weight: 500;
     }
+  }
+
+  /* Rendered only for skins that request grouped panels; the stock theme never sees these. */
+  .panel-groups {
+    display: flex;
+    gap: 4px;
+    padding: 0 6px;
+    max-height: 0;
+    overflow: hidden;
+    /* Matches the collapse timing of .modules so the panel folds as one piece. */
+    transition: max-height 300ms ease, padding 300ms ease;
+
+    &.expanded {
+      max-height: 40px;
+      padding: 6px 6px 0;
+    }
+  }
+
+  .panel-group-tab {
+    flex: 1;
+    border: none;
+    cursor: pointer;
+    background-color: transparent;
+    color: var(--clickgui-text-dimmed-color);
+  }
+
+  .group-caption {
+    color: var(--clickgui-text-dimmed-color);
+    text-align: center;
   }
 
   .modules {

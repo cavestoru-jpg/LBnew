@@ -25,7 +25,6 @@ import net.ccbluex.liquidbounce.event.events.EntityEquipmentChangeEvent;
 import net.ccbluex.liquidbounce.event.events.EntityHealthUpdateEvent;
 import net.ccbluex.liquidbounce.event.events.PlayerAfterJumpEvent;
 import net.ccbluex.liquidbounce.event.events.PlayerJumpEvent;
-import net.ccbluex.liquidbounce.features.module.modules.combat.elytratarget.ModuleElytraTarget;
 import net.ccbluex.liquidbounce.features.module.modules.movement.*;
 import net.ccbluex.liquidbounce.features.module.modules.render.DoRender;
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleAnimations;
@@ -37,10 +36,8 @@ import net.ccbluex.liquidbounce.utils.aiming.RotationManager;
 import net.ccbluex.liquidbounce.utils.aiming.features.MovementCorrection;
 import net.ccbluex.liquidbounce.utils.client.SilentHotbar;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.Holder;
 import net.minecraft.core.component.DataComponents;
-import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket;
 import net.minecraft.sounds.SoundEvent;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
@@ -61,7 +58,6 @@ import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 @Mixin(LivingEntity.class)
 public abstract class MixinLivingEntity extends MixinEntity {
@@ -316,31 +312,6 @@ public abstract class MixinLivingEntity extends MixinEntity {
         }
 
         return rotation.directionVector();
-    }
-
-    @Unique
-    private boolean previousIsGliding = false;
-
-    @Inject(method = "isFallFlying", at = @At("RETURN"), cancellable = true)
-    private void hookIsGliding(CallbackInfoReturnable<Boolean> cir) {
-        if ((Object) this != Minecraft.getInstance().player) {
-            return;
-        }
-
-        var player = (LocalPlayer) (Object) this;
-        var gliding = cir.getReturnValue();
-
-        if (previousIsGliding && !gliding) {
-            var flag = ModuleElytraTarget.canAlwaysGlide();
-            if (flag) {
-                player.startFallFlying();
-                player.connection.send(new ServerboundPlayerCommandPacket(player, ServerboundPlayerCommandPacket.Action.START_FALL_FLYING));
-            }
-
-            cir.setReturnValue(flag);
-        }
-
-        previousIsGliding = gliding;
     }
 
     @Inject(method = "setHealth", at = @At("HEAD"))

@@ -1,0 +1,128 @@
+// Glacier — main menu, lists and modals.
+//
+// Unlike the HUD, these screens sit over a static background (shader or image), so they
+// can afford real depth: cast shadows, texture, and blur where content stacks.
+
+@use "config" as *;
+@use "materials" as *;
+
+// ---------------------------------------------------------------------------- *
+// Chrome
+// ---------------------------------------------------------------------------- *
+
+#{$app} {
+    .option-bar,
+    .button-container {
+        @include pane(var(--glacier-r-container), $level: 1);
+        overflow: hidden;
+    }
+
+    .option-bar {
+        padding: 4px;
+    }
+}
+
+// ---------------------------------------------------------------------------- *
+// Lists
+// ---------------------------------------------------------------------------- *
+
+#{$app} .menu-list-items {
+    // The stock gap of 15px between rows makes a server or account list read as a stack
+    // of unrelated cards. Tightening it and letting the shared container carry the
+    // grouping turns it back into one list.
+    row-gap: 6px;
+}
+
+#{$app} .menu-list-item {
+    @include inset-surface(var(--glacier-r-surface));
+
+    &:hover {
+        box-shadow: inset 0 0 0 1px var(--glacier-rim-accent);
+    }
+
+    // Selected state gets a leading accent bar, matching the ClickGUI's enabled rows, so
+    // "this one is active" looks the same everywhere in the client.
+    &.active {
+        box-shadow:
+            inset 3px 0 0 var(--accent-color),
+            inset 0 0 0 1px var(--glacier-rim-accent);
+    }
+
+    .title {
+        font-weight: 500;
+        letter-spacing: -0.004em;
+    }
+
+    .subtitle {
+        color: var(--menu-text-dimmed-color);
+    }
+
+    .preview,
+    .image {
+        // Squircle rather than circle — a full circle on every avatar is the generic
+        // default, and these are server icons and skins, not people.
+        border-radius: var(--glacier-r-chip);
+    }
+}
+
+// ---------------------------------------------------------------------------- *
+// Title screen buttons
+// ---------------------------------------------------------------------------- *
+
+#{$app} {
+    .main-button {
+        @include pane(var(--glacier-r-container), $level: 1);
+        overflow: hidden;
+
+        .icon {
+            border-radius: var(--glacier-r-control);
+        }
+    }
+
+    .child-button {
+        @include pane(var(--glacier-r-control), $level: 1, $textured: false);
+    }
+}
+
+// ---------------------------------------------------------------------------- *
+// Modals
+//
+// A modal is the one surface with a genuinely busy backdrop — the list or screen it was
+// opened from — so blur does real work here.
+// ---------------------------------------------------------------------------- *
+
+#{$app} .modal {
+    overflow: hidden;
+
+    @include pane(var(--glacier-r-container), $level: 3);
+    @include frost(20px);
+
+    > .title {
+        border-bottom: solid 1px var(--glacier-hairline);
+        padding: 15px 18px;
+        font-weight: 600;
+        letter-spacing: -0.012em;
+    }
+
+    > .content {
+        padding: 16px 18px 18px;
+    }
+
+    .button-modal-close {
+        border-radius: var(--glacier-r-control);
+        border-color: var(--glacier-rim-strong);
+    }
+}
+
+// ---------------------------------------------------------------------------- *
+// Form controls
+// ---------------------------------------------------------------------------- *
+
+#{$app} {
+    // WCAG AA: placeholder and helper text on a recessed well. The stock theme lets
+    // placeholders drop to roughly 3:1, which is unreadable over a bright background image.
+    ::placeholder {
+        color: #{mix-text(58%)};
+        opacity: 1;
+    }
+}

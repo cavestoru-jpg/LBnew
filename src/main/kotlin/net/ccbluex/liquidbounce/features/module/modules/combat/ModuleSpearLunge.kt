@@ -30,7 +30,6 @@ import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.injection.mixins.minecraft.client.MinecraftAccessor
-import net.ccbluex.liquidbounce.utils.collection.itemSortedSetOf
 import net.ccbluex.liquidbounce.utils.combat.SpearUtils
 import net.ccbluex.liquidbounce.utils.combat.SpearUtils.findSpearSlotWithLunge
 import net.ccbluex.liquidbounce.utils.combat.SpearUtils.isSpearSwapFullyCooled
@@ -43,7 +42,6 @@ import net.minecraft.core.Direction
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket
 import net.minecraft.network.protocol.game.ServerboundSwingPacket
 import net.minecraft.world.item.ItemStack
-import net.minecraft.world.item.Items
 import net.minecraft.world.item.enchantment.Enchantments
 import org.lwjgl.glfw.GLFW
 
@@ -68,12 +66,6 @@ object ModuleSpearLunge : ClientModule("SpearLunge", ModuleCategories.COMBAT) {
     /** How many STAB action packets are sent per cancelled attack in Silent mode. */
     private val multiplier by int("Multiplier", 1, 1..10)
 
-    /**
-     * Echo's "Item Whitelist" (ItemPickerSetting, Attack mode only): if empty, swapping is
-     * allowed while holding anything; otherwise the held item (AIR when the hand is empty)
-     * must be listed.
-     */
-    private val itemWhitelist by items("ItemWhitelist", itemSortedSetOf())
 
     /** Echo's "Activate Key" (Keypress mode only). */
     private val activateKey by key("ActivateKey")
@@ -114,17 +106,6 @@ object ModuleSpearLunge : ClientModule("SpearLunge", ModuleCategories.COMBAT) {
         return mainHand.getEnchantment(Enchantments.LUNGE) > 0
     }
 
-    private fun isHoldingAllowed(): Boolean {
-        val player = mc.player ?: return false
-        if (itemWhitelist.isEmpty()) return true
-
-        val mainHand = player.mainHandItem
-        if (mainHand.isEmpty) {
-            return Items.AIR in itemWhitelist
-        }
-
-        return mainHand.item in itemWhitelist
-    }
 
     /**
      * Echo's SpearLungeModule.performSwap(): find a hotbar spear WITH Lunge, gate on the
@@ -204,7 +185,7 @@ object ModuleSpearLunge : ClientModule("SpearLunge", ModuleCategories.COMBAT) {
         if (mc.isPaused) return
 
         // Echo EventStartAttack.Pre handler (Attack mode only).
-        if (mode == Mode.ATTACK && !isHoldingSpearWithLunge() && isHoldingAllowed()) {
+        if (mode == Mode.ATTACK && !isHoldingSpearWithLunge()) {
             performSwap()
         }
 

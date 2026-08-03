@@ -43,6 +43,7 @@ import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.log2
 import kotlin.math.max
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -103,6 +104,15 @@ import kotlin.math.sqrt
  * amplitude, held white micro-jitter, an Ornstein-Uhlenbeck drift, value-noise torque on the
  * velocity vector, per-tick gaussian noise on the leg pace, and an idle-drift scale so a settled
  * crosshair is never frame-perfect still.
+ *
+ * **Speed randomization is non-stationary and per axis** ([Identity]): a session-persistent pace
+ * and axis balance, a slow warmup/fatigue walk over minutes, an independent gain per axis re-rolled
+ * every leg, and a signed per-leg warp of the velocity profile ([legSkew]). Otherwise every leg
+ * draws from one fixed distribution and both axes cover the same fraction of their delta each tick,
+ * which makes the base trajectory a straight diagonal and lets a single fitted distribution describe
+ * the whole trace. [Shaping] adds separate accelerate/decelerate knees per axis, and
+ * [LowDeltaFilter] keeps a settled aim from emitting the stream of near-zero deltas that is the
+ * clearest signature of a locked-on bot.
  *
  * Grim notes: this only produces rotations. They go through the normal RotationManager pipeline
  * (grid-dithered [Rotation.normalize]); all deltas are wrapDegrees-based and continuous, and no
@@ -190,6 +200,111 @@ class MultipointAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Multipoint
 
     /** Per-tick gaussian noise on the leg pace, so the velocity profile is never metronomic. */
     private val speedNoise by floatRange("SpeedNoise", 0.10f..0.30f, 0f..1f)
+
+    /**
+     * Per-leg signed warp of the minimum-jerk velocity profile. At 0 every leg runs the same
+     * symmetric bell with peak speed at exactly the halfway point — no real flick peaks dead-center,
+     * and one fixed easing curve is a fingerprint. A positive roll front-loads the leg (fast launch,
+     * long homing tail), a negative one back-loads it.
+     *
+     * The warp is endpoint-preserving (0→0, 1→1), so the leg still lands exactly on its waypoint.
+     */
+    private val legSkew by float("LegSkew", 0.4f, 0f..1f)
+
+    /**
+     * Makes the speed distribution non-stationary and unties the two axes.
+     *
+     * Without this every leg draws its pace from the same fixed distribution forever, and yaw and
+     * pitch share one pace and one leg budget — so both axes converge proportionally and the base
+     * trajectory is a straight diagonal in (yaw, pitch). A classifier fitting speed statistics over
+     * a whole trace then matches a single distribution perfectly, which is the cheapest tell there
+     * is. Here the pace carries a session identity, a slow warmup/fatigue walk, and an independent
+     * per-leg gain on each axis.
+     */
+    private inner class Identity : ToggleableValueGroup(this, "Identity", true) {
+        /** How far this session's persistent pace and axis gains may deviate from 1 (±fraction). */
+        val warp by float("Warp", 0.12f, 0f..0.4f)
+
+        /** Pitch runs at this fraction of yaw's pace — real hands turn horizontally faster. */
+        val pitchRatio by float("PitchRatio", 0.82f, 0.4f..1.2f, "×")
+
+        /** Per-leg re-roll of the axis gains on top of the session identity (±fraction). */
+        val axisJitter by float("AxisJitter", 0.12f, 0f..0.5f)
+
+        /** Amplitude of the slow warmup/fatigue walk of the overall pace (±fraction). */
+        val drift by float("Drift", 0.15f, 0f..0.5f)
+
+        /** Value-noise rate of that walk. Tiny on purpose: it should play out over minutes. */
+        val driftRate by float("DriftRate", 0.01f, 0.001f..0.2f)
+    }
+
+    private val identity = tree(Identity())
+
+    /**
+     * Asymmetric shaping layered on the profile: a delta-proportional factor with separate knees
+     * for the far (accelerating) and near (decelerating) regimes, floored so it can never stall.
+     * Real motion does not accelerate and brake on the same curve, and the knees are per axis so
+     * the two never brake in lockstep.
+     */
+    private inner class Shaping : ToggleableValueGroup(this, "Shaping", true) {
+        val yawAccel by float("YawAccel", 3f, 0.1f..60f, "°")
+        val pitchAccel by float("PitchAccel", 4f, 0.1f..60f, "°")
+        val yawDecel by float("YawDecel", 8f, 0.1f..90f, "°")
+        val pitchDecel by float("PitchDecel", 10f, 0.1f..90f, "°")
+
+        /** Floor on the factor, so a near-settled axis still closes instead of creeping forever. */
+        val minFactor by float("MinFactor", 0.5f, 0.05f..1f, "×")
+    }
+
+    private val shaping = tree(Shaping())
+
+    /**
+     * Continuous elliptical wander of the resolved aim point around its multipoint, instead of
+     * holding one spot until the chain is rebuilt. Two independent oscillators — a circle in the
+     * box's XZ plane plus a vertical one — at unrelated rates trace a Lissajous figure that never
+     * closes on itself, and it is smooth by construction rather than a random re-pick.
+     *
+     * Amplitudes are in box proportions, so they follow the target's size. If an orbited point
+     * would lose the [Safety] slack, that tick falls back to the un-orbited point.
+     */
+    private inner class Orbit : ToggleableValueGroup(this, "Orbit", true) {
+        val horizontal by float("Horizontal", 0.06f, 0f..0.45f, "bbox")
+        val vertical by float("Vertical", 0.10f, 0f..0.45f, "bbox")
+
+        /** Keep the two rates in an unrelated ratio so the figure does not repeat. */
+        val horizontalRate by float("HorizontalRate", 0.21f, 0.005f..2f, "rad/t")
+        val verticalRate by float("VerticalRate", 0.13f, 0.005f..2f, "rad/t")
+    }
+
+    private val orbit = tree(Orbit())
+
+    /**
+     * Replaces a sub-threshold rotation delta with a plausible one.
+     *
+     * A stream of near-zero deltas is the signature of a bot locked onto a target, and tiny deltas
+     * are exactly where sensitivity/GCD analysis is most reliable — a sub-quantum delta is something
+     * a real mouse cannot produce. Note [Rotation.normalize] takes the opposite position downstream
+     * (it keeps an exactly-zero delta at zero so a still player emits no rotation packets); that
+     * rule is about an idle player, while this only fires while a target is being aimed at, where a
+     * rotation goes out on every tick regardless.
+     *
+     * The replacement keeps the direction the axis was already moving and is validated against the
+     * [Safety] slack — it is mirrored, then dropped entirely, rather than costing a hit.
+     */
+    private inner class LowDeltaFilter : ToggleableValueGroup(this, "LowDeltaFilter", true) {
+        val threshold by float("Threshold", 0.15f, 0f..5f, "°")
+
+        /**
+         * Kept deliberately sub-degree. The replacement has to clear a couple of sensitivity
+         * quanta to look like a real mouse movement (the GCD is ~0.15° at sensitivity 0.5), but it
+         * must stay under [SETTLE_DEG] — a replacement larger than the settle threshold would mean
+         * the chain never counts as arrived, so the idle behaviour never engages and the crosshair
+         * wobbles by a full degree forever.
+         */
+        val replace by floatRange("Replace", 0.20f..0.50f, 0f..10f, "°")
+    }
+
+    private val lowDeltaFilter = tree(LowDeltaFilter())
 
     // --- Deviation off the hitbox --------------------------------------------------------------
 
@@ -326,6 +441,33 @@ class MultipointAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Multipoint
     private var velPitch = 0f
     private var lastCallAt = 0L
 
+    /** Session identity: this "player" keeps one pace and one axis balance for the whole session. */
+    private val sessionPace: Float
+    private val sessionYaw: Float
+    private val sessionPitch: Float
+
+    init {
+        val rng = ThreadLocalRandom.current()
+        val warp = identity.warp
+        sessionPace = 1f + (rng.nextFloat() - 0.5f) * warp
+        sessionYaw = 1f + (rng.nextFloat() - 0.5f) * warp
+        sessionPitch = 1f + (rng.nextFloat() - 0.5f) * warp
+    }
+
+    /** Per-leg axis gains and profile skew, re-rolled by [rollLegIdentity]. */
+    private var legYawGain = 1f
+    private var legPitchGain = 1f
+    private var legSkewValue = 0f
+
+    /** Slow warmup/fatigue multiplier on the pace, and the noise driving its wander. */
+    private var paceDrift = 1f
+    private var sessionTicks = 0L
+    private val noiseDrift = ValueNoise()
+
+    /** Phases of the two aim-point orbit oscillators. */
+    private var orbitPhaseH = 0.0
+    private var orbitPhaseV = 0.0
+
     /** Per-axis angular slack required from the silhouette this tick, see [updateSlack]. */
     private var slackYaw = 0f
     private var slackPitch = 0f
@@ -367,6 +509,8 @@ class MultipointAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Multipoint
         lastCallAt = now
 
         stepDrift(rng)
+        stepPaceDrift(rng)
+        advanceOrbit()
 
         // Reset path (or any consumer without an entity, e.g. block placers): no constellation to
         // build, so glide straight onto the requested rotation with no deviation and no noise —
@@ -393,7 +537,8 @@ class MultipointAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Multipoint
         // resolved so the aim never stalls, but still humanize it.
         if (chain.isEmpty()) {
             val moved = stepToward(currentRotation, targetRotation, rng)
-            return humanize(moved, currentRotation, eyes, box, rng, settled = false)
+            val fallback = humanize(moved, currentRotation, eyes, box, rng, settled = false)
+            return applyLowDeltaFilter(currentRotation, fallback, eyes, box, rng)
         }
 
         advanceChain(currentRotation, eyes, box, leadVec)
@@ -406,8 +551,10 @@ class MultipointAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Multipoint
         ModuleDebug.debugParameter(this, "Waypoint", waypointIndex)
         ModuleDebug.debugParameter(this, "LegTick", "$legTick/$legTicks")
         ModuleDebug.debugParameter(this, "Settled", settled)
+        ModuleDebug.debugParameter(this, "PaceDrift", paceDrift)
 
-        return humanize(moved, currentRotation, eyes, box, rng, settled)
+        val result = humanize(moved, currentRotation, eyes, box, rng, settled)
+        return applyLowDeltaFilter(currentRotation, result, eyes, box, rng)
     }
 
     // --- Chain ---------------------------------------------------------------------------------
@@ -601,9 +748,48 @@ class MultipointAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Multipoint
     /** The live rotation of the current multipoint, re-resolved so it tracks the moving hitbox. */
     private fun resolveGuide(eyes: Vec3, box: AABB, leadVec: Vec3): Rotation? {
         val prop = chain.getOrNull(waypointIndex) ?: return null
+        val plain = resolveAt(prop, eyes, box, leadVec) ?: return null
+
+        if (!orbit.enabled) {
+            return plain
+        }
+
+        val orbited = resolveAt(orbitedProportion(prop), eyes, box, leadVec) ?: return plain
+        // The orbit may only wander inside the safe area — it must never push the guide onto the
+        // silhouette that [Safety] just spent a whole constellation avoiding.
+        return if (hasSlack(orbited, eyes, box)) orbited else plain
+    }
+
+    private fun resolveAt(prop: Vec3, eyes: Vec3, box: AABB, leadVec: Vec3): Rotation? {
         val spot = box.pointAtProportion(prop.x, prop.y, prop.z).add(leadVec)
         val hit = box.firstHit(eyes, eyes.fma(RAY_ELONGATION, spot - eyes)) ?: return null
         return Rotation.lookingAt(point = hit, from = eyes)
+    }
+
+    /**
+     * The multipoint displaced along its orbit. The horizontal component is a real circle in the
+     * XZ plane (x and z a quarter turn apart) rather than the same offset applied to both axes,
+     * which would lock the wander to a 45° diagonal instead of an orbit.
+     */
+    private fun orbitedProportion(prop: Vec3): Vec3 {
+        val horizontal = orbit.horizontal.toDouble()
+        val vertical = orbit.vertical.toDouble()
+        val margin = edgeMargin.toDouble().coerceIn(MIN_MARGIN, MAX_MARGIN)
+        val far = 1.0 - margin
+
+        return Vec3(
+            (prop.x + sin(orbitPhaseH) * horizontal).coerceIn(margin, far),
+            (prop.y + sin(orbitPhaseV) * vertical).coerceIn(margin, far),
+            (prop.z + cos(orbitPhaseH) * horizontal).coerceIn(margin, far),
+        )
+    }
+
+    private fun advanceOrbit() {
+        if (!orbit.enabled) {
+            return
+        }
+        orbitPhaseH = (orbitPhaseH + orbit.horizontalRate) % TAU
+        orbitPhaseV = (orbitPhaseV + orbit.verticalRate) % TAU
     }
 
     /**
@@ -623,6 +809,45 @@ class MultipointAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Multipoint
             max(ARRIVE_MIN_DEG, angle * arrive)
         }
         legTick = 0
+        rollLegIdentity()
+    }
+
+    /**
+     * Per-leg re-roll of the axis gains and the velocity-profile skew, on top of the session
+     * identity. This is what stops every leg from being drawn out of one fixed distribution.
+     */
+    private fun rollLegIdentity() {
+        val rng = ThreadLocalRandom.current()
+
+        if (identity.enabled) {
+            val jitter = identity.axisJitter
+            legYawGain = sessionYaw * (1f + (rng.nextFloat() - 0.5f) * 2f * jitter)
+            legPitchGain = sessionPitch * identity.pitchRatio *
+                (1f + (rng.nextFloat() - 0.5f) * 2f * jitter)
+        } else {
+            legYawGain = 1f
+            legPitchGain = 1f
+        }
+
+        legSkewValue = if (legSkew > 0f) (rng.nextFloat() - 0.5f) * 2f * legSkew else 0f
+    }
+
+    /**
+     * Slow warmup ramp times a very-low-frequency wander of the overall pace. Both are sub-tick
+     * trends: they make a single fitted speed distribution stop matching the whole trace, which is
+     * the point — a stationary distribution is what a classifier locks onto first.
+     */
+    private fun stepPaceDrift(rng: ThreadLocalRandom) {
+        sessionTicks++
+
+        if (!identity.enabled || identity.drift <= 0f) {
+            paceDrift = 1f
+            return
+        }
+
+        val warm = (WARMUP_FLOOR + (1f - WARMUP_FLOOR) * (sessionTicks.toFloat() / WARMUP_TICKS))
+            .coerceAtMost(1f)
+        paceDrift = warm * (1f + identity.drift * noiseDrift.next(rng, identity.driftRate))
     }
 
     /** `T = (base + scaling·log2(D/W + 1)) · scale`, floored by what [maxTurnSpeed] can cover. */
@@ -655,10 +880,16 @@ class MultipointAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Multipoint
      */
     private fun stepToward(current: Rotation, guide: Rotation, rng: ThreadLocalRandom): Rotation {
         val delta = current.rotationDeltaTo(guide)
-        val pace = (1f + rng.nextGaussian().toFloat() * speedNoise.random()).coerceAtLeast(MIN_PACE)
 
-        val desiredYaw = profileStep(delta.deltaYaw, legTick, legTicks) * pace
-        val desiredPitch = profileStep(delta.deltaPitch, legTick, legTicks) * pace
+        // Two independent draws. A shared pace makes both axes cover the same fraction of their
+        // remaining delta every tick, which leaves the base trajectory a straight diagonal.
+        var desiredYaw = profileStep(delta.deltaYaw, legTick, legTicks) * pace(rng) * legYawGain
+        var desiredPitch = profileStep(delta.deltaPitch, legTick, legTicks) * pace(rng) * legPitchGain
+
+        if (shaping.enabled) {
+            desiredYaw = shape(desiredYaw, delta.deltaYaw, shaping.yawAccel, shaping.yawDecel)
+            desiredPitch = shape(desiredPitch, delta.deltaPitch, shaping.pitchAccel, shaping.pitchDecel)
+        }
 
         val maxChange = jerk
         velYaw += (desiredYaw - velYaw).coerceIn(-maxChange, maxChange)
@@ -721,13 +952,41 @@ class MultipointAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Multipoint
             return remaining
         }
 
-        val from = minJerk(tick.toFloat() / total)
-        val to = minJerk((tick + 1).toFloat() / total)
+        val from = minJerk(skewT(tick.toFloat() / total))
+        val to = minJerk(skewT((tick + 1).toFloat() / total))
         val outstanding = 1f - from
         return if (outstanding < PROFILE_EPS) remaining else remaining * (to - from) / outstanding
     }
 
     private fun minJerk(t: Float): Float = t * t * t * (10f - 15f * t + 6f * t * t)
+
+    /**
+     * Endpoint-preserving warp of the profile parameter. A positive [legSkewValue] raises t (ahead
+     * of schedule, so the speed peak lands early with a long homing tail), a negative one lowers
+     * it. 0→0 and 1→1 either way, so the leg still ends exactly on its waypoint.
+     */
+    private fun skewT(t: Float): Float =
+        if (legSkewValue == 0f) t else t.pow(1f / 2f.pow(legSkewValue * SKEW_STRENGTH))
+
+    /** One pace draw: gaussian tick noise times the session identity and its slow drift. */
+    private fun pace(rng: ThreadLocalRandom): Float {
+        val base = 1f + rng.nextGaussian().toFloat() * speedNoise.random()
+        val gain = if (identity.enabled) sessionPace * paceDrift else 1f
+        return (base * gain).coerceAtLeast(MIN_PACE)
+    }
+
+    /**
+     * Delta-proportional factor with separate knees above and below [decel], floored by
+     * [Shaping.minFactor]. Above the decel knee it is effectively 1 (full pace); below it the
+     * factor shrinks with the remaining angle, so an axis eases into its waypoint on a different
+     * curve than the one it left the previous waypoint on. The knee switch is a step, which the
+     * jerk limiter downstream absorbs.
+     */
+    private fun shape(step: Float, remaining: Float, accel: Float, decel: Float): Float {
+        val magnitude = abs(remaining)
+        val knee = if (magnitude > decel) decel else accel
+        return step * (magnitude / (knee + 1f)).coerceIn(shaping.minFactor, 1f)
+    }
 
     private fun clampStep(step: Float, remaining: Float): Float =
         if (remaining == 0f) 0f else step.coerceIn(-abs(remaining), abs(remaining))
@@ -1034,6 +1293,65 @@ class MultipointAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Multipoint
         box.firstHit(eyes, eyes.fma(HIT_PROBE_DISTANCE, rotation.directionVector)) != null
 
     /**
+     * Boosts a sub-threshold emitted delta up to a plausible magnitude, per axis. The replacement
+     * keeps the direction the axis was already travelling (a random sign only when it was standing
+     * still), and is validated against the safety slack: mirrored on failure, and dropped entirely
+     * if that fails too. Hiding a small delta never wins over landing the hit.
+     */
+    private fun applyLowDeltaFilter(
+        from: Rotation,
+        to: Rotation,
+        eyes: Vec3,
+        box: AABB,
+        rng: ThreadLocalRandom
+    ): Rotation {
+        if (!lowDeltaFilter.enabled || lowDeltaFilter.threshold <= 0f) {
+            return to
+        }
+
+        val delta = from.rotationDeltaTo(to)
+        val yawLow = abs(delta.deltaYaw) < lowDeltaFilter.threshold
+        val pitchLow = abs(delta.deltaPitch) < lowDeltaFilter.threshold
+        if (!yawLow && !pitchLow) {
+            return to
+        }
+
+        val yaw = if (yawLow) {
+            lowDeltaFilter.replace.random() * replacementSign(delta.deltaYaw, rng)
+        } else {
+            delta.deltaYaw
+        }
+        val pitch = if (pitchLow) {
+            lowDeltaFilter.replace.random() * replacementSign(delta.deltaPitch, rng)
+        } else {
+            delta.deltaPitch
+        }
+
+        boosted(from, yaw, pitch, eyes, box)?.let { return it }
+        // Mirror only the axes that were actually replaced; a real delta keeps its direction.
+        boosted(
+            from,
+            if (yawLow) -yaw else yaw,
+            if (pitchLow) -pitch else pitch,
+            eyes,
+            box,
+        )?.let { return it }
+
+        return to
+    }
+
+    private fun boosted(from: Rotation, yaw: Float, pitch: Float, eyes: Vec3, box: AABB): Rotation? {
+        val rotation = Rotation(from.yaw + yaw, (from.pitch + pitch).coerceIn(-90f, 90f))
+        return if (hasSlack(rotation, eyes, box)) rotation else null
+    }
+
+    private fun replacementSign(delta: Float, rng: ThreadLocalRandom): Float = when {
+        delta > DIR_EPS -> 1f
+        delta < -DIR_EPS -> -1f
+        else -> if (rng.nextBoolean()) 1f else -1f
+    }
+
+    /**
      * Recomputes the per-axis angular slack an anchor must hold this tick: whatever the target
      * covers relative to us over [Safety.ticks], as an angle at the current distance, floored by
      * [Safety.minAngle] — then capped at [MAX_SLACK_FRACTION] of that axis' box radius.
@@ -1098,6 +1416,12 @@ class MultipointAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Multipoint
         heldJitterPitch = 0f
         lastDevYaw = 0f
         lastDevPitch = 0f
+        legYawGain = 1f
+        legPitchGain = 1f
+        legSkewValue = 0f
+        // The orbit phases, the pace drift and the session identity are deliberately NOT reset:
+        // they are session-scale trends, and re-rolling them per engagement would put the
+        // stationary distribution right back.
     }
 
     /**
@@ -1111,7 +1435,7 @@ class MultipointAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Multipoint
         val sweep = chainPoints.last * baseTime.endInclusive * sweepScale
         val physical = ceil(distance / maxTurnSpeed).toInt()
 
-        return max(ceil(approach + sweep).toInt(), physical).coerceIn(1, MAX_TICKS)
+        return max(ceil((approach + sweep) * TICKS_MARGIN).toInt(), physical).coerceIn(1, MAX_TICKS)
     }
 
     private class Candidate(
@@ -1210,6 +1534,21 @@ class MultipointAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Multipoint
         const val MIN_PACE = 0.15f
         const val PROFILE_EPS = 1e-4f
         const val MAX_TICKS = 80
+
+        /** Strength of the per-leg velocity-profile skew warp. */
+        const val SKEW_STRENGTH = 1.5f
+
+        /** Warmup ramp of the pace drift: starts here and reaches 1 over [WARMUP_TICKS]. */
+        const val WARMUP_FLOOR = 0.85f
+        const val WARMUP_TICKS = 600f
+
+        const val TAU = 2.0 * PI
+
+        /**
+         * Slack [calculateTicks] adds for the per-axis gains and the shaping floor, both of which
+         * can stretch the settle past the raw Fitts duration.
+         */
+        const val TICKS_MARGIN = 1.25f
 
         /** Gain of the exponential approach used on the reset path. */
         const val RESET_GAIN = 0.45f

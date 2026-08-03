@@ -734,7 +734,9 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
 
         // Visuals preview: a detached window beside the GUI. Drawn BEFORE the backdrop so the
         // main plate overlaps its tucked inner edge (it sits behind the GUI, not inside it).
-        if (selectedCategory === ModuleCategories.RENDER && searchQuery.isBlank()) {
+        if (LeetClickGuiSettings.previewEnabled &&
+            selectedCategory === ModuleCategories.RENDER && searchQuery.isBlank()
+        ) {
             drawPreviewWindow(ctx, guiX, guiY, windowW, windowH, mouseX, mouseY)
         }
 
@@ -1032,11 +1034,9 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             (cw * density).roundToInt(), (stageH * density).roundToInt(), yaw, pitch,
         )
         if (scene != null) {
-            // The crop window comes from the scene: V is already ordered for the GUI (which
-            // samples v=0 at the top while GL renders row 0 at the bottom), and the U/V span
-            // magnifies the model back to a constant size as the simulated distance grows.
-            val uv = VisualsPreviewScene.stageUv()
-            ctx.drawTexQuad(scene, cx, cy, cx + cw, cy + stageH, u1 = uv[0], v1 = uv[1], u2 = uv[2], v2 = uv[3])
+            // V is flipped: the scene renders with a standard GL projection (row 0 is the
+            // BOTTOM of the image) while the GUI samples v=0 at the top.
+            ctx.drawTexQuad(scene, cx, cy, cx + cw, cy + stageH, u1 = 0f, v1 = 1f, u2 = 1f, v2 = 0f)
             // Screen-space modules draw OVER the blitted stage, in GUI space, the same way
             // they draw over the world.
             drawPreviewEsp2D(ctx, cx, cy, cw, stageH)
@@ -1385,7 +1385,98 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             }
             cy - GUI_ROW_GAP
         },
+        GuiSettingEntry("Visuals preview") { ctx, x, y, w, mx, my ->
+            var cy = guiToggleCard(
+                ctx, "preview-enabled", "render", "Show preview",
+                LeetClickGuiSettings.previewEnabled, x, cy0(y), w, mx, my,
+            ) { LeetClickGuiSettings.previewEnabled = !LeetClickGuiSettings.previewEnabled }
+            cy += GUI_ROW_GAP
+            cy = guiSliderCard(
+                ctx, "preview-distance", "render", "Distance",
+                LeetClickGuiSettings.previewDistance,
+                LeetClickGuiSettings.PREVIEW_DISTANCE_MIN, LeetClickGuiSettings.PREVIEW_DISTANCE_MAX,
+                x, cy, w, mx, my,
+            ) { LeetClickGuiSettings.previewDistance = it }
+            cy
+        },
     )
+
+    /** Identity helper so the entry bodies read uniformly (the walker hands in the start Y). */
+    private fun cy0(y: Float) = y
+
+    /**
+     * GUI-pane row with a checkbox on the right. Same plate, icon and label treatment as
+     * [drawIconStyleRow]; only the control differs.
+     */
+    @Suppress("LongParameterList")
+    private fun guiToggleCard(
+        ctx: GuiGraphicsExtractor?, key: String, icon: String, label: String,
+        checked: Boolean, x: Float, y: Float, w: Float, mx: Float, my: Float,
+        onToggle: () -> Unit,
+    ): Float {
+        val end = guiSettingCard(ctx, key, x, y, w, mx, my, GUI_ROW_H) { c, innerX, centerY, innerW ->
+            drawIcon(c, styledIconNameFor(icon, LeetClickGuiSettings.styleFor("gui")), innerX + 5.5f, centerY, 11f, Theme.lav)
+            val lh = lineHeight(WatermarkFont.TEXT, FONT_CTRL)
+            drawText(c, WatermarkFont.TEXT, label, innerX + 16f, centerY - lh / 2f, FONT_CTRL, Theme.desc)
+
+            // The checkbox progress maps are keyed by Value identity, and GUI-pane rows own no
+            // Value — so the toggle animates through the string-keyed colour watcher instead.
+            val box = 11f
+            val bx = innerX + innerW - box
+            c.drawRoundedRect(
+                bx, centerY - box / 2f, bx + box, centerY + box / 2f, 3f,
+                watchColor("gui-check:$key", if (checked) Theme.lav else Theme.badge),
+                watchColor("gui-check-border:$key", if (checked) Theme.lav else Theme.rowBorder),
+                1f,
+            )
+        }
+        if (ctx != null) {
+            hits += Hit(x, y, x + w, end, inScroll = true) { button ->
+                if (button == 0) { onToggle(); true } else false
+            }
+        }
+        return end
+    }
+
+    /** GUI-pane row with a compact slider on the right (fixed [GUI_FIELD_W] control column). */
+    @Suppress("LongParameterList")
+    private fun guiSliderCard(
+        ctx: GuiGraphicsExtractor?, key: String, icon: String, label: String,
+        value: Float, min: Float, max: Float,
+        x: Float, y: Float, w: Float, mx: Float, my: Float,
+        apply: (Float) -> Unit,
+    ): Float {
+        var trackX = 0f
+        var trackW = 0f
+        val end = guiSettingCard(ctx, key, x, y, w, mx, my, GUI_ROW_H) { c, innerX, centerY, innerW ->
+            drawIcon(c, styledIconNameFor(icon, LeetClickGuiSettings.styleFor("gui")), innerX + 5.5f, centerY, 11f, Theme.lav)
+            val lh = lineHeight(WatermarkFont.TEXT, FONT_CTRL)
+            drawText(c, WatermarkFont.TEXT, label, innerX + 16f, centerY - lh / 2f, FONT_CTRL, Theme.desc)
+
+            val text = "%.1f".format(value)
+            val tw = textWidth(WatermarkFont.TEXT, text, FONT_CTRL)
+            drawText(c, WatermarkFont.TEXT, text, innerX + innerW - tw, centerY - lh / 2f, FONT_CTRL, Theme.white)
+
+            trackW = GUI_FIELD_W - tw - 6f
+            trackX = innerX + innerW - tw - 6f - trackW
+            val frac = ((value - min) / (max - min)).coerceIn(0f, 1f)
+            c.drawRoundedRect(trackX, centerY - 1f, trackX + trackW, centerY + 1f, 1f, Theme.track, null)
+            if (frac > 0f) {
+                c.drawRoundedRect(trackX, centerY - 1f, trackX + trackW * frac, centerY + 1f, 1f, Theme.lav, null)
+            }
+            val kx = trackX + trackW * frac
+            c.drawRoundedRect(kx - 1.5f, centerY - 3f, kx + 1.5f, centerY + 3f, 2f, Theme.knob, null)
+        }
+        if (ctx != null) {
+            hits += Hit(trackX - 4f, y, trackX + trackW + 4f, end, inScroll = true) { button ->
+                if (button == 0) {
+                    activeSlider = SliderDrag(trackX, trackW) { f -> apply(min + (max - min) * f) }
+                    true
+                } else false
+            }
+        }
+        return end
+    }
 
     /** One section of the virtual GUI pane: a label with a body laid out below it. */
     private inner class GuiSettingEntry(

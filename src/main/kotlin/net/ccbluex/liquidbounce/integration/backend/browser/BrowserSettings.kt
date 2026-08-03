@@ -75,7 +75,7 @@ object GlobalBrowserSettings : ValueGroup("GuiRenderer"), EventListener {
 open class BrowserSettings(
     fpsLimit: Int = 0,
     update: Runnable,
-) : ValueGroup("Renderer") {
+) : ValueGroup("Browser") {
 
     /**
      * The maximum frames per second the browser renderer should run at.

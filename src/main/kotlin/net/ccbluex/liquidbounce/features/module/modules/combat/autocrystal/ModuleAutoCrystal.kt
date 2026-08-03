@@ -137,6 +137,11 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
     private val placeDelay by int("PlaceDelay", 0, 0..20, "ticks")
     private val breakDelay by int("BreakDelay", 0, 0..20, "ticks")
 
+    // Wall-clock cooldown before re-placing at the SAME position (ghost-place protection —
+    // a second place into a spot whose crystal has not spawned yet is a wasted, desynced
+    // packet). A re-place at [awaitPlacePos] is exempt: the break confirmed the spot free.
+    private val rePlaceDelay by int("RePlaceDelayMs", 50, 0..200, "ms")
+
     // Minimum crystal age in ticks before we break it (OpenMio BreakAge).
     internal val crystalAge by int("CrystalAge", 0, 0..20, "ticks")
 
@@ -148,6 +153,13 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
 
     // Reject placements whose target/self damage ratio is below this (0 = disabled).
     internal val damageRatio by float("DamageRatio", 0.0f, 0.0f..5.0f)
+
+    // Score placements against a shield CARRIER as if the shield were already raised toward
+    // the crystal. A human blocks reactively: the shield that is down when we place is up by
+    // the time the crystal pops, and the crystal is wasted into it — so the placement scan
+    // flanks preemptively. Break decisions keep using the live blocking state (the explosion
+    // is immediate there).
+    internal val assumeShield by boolean("AssumeShield", true)
 
     // Never break crystals that would hurt us at least as much as the target.
     internal val balance by boolean("Balance", false)
@@ -215,14 +227,19 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
 
     private val highlight by boolean("Highlight", true)
 
+    /** Prints the full damage breakdown of the best place candidate ~once/second. */
+    internal val debugDamage by boolean("DebugDamage", false)
+    internal var lastDamageDebugMs = 0L
+
     // When enabled, AutoCrystal will not place obsidian while KillAura has a target
     // within the configured range. This gives KillAura priority and avoids slot/rot conflicts.
     private val killAuraPriority by boolean("KillAuraPriority", true)
     private val killAuraPriorityRange by float("KillAuraPriorityRange", 3.0f, 1.0f..6.0f)
 
-    // Grim safety: minimum gap between action packets to avoid action-rate checks. The 20 ms
-    // floor is what guarantees at most one action per tick pass; 0 would allow same-tick
-    // attack+place pairs (Grim PacketOrderJ/MultiActionsF).
+    // Grim safety: minimum gap between action packets to avoid action-rate checks. One
+    // deliberate exception: the sequential break→place pair shares a single tick-window —
+    // PacketOrderJ/MultiActionsF only flag that under experimental checks, where the
+    // [actedThisTick] mutex forbids the pair anyway.
     private val grimActionRate by int("GrimActionRateMs", 20, 20..100)
 
     // Extra gates for Grim servers running `experimental-checks: true` (DuplicateRotPlace,
@@ -234,6 +251,7 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
 
     private val rotations = tree(RotationsValueGroup(this))
 
+    @Volatile
     private var currentTarget: Player? = null
     private val targetRenderer = tree(TargetRenderer(this) { currentTarget })
 
@@ -325,7 +343,23 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
     // Highest entity id seen so far, for HitFactor id prediction.
     internal var highestEntityId = 0
 
-    internal data class PendingSpawn(val id: Int, val pos: Vec3)
+    internal data class PendingSpawn(val id: Int, val pos: Vec3, val retries: Int = 0)
+
+    /**
+     * Ids attacked in the last few hundred ms, shared between the netty instant path and the
+     * tick paths. A crystal killed by the netty attack stays alive CLIENT-side until the
+     * removal packet returns (~RTT), and without this every such crystal was attacked a
+     * second time by the tick scan — a wasted action that also burned the tick's rotation.
+     */
+    internal val recentlyAttacked = ConcurrentHashMap<Int, Long>()
+
+    /**
+     * Base position of a netty-scheduled sequential re-place that has not run yet. The tick
+     * place path skips this position, otherwise a tick landing between the spawn packet and
+     * the task pump double-places the same base within milliseconds.
+     */
+    @Volatile
+    internal var pairReplacePending: BlockPos? = null
 
     /**
      * End-crystal spawns received since the last tick. [PacketEvent] can fire on the netty
@@ -399,6 +433,9 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
     // rotation/await timers as well).
     private const val AWAIT_PLACE_TIMEOUT_MS = 500L
 
+    /** How long an attacked id is considered handled — a bit above a bad ping's RTT. */
+    internal const val RECENT_ATTACK_MS = 500L
+
     override fun onDisabled() {
         currentTarget = null
         targetCrystal = null
@@ -413,6 +450,8 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
         placeTimer = 0
         highestEntityId = 0
         pendingSpawns.clear()
+        recentlyAttacked.clear()
+        pairReplacePending = null
         diggingPos = null
         stopFiredThisTick = false
         actedThisTick = false
@@ -449,8 +488,14 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
             is ClientboundAddEntityPacket -> {
                 highestEntityId = max(highestEntityId, packet.id)
                 if (packet.type == EntityType.END_CRYSTAL) {
-                    // No world access here (possible netty thread, see [pendingSpawns]).
-                    pendingSpawns.add(PendingSpawn(packet.id, Vec3(packet.x, packet.y, packet.z)))
+                    val spawn = PendingSpawn(packet.id, Vec3(packet.x, packet.y, packet.z))
+                    // Mio mechanism: OpenMio handles the crystal spawn INSIDE the packet event
+                    // (its Class_0127.method_7 is a lock around runnable.run() on the calling
+                    // thread), so the break goes out mid-tick at pure RTT. The instant path
+                    // declines into the tick queue when a gate cannot be evaluated safely here.
+                    if (!instantBreakFromPacket(spawn)) {
+                        pendingSpawns.add(spawn)
+                    }
                 }
             }
         }
@@ -489,14 +534,18 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
         // Remove stale SpeedMine break markers so the map does not grow indefinitely.
         val now = System.currentTimeMillis()
         awaitingDrop.entries.removeIf { now - it.value > 1000 }
+        recentlyAttacked.entries.removeIf { now - it.value > RECENT_ATTACK_MS }
         if (awaitPlacePos != null && now - awaitPlaceTime > AWAIT_PLACE_TIMEOUT_MS) {
             awaitPlacePos = null
         }
 
-        // Grim MultiInteractA / PacketOrderJ / MultiActionsF (experimental): KillAura's attack
-        // lands in the same tick-window, but the local [actedThisTick] mutex cannot see it —
-        // yield fully while KillAura has a live target.
-        if (experimentalChecks && shouldYieldToKillAura()) return
+        // The uppercut combo (see [shouldYieldToKillAura]): while the melee target is grounded
+        // in sword range, the offensive crystal cycle stays out of KillAura's way — the sword
+        // does the launching. Defensive crystal breaking keeps running throughout. Experimental
+        // checks still yield the whole module during the melee phase (KillAura's attack shares
+        // the tick-window and the local mutex cannot see it).
+        val meleePhase = shouldYieldToKillAura()
+        if (experimentalChecks && meleePhase) return
 
         val nearest = findTarget()
         currentTarget = nearest
@@ -513,7 +562,7 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
         // Instant re-break + sequential re-place for crystals spawned since last tick.
         processPendingSpawns(nearest)
 
-        val placeCandidate = if (autoPlace) findBestPlacePos() else null
+        val placeCandidate = if (autoPlace && !meleePhase) findBestPlacePos() else null
         if (placeCandidate != null) {
             // The placement scan evaluates every player per position (OpenMio method_4) and may
             // switch the combat target to whoever takes the most damage.
@@ -551,7 +600,7 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
 
         renderPlacePos = placeCandidate?.pos
 
-        if (undermine && placeCandidate == null && targetCrystal == null) {
+        if (undermine && !meleePhase && placeCandidate == null && targetCrystal == null) {
             val minePos = findUnderminePos(target)
             renderUnderminePos = minePos
             if (minePos != null) {
@@ -563,7 +612,7 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
 
         // BasePlace: no valid base block anywhere — place an obsidian foundation first; the
         // crystal goes on top next tick once the base exists.
-        if (placeCandidate == null && basePlace && targetCrystal == null && !shouldYieldToKillAura()) {
+        if (placeCandidate == null && basePlace && targetCrystal == null && !meleePhase) {
             val baseCandidate = findBasePlacePos()
             if (baseCandidate != null) {
                 currentTarget = baseCandidate.target
@@ -587,13 +636,19 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
 
         val pos = candidate.pos
 
+        // A netty-scheduled pair re-place for this base is still in flight — placing here too
+        // would double-place the position within one tick.
+        if (pos == pairReplacePending) {
+            return
+        }
+
         // Sequential discipline (OpenMio Await): while a re-place is pending, Sequential=None
         // only allows re-placing at the position of the crystal we just broke.
         if (awaitPlacePos != null && sequential == SequentialMode.NONE && pos != awaitPlacePos) {
             return
         }
 
-        if (lastPlacedPos == pos && now - lastPlaceTime < 100) {
+        if (lastPlacedPos == pos && pos != awaitPlacePos && now - lastPlaceTime < rePlaceDelay) {
             return
         }
 
@@ -695,17 +750,25 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
     }
 
     /**
-     * Returns true when AutoCrystal should yield to KillAura (i.e. KillAura is active and has
-     * a target within the configured range). Prevents obsidian placement from fighting the
-     * melee slot/rotations while KillAura can still deal damage.
+     * The uppercut combo, phase selector. True = melee phase: KillAura's target is in sword
+     * range and ON THE GROUND, so the sword owns the engagement — its knockback is what
+     * launches the target. The yield lifts the moment the target is airborne FROM A HIT
+     * (`hurtTime` still running), and the crystal cycle takes over to detonate it mid-air.
+     *
+     * A target that merely jumps (airborne, but not recently hurt) stays in the melee phase —
+     * the trigger is the launch, not the hop. While the melee phase holds, only the OFFENSIVE
+     * crystal cycle pauses (place, base place, undermine); breaking keeps running, because an
+     * enemy crystal at our feet outranks any sword hit.
      */
     internal fun shouldYieldToKillAura(): Boolean {
         if (!killAuraPriority) return false
 
         val kaTarget = ModuleKillAura.targetTracker.target ?: return false
         if (kaTarget.isDeadOrDying || kaTarget.health <= 0) return false
+        if (player.distanceTo(kaTarget) > killAuraPriorityRange) return false
 
-        return player.distanceTo(kaTarget) <= killAuraPriorityRange
+        val launched = !kaTarget.onGround() && kaTarget.hurtTime > 0
+        return !launched
     }
 
     // ── Rate limit / rotations ───────────────────────────────────────────────
@@ -717,6 +780,13 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
      */
     internal fun rateLimit(): Boolean {
         val now = System.currentTimeMillis()
+        // Mio mechanism: no wall-clock pacing between actions. Grim's same-window checks
+        // (PacketOrderJ / MultiActionsF / MultiPlace) are experimental-only, so the limiter
+        // only gates when ExperimentalChecks is on; otherwise tick cadence rules.
+        if (!experimentalChecks) {
+            lastActionPacketTime = now
+            return true
+        }
         return if (now - lastActionPacketTime >= grimActionRate) {
             lastActionPacketTime = now
             true
@@ -731,6 +801,20 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
      * packet, and Grim evaluates places/attacks with the rotation from BEFORE that packet —
      * acting before the aim has settled guarantees a raytrace miss (RotationPlace/RotationBreak).
      */
+    /**
+     * True when the rotation already on the wire raytraces INTO [box] — the same eye-ray test
+     * Grim runs when it validates an attack (Hitboxes/RotationBreak), so it is both the correct
+     * gate and the fastest one: a rotation settled on the base's top face lies exactly on the
+     * crystal box's bottom face and passes with zero ticks of re-aiming. The point-tolerance
+     * check kept the cycle waiting a tick between every place and the following break, because
+     * the base-top aim and the crystal-center aim differ by far more than 3 degrees up close.
+     */
+    internal fun rotationIntersects(box: AABB, reach: Double = 6.0): Boolean {
+        val eye = player.eyePosition
+        val end = eye.add(RotationManager.serverRotation.directionVector.scale(reach))
+        return box.clip(eye, end).isPresent
+    }
+
     internal fun rotationSettledAt(vec: Vec3, tolerance: Float = 3.0f): Boolean =
         RotationManager.serverRotation.approximatelyEquals(
             Rotation.lookingAt(point = vec, from = player.eyePosition),

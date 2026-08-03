@@ -22,6 +22,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.autocrystal.Modul
 import net.ccbluex.liquidbounce.features.module.modules.combat.autocrystal.ModuleAutoCrystal.MultiPoint
 import net.ccbluex.liquidbounce.features.module.modules.combat.autocrystal.ModuleAutoCrystal.PlaceCandidate
 import net.ccbluex.liquidbounce.features.module.modules.world.speedmine.ModuleSpeedMine
+import net.ccbluex.liquidbounce.utils.entity.explosionDamageBreakdown
 import net.ccbluex.liquidbounce.utils.block.SwingMode
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
@@ -90,7 +91,7 @@ internal fun ModuleAutoCrystal.findBestPlacePos(): PlaceCandidate? {
                 for (candidateTarget in world.players()) {
                     if (!isValidTarget(candidateTarget)) continue
 
-                    val targetDamage = calculateDamage(crystalPos, candidateTarget)
+                    val targetDamage = calculatePlaceDamage(crystalPos, candidateTarget)
                     val selfDamage = calculateDamage(crystalPos, player)
                     if (rejectsByDamage(candidateTarget, selfDamage, targetDamage, isPlace = true)) {
                         continue
@@ -99,6 +100,7 @@ internal fun ModuleAutoCrystal.findBestPlacePos(): PlaceCandidate? {
                     val existing = best
                     if (existing == null || preferCandidate(targetDamage, visible, existing)) {
                         best = PlaceCandidate(pos, candidateTarget, targetDamage, wallOnly = !visible)
+                        debugDamageBreakdown(crystalPos, candidateTarget, targetDamage)
                     }
                 }
             }
@@ -161,7 +163,7 @@ internal fun ModuleAutoCrystal.findBasePlacePos(): PlaceCandidate? {
                     // Don't build bases floating high above the target (OpenMio method_4).
                     if (pos.y > candidateTarget.y + 2.8) continue
 
-                    val targetDamage = calculateDamage(crystalPos, candidateTarget)
+                    val targetDamage = calculatePlaceDamage(crystalPos, candidateTarget)
                     val selfDamage = calculateDamage(crystalPos, player)
                     if (rejectsByDamage(candidateTarget, selfDamage, targetDamage, isPlace = true)) {
                         continue
@@ -170,6 +172,7 @@ internal fun ModuleAutoCrystal.findBasePlacePos(): PlaceCandidate? {
                     val existing = best
                     if (existing == null || preferCandidate(targetDamage, visible, existing)) {
                         best = PlaceCandidate(pos, candidateTarget, targetDamage, wallOnly = !visible)
+                        debugDamageBreakdown(crystalPos, candidateTarget, targetDamage)
                     }
                 }
             }
@@ -245,7 +248,7 @@ internal fun ModuleAutoCrystal.findUnderminePos(target: Player): BlockPos? {
                     continue
                 }
 
-                val targetDamage = calculateDamage(crystalPos, target)
+                val targetDamage = calculatePlaceDamage(crystalPos, target)
                 val selfDamage = calculateDamage(crystalPos, player)
                 if (rejectsByDamage(target, selfDamage, targetDamage, isPlace = true)) continue
 
@@ -361,7 +364,15 @@ internal fun ModuleAutoCrystal.hasLineOfSight(from: Vec3, to: Vec3): Boolean {
  * [interaction.useItemOn] call wraps the interact packet in `startPrediction`, so the
  * sequence id is always correct (Grim BadPackets).
  */
-internal fun ModuleAutoCrystal.placeCrystal(pos: BlockPos): Boolean {
+/**
+ * [sequentialPair] marks the re-place that follows an instant break inside one tick-window:
+ * the attack already consumed this window's wall-clock budget, so the pair skips [rateLimit]
+ * - otherwise the sequential re-place can never fire at all (the 20 ms floor always rejects
+ * the second action of the pair). Grim only flags a same-window attack+place under
+ * experimental checks, where the [ModuleAutoCrystal.actedThisTick] gate below forbids the
+ * pair anyway.
+ */
+internal fun ModuleAutoCrystal.placeCrystal(pos: BlockPos, sequentialPair: Boolean = false): Boolean {
     // Grim PacketOrderJ / MultiPlace (experimental): one action per tick-window.
     if (experimentalChecks && actedThisTick) return false
 
@@ -376,13 +387,7 @@ internal fun ModuleAutoCrystal.placeCrystal(pos: BlockPos): Boolean {
     // for the closest legit hit vec; the top face is the common case and kept simple).
     val hitVec = Vec3(pos.x + 0.5, pos.y + 1.0, pos.z + 0.5)
 
-    // Settled-rotation gate (Grim RotationPlace): the aim only reaches the wire with the
-    // NEXT move packet, and Grim raytraces the place with the previous rotation — placing
-    // before the rotation has settled guarantees a raytrace miss. Act on a later tick.
-    if (rotatePlace && !rotationSettledAt(hitVec)) {
-        aimAt(hitVec)
-        return false
-    }
+    if (!placementAimReady(pos, hitVec)) return false
 
     // Grim DuplicateRotPlace (experimental): flags a place when the rotation update in the
     // place's tick-window has a raw |Δyaw| > 2° AND that delta equals the delta of the
@@ -395,7 +400,7 @@ internal fun ModuleAutoCrystal.placeCrystal(pos: BlockPos): Boolean {
     ) {
         return false
     }
-    if (!rateLimit()) return false
+    if (!sequentialPair && !rateLimit()) return false
 
     val prevSlot = player.inventory.selectedSlot
     var swappedIn = false
@@ -406,12 +411,6 @@ internal fun ModuleAutoCrystal.placeCrystal(pos: BlockPos): Boolean {
         silentSwap(slot)
         hand = InteractionHand.MAIN_HAND
         swappedIn = true
-    }
-
-    if (rotatePlace) {
-        // Refresh the rotation target so it cannot expire mid-work (RotationsValueGroup
-        // drops targets after 5 ticks).
-        aimAt(hitVec)
     }
 
     interaction.useItemOn(player, hand, BlockHitResult(hitVec, Direction.UP, pos, false))
@@ -439,6 +438,20 @@ internal fun ModuleAutoCrystal.placeCrystal(pos: BlockPos): Boolean {
         hitFactorAttacks()
     }
     return true
+}
+
+/**
+ * Raytrace discipline for placements, same as the attack's: aim, then only act once the
+ * rotation already ON THE WIRE raytraces the clicked block — the ray Grim's RotationPlace
+ * validates. Steady state stays instant (after a break the wire rotation rests on the base's
+ * top face, which lies on the base box); a fresh position aims now and places next tick,
+ * once the aim has actually reached the server. ExperimentalChecks additionally requires the
+ * tighter point-settle, for DuplicateRotPlace-class scrutiny.
+ */
+private fun ModuleAutoCrystal.placementAimReady(clicked: BlockPos, hitVec: Vec3): Boolean {
+    if (!rotatePlace) return true
+    aimAt(hitVec)
+    return rotationIntersects(AABB(clicked)) && !(experimentalChecks && !rotationSettledAt(hitVec))
 }
 
 /** BasePlace: place an obsidian block against the best eligible solid neighbor face. */
@@ -496,11 +509,7 @@ internal fun ModuleAutoCrystal.placeBlock(pos: BlockPos, slot: Int): Boolean {
         side.stepZ * 0.5
     )
 
-    // Settled-rotation gate (Grim RotationPlace) — see [placeCrystal].
-    if (rotatePlace && !rotationSettledAt(hitVec)) {
-        aimAt(hitVec)
-        return false
-    }
+    if (!placementAimReady(neighbor, hitVec)) return false
 
     // Grim DuplicateRotPlace (experimental) — same repeated post-place yaw-delta gate as
     // in [placeCrystal].
@@ -511,10 +520,6 @@ internal fun ModuleAutoCrystal.placeBlock(pos: BlockPos, slot: Int): Boolean {
         return false
     }
     if (!rateLimit()) return false
-
-    if (rotatePlace) {
-        aimAt(hitVec)
-    }
 
     val prevSlot = player.inventory.selectedSlot
     silentSwap(slot)
@@ -529,4 +534,28 @@ internal fun ModuleAutoCrystal.placeBlock(pos: BlockPos, slot: Int): Boolean {
     if (lookSinceLastPlace) lastPlaceYawDelta = wireYawDelta
     lookSinceLastPlace = false
     return true
+}
+
+/**
+ * Chat-prints the damage breakdown for a chosen place candidate, throttled to ~1/s. Shows every
+ * factor (raw, exposure, armor, prot/blast levels, resistance, and the value after each step) so a
+ * gate that looks wrong can be traced to the exact term instead of guessed at.
+ */
+private fun ModuleAutoCrystal.debugDamageBreakdown(crystalPos: Vec3, target: Player, placeDamage: Float) {
+    if (!debugDamage) return
+    val now = System.currentTimeMillis()
+    if (now - lastDamageDebugMs < 1000L) return
+    lastDamageDebugMs = now
+
+    val b = target.explosionDamageBreakdown(crystalPos, power = 6f)
+    net.ccbluex.liquidbounce.utils.client.chat(
+        ("§8[AutoCrystal] §7%s §8| raw §f%.1f §8exp §f%.2f §8diff §f%s→%.1f §8armor §f%d/%.1f " +
+            "§8prot §f%d §8blast §f%d §8res §f%d §8| armor→§f%.1f §8ench→§f%.1f §8place→§f%.1f")
+            .format(
+                target.gameProfile.name, b.raw, b.exposure, b.difficulty, b.afterDifficulty,
+                b.armor, b.toughness, b.protection, b.blastProtection, b.resistanceAmplifier,
+                b.afterArmor, b.afterEnchants, placeDamage
+            ),
+        this
+    )
 }

@@ -14,31 +14,56 @@ import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
 import net.ccbluex.liquidbounce.utils.aiming.RotationsValueGroup
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
-import net.ccbluex.liquidbounce.utils.block.SwingMode
 import net.ccbluex.liquidbounce.utils.block.getState
 import net.ccbluex.liquidbounce.utils.client.interaction
+import net.ccbluex.liquidbounce.utils.client.mc
 import net.ccbluex.liquidbounce.utils.client.player
-import net.ccbluex.liquidbounce.utils.client.world
-import net.ccbluex.liquidbounce.utils.entity.shouldSwingHand
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
-import net.ccbluex.liquidbounce.utils.network.sendHeldItemChange
 import net.ccbluex.liquidbounce.utils.raytracing.raytraceBlock
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
-import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket
 import net.minecraft.world.InteractionHand
+import net.minecraft.world.InteractionResult
 import net.minecraft.world.entity.player.Inventory
-import net.minecraft.world.item.context.UseOnContext
 import net.minecraft.world.phys.BlockHitResult
 import net.minecraft.world.phys.HitResult
 import net.minecraft.world.phys.Vec3
 
+/**
+ * Block interaction for [ModuleAutoAnchor], routed through the vanilla sequenced pipeline.
+ *
+ * The previous version hand-rolled the whole exchange — raw `ServerboundUseItemOnPacket`, manual
+ * `sendHeldItemChange` pairs and a local `ItemStack.useOn` simulation — and produced a
+ * swap → use → swap-back triple inside one tick-window, which is exactly what Grim PacketOrderE
+ * flags, while never swinging at all (`HIDE_BOTH`), which no vanilla client does after a
+ * successful use. It also carried a slot-dedupe latch (`lastUsedSlot`) that silently swallowed
+ * the first interaction after the player scrolled the hotbar by hand.
+ *
+ * Now: `MultiPlayerGameMode.useItemOn` supplies the sequence id (`startPrediction`) and announces
+ * the carried slot itself (`ensureHasSentCarriedItem` — no duplicate held-item packets, Grim
+ * BadPacketsA), the swing follows vanilla exactly (only on a successful CLIENT-swing-source
+ * result), and the hotbar is handed back at the START of the next tick, never in the same
+ * tick-window as the use (Grim PacketOrderE). The intermediate restore value never even reaches
+ * the wire when the next action re-swaps first — the carried-item packet is only sent on change.
+ */
 internal object AutoAnchorInteractor {
 
-    private var lastUsedSlot = -1
+    /** Hotbar slot owed back to the player, restored at the next tick's head. */
+    private var pendingRestoreSlot = -1
+
+    /** Must run first in the module's tick handler, before any interaction claims the hotbar. */
+    fun tickRestore() {
+        if (pendingRestoreSlot in 0..8 && mc.player != null) {
+            player.inventory.selectedSlot = pendingRestoreSlot
+        }
+        pendingRestoreSlot = -1
+    }
+
+    /** Immediate restore for module disable. */
+    fun flushRestore() = tickRestore()
 
     fun raytraceToAnchor(anchor: BlockPos, range: Float, wallsRange: Float): BlockHitResult? {
-        val serverRotation = RotationManager.serverRotation ?: return null
+        val serverRotation = RotationManager.serverRotation
         val state = anchor.getState() ?: return null
         return raytraceBlock(
             range.toDouble().coerceAtLeast(wallsRange.toDouble()),
@@ -51,11 +76,6 @@ internal object AutoAnchorInteractor {
     fun isLookingAtAnchor(anchor: BlockPos, side: Direction, range: Float, wallsRange: Float): Boolean {
         val hit = raytraceToAnchor(anchor, range, wallsRange) ?: return false
         return hit.direction == side
-    }
-
-    fun buildBlockHit(anchor: BlockPos, side: Direction): BlockHitResult? {
-        val targetPoint = anchor.center.add(0.0, 0.5, 0.0)
-        return BlockHitResult(targetPoint, side, anchor, false)
     }
 
     fun buildPlacementHit(base: BlockPos, side: Direction): BlockHitResult? {
@@ -73,86 +93,29 @@ internal object AutoAnchorInteractor {
     }
 
     /**
-     * Performs a block interaction from [slot] while suppressing the most common
-     * Grim BadPacketsA duplicate held-item-change flag. If the desired slot is
-     * already selected, we do NOT send a second [ServerboundSetCarriedItemPacket]
-     * for the same slot; if we must switch, we switch and remember the slot so
-     * the next tick won't accidentally re-send the same value.
+     * Uses the item in [slot] (hotbar index, or [Inventory.SLOT_OFFHAND]) on the given block
+     * face. Returns whether the interaction consumed the action.
      */
-    fun clickBlockAvoidingDuplicateSlot(
-        rayTraceResult: BlockHitResult,
-        slot: Int,
-        swingMode: SwingMode,
-    ) {
+    fun useOnBlock(hit: BlockHitResult, slot: Int): Boolean {
         val hand = if (slot == Inventory.SLOT_OFFHAND) InteractionHand.OFF_HAND else InteractionHand.MAIN_HAND
-        val prevHotbarSlot = player.inventory.selectedSlot
 
-        if (hand == InteractionHand.MAIN_HAND && slot != prevHotbarSlot) {
-            if (slot == lastUsedSlot) return
-            player.inventory.selectedSlot = slot
-            player.connection.sendHeldItemChange(slot)
-            lastUsedSlot = slot
-        } else {
-            lastUsedSlot = prevHotbarSlot
+        if (hand == InteractionHand.MAIN_HAND) {
+            val previous = player.inventory.selectedSlot
+            if (slot != previous) {
+                if (pendingRestoreSlot == -1) {
+                    pendingRestoreSlot = previous
+                }
+                player.inventory.selectedSlot = slot
+            } else if (pendingRestoreSlot == slot) {
+                // The action keeps using the slot we were about to hand back — the debt is paid.
+                pendingRestoreSlot = -1
+            }
         }
 
-        interaction.startPrediction(world) { sequence ->
-            ServerboundUseItemOnPacket(hand, rayTraceResult, sequence)
+        val result = interaction.useItemOn(player, hand, hit)
+        if (result is InteractionResult.Success && result.swingSource == InteractionResult.SwingSource.CLIENT) {
+            player.swing(hand)
         }
-
-        val itemUsageContext = UseOnContext(player, hand, rayTraceResult)
-        val itemStack = player.inventory.getItem(slot)
-
-        val actionResult = if (player.isCreative) {
-            val count = itemStack.count
-            val result = itemStack.useOn(itemUsageContext)
-            itemStack.count = count
-            result
-        } else {
-            itemStack.useOn(itemUsageContext)
-        }
-
-        if (actionResult.shouldSwingHand()) {
-            swingMode.swing(hand)
-        }
-
-        if (hand == InteractionHand.MAIN_HAND && slot != prevHotbarSlot) {
-            player.connection.sendHeldItemChange(prevHotbarSlot)
-            lastUsedSlot = prevHotbarSlot
-        }
-
-        player.inventory.selectedSlot = prevHotbarSlot
-    }
-
-    /**
-     * Sends a block-use packet (charge/detonate) from [slot] and always swings.
-     * Unlike [clickBlockAvoidingDuplicateSlot], this does not predict the item's
-     * client-side [useOn] behaviour, which is important for respawn-anchor charge
-     * and detonation interactions.
-     */
-    fun interactBlock(rayTraceResult: BlockHitResult, slot: Int, swingMode: SwingMode) {
-        val hand = if (slot == Inventory.SLOT_OFFHAND) InteractionHand.OFF_HAND else InteractionHand.MAIN_HAND
-        val prevHotbarSlot = player.inventory.selectedSlot
-
-        if (hand == InteractionHand.MAIN_HAND && slot != prevHotbarSlot) {
-            if (slot == lastUsedSlot) return
-            player.inventory.selectedSlot = slot
-            player.connection.sendHeldItemChange(slot)
-            lastUsedSlot = slot
-        } else {
-            lastUsedSlot = prevHotbarSlot
-        }
-
-        interaction.startPrediction(world) { sequence ->
-            ServerboundUseItemOnPacket(hand, rayTraceResult, sequence)
-        }
-        swingMode.swing(hand)
-
-        if (hand == InteractionHand.MAIN_HAND && slot != prevHotbarSlot) {
-            player.connection.sendHeldItemChange(prevHotbarSlot)
-            lastUsedSlot = prevHotbarSlot
-        }
-
-        player.inventory.selectedSlot = prevHotbarSlot
+        return result.consumesAction()
     }
 }

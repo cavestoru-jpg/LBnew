@@ -1,0 +1,169 @@
+// Glacier — ClickGUI surfaces.
+
+@use "config" as *;
+@use "materials" as *;
+
+// ---------------------------------------------------------------------------- *
+// Root
+// ---------------------------------------------------------------------------- *
+
+#{$app} .tabbed-clickgui {
+    // The stock grid draws a 1px line every 10px across the whole screen, which reads as
+    // graph paper laid over the game. Softened to a wide, faint register that still gives
+    // drag-snapping a visual reference without competing with the panels.
+    &.grid {
+        background-image:
+            linear-gradient(to right, var(--clickgui-grid-color) 1px, transparent 1px),
+            linear-gradient(to bottom, var(--clickgui-grid-color) 1px, transparent 1px);
+        background-size: 40px 40px;
+        opacity: 1;
+    }
+}
+
+// ---------------------------------------------------------------------------- *
+// Panels
+// ---------------------------------------------------------------------------- *
+
+#{$app} .panel {
+    @include pane(var(--glacier-r-container), $level: 1);
+
+    // `overflow: hidden` on the panel clips the header and body to the container radius,
+    // so neither child needs its own corner handling.
+    .title {
+        // A 2px saturated rule under every header is the single heaviest element in the
+        // stock theme. A hairline carries the same separation at a fraction of the weight.
+        border-bottom: solid 1px var(--clickgui-panel-header-border-color);
+        padding: 11px 14px;
+
+        .category {
+            font-size: 13px;
+            letter-spacing: -0.006em;
+        }
+    }
+
+    .modules {
+        // Scrollbar is hidden here already; give the last row room to clear the edge.
+        padding-bottom: 4px;
+    }
+}
+
+// ---------------------------------------------------------------------------- *
+// Module rows
+// ---------------------------------------------------------------------------- *
+
+#{$app} .module {
+    // Direct child only — `.name` is also the label class on every setting row inside an
+    // expanded module's tray.
+    > .name {
+        padding: 9px 14px;
+        font-size: 12px;
+
+        // Enabled state is carried by a solid accent bar on the leading edge as well as
+        // by colour. Colour alone fails when the user picks a low-contrast accent — and
+        // the accent is user-configurable in this client, so it cannot be relied on.
+        &.enabled {
+            box-shadow: inset 2px 0 0 var(--accent-color);
+            background-color: #{mix-accent(9%, transparent)};
+        }
+
+        &:hover {
+            background-color: var(--clickgui-module-hover-background-color);
+        }
+
+        // The stock highlight is a hard 2px box inset by 4px, which collides with the
+        // row's own hover fill. A full-bleed ring at the row edge is cleaner.
+        &.highlight::before {
+            width: 100%;
+            height: 100%;
+            border: none;
+            box-shadow: inset 0 0 0 1px var(--clickgui-module-highlight-color);
+        }
+    }
+
+    .settings {
+        // Recessed, not bordered: a settings tray reads as carved into the panel rather
+        // than stacked on top of it.
+        border-left: solid 2px var(--clickgui-module-settings-border-color);
+        padding: 4px 12px 8px 10px;
+    }
+}
+
+// ---------------------------------------------------------------------------- *
+// Floating surfaces
+//
+// These are the places where `backdrop-filter` earns its cost: each one floats over
+// panels and module rows, which is genuinely non-uniform in-page content.
+// ---------------------------------------------------------------------------- *
+
+#{$app} .description {
+    padding: 9px 12px;
+    line-height: 1.5;
+
+    @include pane(var(--glacier-r-surface), $level: 3);
+    @include frost(16px);
+}
+
+#{$app} .search {
+    overflow: hidden;
+
+    @include pane(var(--glacier-r-container), $level: 3);
+    @include frost(18px);
+
+    .search-input {
+        border-bottom: solid 1px var(--glacier-hairline);
+        padding: 13px 16px;
+    }
+
+    .result {
+        border-radius: var(--glacier-r-control);
+        margin: 2px 6px;
+        padding: 8px 10px;
+    }
+}
+
+// ---------------------------------------------------------------------------- *
+// Tabs and windows
+// ---------------------------------------------------------------------------- *
+
+#{$app} .available-tabs {
+    @include pane(var(--glacier-r-container), $level: 2);
+    padding: 6px;
+
+    .tab-button {
+        border-radius: var(--glacier-r-control);
+    }
+}
+
+#{$app} .window {
+    @include pane(var(--glacier-r-container), $level: 2);
+    overflow: hidden;
+
+    .title {
+        border-bottom: solid 1px var(--clickgui-window-header-border-color);
+        padding: 11px 14px;
+    }
+}
+
+// ---------------------------------------------------------------------------- *
+// Settings controls
+// ---------------------------------------------------------------------------- *
+
+#{$app} {
+    input[type="text"],
+    input[type="number"],
+    textarea {
+        @include inset-surface(var(--glacier-r-control));
+        padding: 7px 10px;
+    }
+
+    .dropdown {
+        overflow: hidden;
+
+        @include pane(var(--glacier-r-surface), $level: 2);
+        @include frost(14px);
+    }
+
+    .chip {
+        border-radius: var(--glacier-r-chip);
+    }
+}

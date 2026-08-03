@@ -17,21 +17,23 @@
  * along with LiquidBounce. If not, see <https://www.gnu.org/licenses/>.
  */
 
-package net.ccbluex.liquidbounce.features.module.modules.combat.elytratarget
+package net.ccbluex.liquidbounce.features.module.modules.combat.spearelytratarget
 
-import net.ccbluex.liquidbounce.config.types.list.Tagged
+import net.ccbluex.liquidbounce.utils.client.player
+import net.ccbluex.liquidbounce.utils.combat.TargetPriority
+import net.ccbluex.liquidbounce.utils.combat.TargetTracker
+import net.ccbluex.liquidbounce.utils.combat.shouldBeAttacked
 import net.minecraft.world.entity.LivingEntity
-import net.minecraft.world.phys.Vec3
 
-@Suppress("unused")
-internal enum class TargetRotatePosition(
-    override val tag: String,
-    val position: (LivingEntity) -> Vec3
-) : Tagged {
-    EYES("Eyes", { target ->
-        target.eyePosition
-    }),
-    CENTER("Center", { target ->
-        target.position().add(0.0, target.bbHeight / 2.0, 0.0)
-    })
+/**
+ * Target selection for the spear ram.
+ *
+ * No field-of-view gate: a pass leaves the target behind us every single time, and dropping it the
+ * moment it goes off screen would end the engagement after the first run instead of turning around
+ * for the next one.
+ */
+object SpearElytraTargetTracker : TargetTracker(TargetPriority.DISTANCE) {
+
+    override fun validate(entity: LivingEntity): Boolean =
+        entity !== player && !entity.isRemoved && entity.shouldBeAttacked()
 }

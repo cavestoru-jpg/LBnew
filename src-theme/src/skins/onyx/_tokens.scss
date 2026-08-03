@@ -1,0 +1,329 @@
+// Onyx — token layer.
+//
+// The reference is achromatic: near-black surfaces, a greyscale ramp, and white as the
+// only "colour". So the default accent shipped in metadata.json is #ffffff, which makes an
+// out-of-the-box install match the reference exactly.
+//
+// The accent is still read from `--accent-color` rather than hard-coded, because the
+// client writes that property inline on <html> from the user's setting. That is also
+// faithful to the source design, which carries a palette picker of its own — set Accent to
+// Rose or Emerald and every enabled pill, slider fill and active tab follows.
+
+@use "config" as *;
+
+#{$skin} {
+    /* ------------------------------------------------------------------ *
+     * Greyscale ramp
+     * ------------------------------------------------------------------ */
+
+    --onyx-panel: #{panel-fill()};
+    --onyx-row: #{step(5%)};
+    --onyx-row-hover: #{step(9%)};
+    --onyx-raised: #{step(11%)};
+    --onyx-track: #{step(15%)};
+    --onyx-border: #{veil(7%)};
+    --onyx-rule: #{veil(5%)};
+
+    --text-color: #ffffff;
+    --text-dimmed-color: #{veil(56%)};
+    --onyx-muted: #{veil(36%)};
+    --onyx-dot: #{veil(30%)};
+
+    // Foreground for anything sitting on an accent fill. The surface colour is always the
+    // darkest thing in the theme, so it stays legible for any accent the user picks that
+    // is not itself near-black.
+    --onyx-on-accent: var(--surface-color);
+
+    --accent-hover-color: #{mix-accent(85%, #ffffff)};
+    --accent-subtle-background-color: #{mix-accent(14%, transparent)};
+
+    --success-color: #4ec26f;
+    --error-color: #e2564c;
+    --premium-color: #4ec26f;
+    --warning-color: #d9a441;
+    --grid-color: #{veil(4%)};
+
+    /* ------------------------------------------------------------------ *
+     * Shape scale
+     *
+     * The reference runs soft: pill-adjacent rows inside softly-rounded panels. One
+     * documented ladder, applied everywhere.
+     * ------------------------------------------------------------------ */
+
+    --onyx-r-panel: 14px;
+    --onyx-r-row: 9px;
+    --onyx-r-control: 7px;
+    --onyx-r-chip: 5px;
+
+    /* ------------------------------------------------------------------ *
+     * ClickGUI
+     * ------------------------------------------------------------------ */
+
+    --clickgui-base-color: var(--surface-color);
+    --clickgui-text-color: var(--text-color);
+    --clickgui-text-dimmed-color: var(--text-dimmed-color);
+    --clickgui-grid-color: var(--grid-color);
+
+    --clickgui-overlay-background-color: #{scrim(55%)};
+
+    --clickgui-panel-shadow-color: transparent;
+    --clickgui-panel-header-background-color: transparent;
+    --clickgui-panel-header-border-color: var(--onyx-rule);
+    --clickgui-panel-body-background-color: transparent;
+    --clickgui-panel-toggle-icon-color: var(--onyx-muted);
+
+    --clickgui-module-hover-background-color: var(--onyx-row-hover);
+    --clickgui-module-highlight-color: var(--text-color);
+    --clickgui-module-enabled-color: var(--onyx-on-accent);
+    --clickgui-module-settings-background-color: transparent;
+    --clickgui-module-settings-border-color: transparent;
+
+    --clickgui-description-background-color: var(--onyx-raised);
+    --clickgui-description-shadow-color: transparent;
+    --clickgui-description-arrow-color: var(--onyx-raised);
+
+    --clickgui-search-background-color: var(--onyx-panel);
+    --clickgui-search-shadow-color: transparent;
+    --clickgui-search-border-color: var(--onyx-border);
+    --clickgui-search-enabled-color: var(--accent-color);
+    --clickgui-search-alias-color: var(--onyx-muted);
+    --clickgui-search-hint-color: var(--text-dimmed-color);
+
+    --clickgui-tabs-background-color: var(--onyx-panel);
+    --clickgui-tabs-shadow-color: transparent;
+    --clickgui-tab-hover-background-color: var(--onyx-row-hover);
+    --clickgui-tab-active-background-color: var(--accent-color);
+    --clickgui-tab-active-border-color: transparent;
+
+    --clickgui-window-background-color: var(--onyx-panel);
+    --clickgui-window-shadow-color: transparent;
+    --clickgui-window-header-background-color: transparent;
+    --clickgui-window-header-border-color: var(--onyx-rule);
+
+    --clickgui-global-settings-divider-color: var(--onyx-rule);
+    --clickgui-input-background-color: var(--onyx-row);
+    --clickgui-input-border-color: var(--onyx-border);
+    --clickgui-button-background-color: var(--accent-color);
+    --clickgui-button-hover-background-color: var(--accent-hover-color);
+    --clickgui-setting-group-border-color: var(--onyx-rule);
+
+    --clickgui-dropdown-trigger-background-color: transparent;
+    --clickgui-dropdown-background-color: var(--onyx-raised);
+    --clickgui-dropdown-border-color: var(--onyx-border);
+    --clickgui-dropdown-option-color: var(--text-dimmed-color);
+    --clickgui-dropdown-option-hover-color: var(--text-color);
+    --clickgui-dropdown-option-selected-color: var(--text-color);
+
+    --clickgui-selection-chip-background-color: var(--onyx-row);
+    --clickgui-selection-chip-color: var(--text-dimmed-color);
+    --clickgui-selection-chip-selected-background-color: var(--accent-color);
+    --clickgui-selection-chip-selected-color: var(--onyx-on-accent);
+    --clickgui-selection-chip-remove-background-color: #{veil(8%)};
+    --clickgui-selection-chip-remove-color: var(--error-color);
+
+    --clickgui-switch-track-color: var(--onyx-track);
+    --clickgui-switch-thumb-color: #{veil(50%)};
+    --clickgui-switch-track-active-color: var(--accent-color);
+    --clickgui-switch-thumb-active-color: var(--onyx-on-accent);
+
+    --clickgui-slider-track-color: var(--onyx-track);
+    --clickgui-slider-handle-color: var(--accent-color);
+    --clickgui-slider-fill-color: var(--accent-color);
+
+    --clickgui-color-picker-border-color: var(--onyx-border);
+    --clickgui-curve-accent-color: var(--accent-color);
+    --clickgui-curve-grid-color: var(--onyx-rule);
+    --clickgui-curve-axis-color: var(--onyx-muted);
+
+    /* ------------------------------------------------------------------ *
+     * Menu
+     *
+     * The reference only shows a ClickGUI, so the menu is carried by the same ramp rather
+     * than invented: same surfaces, same radii, same accent-fill selection.
+     * ------------------------------------------------------------------ */
+
+    --menu-base-color: var(--surface-color);
+    --menu-text-color: var(--text-color);
+    --menu-text-dimmed-color: var(--text-dimmed-color);
+    --menu-error-color: var(--error-color);
+    --menu-account-premium-color: var(--premium-color);
+    --menu-button-loader-color: var(--menu-text-color);
+
+    --menu-search-background-color: var(--onyx-row);
+    --menu-search-border-color: var(--onyx-border);
+    --menu-button-container-background-color: var(--onyx-panel);
+    --menu-option-bar-background-color: var(--onyx-panel);
+    --menu-option-bar-divider-color: var(--onyx-rule);
+
+    --menu-list-background-color: var(--onyx-panel);
+    --menu-list-item-background-color: var(--onyx-row);
+    --menu-list-item-hover-background-color: var(--onyx-row-hover);
+    --menu-list-item-hover-subtitle-color: var(--menu-text-color);
+    --menu-list-tag-background-color: var(--onyx-raised);
+
+    --menu-icon-text-button-background-color: var(--onyx-row);
+    --menu-icon-text-button-accent-color: var(--accent-color);
+    --menu-icon-text-button-icon-background-color: var(--onyx-raised);
+
+    --menu-title-button-icon-color: var(--menu-text-color);
+    --menu-title-button-icon-hover-color: var(--accent-color);
+    --menu-main-button-background-color: var(--onyx-panel);
+    --menu-main-button-accent-color: var(--accent-color);
+    --menu-main-button-icon-background-color: var(--onyx-raised);
+    --menu-main-button-icon-hover-background-color: var(--accent-color);
+    --menu-main-button-icon-foreground-color: var(--menu-text-color);
+    --menu-main-button-icon-hover-foreground-color: var(--onyx-on-accent);
+    --menu-main-button-text-color: var(--menu-text-color);
+
+    --menu-child-button-background-color: var(--onyx-row);
+    --menu-child-button-hover-background-color: var(--accent-color);
+    --menu-child-button-icon-color: var(--menu-text-color);
+    --menu-child-button-icon-hover-color: var(--onyx-on-accent);
+    --menu-child-button-hover-text-color: var(--onyx-on-accent);
+
+    --menu-input-background-color: var(--onyx-row);
+    --menu-input-divider-color: var(--onyx-rule);
+    --menu-input-error-border-color: var(--menu-error-color);
+    --menu-input-icon-background-color: var(--onyx-raised);
+
+    --menu-switch-track-color: var(--onyx-track);
+    --menu-switch-thumb-color: #{veil(50%)};
+    --menu-switch-track-active-color: var(--accent-color);
+    --menu-switch-thumb-active-color: var(--onyx-on-accent);
+
+    --menu-button-background-color: var(--accent-color);
+    --menu-button-hover-background-color: var(--accent-hover-color);
+    --menu-button-secondary-background-color: var(--onyx-row);
+    --menu-button-secondary-hover-background-color: var(--onyx-row-hover);
+
+    --menu-modal-backdrop-color: #{scrim(62%)};
+    --menu-modal-background-color: var(--onyx-panel);
+    --menu-modal-shadow-color: transparent;
+    --menu-modal-title-accent-color: var(--text-color);
+    --menu-modal-close-border-color: var(--onyx-border);
+    --menu-modal-close-hover-background-color: var(--onyx-row-hover);
+    --menu-modal-tab-background-color: var(--onyx-row);
+    --menu-modal-tab-active-border-color: var(--accent-color);
+
+    --menu-select-header-background-color: var(--onyx-row);
+    --menu-select-options-background-color: var(--onyx-raised);
+    --menu-wrapped-setting-header-background-color: var(--onyx-row);
+    --menu-wrapped-setting-content-background-color: var(--onyx-panel);
+
+    --menu-header-notification-background-color: var(--onyx-panel);
+    --menu-header-notification-icon-background-color: var(--onyx-raised);
+    --menu-header-notification-icon-error-background-color: #{veil(8%)};
+
+    --menu-account-header-background-color: var(--onyx-panel);
+    --menu-account-switcher-background-color: var(--onyx-raised);
+    --menu-account-search-background-color: var(--onyx-row);
+    --menu-account-search-border-color: var(--onyx-border);
+
+    /* ------------------------------------------------------------------ *
+     * HUD
+     * ------------------------------------------------------------------ */
+
+    --tabgui-base-color: var(--surface-color);
+    --tabgui-text-color: var(--text-color);
+    --tabgui-text-dimmed-color: var(--text-dimmed-color);
+    --tabgui-icon-background-color: #{pane(82%)};
+    --tabgui-category-background-color: #{pane(74%)};
+    --tabgui-category-active-background-color: var(--accent-color);
+    --tabgui-module-selected-background-color: #{veil(10%)};
+    --tabgui-modules-background-color: #{pane(78%)};
+
+    --arraylist-base-color: var(--surface-color);
+    --arraylist-text-color: var(--text-color);
+    --arraylist-tag-color: var(--onyx-muted);
+    --arraylist-background-color: #{pane(72%)};
+    --arraylist-border-color: var(--accent-color);
+
+    --targethud-base-color: var(--surface-color);
+    --targethud-text-color: var(--text-color);
+    --targethud-text-dimmed-color: var(--text-dimmed-color);
+    --targethud-background-color: #{pane(78%)};
+    --targethud-armor-point-background-color: #{veil(12%)};
+    --targethud-armor-point-active-color: var(--text-color);
+    --targethud-health-progress-color: var(--hotbar-health-color);
+
+    --blockcounter-base-color: var(--surface-color);
+    --blockcounter-background-color: #{pane(76%)};
+
+    --hotbar-base-color: var(--surface-color);
+    --hotbar-text-color: var(--text-color);
+    --hotbar-armor-color: #{veil(72%)};
+    --hotbar-air-color: #{veil(60%)};
+    --hotbar-absorption-color: #d9a441;
+    --hotbar-experience-color: #{veil(88%)};
+    --hotbar-health-color: #e2564c;
+    --hotbar-hunger-color: #{veil(46%)};
+    --hotbar-status-background-color: #{pane(76%)};
+    --hotbar-slot-background-color: #{pane(70%)};
+    --hotbar-slot-border-color: var(--accent-color);
+    --hotbar-item-name-background-color: #{pane(82%)};
+
+    --scoreboard-base-color: var(--surface-color);
+    --scoreboard-header-background-color: #{pane(84%)};
+    --scoreboard-body-background-color: #{pane(70%)};
+
+    --keystrokes-base-color: var(--surface-color);
+    --keystrokes-text-color: var(--text-color);
+    --keystrokes-background-color: #{pane(72%)};
+    --keystrokes-active-color: var(--accent-color);
+
+    --item-damage-base-color: var(--surface-color);
+    --item-damage-background-color: #{pane(76%)};
+    --item-enchant-glow-start-color: #{veil(45%)};
+    --item-enchant-glow-end-color: #{veil(0%)};
+    --item-count-shadow-color: #000000;
+    --inventory-background-color: #{pane(62%)};
+
+    --keybinds-base-color: var(--surface-color);
+    --keybinds-text-color: var(--text-color);
+    --keybinds-enabled-color: var(--text-color);
+    --keybinds-text-muted-color: var(--onyx-muted);
+    --keybinds-background-color: #{pane(72%)};
+    --keybinds-header-background-color: #{pane(84%)};
+    --keybinds-accent-color: var(--accent-color);
+
+    --effects-amplifier-color: var(--onyx-muted);
+    --effects-name-color: var(--text-color);
+    --effects-background-color: #{pane(70%)};
+    --effects-duration-color: var(--text-dimmed-color);
+
+    --notification-background-color: #{pane(88%)};
+    --notification-success-color: var(--success-color);
+    --notification-error-color: var(--error-color);
+    --notification-info-color: var(--accent-color);
+    --notification-toggle-knob-color: var(--text-color);
+    --notification-title-color: var(--text-color);
+    --notification-message-color: var(--text-dimmed-color);
+
+    /* ------------------------------------------------------------------ *
+     * Special visuals
+     * ------------------------------------------------------------------ */
+
+    --tooltip-background-color: var(--onyx-raised);
+    --tooltip-text-color: var(--text-color);
+
+    --animated-logo-banner-start-color: #{veil(70%)};
+    --animated-logo-banner-middle-color: #ffffff;
+    --animated-logo-banner-end-color: #{veil(70%)};
+    --animated-logo-text-start-color: #ffffff;
+    --animated-logo-text-middle-color: #ffffff;
+    --animated-logo-text-end-color: #ffffff;
+    --animated-logo-foreground-color: var(--text-color);
+    --animated-logo-divider-color: var(--onyx-border);
+    --animated-logo-anniversary-highlight-color: var(--warning-color);
+    --animated-logo-glow-primary-color: #{veil(10%)};
+    --animated-logo-glow-secondary-color: #{veil(4%)};
+
+    --confetti-color-1: #ffffff;
+    --confetti-color-2: #{veil(70%)};
+    --confetti-color-3: #{veil(45%)};
+    --confetti-color-4: #{veil(25%)};
+    --confetti-color-5: var(--accent-color);
+    --confetti-color-6: #{veil(85%)};
+    --confetti-color-7: #{veil(55%)};
+    --confetti-shadow-color: #{veil(10%)};
+}

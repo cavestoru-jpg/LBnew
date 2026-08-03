@@ -22,9 +22,11 @@ import net.ccbluex.liquidbounce.features.misc.FriendManager
 import net.ccbluex.liquidbounce.features.module.modules.combat.autocrystal.ModuleAutoCrystal.FacePlace
 import net.ccbluex.liquidbounce.utils.entity.armorItems
 import net.ccbluex.liquidbounce.utils.entity.getDamageFromExplosion
+import net.minecraft.core.component.DataComponents
 import net.minecraft.world.entity.player.Player
 import net.minecraft.world.item.Items
 import net.minecraft.world.phys.Vec3
+import kotlin.math.acos
 import kotlin.math.min
 
 // ── Damage model (OpenMio Class_1029 / Class_0247 ports) ─────────────────
@@ -98,8 +100,44 @@ internal fun ModuleAutoCrystal.friendWouldDie(crystalPos: Vec3): Boolean {
 }
 
 /**
- * Vanilla-accurate end-crystal damage (exposure raycast + armor/resistance/protection)
- * via LiquidBounce's [getDamageFromExplosion]. Crystal explosion power is 6.
+ * Vanilla-accurate end-crystal damage (exposure raycast + armor/resistance/protection and the
+ * LIVE shield state) via LiquidBounce's [getDamageFromExplosion]. Crystal explosion power is 6.
  */
 internal fun ModuleAutoCrystal.calculateDamage(crystalPos: Vec3, target: Player): Float =
     target.getDamageFromExplosion(crystalPos, power = 6f)
+
+/**
+ * Place-time damage: like [calculateDamage], but a target merely CARRYING a shield is scored
+ * as if it were already blocking toward the crystal (see [ModuleAutoCrystal.assumeShield]).
+ * The live-state model alone always loses the race — the shield rises between our place and
+ * the pop — so frontal-arc candidates are zeroed up front and the scan flanks instead.
+ */
+internal fun ModuleAutoCrystal.calculatePlaceDamage(crystalPos: Vec3, target: Player): Float {
+    val damage = calculateDamage(crystalPos, target)
+    if (!assumeShield || damage <= 0.0f) return damage
+    // Already raised: the live model inside calculateDamage has handled it.
+    if (target.isBlocking) return damage
+    if (!carriesShield(target)) return damage
+
+    return if (withinBlockingArc(target, crystalPos)) 0.0f else damage
+}
+
+private fun carriesShield(target: Player): Boolean =
+    target.offhandItem.has(DataComponents.BLOCKS_ATTACKS) ||
+        target.mainHandItem.has(DataComponents.BLOCKS_ATTACKS)
+
+/**
+ * Vanilla's shield arc: the front hemisphere around the head yaw (horizontal angle to the
+ * damage source within 90 degrees of the view vector).
+ */
+private fun withinBlockingArc(target: Player, source: Vec3): Boolean {
+    val toSource = source.subtract(target.position())
+    val flat = Vec3(toSource.x, 0.0, toSource.z)
+    if (flat.lengthSqr() < 1.0E-6) return true
+
+    val view = target.calculateViewVector(0.0f, target.yHeadRot)
+    val angle = acos(flat.normalize().dot(view).coerceIn(-1.0, 1.0))
+    return angle <= HALF_PI
+}
+
+private const val HALF_PI = Math.PI / 2.0

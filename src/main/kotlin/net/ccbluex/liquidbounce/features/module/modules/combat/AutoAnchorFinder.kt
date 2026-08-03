@@ -91,14 +91,18 @@ internal object AutoAnchorFinder {
 
         if (noSelfDamage && !hasLineOfSight(pos, player)) return null
 
-        val explosionPos = pos.center.add(0.0, 0.5, 0.0)
-        if (antiFriend && wouldHurtFriend(explosionPos)) return null
+        // Vanilla explodes at BlockPos.getCenter() AFTER removing the anchor, so the anchor
+        // cell must be excluded from the exposure rays — without that, rays from any target
+        // not directly above clip the anchor itself and the damage collapses toward zero.
+        val explosionPos = pos.center
+        val exclude = listOf(pos)
+        if (antiFriend && wouldHurtFriend(explosionPos, exclude)) return null
 
-        val targetDamage = calculateDamage(explosionPos, target)
+        val targetDamage = calculateDamage(explosionPos, target, exclude)
         if (targetDamage < minDamage) return null
 
         if (noSelfDamage) {
-            val selfDamage = calculateDamage(explosionPos, player)
+            val selfDamage = calculateDamage(explosionPos, player, exclude)
             val health = player.health + player.absorptionAmount
             if (selfDamage >= health - 2.0f || selfDamage > maxSelfDamage) return null
             return targetDamage - selfDamage * 0.5f
@@ -165,14 +169,17 @@ internal object AutoAnchorFinder {
 
         if (noSelfDamage && !hasLineOfSight(placePos, player)) return null
 
-        val explosionPos = placePos.center.add(0.0, 0.5, 0.0)
-        if (antiFriend && wouldHurtFriend(explosionPos)) return null
+        // Same vanilla model as [scoreAnchor]: center of the (future) anchor cell, which is
+        // removed before the blast.
+        val explosionPos = placePos.center
+        val exclude = listOf(placePos)
+        if (antiFriend && wouldHurtFriend(explosionPos, exclude)) return null
 
-        val targetDamage = calculateDamage(explosionPos, target)
+        val targetDamage = calculateDamage(explosionPos, target, exclude)
         if (targetDamage < minDamage) return null
 
         if (noSelfDamage) {
-            val selfDamage = calculateDamage(explosionPos, player)
+            val selfDamage = calculateDamage(explosionPos, player, exclude)
             val health = player.health + player.absorptionAmount
             if (selfDamage >= health - 2.0f || selfDamage > maxSelfDamage) return null
             return targetDamage - selfDamage * 0.5f
@@ -199,13 +206,13 @@ internal object AutoAnchorFinder {
         return result.type == HitResult.Type.MISS
     }
 
-    private fun calculateDamage(explosionPos: Vec3, target: Player): Float =
-        target.getDamageFromExplosion(explosionPos, power = 5f)
+    private fun calculateDamage(explosionPos: Vec3, target: Player, exclude: Collection<BlockPos>? = null): Float =
+        target.getDamageFromExplosion(explosionPos, power = 5f, exclude = exclude)
 
-    private fun wouldHurtFriend(explosionPos: Vec3): Boolean {
+    private fun wouldHurtFriend(explosionPos: Vec3, exclude: Collection<BlockPos>? = null): Boolean {
         for (p in world.players()) {
             if (p === player || !FriendManager.isFriend(p)) continue
-            if (calculateDamage(explosionPos, p) > 4.0f) return true
+            if (calculateDamage(explosionPos, p, exclude) > 4.0f) return true
         }
         return false
     }

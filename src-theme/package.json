@@ -5,7 +5,11 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:glacier": "vite --mode glacier",
+    "dev:onyx": "vite --mode onyx",
     "build": "vite build",
+    "build:glacier": "vite build --mode glacier",
+    "build:onyx": "vite build --mode onyx",
     "preview": "vite preview",
     "check": "svelte-check --tsconfig ./tsconfig.json"
   },

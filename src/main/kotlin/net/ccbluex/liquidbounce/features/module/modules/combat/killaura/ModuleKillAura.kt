@@ -33,9 +33,10 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoWeapon
 import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.ModuleCriticals.CriticalsSelectionMode
 import net.ccbluex.liquidbounce.features.module.modules.combat.autocrystal.ModuleAutoCrystal
 import net.ccbluex.liquidbounce.features.module.modules.combat.elytratarget.ModuleElytraTarget
+import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.features.KillAuraSpearReach
+import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.KillAuraRotationsValueGroup.KillAuraRotationTiming.GRIM_SNAP
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.KillAuraRotationsValueGroup.KillAuraRotationTiming.ON_TICK
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.KillAuraRotationsValueGroup.KillAuraRotationTiming.SNAP
-import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.KillAuraRotationsValueGroup.KillAuraRotationTiming.TICKED
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura.RaycastMode.TRACE_ALL
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura.RaycastMode.TRACE_NONE
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura.RaycastMode.TRACE_ONLYENEMY
@@ -90,7 +91,7 @@ import net.minecraft.world.phys.Vec3
  *
  * Automatically attacks enemies.
  */
-@Suppress("MagicNumber")
+@Suppress("MagicNumber", "TooManyFunctions")
 object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
 
     // Attack speed
@@ -148,6 +149,7 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
         tree(KillAuraFailSwing)
         tree(KillAuraFightBot)
         tree(KillAuraRangeIndicator)
+        tree(KillAuraSpearReach)
     }
 
     override fun onDisabled() {
@@ -218,7 +220,7 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
             return@tickHandler
         }
 
-        val rotation = (if (rotations.rotationTiming == ON_TICK || rotations.rotationTiming == TICKED) {
+        val rotation = (if (rotations.rotationTiming == ON_TICK) {
             findRotation(target, range.interactionRange, range.interactionThroughWallsRange)?.rotation
         } else {
             null
@@ -249,8 +251,10 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
     // unless we're in the post-attack recovery window that lets the player sprint briefly
     // between hits. Sprint is stopped via the SprintEvent handler (vanilla movement-tick
     // path) — no explicit STOP_SPRINTING packet is sent directly before the attack.
+    // Gated on isControlling, not running: ElytraTarget counts as running the moment it is enabled
+    // (including on foot), and testing that would disable crit sprint control on the ground too.
     val shouldBlockSprinting
-        get() = !ModuleElytraTarget.running
+        get() = !ModuleElytraTarget.isControlling
             && criticalsSelectionMode != CriticalsSelectionMode.IGNORE
             && !player.onGround()
             && targetTracker.target != null
@@ -279,36 +283,87 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
         player.isSprinting = false
     }
 
+    /**
+     * How far to aim: whatever the hotbar can actually deliver, not just what is held. Without
+     * this a target that a borrowed spear could reach is discarded before [KillAuraSpearReach] is
+     * ever consulted.
+     */
+    private fun aimRange() = maxOf(range.interactionRange, KillAuraSpearReach.bestAvailableReach)
+
+    /**
+     * Slot to borrow for this strike, resolved once per attempt from a raytrace that confirms the
+     * item would actually connect. Engaged just before the attack, because
+     * `MultiPlayerGameMode.attack` announces the carried slot and the server resolves reach against
+     * whatever it then believes is held.
+     */
+    private fun spearReachSlot(target: Entity, rotation: Rotation): Int? {
+        val slot = KillAuraSpearReach.bestSlotFor(
+            target,
+            rotation,
+            range.interactionThroughWallsRange.toDouble()
+        )
+        debugParameter("Spear Reach Slot") { slot }
+        return slot
+    }
+
+    private fun isWithinAttackRange(hitLocation: Vec3?, reachSlot: Int?): Boolean {
+        if (ModuleElytraTarget.canIgnoreKillAuraRotations) {
+            return true
+        }
+
+        val location = hitLocation ?: return false
+        return range.isInRange(pos = location) || reachSlot != null
+    }
+
+    /**
+     * Target is not hittable this tick: reset the reaction delay, then either keep blocking while it
+     * is merely within scan range, or unblock and optionally fake a swing.
+     */
+    private fun handleOutOfRange(target: Entity) {
+        resetHitDelay()
+
+        if (KillAuraAutoBlock.enabled && KillAuraAutoBlock.onScanRange &&
+            player.squaredBoxedDistanceTo(target) <= range.scanRange.sq()) {
+            if (KillAuraClicker.ticksSinceLastClick >= KillAuraAutoBlock.reblockTicks) {
+                KillAuraAutoBlock.startBlocking()
+            }
+
+            return
+        }
+
+        val hasUnblocked = KillAuraAutoBlock.stopBlocking()
+        if (hasUnblocked && KillAuraAutoBlock.pauseOnUnblockTicks > 0) {
+            waitTicks = KillAuraAutoBlock.pauseOnUnblockTicks
+        } else if (KillAuraFailSwing.enabled) {
+            dealWithFakeSwing(target)
+        }
+    }
+
     @Suppress("CognitiveComplexMethod", "CyclomaticComplexMethod")
     private fun attackTarget(target: Entity, rotation: Rotation) { KillAuraAutoBlock.makeSeemBlock()
         debugParameter("Rotation") { rotation }
         debugParameter("Target") { target.scoreboardName }
+        // GrimSnap strikes with the rotation actually ON THE WIRE: the click gate raytraces
+        // with the server-known rotation, so a hit can only fire while the snap has genuinely
+        // arrived on the hitbox — never off a client-side plan the server has not seen yet.
+        val gateRotation = if (rotations.rotationTiming == GRIM_SNAP) {
+            RotationManager.serverRotation
+        } else {
+            rotation
+        }
         val attackHitResult = isLookingAtEntity(
-            toEntity = target, rotation = rotation,
-            range = range.interactionRange.toDouble(), throughWallsRange = range.interactionThroughWallsRange.toDouble()
+            toEntity = target, rotation = gateRotation,
+            range = aimRange().toDouble(),
+            throughWallsRange = range.interactionThroughWallsRange.toDouble()
         )
         debugParameter("Target Hit Result") { attackHitResult?.location }
-        val isInRange = ModuleElytraTarget.canIgnoreKillAuraRotations ||
-            attackHitResult != null && range.isInRange(pos = attackHitResult.location)
+
+        val reachSlot = spearReachSlot(target, rotation)
+        val isInRange = isWithinAttackRange(attackHitResult?.location, reachSlot)
         debugParameter("Is In Range") { isInRange }
 
         if (!isInRange) {
-            resetHitDelay()
-
-            if (KillAuraAutoBlock.enabled && KillAuraAutoBlock.onScanRange &&
-                player.squaredBoxedDistanceTo(target) <= range.scanRange.sq()) {
-                if (KillAuraClicker.ticksSinceLastClick >= KillAuraAutoBlock.reblockTicks) {
-                    KillAuraAutoBlock.startBlocking()
-                }
-
-                return
-            }
-            val hasUnblocked = KillAuraAutoBlock.stopBlocking()
-            if (hasUnblocked && KillAuraAutoBlock.pauseOnUnblockTicks > 0) {
-                waitTicks = KillAuraAutoBlock.pauseOnUnblockTicks
-            }else if (KillAuraFailSwing.enabled) {
-                dealWithFakeSwing(target)
-            }
+            handleOutOfRange(target)
             return
         }
 
@@ -330,6 +385,8 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
                 if (!canAttackNow(target, mainHandStack)) {
                     return@prepareForAttack false
                 }
+
+                KillAuraSpearReach.engage(reachSlot)
 
                 attackEntity(target, SwingMode.DO_NOT_HIDE, keepSprint && !shouldBlockSprinting)
                 if (criticalsSelectionMode != CriticalsSelectionMode.IGNORE) {
@@ -417,11 +474,14 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
                 return true
             }
 
-            // [TICKED] runs a fixed rotate → strike → release cycle of [AimTicks] homing ticks
-            // plus one strike tick plus one instant release back to the cursor (minimum 3 ticks
-            // at AimTicks = 1). Like SNAP it only feeds RotationManager while a click is exactly
-            // AimTicks ticks away, so the homing phase ends right on the strike tick.
-            TICKED -> if (!rotations.tickedGateOpen()) {
+            // [GRIM_SNAP] keeps the aim on the cursor between hits; it only feeds the
+            // RotationManager while the weapon will be ready within the snap window AND the
+            // target is actually inside striking distance. Out of reach there is nothing to
+            // snap for — holding an unhittable target on the crosshair is exactly what this
+            // mode exists to avoid, so the override simply expires and the aim walks home.
+            GRIM_SNAP -> if (!rotations.grimSnapGateOpen() ||
+                entity.squaredBoxedDistanceTo(player) > aimRange().sq()
+            ) {
                 return true
             }
 

@@ -23,6 +23,7 @@ package net.ccbluex.liquidbounce.injection.mixins.minecraft.entity.projectile;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.sugar.Local;
 import net.ccbluex.liquidbounce.additions.FireworkRocketEntityAddition;
+import net.ccbluex.liquidbounce.features.module.modules.combat.elytratarget.ModuleElytraTarget;
 import net.ccbluex.liquidbounce.features.module.modules.exploit.ModuleExtendedFirework;
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager;
 import net.ccbluex.liquidbounce.utils.aiming.features.MovementCorrection;
@@ -51,11 +52,15 @@ public abstract class MixinFireworkRocketEntity implements FireworkRocketEntityA
         var rotation = RotationManager.INSTANCE.getCurrentRotation();
         var rotationTarget = RotationManager.INSTANCE.getActiveRotationTarget();
 
-        if (rotation == null || rotationTarget == null || rotationTarget.getMovementCorrection() == MovementCorrection.OFF) {
-            return original;
+        var lookAngle = original;
+
+        if (rotation != null && rotationTarget != null && rotationTarget.getMovementCorrection() != MovementCorrection.OFF) {
+            lookAngle = rotation.directionVector();
         }
 
-        return rotation.directionVector();
+        // ElytraTarget's per-pitch thrust profile scales the vector the boost is applied along,
+        // which scales both terms of the vanilla impulse. Identity unless CustomSpeed is on.
+        return ModuleElytraTarget.scaleFireworkBoost(lookAngle);
     }
 
     @ModifyArgs(method = "tick", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/phys/Vec3;add(DDD)Lnet/minecraft/world/phys/Vec3;", ordinal = 0))

@@ -29,6 +29,7 @@ import net.ccbluex.liquidbounce.features.module.modules.render.esp.modes.EspBloo
 import net.ccbluex.liquidbounce.features.module.modules.render.esp.modes.EspBoxMode
 import net.ccbluex.liquidbounce.features.module.modules.render.esp.modes.EspLegacy2DMode
 import net.ccbluex.liquidbounce.features.module.modules.render.esp.modes.EspShaderMode
+import net.ccbluex.liquidbounce.features.module.modules.render.esp.modes.EspShaderOutlineMode
 import net.ccbluex.liquidbounce.features.module.modules.render.hawenesp.KawaseBlurPyramid
 import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.LeetClickGuiSettings
 import net.ccbluex.liquidbounce.render.renderEnvironmentForWorld
@@ -76,11 +77,18 @@ object VisualsPreviewScene {
      */
     private const val CAMERA_HEIGHT = 1.05
 
-    /** Vertical middle of a standing player — the point the distance crop centres on. */
-    private const val MODEL_CENTRE_Y = 0.9f
+    /**
+     * FIXED framing distance of the stage camera. The Distance setting does NOT move it —
+     * moving the camera would shrink the model and force a magnifying crop, which is just a
+     * blurry zoom. See [ensureSilhouette] for how the simulated distance is produced instead.
+     */
+    private const val CAMERA_DISTANCE = 3.4f
     private const val FOV_DEGREES = 42.0f
     private const val NEAR = 0.05f
     private const val FAR = 64.0f
+
+    /** Floor for the simulated-distance silhouette so the blur always has pixels to work on. */
+    private const val MIN_SILHOUETTE_PX = 24
 
     private var target: TextureTarget? = null
     private var projectionBuffer: ProjectionMatrixBuffer? = null
@@ -92,19 +100,6 @@ object VisualsPreviewScene {
      * not share.
      */
     private val viewProjection = Matrix4f()
-
-    /**
-     * Blit region of the stage texture: `u0, vTop, u1, vBottom` (V already ordered for the
-     * GUI, which samples v=0 at the top while GL renders row 0 at the bottom).
-     *
-     * The Distance setting is a SIMULATED viewing distance, not a zoom. The camera really does
-     * move back — that is what makes the shader ESP go from a hard box up close to a smoky
-     * cloud far away, because the ratio of silhouette size to blur radius depends only on
-     * distance. Left alone that would also shrink the model to a speck, so the blit crops in
-     * by the same factor: the figure keeps a constant on-screen size while the effect around
-     * it changes character.
-     */
-    private val cropUv = floatArrayOf(0f, 1f, 1f, 0f)
 
     private val submitStorage = SubmitNodeStorage()
     private var featureDispatcher: FeatureRenderDispatcher? = null
@@ -167,7 +162,7 @@ object VisualsPreviewScene {
             // Camera sits in front of the stand-in and looks at its chest; the pose carries the
             // view transform because the scene has no real Camera of its own.
             val view = Matrix4f()
-                .translate(0f, -CAMERA_HEIGHT.toFloat(), -LeetClickGuiSettings.previewDistance)
+                .translate(0f, -CAMERA_HEIGHT.toFloat(), -CAMERA_DISTANCE)
                 .rotateX(Math.toRadians(pitch.toDouble()).toFloat())
                 .rotateY(Math.toRadians(yaw.toDouble()).toFloat())
             projection.mul(view, viewProjection)
@@ -175,7 +170,6 @@ object VisualsPreviewScene {
             val pose = PoseStack()
             pose.mulPose(view)
 
-            updateCrop()
 
             submitEntity(entity, pose)
             drawModuleEffects(entity, pose, view, yaw)
@@ -246,37 +240,6 @@ object VisualsPreviewScene {
     }
 
     /**
-     * Recomputes [cropUv] for the current distance, centred on the model's own middle rather
-     * than on the screen centre (the camera looks slightly above the figure, so the two do not
-     * coincide). The crop factor is `MIN / distance`, which exactly cancels the `1/distance`
-     * shrink of the projection — at the minimum distance nothing is cropped.
-     */
-    private fun updateCrop() {
-        val distance = LeetClickGuiSettings.previewDistance
-        val extent = (LeetClickGuiSettings.PREVIEW_DISTANCE_MIN / distance).coerceIn(0.02f, 1f)
-
-        val clip = viewProjection.transform(Vector4f(0f, MODEL_CENTRE_Y, 0f, 1f))
-        var uc = 0.5f
-        var vc = 0.5f
-        if (clip.w > 1.0e-4f) {
-            uc = (clip.x / clip.w) * 0.5f + 0.5f
-            vc = (clip.y / clip.w) * 0.5f + 0.5f
-        }
-        // Keep the window inside the texture so the crop never samples the clamped border.
-        val half = extent / 2f
-        val u = uc.coerceIn(half, 1f - half)
-        val v = vc.coerceIn(half, 1f - half)
-
-        cropUv[0] = u - half
-        cropUv[1] = v + half   // vTop: GL row 1.0 is the top of the image
-        cropUv[2] = u + half
-        cropUv[3] = v - half   // vBottom
-    }
-
-    /** Blit region of the stage texture as `u0, vTop, u1, vBottom`. See [cropUv]. */
-    fun stageUv(): FloatArray = cropUv
-
-    /**
      * Projects a point of the stand-in's space (feet at the origin) into panel coordinates,
      * using the matrices of the last rendered frame. Returns null when the point lands behind
      * the camera. Y is returned already flipped for the GUI (v=0 at the top), matching how the
@@ -290,18 +253,11 @@ object VisualsPreviewScene {
         if (clip.w <= 1.0e-4f) {
             return null
         }
-        // Into texture UV, then through the SAME crop window the stage is blitted with -
-        // otherwise screen-space effects would drift off the model as the distance changes.
-        val u = (clip.x / clip.w) * 0.5f + 0.5f
-        val v = (clip.y / clip.w) * 0.5f + 0.5f
-        val uSpan = cropUv[2] - cropUv[0]
-        val vSpan = cropUv[1] - cropUv[3]
-        if (uSpan <= 0f || vSpan <= 0f) {
-            return null
-        }
+        val ndcX = clip.x / clip.w
+        val ndcY = clip.y / clip.w
         return floatArrayOf(
-            stageX + ((u - cropUv[0]) / uSpan) * stageW,
-            stageY + (1f - (v - cropUv[3]) / vSpan) * stageH,
+            stageX + (ndcX * 0.5f + 0.5f) * stageW,
+            stageY + (0.5f - ndcY * 0.5f) * stageH,
         )
     }
 
@@ -346,17 +302,38 @@ object VisualsPreviewScene {
      * stage target at stage size instead of the window-sized main target.
      */
     private fun drawShaderEffects(entity: LivingEntity, pose: PoseStack, scene: TextureTarget) {
-        if (!ModuleESP.running || ModuleESP.modes.activeMode !== EspShaderMode) {
+        val mode = ModuleESP.modes.activeMode
+        if (!ModuleESP.running || (mode !== EspShaderMode && mode !== EspShaderOutlineMode)) {
             return
         }
         val silhouetteRt = ensureSilhouette(scene.width, scene.height)
         silhouetteRt.colorTexture?.clearColor(0)
-        EspShaderMode.renderPreview(
-            entity, EspBoxMode.previewBox(entity), pose, silhouetteRt, previewPyramid, scene,
-        )
+        val box = EspBoxMode.previewBox(entity)
+        if (mode === EspShaderMode) {
+            EspShaderMode.renderPreview(entity, box, pose, silhouetteRt, previewPyramid, scene)
+        } else {
+            EspShaderOutlineMode.renderPreview(entity, box, pose, silhouetteRt, scene)
+        }
     }
 
-    private fun ensureSilhouette(width: Int, height: Int): TextureTarget {
+    /**
+     * Silhouette target for the shader modes, sized to SIMULATE the viewing distance.
+     *
+     * The character of these effects — hard box up close, smoky cloud far away — comes from
+     * the ratio of the silhouette's pixel size to the blur radius. The blur radius is fixed
+     * in texels (the Kawase pyramid halves a fixed number of times), so shrinking the target
+     * by `MIN / distance` is exactly equivalent to standing further away. The composite is a
+     * fullscreen pass, so it upscales the result onto the stage for free — and upscaling an
+     * already-blurred image costs nothing visually.
+     *
+     * This is why the stage camera stays put: rendering the MODEL further away and magnifying
+     * it back would produce the same ratio but destroy the model's sharpness.
+     */
+    private fun ensureSilhouette(stageWidth: Int, stageHeight: Int): TextureTarget {
+        val scale = LeetClickGuiSettings.PREVIEW_DISTANCE_MIN / LeetClickGuiSettings.previewDistance
+        val width = (stageWidth * scale).toInt().coerceAtLeast(MIN_SILHOUETTE_PX)
+        val height = (stageHeight * scale).toInt().coerceAtLeast(MIN_SILHOUETTE_PX)
+
         val current = silhouette
         if (current == null || current.width != width || current.height != height) {
             current?.destroyBuffers()

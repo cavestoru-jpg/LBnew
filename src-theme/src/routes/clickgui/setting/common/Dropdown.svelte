@@ -1,6 +1,11 @@
 <script lang="ts">
     import {createEventDispatcher} from "svelte";
     import {convertToSpacedString, spaceSeperatedNames} from "../../../../theme/theme_config";
+    import {hasFeature} from "../../../../skins/skin";
+
+    // Stock renders the trigger as one "Name • Value" string. Skins can ask for the label
+    // and the value to sit at opposite ends of the row instead, which needs two elements.
+    const split = hasFeature("split-dropdown");
 
     export let name: string | null;
     export let options: string[];
@@ -27,8 +32,13 @@
 <!-- svelte-ignore a11y-click-events-have-key-events -->
 <!-- svelte-ignore a11y-no-static-element-interactions -->
 <div class="dropdown" class:expanded on:click={() => (expanded = !expanded)}>
-    <div class="head" bind:this={dropdownHead}>
-        {#if name !== null}
+    <div class="head" class:split bind:this={dropdownHead}>
+        {#if split}
+            {#if name !== null}
+                <span class="label">{$spaceSeperatedNames ? convertToSpacedString(name) : name}</span>
+            {/if}
+            <span class="selected">{$spaceSeperatedNames ? convertToSpacedString(value) : value}</span>
+        {:else if name !== null}
             <span class="text">{$spaceSeperatedNames ? convertToSpacedString(name) : name}
                 &bull; {$spaceSeperatedNames ? convertToSpacedString(value) : value}</span>
         {:else}
@@ -58,7 +68,8 @@
     position: relative;
 
     &.expanded {
-      .text::after {
+      .text::after,
+      .head.split::after {
         transform: translateY(-50%) rotate(0);
         opacity: 1;
       }
@@ -91,6 +102,31 @@
 
     .text::after {
       @include icon-settings-expand();
+    }
+
+    /* Rendered only for skins that request a split trigger. */
+    &.split {
+      justify-content: space-between;
+      column-gap: 10px;
+      padding-right: 26px;
+
+      /* The chevron moves off .text, which no longer exists in this layout. */
+      &::after {
+        @include icon-settings-expand();
+      }
+
+      .label {
+        color: var(--clickgui-text-dimmed-color);
+        white-space: nowrap;
+      }
+
+      .selected {
+        color: var(--clickgui-text-color);
+        font-weight: 500;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
     }
   }
 
