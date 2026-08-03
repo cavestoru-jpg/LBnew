@@ -159,6 +159,21 @@ object ModuleAutoAnchor2 : ClientModule("AutoAnchor2", ModuleCategories.COMBAT) 
     /** Per-tick cached best placement position for the render preview. */
     private var renderPos: BlockPos? = null
 
+    // The full placement scan (100 candidate positions, each raycast + exposure-scored) used to
+    // run up to three times per tick: render preview, aim pick and the placement itself. Cached
+    // per tick; invalidated by a successful interaction, which changes the world mid-tick.
+    private var cachedPlacementHit: AnchorPlacementHit? = null
+    private var cachedPlacementTick = -1
+
+    private fun bestPlacementHit(partialTick: Float): AnchorPlacementHit? {
+        val tick = mc.player?.tickCount ?: return null
+        if (cachedPlacementTick != tick) {
+            cachedPlacementTick = tick
+            cachedPlacementHit = findBestPlacementHit(partialTick)
+        }
+        return cachedPlacementHit
+    }
+
     // -- Lifecycle --
 
     override fun onEnabled() {
@@ -295,7 +310,7 @@ object ModuleAutoAnchor2 : ClientModule("AutoAnchor2", ModuleCategories.COMBAT) 
         var manualHit: BlockHitResult? = null
 
         if (useAutoAim) {
-            autoAimHit = findBestPlacementHit(partialTick)
+            autoAimHit = bestPlacementHit(partialTick)
             if (autoAimHit == null) {
                 manualHit = currentBlockHit()
                 if (manualHit == null) {
@@ -670,7 +685,7 @@ object ModuleAutoAnchor2 : ClientModule("AutoAnchor2", ModuleCategories.COMBAT) 
             return anchorHit.location
         }
 
-        findBestPlacementHit(Placement.partialTick())?.let { return it.hitResult.location }
+        bestPlacementHit(Placement.partialTick())?.let { return it.hitResult.location }
 
         return currentBlockHit()?.location
     }
@@ -797,13 +812,16 @@ object ModuleAutoAnchor2 : ClientModule("AutoAnchor2", ModuleCategories.COMBAT) 
     /** Echo BlockUtils.interactWithBlock: gameMode.useItemOn + swing on success. */
     private fun interactWithBlock(blockHitResult: BlockHitResult, shouldSwingHand: Boolean): InteractionResult {
         val result = interaction.useItemOn(player, InteractionHand.MAIN_HAND, blockHitResult)
-        if (result.consumesAction() && shouldSwingHand && result is InteractionResult.Success) {
-            val swingSource = result.swingSource
-            if (swingSource == InteractionResult.SwingSource.CLIENT ||
-                swingSource == InteractionResult.SwingSource.SERVER
-            ) {
-                player.swing(InteractionHand.MAIN_HAND)
-            }
+        // Vanilla only swings on a CLIENT swing source; swinging on SERVER too sent an extra
+        // animation packet no vanilla client produces.
+        if (result.consumesAction() && shouldSwingHand && result is InteractionResult.Success &&
+            result.swingSource == InteractionResult.SwingSource.CLIENT
+        ) {
+            player.swing(InteractionHand.MAIN_HAND)
+        }
+        if (result.consumesAction()) {
+            // World changed — the cached placement scan is stale within this tick.
+            cachedPlacementTick = -1
         }
         return result
     }
@@ -859,7 +877,7 @@ object ModuleAutoAnchor2 : ClientModule("AutoAnchor2", ModuleCategories.COMBAT) 
 
     private fun updateRenderPreview() {
         renderPos = if (renderPosition && (fillColor.a > 0 || outlineColor.a > 0)) {
-            findBestPlacementHit(Placement.partialTick())?.placementPos
+            bestPlacementHit(Placement.partialTick())?.placementPos
         } else {
             null
         }

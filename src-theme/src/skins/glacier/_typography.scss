@@ -1,0 +1,102 @@
+// Glacier — typography.
+//
+// Inter is kept deliberately, against the usual "swap the font first" instinct. This is a
+// HUD read in fractions of a second at 10-13px over moving terrain, where Inter's tall
+// x-height and open apertures are doing real work; a display-grotesk with more character
+// would cost legibility exactly where it matters. The fonts also ship inside the theme
+// bundle and are declared in metadata.json, so replacing the family means shipping new
+// binaries for no functional gain.
+//
+// The upgrade is in how it is *set*: a proper weight ramp, tabular figures wherever
+// numbers change in place, optical tracking, and orphan control.
+
+@use "config" as *;
+
+#{$skin} {
+    // Numbers that tick — coordinates, ping, FPS, health, durability — must not reflow
+    // their neighbours on every frame. Tabular figures make each digit the same width.
+    --glacier-numeric: tabular-nums;
+}
+
+#{$app} {
+    // Sub-pixel smoothing on a translucent dark surface produces colour fringing.
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    font-feature-settings: "kern" 1, "liga" 1, "calt" 1;
+}
+
+// ---------------------------------------------------------------------------- *
+// Numerals
+// ---------------------------------------------------------------------------- *
+
+// Any live-updating readout in the HUD, plus every numeric input in settings.
+#{$app} {
+    .hud,
+    .value,
+    .values,
+    .amount,
+    .duration,
+    .count,
+    .ping,
+    .health,
+    .distance,
+    input[type="number"],
+    input[type="text"] {
+        font-variant-numeric: var(--glacier-numeric);
+    }
+}
+
+// ---------------------------------------------------------------------------- *
+// Tracking and weight
+// ---------------------------------------------------------------------------- *
+
+#{$app} {
+    // Large type tightens; the stock theme leaves display sizes at default tracking,
+    // which reads loose and unresolved.
+    h1, h2, h3,
+    .title .category,
+    .modal-title,
+    .header-title {
+        letter-spacing: -0.014em;
+        font-weight: 600;
+        text-wrap: balance;
+    }
+
+    // Small uppercase labels need the opposite correction, or the caps jam together.
+    .tag,
+    .label,
+    .eyebrow,
+    .category-name {
+        letter-spacing: 0.06em;
+        font-weight: 500;
+    }
+
+    // Body copy: cap the measure and let the browser avoid orphans.
+    p,
+    .description,
+    .subtitle {
+        max-width: 65ch;
+        line-height: 1.55;
+        text-wrap: pretty;
+    }
+}
+
+// ---------------------------------------------------------------------------- *
+// Module names in the ClickGUI
+//
+// The stock theme centres these and leans on colour alone to signal enabled state.
+// Left alignment gives the eye a single scan edge down the panel; weight carries the
+// state change so it survives any accent the user picks, including a low-contrast one.
+// ---------------------------------------------------------------------------- *
+
+// Direct child only: `.name` is also the label class inside every setting row, so a
+// descendant selector here would restyle the contents of an expanded module too.
+#{$app} .module > .name {
+    text-align: left;
+    font-weight: 500;
+    letter-spacing: -0.002em;
+
+    &.enabled {
+        font-weight: 600;
+    }
+}

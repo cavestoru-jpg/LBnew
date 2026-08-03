@@ -47,24 +47,12 @@ enum class MovementCorrection(override val tag: String) : Tagged {
     /**
      * Corrects movement by changing the actual look direction of the player.
      */
-    CHANGE_LOOK("ChangeLook"),
+    CHANGE_LOOK("ChangeLook");
 
     /**
-     * Like [CHANGE_LOOK] the real camera is moved, but unlike CHANGE_LOOK the release back to the
-     * cursor is *smoothed and jittered* rather than snapped instantly.
-     *
-     * The aim phase still drives the camera onto the target through the configured AngleSmooth,
-     * while the divert/release phase runs the AngleSmooth **plus the Jitter processor** so the
-     * crosshair wanders back to the cursor with random noise instead of teleporting. Intended for
-     * combat modules where you want a visible "fast aim → humanized retract" cycle.
+     * Whether this correction drives the player's actual camera (look direction) instead of
+     * just silently overriding the server-bound rotation.
      */
-    CAM_SNAP("CamSnap");
-
-    /**
-     * Whether this correction drives the player's actual camera (look direction) instead of just
-     * silently overriding the server-bound rotation. CHANGE_LOOK snaps the camera and releases
-     * instantly; CAM_SNAP moves the camera too but releases through a jittered divert.
-     */
-    fun usesVisibleCamera(): Boolean = this == CHANGE_LOOK || this == CAM_SNAP
+    fun usesVisibleCamera(): Boolean = this == CHANGE_LOOK
 
 }

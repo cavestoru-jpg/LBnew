@@ -44,6 +44,8 @@ import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.gui.ItemImageAtlas
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
 import net.ccbluex.liquidbounce.utils.entity.rotation
+import net.ccbluex.liquidbounce.utils.combat.intel.TargetIntel
+import net.ccbluex.liquidbounce.utils.combat.intel.TargetIntel.nametagHealth
 import net.minecraft.client.gui.Gui
 import net.minecraft.client.gui.GuiGraphicsExtractor
 import net.minecraft.client.gui.render.TextureSetup
@@ -54,6 +56,7 @@ import net.minecraft.resources.Identifier
 import net.minecraft.world.effect.MobEffectInstance
 import net.minecraft.world.entity.EquipmentSlot
 import net.minecraft.world.entity.LivingEntity
+import net.minecraft.world.entity.player.Player
 import net.minecraft.world.item.Item
 import net.minecraft.world.item.ItemStack
 import java.awt.Image
@@ -156,6 +159,18 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
     private val txtLmb: String get() = if (ru) "ЛКМ" else "LMB"
     private val txtRmb: String get() = if (ru) "ПКМ" else "RMB"
     private val txtBps: String get() = if (ru) "БВС" else "BPS"
+    private val txtWin: String get() = if (ru) "шанс" else "win"
+    private val txtPops: String get() = if (ru) "тотемы" else "pops"
+    private val txtGapples: String get() = if (ru) "яблоки" else "gapples"
+    private val txtArmor: String get() = if (ru) "броня" else "armor"
+    private val txtTeaming: String get() = if (ru) "ТИМЫ" else "TEAM"
+    private val txtEating: String get() = if (ru) "ест" else "eating"
+    private val txtShield: String get() = if (ru) "щит" else "shield"
+    private val txtCombo: String get() = if (ru) "комбо" else "combo"
+    private val txtHits: String get() = if (ru) "удары" else "hits"
+    private val txtBetter: String get() = if (ru) "лучше" else "better"
+    private val txtWorse: String get() = if (ru) "хуже" else "worse"
+    private val txtEven: String get() = if (ru) "равно" else "even"
 
     init {
         tree(Watermark)
@@ -169,8 +184,50 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
         tree(ArmorHud)
         tree(HotbarHud)
         tree(CountersHud)
+        tree(PvpIntelHud)
         tree(ItemBindsHud)
         tree(AutoSwapHud)
+    }
+
+    // --- Shared combat target ------------------------------------------------------------------
+    //
+    // Lives at module scope, not inside TargetHud: PvpIntel needs the same target even when the
+    // target panel itself is switched off.
+
+    private const val TARGET_TIMEOUT_MS = 4000L
+    private const val TARGET_MAX_DISTANCE = 64f
+    private var lastAttacked: LivingEntity? = null
+    private var lastAttackAt = 0L
+
+    @Suppress("unused")
+    private val sharedAttackHandler = handler<AttackEntityEvent> { event ->
+        val entity = event.entity
+        if (entity is LivingEntity && entity !== mc.player) {
+            lastAttacked = entity
+            lastAttackAt = System.currentTimeMillis()
+        }
+    }
+
+    /**
+     * Whoever we are fighting: a combat module's locked target first (KillAura, then Aimbot, then
+     * an entity-only AutoClicker objective), otherwise whoever we hit in the last few seconds.
+     */
+    internal fun resolveCombatTarget(): LivingEntity? {
+        val self = mc.player ?: return null
+
+        val moduleTarget = when {
+            ModuleKillAura.running -> ModuleKillAura.targetTracker.target
+            else -> null
+        } ?: when {
+            ModuleAimbot.running -> ModuleAimbot.targetTracker.target
+            else -> null
+        } ?: ModuleAutoClicker.AttackButton.crosshairObjectiveEntity()?.takeIf { it !== self }
+
+        val tracked = lastAttacked?.takeIf {
+            System.currentTimeMillis() - lastAttackAt <= TARGET_TIMEOUT_MS &&
+                it.isAlive && !it.isRemoved && self.distanceTo(it) <= TARGET_MAX_DISTANCE
+        }
+        return moduleTarget ?: tracked
     }
 
     /** Used by the Gui mixins: vanilla hotbar pieces are hidden while ours render. */
@@ -267,7 +324,7 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
 
     private enum class DragTarget {
         WATERMARK, TARGET_HUD, EFFECTS, NOTIFICATIONS, ARRAY_LIST,
-        KEYSTROKES, INFO, SCOREBOARD, ARMOR, HOTBAR, COUNTERS, ITEM_BINDS, AUTO_SWAP
+        KEYSTROKES, INFO, SCOREBOARD, ARMOR, HOTBAR, COUNTERS, ITEM_BINDS, AUTO_SWAP, PVP_INTEL
     }
 
     /** While the chat is open every fresh, enabled element shows its accent edit frame. */
@@ -412,6 +469,7 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
             ScoreboardHud.enabled && ScoreboardHud.bounds.contains(mx, my) -> DragTarget.SCOREBOARD
             ArmorHud.enabled && ArmorHud.bounds.contains(mx, my) -> DragTarget.ARMOR
             CountersHud.enabled && CountersHud.bounds.contains(mx, my) -> DragTarget.COUNTERS
+            PvpIntelHud.enabled && PvpIntelHud.bounds.contains(mx, my) -> DragTarget.PVP_INTEL
             ItemBindsHud.enabled && ItemBindsHud.bounds.contains(mx, my) -> DragTarget.ITEM_BINDS
             AutoSwapHud.enabled && AutoSwapHud.bounds.contains(mx, my) -> DragTarget.AUTO_SWAP
             HotbarHud.enabled && HotbarHud.bounds.contains(mx, my) -> DragTarget.HOTBAR
@@ -430,6 +488,7 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
                 DragTarget.ARMOR -> ArmorHud.bounds
                 DragTarget.HOTBAR -> HotbarHud.bounds
                 DragTarget.COUNTERS -> CountersHud.bounds
+                DragTarget.PVP_INTEL -> PvpIntelHud.bounds
                 DragTarget.ITEM_BINDS -> ItemBindsHud.bounds
                 DragTarget.AUTO_SWAP -> AutoSwapHud.bounds
                 DragTarget.WATERMARK -> Watermark.bounds
@@ -598,21 +657,13 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
 
         val bounds = PanelBounds()
 
-        // Own combat target tracking: whoever the player (or KillAura) is fighting right now
-        private const val TARGET_TIMEOUT_MS = 4000L
-        private const val TARGET_MAX_DISTANCE = 64f
-        private var lastAttacked: LivingEntity? = null
-        private var lastAttackAt = 0L
-
         @Suppress("unused")
         private val attackHandler = handler<AttackEntityEvent> { event ->
             val entity = event.entity
             if (entity is LivingEntity && entity !== mc.player) {
-                lastAttacked = entity
-                lastAttackAt = System.currentTimeMillis()
                 // Our hit landed on this entity — fire the head shake + red flash
                 hitEntityKey = entity.name.string
-                damagedAt = lastAttackAt
+                damagedAt = System.currentTimeMillis()
             }
         }
 
@@ -802,26 +853,15 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
 
         private fun currentTarget(): TargetInfo? {
             val self = mc.player ?: return null
+            val target = resolveCombatTarget() ?: return null
 
-            // Combat modules with a locked target take priority (KillAura → Aimbot → AutoClicker
-            // with an entity-only objective); otherwise whoever the player hit recently
-            val moduleTarget = when {
-                ModuleKillAura.running -> ModuleKillAura.targetTracker.target
-                else -> null
-            } ?: when {
-                ModuleAimbot.running -> ModuleAimbot.targetTracker.target
-                else -> null
-            } ?: ModuleAutoClicker.AttackButton.crosshairObjectiveEntity()?.takeIf { it !== self }
-
-            val tracked = lastAttacked?.takeIf {
-                System.currentTimeMillis() - lastAttackAt <= TARGET_TIMEOUT_MS &&
-                    it.isAlive && !it.isRemoved && self.distanceTo(it) <= TARGET_MAX_DISTANCE
-            }
-            val target = moduleTarget ?: tracked ?: return null
+            // Health is read exactly like the nametag reads it (scoreboard-aware, absorption
+            // folded in the same way), so the two never disagree on the same player.
+            val shownHealth = target.nametagHealth()
             return TargetInfo(
                 name = target.name.string,
-                health = target.health,
-                maxHealth = target.maxHealth,
+                health = shownHealth,
+                maxHealth = target.maxHealth.coerceAtLeast(shownHealth),
                 distance = self.distanceTo(target),
                 skin = (target as? AbstractClientPlayer)?.skin?.body?.texturePath(),
                 armor = listOf(EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET)
@@ -3287,6 +3327,254 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
                 ctx.pose().popMatrix()
             }
         }
+    }
+
+    // =============================================================================================
+    // PvP intel element (win chance, totem pops, gapples, armor, teaming warning)
+    // =============================================================================================
+
+    /**
+     * Everything [PvpIntelTracker] knows about the current target, as a compact row list.
+     *
+     * Reads the tracker directly, so it keeps working with the PvpHelper module switched off — that
+     * module only owns the shared thresholds and the chat alerts.
+     */
+    private object PvpIntelHud : ToggleableValueGroup(this, "PvpIntel", true) {
+
+        private val corner by enumChoice("Corner", Corner.TOP_LEFT)
+        private var offsetX by float("OffsetX", 6f, 0f..1000f)
+        private var offsetY by float("OffsetY", 120f, 0f..1000f)
+        private val scale by float("Scale", 1f, 0.5f..3f)
+        private val fontSize by float("FontSize", 7.5f, 5f..16f)
+
+        private val showWinChance by boolean("WinChance", true)
+        private val showPops by boolean("TotemPops", true)
+        private val showGapples by boolean("Gapples", true)
+        private val showArmor by boolean("Armor", true)
+        private val showPing by boolean("Ping", true)
+        private val showStatus by boolean("Status", true)
+        private val showCombo by boolean("Combo", true)
+        private val showHits by boolean("HitCount", true)
+        private val showTeamWarning by boolean("TeamWarning", true)
+
+        val bounds = PanelBounds()
+
+        private const val PAD_X = 5f
+        private const val PAD_Y = 4f
+        private const val ROW_GAP = 1.5f
+        private const val BAR_HEIGHT = 2f
+        private const val BAR_GAP = 3f
+        private const val LABEL_GAP = 4f
+        private const val MIN_INNER_WIDTH = 62f
+
+        private class Row(val label: String, val value: String, val argb: Int)
+
+        @Suppress("unused")
+        private val renderHandler = handler<OverlayRenderEvent> { event ->
+            if (HideAppearance.isHidingNow) {
+                return@handler
+            }
+
+            val self = mc.player ?: return@handler
+            val editing = editMode()
+            val target = resolveCombatTarget() as? Player
+
+            // While a screen is open the panel stands in for itself so it stays draggable.
+            val intel = when {
+                target != null -> TargetIntel.build(self, target, self.tickCount.toLong())
+                editing -> TargetIntel.build(self, self, self.tickCount.toLong())
+                else -> return@handler
+            }
+            val title = target?.name?.string ?: self.name.string
+
+            val rows = buildRows(intel)
+            if (rows.isEmpty() && !showWinChance) {
+                return@handler
+            }
+
+            val ctx = event.context
+            val px = fontSize
+            val density = density(scale)
+            val lineHeight = WatermarkFont.TEXT.lineHeight(px, density)
+
+            var innerWidth = WatermarkFont.TEXT.width(title, px, density)
+            if (showWinChance) {
+                // The win line is a row too — measure it, or a long "chance 100%" spills out.
+                innerWidth = maxOf(innerWidth, WatermarkFont.TEXT.width(winLabel(intel), px, density))
+            }
+            for (row in rows) {
+                val w = WatermarkFont.TEXT.width(row.label, px, density) + LABEL_GAP +
+                    WatermarkFont.TEXT.width(row.value, px, density)
+                if (w > innerWidth) {
+                    innerWidth = w
+                }
+            }
+            innerWidth = innerWidth.coerceAtLeast(MIN_INNER_WIDTH)
+
+            // The win block is a text line AND the bar under it; counting only the bar used to leave
+            // the last row hanging outside the glass.
+            val winBlock = if (showWinChance) lineHeight + ROW_GAP + BAR_HEIGHT + BAR_GAP else 0f
+            val rowBlock = if (rows.isEmpty()) 0f else rows.size * (lineHeight + ROW_GAP) - ROW_GAP
+            val width = PAD_X * 2f + innerWidth
+            val height = PAD_Y * 2f + lineHeight + ROW_GAP + winBlock + rowBlock
+
+            val screenWidth = mc.window.guiScaledWidth.toFloat()
+            val screenHeight = mc.window.guiScaledHeight.toFloat()
+            if (dragging == DragTarget.PVP_INTEL && editing) {
+                val newX = mouseGuiX() - grabDX
+                val newY = mouseGuiY() - grabDY
+                offsetX = (if (corner.isRight) screenWidth - newX - width * scale else newX).coerceIn(0f, 1000f)
+                offsetY = (if (corner.isBottom) screenHeight - newY - height * scale else newY).coerceIn(0f, 1000f)
+            }
+
+            val x = if (corner.isRight) screenWidth - offsetX - width * scale else offsetX
+            val y = if (corner.isBottom) screenHeight - offsetY - height * scale else offsetY
+            bounds.set(x, y, width * scale, height * scale)
+
+            val glassSetup = requestGlass(ctx, event)
+
+            ctx.pose().pushMatrix()
+            ctx.pose().translate(x, y)
+            ctx.pose().scale(scale, scale)
+
+            drawGlassPanel(ctx, width, height, 1f, density, glassSetup)
+            submitRows(ctx, intel, title, rows, px, density, lineHeight, innerWidth)
+
+            ctx.pose().popMatrix()
+
+            submitEditOverlay(ctx, bounds, DragTarget.PVP_INTEL)
+        }
+
+        private fun buildRows(intel: TargetIntel.TargetIntelSnapshot): List<Row> {
+            val rows = ArrayList<Row>(8)
+
+            if (showTeamWarning && intel.teamPartner != null) {
+                rows += Row(txtTeaming, intel.teamPartner, TEAM_ARGB)
+            }
+            if (showPops) {
+                rows += Row(txtPops, intel.pops.toString(), if (intel.pops > 0) WARN_ARGB else -1)
+            }
+            if (showGapples) {
+                rows += Row(txtGapples, gappleText(intel), -1)
+            }
+            if (showArmor) {
+                rows += armorRow(intel)
+            }
+            if (showHits) {
+                rows += hitsRow(intel)
+            }
+            if (showCombo && intel.combo > 1) {
+                rows += Row(txtCombo, "x${intel.combo}", GOOD_ARGB)
+            }
+            if (showPing) {
+                rows += Row("ping", "${intel.ping}${txtMs}", -1)
+            }
+            if (showStatus) {
+                statusRow(intel)?.let { rows += it }
+            }
+            return rows
+        }
+
+        /** The exchange so far: our landed hits against theirs, coloured by who is winning it. */
+        private fun hitsRow(intel: TargetIntel.TargetIntelSnapshot): Row {
+            val argb = when {
+                intel.hitsByMe > intel.hitsToMe -> GOOD_ARGB
+                intel.hitsByMe < intel.hitsToMe -> TEAM_ARGB
+                else -> -1
+            }
+            return Row(txtHits, "${intel.hitsByMe} : ${intel.hitsToMe}", argb)
+        }
+
+        private fun winLabel(intel: TargetIntel.TargetIntelSnapshot): String =
+            "$txtWin ${Math.round(intel.winChance.coerceIn(0f, 1f) * 100f)}%"
+
+        /** "?" is the honest answer until we have actually seen them hold one. */
+        private fun gappleText(intel: TargetIntel.TargetIntelSnapshot): String =
+            if (intel.gapples.known) "~${intel.gapples.count}" else "?"
+
+        /** Live flags worth reacting to, or null when there is nothing to say. */
+        private fun statusRow(intel: TargetIntel.TargetIntelSnapshot): Row? {
+            val status = buildList {
+                if (intel.eating) add(txtEating)
+                if (intel.carriesShield) add(txtShield)
+            }
+            return if (status.isEmpty()) null else Row("", status.joinToString(", "), WARN_ARGB)
+        }
+
+        /** Worst-piece durability plus how that set compares with ours. */
+        private fun armorRow(intel: TargetIntel.TargetIntelSnapshot): Row {
+            val verdict = when (intel.armorVerdict) {
+                TargetIntel.ArmorVerdict.BETTER -> txtBetter
+                TargetIntel.ArmorVerdict.WORSE -> txtWorse
+                TargetIntel.ArmorVerdict.EVEN -> txtEven
+            }
+            val argb = when (intel.armorVerdict) {
+                TargetIntel.ArmorVerdict.BETTER -> WARN_ARGB
+                TargetIntel.ArmorVerdict.WORSE -> GOOD_ARGB
+                TargetIntel.ArmorVerdict.EVEN -> -1
+            }
+            return Row(txtArmor, "%.0f%% %s".format(intel.lowestArmorPct, verdict), argb)
+        }
+
+        private fun submitRows(
+            ctx: GuiGraphicsExtractor,
+            intel: TargetIntel.TargetIntelSnapshot,
+            title: String,
+            rows: List<Row>,
+            px: Float,
+            density: Float,
+            lineHeight: Float,
+            innerWidth: Float,
+        ) {
+            var textY = PAD_Y
+            WatermarkFont.TEXT.submit(ctx, title, PAD_X, textY, px, density) { accentAt(0.25f, 1f) }
+            textY += lineHeight + ROW_GAP
+
+            if (showWinChance) {
+                val pct = intel.winChance.coerceIn(0f, 1f)
+                WatermarkFont.TEXT.submit(ctx, winLabel(intel), PAD_X, textY, px, density) { winArgb(pct) }
+                textY += lineHeight + ROW_GAP
+
+                // A thin bar under the number: instantly readable without parsing the digits.
+                val filled = innerWidth * pct
+                ctx.fill(
+                    PAD_X.toInt(), textY.toInt(),
+                    (PAD_X + innerWidth).toInt(), (textY + BAR_HEIGHT).toInt(),
+                    scaleAlpha(BAR_TRACK_ARGB, 1f),
+                )
+                if (filled > 0.5f) {
+                    ctx.fill(
+                        PAD_X.toInt(), textY.toInt(),
+                        (PAD_X + filled).toInt(), (textY + BAR_HEIGHT).toInt(),
+                        winArgb(pct),
+                    )
+                }
+                textY += BAR_HEIGHT + BAR_GAP
+            }
+
+            val labelArgb = scaleAlpha(infoColor.argb, 1f)
+            for (row in rows) {
+                if (row.label.isNotEmpty()) {
+                    WatermarkFont.TEXT.submit(ctx, row.label, PAD_X, textY, px, density) { labelArgb }
+                }
+                // Right-aligned against the measured width: the column reads cleanly and no value
+                // can ever run past the panel edge, however long the label before it is.
+                val valueX = PAD_X + innerWidth - WatermarkFont.TEXT.width(row.value, px, density)
+                WatermarkFont.TEXT.submit(ctx, row.value, valueX, textY, px, density) { row.argb }
+                textY += lineHeight + ROW_GAP
+            }
+        }
+
+        private fun winArgb(pct: Float): Int = when {
+            pct >= 0.6f -> GOOD_ARGB
+            pct >= 0.35f -> WARN_ARGB
+            else -> TEAM_ARGB
+        }
+
+        private const val GOOD_ARGB = 0xFF6FE06F.toInt()
+        private const val WARN_ARGB = 0xFFE0C060.toInt()
+        private const val TEAM_ARGB = 0xFFE06060.toInt()
+        private const val BAR_TRACK_ARGB = 0x40FFFFFF
     }
 
     // =============================================================================================

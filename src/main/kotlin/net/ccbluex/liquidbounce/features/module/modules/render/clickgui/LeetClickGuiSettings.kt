@@ -62,6 +62,25 @@ object LeetClickGuiSettings {
 
     private var storedPreviewDistance = DEFAULT_PREVIEW_DISTANCE
 
+    private var storedPreviewEnabled = true
+
+    /**
+     * Whether the visuals preview window is shown beside the Render category. Toggled by a
+     * click, so unlike [previewDistance] this one persists immediately.
+     */
+    var previewEnabled: Boolean
+        get() {
+            ensureLoaded()
+            return storedPreviewEnabled
+        }
+        set(value) {
+            ensureLoaded()
+            if (value != storedPreviewEnabled) {
+                storedPreviewEnabled = value
+                save()
+            }
+        }
+
     /** Set while a slider drag is in flight, so the disk write happens once, on release. */
     private var dirty = false
 
@@ -131,6 +150,7 @@ object LeetClickGuiSettings {
             iconStyles.clear()
             iconStyles.putAll(raw.iconStyles)
             storedPreviewDistance = raw.previewDistance
+            storedPreviewEnabled = raw.previewEnabled
         }.onFailure { logger.error("Failed to load native ClickGUI settings", it) }
     }
 
@@ -138,7 +158,7 @@ object LeetClickGuiSettings {
     fun save() {
         runCatching {
             storageFile.bufferedWriter().use {
-                fileGson.toJson(StoredData(iconStyles, storedPreviewDistance), it)
+                fileGson.toJson(StoredData(iconStyles, storedPreviewDistance, storedPreviewEnabled), it)
             }
         }.onFailure { logger.error("Failed to save native ClickGUI settings", it) }
     }
@@ -147,5 +167,6 @@ object LeetClickGuiSettings {
     private data class StoredData(
         val iconStyles: MutableMap<String, String> = mutableMapOf(),
         val previewDistance: Float = DEFAULT_PREVIEW_DISTANCE,
+        val previewEnabled: Boolean = true,
     )
 }

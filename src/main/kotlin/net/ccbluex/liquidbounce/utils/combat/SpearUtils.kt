@@ -63,7 +63,16 @@ object SpearUtils {
      * when the player uses an item or places a block. We track swings ourselves to
      * mirror the server's behavior.
      */
-    private var lastSwingPlayerTick = Int.MIN_VALUE
+    /**
+     * `null` until the first swing is seen, meaning "long enough ago to be irrelevant".
+     *
+     * This used to be an `Int.MIN_VALUE` sentinel, which looked like the same idea and was the
+     * exact opposite: `tickCount - Int.MIN_VALUE` overflows to a large *negative* ticker, the
+     * projected scale clamps to 0, and every caller concludes the swap is still on cooldown. With
+     * PaperSupport on — the default — that blocked the spear modules outright until the player
+     * happened to swing at something.
+     */
+    private var lastSwingPlayerTick: Int? = null
 
     @JvmStatic
     fun onPlayerSwing(player: Player?) {
@@ -72,8 +81,17 @@ object SpearUtils {
         }
     }
 
-    private fun getSwingTicker(player: Player?): Int =
-        if (player == null) Int.MAX_VALUE else player.tickCount - lastSwingPlayerTick
+    private fun getSwingTicker(player: Player?): Int {
+        if (player == null) {
+            return Int.MAX_VALUE
+        }
+
+        val last = lastSwingPlayerTick ?: return Int.MAX_VALUE
+
+        // A respawn or world change rewinds tickCount; treat that as "no recent swing" rather than
+        // letting a negative ticker read as a fresh one.
+        return if (player.tickCount < last) Int.MAX_VALUE else player.tickCount - last
+    }
 
     @JvmStatic
     fun isSpearFullyCooled(player: Player, spearStack: ItemStack, partialTicks: Float): Boolean =
@@ -198,6 +216,36 @@ object SpearUtils {
     @JvmStatic
     fun hasCurrentItemCrosshairTarget(player: Player?, tickDelta: Float): Boolean =
         getCurrentItemCrosshairTarget(player, tickDelta) != null
+
+    /**
+     * The living entity under the crosshair that [stack] could hit, using that stack's own
+     * `ATTACK_RANGE` (falling back to the player default when it carries none).
+     *
+     * This is the same raycast vanilla runs in `LocalPlayer.raycastHitResult`, so asking it about a
+     * stack we are *not* holding answers "would this reach, if it were in hand".
+     */
+    @JvmStatic
+    fun getCrosshairTargetWith(player: Player?, stack: ItemStack, tickDelta: Float): LivingEntity? {
+        if (player == null) {
+            return null
+        }
+
+        val range = (if (stack.isEmpty) null else stack.get(DataComponents.ATTACK_RANGE))
+            ?: AttackRange.defaultFor(player)
+
+        return getCrosshairTarget(player, range, tickDelta)
+    }
+
+    /**
+     * How far [stack] can reach for [player], for comparing candidates against what is held.
+     */
+    @JvmStatic
+    fun maxReachOf(player: Player, stack: ItemStack): Float {
+        val range = (if (stack.isEmpty) null else stack.get(DataComponents.ATTACK_RANGE))
+            ?: AttackRange.defaultFor(player)
+
+        return range.effectiveMaxRange(player)
+    }
 
     private fun getCrosshairTarget(player: Player?, range: AttackRange?, tickDelta: Float): LivingEntity? {
         if (player == null || range == null || !player.isAlive) {

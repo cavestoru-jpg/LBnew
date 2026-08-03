@@ -1,0 +1,53 @@
+// Onyx — shared configuration.
+//
+// Kept self-contained (rather than importing Glacier's helpers) so the folder can be
+// lifted into the upstream theme repo on its own.
+
+@use "sass:string";
+
+$skin: 'html[data-skin="onyx"]' !default;
+
+// Beats a Svelte component's scoped rule, e.g. `.panel.svelte-1a2b3c` at (0,2,0).
+$app: '#{$skin} #app' !default;
+
+@function _mix($stops...) {
+    @return string.unquote("color-mix(in srgb, #{$stops})");
+}
+
+/// Lift a surface toward white by a fixed amount. The whole theme is a greyscale ramp
+/// built this way, so it still follows the user's Tint instead of hard-coding hex values.
+@function step($amount) {
+    @return _mix("#ffffff #{$amount}", "var(--surface-color)");
+}
+
+/// Translucent white — borders, rules, dividers.
+@function veil($alpha) {
+    @return _mix("#ffffff #{$alpha}", transparent);
+}
+
+@function mix-accent($amount, $with) {
+    @return _mix("var(--accent-color) #{$amount}", $with);
+}
+
+/// Panel fill. Near-opaque, matching the reference — these panels read as solid slabs, not
+/// as glass, so only a trace of the world shows through.
+@function panel-fill() {
+    @return _mix("var(--surface-color) 95%", transparent);
+}
+
+/// HUD fill at a given opacity. Denser than the menus because it sits over live gameplay.
+@function pane($alpha) {
+    @return _mix("var(--surface-color) #{$alpha}", transparent);
+}
+
+/// Dimming scrim behind the ClickGUI and modals.
+@function scrim($alpha) {
+    @return _mix("#000000 #{$alpha}", transparent);
+}
+
+/// Settings gear, drawn on every module row that has settings.
+///
+/// The stock theme puts a rotating chevron here; the reference design uses a gear, and it
+/// is the same pseudo-element either way, so this is a background-image swap rather than a
+/// markup change. Stroked white and re-coloured per state with `filter`.
+$icon-gear: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23ffffff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='3'/%3E%3Cpath d='M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z'/%3E%3C/svg%3E") !default;

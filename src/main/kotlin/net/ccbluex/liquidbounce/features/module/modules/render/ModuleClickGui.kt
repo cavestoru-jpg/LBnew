@@ -19,6 +19,7 @@
 package net.ccbluex.liquidbounce.features.module.modules.render
 
 import net.ccbluex.liquidbounce.LiquidBounce
+import net.ccbluex.liquidbounce.config.ConfigSystem
 import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
 import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.EventManager
@@ -33,6 +34,8 @@ import net.ccbluex.liquidbounce.event.sequenceHandler
 import net.ccbluex.liquidbounce.event.waitSeconds
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
+import net.ccbluex.liquidbounce.features.module.ModuleManager
+import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.HellhitClickGuiScreen
 import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.LeetClickGuiScreen
 import net.ccbluex.liquidbounce.integration.interop.protocol.rest.v1.game.isTyping
 import net.ccbluex.liquidbounce.integration.screen.CustomScreenType
@@ -57,16 +60,22 @@ object ModuleClickGui :
 
     /**
      * Which renderer to use for the ClickGUI:
-     * [Renderer.NATIVE] — Leet-style screen drawn with the client's own GL stack (instant open),
+     * [Renderer.NATIVE] — Leet-style single-window screen drawn with the client's own GL stack,
+     * [Renderer.HELLHIT] — Hellhit-style drop-down panels, also native,
      * [Renderer.BROWSER] — the classic JCEF web theme.
      */
     @Suppress("unused")
     enum class Renderer(override val tag: String) : Tagged {
         NATIVE("Native"),
+        HELLHIT("Hellhit"),
         BROWSER("Browser"),
     }
 
-    private val renderer by enumChoice("Renderer", Renderer.NATIVE)
+    private val renderer by enumChoice("Renderer", Renderer.NATIVE).onChanged {
+        // The module config is normally written only by the graceful-shutdown hook;
+        // persist this one immediately so a crash or killed process cannot revert it.
+        ConfigSystem.store(ModuleManager.modulesConfig)
+    }
 
     @Suppress("UnusedPrivateProperty")
     private val scale by float("Scale", 1f, 0.5f..2f).onChanged {
@@ -126,12 +135,22 @@ object ModuleClickGui :
             return
         }
 
-        if (renderer == Renderer.NATIVE) {
-            mc.execute {
-                mc.setScreen(LeetClickGuiScreen())
+        when (renderer) {
+            Renderer.NATIVE -> {
+                mc.execute {
+                    mc.setScreen(LeetClickGuiScreen())
+                }
+                super.onEnabled()
+                return
             }
-            super.onEnabled()
-            return
+            Renderer.HELLHIT -> {
+                mc.execute {
+                    mc.setScreen(HellhitClickGuiScreen())
+                }
+                super.onEnabled()
+                return
+            }
+            Renderer.BROWSER -> Unit
         }
 
         updateStandaloneScreen()

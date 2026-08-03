@@ -24,6 +24,7 @@ import net.ccbluex.liquidbounce.event.events.OverlayRenderEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.misc.HideAppearance
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura
+import net.ccbluex.liquidbounce.utils.combat.intel.TargetIntel.nametagHealth
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleHudTheme
 import net.ccbluex.liquidbounce.integration.theme.component.components.NativeHudComponent
 import net.ccbluex.liquidbounce.render.ClientRenderPipelines
@@ -127,10 +128,12 @@ object TargetHudComponent : NativeHudComponent("TargetHUD", true, Alignment.cent
     private fun currentTarget(): TargetInfo? {
         val target = ModuleKillAura.targetTracker.target ?: return null
         val self = mc.player ?: return null
+        // Same scoreboard-aware reading the nametags use, so the two never disagree.
+        val shownHealth = target.nametagHealth()
         return TargetInfo(
             name = target.name.string,
-            health = target.health,
-            maxHealth = target.maxHealth,
+            health = shownHealth,
+            maxHealth = target.maxHealth.coerceAtLeast(shownHealth),
             distance = self.distanceTo(target),
             armor = listOf(EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET)
                 .map { target.getItemBySlot(it) },

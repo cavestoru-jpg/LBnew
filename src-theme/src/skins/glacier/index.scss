@@ -1,0 +1,14 @@
+// Glacier — a frosted-glass skin for the LiquidBounce theme.
+//
+// The skin is a pure presentation layer. It adds no markup, imports no runtime code, and
+// calls no client API, so it stays compatible with any LiquidBounce build that serves the
+// documented theme contract — including upstream.
+//
+// Load order matters: tokens first so the surface layers can consume them.
+
+@use "tokens";
+@use "typography";
+@use "motion";
+@use "clickgui";
+@use "menu";
+@use "hud";

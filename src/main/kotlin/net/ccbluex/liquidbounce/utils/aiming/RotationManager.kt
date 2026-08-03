@@ -131,8 +131,8 @@ object RotationManager : EventListener {
 
         rotationTargetHandler.request(
             RequestHandler.Request(
-                // CHANGE_LOOK and CAM_SNAP both move the visible camera; they expire after a single
-                // tick and then either snap (CHANGE_LOOK) or jitter-divert (CAM_SNAP) back.
+                // CHANGE_LOOK moves the visible camera; it expires after a single tick and
+                // then snaps back.
                 if (plan.movementCorrection.usesVisibleCamera()) 1 else plan.ticksUntilReset,
                 priority.priority,
                 provider,
@@ -177,11 +177,9 @@ object RotationManager : EventListener {
 
             if (resetting) {
                 // CHANGE_LOOK uses the actual camera and an empty processor list means no
-                // smoothing was requested - both release instantly. CAM_SNAP is a camera mode too
-                // but intentionally skips this so it falls into the smooth jittered divert below.
+                // smoothing was requested - both release instantly.
                 val instantRelease = activeRotationTarget.movementCorrection == MovementCorrection.CHANGE_LOOK
-                    || (activeRotationTarget.processors.isEmpty()
-                        && activeRotationTarget.movementCorrection != MovementCorrection.CAM_SNAP)
+                    || activeRotationTarget.processors.isEmpty()
 
                 // Difference between the rotation that is ALREADY being sent to the server and the
                 // player's real rotation. We only release once this is exactly zero, so the packet

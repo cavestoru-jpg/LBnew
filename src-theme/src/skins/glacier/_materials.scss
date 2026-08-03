@@ -1,0 +1,94 @@
+// Glacier — the glass material itself.
+//
+// WHY THERE IS ALMOST NO `backdrop-filter` HERE
+//
+// The theme renders into a transparent browser surface composited over the running game.
+// Nothing of the game exists inside the page, so `backdrop-filter` has no world to blur:
+// it only ever sees other in-page pixels. Behind a ClickGUI panel that is a flat scrim,
+// and blurring a flat colour returns the same flat colour — cost with no image.
+//
+// So the glass is built the way real glass is read: a translucent body that shows what is
+// behind it, a lit top rim, a dark bottom rim, a tinted cast shadow, and a trace of grain
+// to stop the fill looking like flat vector. `frost()` is reserved for the few places
+// where genuinely non-uniform page content sits behind a surface.
+
+@use "config" as *;
+
+// Monochrome fractal noise. Tiles from a single rasterised 140px pass, so it costs one
+// texture regardless of surface count.
+$grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='g'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23g)' opacity='0.38'/%3E%3C/svg%3E");
+
+// Specular falloff. Light comes from above, once, everywhere in this theme.
+$sheen: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.055) 0%,
+    rgba(255, 255, 255, 0.012) 38%,
+    rgba(255, 255, 255, 0) 72%
+);
+
+/// The lit top rim, full hairline ring, and dark underside. This is what makes an edge
+/// read as a physical pane rather than a rectangle with a border. Used on its own where a
+/// cast shadow would be wrong — HUD elements sitting directly on gameplay.
+@mixin edge($radius: var(--glacier-r-surface)) {
+    border-radius: $radius;
+    box-shadow:
+        inset 0 1px 0 var(--glacier-rim-strong),
+        inset 0 0 0 1px var(--glacier-rim),
+        inset 0 -1px 0 #{glass-black(40%)};
+}
+
+/// Cast shadow, tinted with the theme ink instead of pure black, at three depths.
+@function cast($level) {
+    @if $level == 1 {
+        @return "0 1px 2px #{glass-black(30%)}, 0 8px 22px -8px #{glass-black(52%)}";
+    } @else if $level == 2 {
+        @return "0 2px 6px #{glass-black(34%)}, 0 14px 36px -10px #{glass-black(60%)}";
+    } @else {
+        @return "0 3px 10px #{glass-black(38%)}, 0 26px 60px -14px #{glass-black(70%)}";
+    }
+}
+
+/// A pane of glass. Applies shape, surface texture, edge and depth in one place so every
+/// surface in the theme is lit identically.
+@mixin pane($radius: var(--glacier-r-container), $level: 1, $textured: true) {
+    border-radius: $radius;
+
+    @if $textured {
+        background-image: $sheen, $grain;
+        background-size: 100% 100%, 140px 140px;
+        background-repeat: no-repeat, repeat;
+        background-blend-mode: normal, overlay;
+    }
+
+    box-shadow:
+        inset 0 1px 0 var(--glacier-rim-strong),
+        inset 0 0 0 1px var(--glacier-rim),
+        inset 0 -1px 0 #{glass-black(40%)},
+        #{cast($level)};
+}
+
+/// A flat inner surface — rows, wells, chips. Edge only, no cast shadow, no texture:
+/// nested panes with their own drop shadows are what makes an interface look muddy.
+@mixin inset-surface($radius: var(--glacier-r-surface)) {
+    border-radius: $radius;
+    box-shadow: inset 0 0 0 1px var(--glacier-hairline);
+}
+
+/// Real blur, used only where non-uniform page content sits behind the element.
+/// Falls back to a denser opaque fill when the user has asked for less transparency.
+@mixin frost($radius: 14px) {
+    @supports (backdrop-filter: blur(1px)) {
+        backdrop-filter: blur($radius) saturate(135%);
+    }
+
+    @media (prefers-reduced-transparency: reduce) {
+        backdrop-filter: none;
+        background-color: var(--glacier-e4);
+    }
+}
+
+/// Accent glow for active/selected affordances. Kept tight — a wide bloom over gameplay
+/// is glare, not emphasis.
+@mixin accent-glow($spread: 10px, $strength: 34%) {
+    box-shadow: 0 0 $spread #{mix-accent($strength, transparent)};
+}

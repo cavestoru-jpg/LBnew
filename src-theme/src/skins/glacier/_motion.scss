@@ -1,0 +1,104 @@
+// Glacier — motion and interaction states.
+//
+// MOTION_INTENSITY is held at 4. This is a control surface operated mid-fight, not a
+// landing page: motion exists to confirm that a click registered, never to perform.
+// Everything animates on `transform` / `opacity` / `box-shadow` only, so nothing here
+// triggers layout while the game is rendering behind it.
+
+@use "config" as *;
+
+#{$skin} {
+    // Decelerating curve — fast to leave, soft to arrive. Reads as weight without the
+    // overshoot of a spring, which on a dense settings panel just looks unstable.
+    --glacier-ease: cubic-bezier(0.22, 0.78, 0.24, 1);
+    --glacier-dur-fast: 120ms;
+    --glacier-dur: 180ms;
+    --glacier-dur-slow: 260ms;
+}
+
+// ---------------------------------------------------------------------------- *
+// Interactive feedback
+// ---------------------------------------------------------------------------- *
+
+#{$app} {
+    button,
+    .button,
+    .module .name,
+    .menu-list-item,
+    .tab,
+    .chip,
+    .option,
+    input,
+    select {
+        transition:
+            background-color var(--glacier-dur) var(--glacier-ease),
+            color var(--glacier-dur) var(--glacier-ease),
+            box-shadow var(--glacier-dur) var(--glacier-ease),
+            transform var(--glacier-dur-fast) var(--glacier-ease);
+    }
+
+    // Physical press. Applied to controls that are genuinely momentary — not to module
+    // rows, where a scale on a 28px row makes the whole panel appear to twitch.
+    button:active:not(:disabled),
+    .button:active,
+    .chip:active {
+        transform: scale(0.975);
+    }
+}
+
+// ---------------------------------------------------------------------------- *
+// Focus
+//
+// app.scss globally clears outlines with `*:focus { outline: none }`, which leaves
+// keyboard users with no position indicator at all. Restored here for :focus-visible
+// only, so pointer users never see a ring.
+// ---------------------------------------------------------------------------- *
+
+#{$app} :focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 2px;
+    border-radius: var(--glacier-r-control);
+}
+
+// ---------------------------------------------------------------------------- *
+// Entry
+//
+// Panels and modals arrive rather than appear. Kept to one short translate + fade;
+// staggering a ClickGUI full of panels would delay the interaction the user opened it for.
+// ---------------------------------------------------------------------------- *
+
+@keyframes glacier-rise {
+    from {
+        opacity: 0;
+        transform: translate3d(0, 6px, 0);
+    }
+    to {
+        opacity: 1;
+        transform: translate3d(0, 0, 0);
+    }
+}
+
+#{$app} {
+    .modal,
+    .dropdown,
+    .description,
+    .notification {
+        animation: glacier-rise var(--glacier-dur-slow) var(--glacier-ease) both;
+    }
+}
+
+// ---------------------------------------------------------------------------- *
+// Reduced motion
+// ---------------------------------------------------------------------------- *
+
+@media (prefers-reduced-motion: reduce) {
+    #{$app} {
+        *,
+        *::before,
+        *::after {
+            animation-duration: 0.01ms !important;
+            animation-iteration-count: 1 !important;
+            transition-duration: 0.01ms !important;
+        }
+    }
+}

@@ -305,6 +305,21 @@ object ClientRenderPipelines {
         withDepthStencilState(GLOW_DEPTH)
     }
 
+    /**
+     * The same additive triangles as [GlowTriangles], drawn through everything in front of them.
+     *
+     * For the handful of marks whose entire job is to be findable — a beam standing over a
+     * navigation destination on the far side of a hill. A glow that is occluded is invisible exactly
+     * when it is wanted, so this one is not; use it sparingly and dimly, because nothing else on
+     * screen can hide it.
+     */
+    @JvmField
+    val GlowTrianglesThroughWalls = newPipeline("glow_triangles_through_walls") {
+        posColorSnippet(VertexFormat.Mode.TRIANGLES)
+        withCull(false)
+        withColorTargetState(ColorTargetState(BlendFunction.LIGHTNING))
+    }
+
     private val TriangleStrip = newPipeline("triangle_strip") {
         posColorSnippet(VertexFormat.Mode.TRIANGLE_STRIP)
         forWorldRender(noDepthTest = false)

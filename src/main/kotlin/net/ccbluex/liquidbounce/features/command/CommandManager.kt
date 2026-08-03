@@ -46,6 +46,7 @@ import net.ccbluex.liquidbounce.features.command.commands.deeplearn.CommandModel
 import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandCenter
 import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandCoordinates
 import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandGoto
+import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandNav
 import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandStop
 import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandPing
 import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandRemoteView
@@ -169,6 +170,7 @@ object CommandManager : Collection<Command> by commandSet {
             CommandAutoTranslate,
             CommandMarketplace,
             CommandGoto,
+            CommandNav,
             CommandStop
         )
 

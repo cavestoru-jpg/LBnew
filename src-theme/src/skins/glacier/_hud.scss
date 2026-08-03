@@ -1,0 +1,147 @@
+// Glacier — in-game HUD.
+//
+// Different rules apply here than anywhere else in the theme, for three reasons:
+//
+//  * These elements are composited over live gameplay every frame. No blur, no texture
+//    tiling, no cast shadows — an edge and a fill, nothing that costs per-frame work.
+//  * The backdrop is uncontrolled. Text has to survive snow, sand, sky and lava, so every
+//    readout carries a shadow rather than relying on the panel fill alone.
+//  * Everything is 10-13px. Radii step down accordingly; a 14px corner on a 20px-tall
+//    element is just a lozenge.
+//
+// Scoped under `.hud` because class names like `.module`, `.title` and `.icon` are shared
+// with the ClickGUI and menu components.
+
+@use "config" as *;
+@use "materials" as *;
+
+#{$app} .hud {
+    // Single shared legibility floor for every readout in the overlay.
+    --glacier-hud-shadow: 0 1px 2px #{glass-black(85%)};
+
+    color: var(--text-color);
+
+    // ------------------------------------------------------------------------ *
+    // ArrayList
+    // ------------------------------------------------------------------------ *
+
+    .arraylist .module {
+        @include edge(var(--glacier-r-chip));
+        text-shadow: var(--glacier-hud-shadow);
+
+        .tag {
+            color: var(--arraylist-tag-color);
+            font-weight: 400;
+        }
+    }
+
+    // ------------------------------------------------------------------------ *
+    // TabGUI
+    // ------------------------------------------------------------------------ *
+
+    .tabgui {
+        @include edge(var(--glacier-r-surface));
+        overflow: hidden;
+        text-shadow: var(--glacier-hud-shadow);
+
+        .categories,
+        .modules {
+            border-radius: 0;
+        }
+    }
+
+    // ------------------------------------------------------------------------ *
+    // Target HUD
+    // ------------------------------------------------------------------------ *
+
+    .targethud {
+        @include edge(var(--glacier-r-surface));
+        text-shadow: var(--glacier-hud-shadow);
+
+        .avatar {
+            border-radius: var(--glacier-r-chip);
+        }
+
+        .name {
+            font-weight: 600;
+            letter-spacing: -0.006em;
+        }
+
+        .stat {
+            font-variant-numeric: var(--glacier-numeric);
+        }
+    }
+
+    // ------------------------------------------------------------------------ *
+    // Scoreboard and keybinds
+    // ------------------------------------------------------------------------ *
+
+    .scoreboard,
+    .keybinds {
+        @include edge(var(--glacier-r-surface));
+        overflow: hidden;
+        text-shadow: var(--glacier-hud-shadow);
+
+        .header {
+            border-bottom: solid 1px var(--glacier-hairline);
+            font-weight: 600;
+        }
+
+        .row {
+            font-variant-numeric: var(--glacier-numeric);
+        }
+    }
+
+    // ------------------------------------------------------------------------ *
+    // Effects, block counter, keystrokes
+    // ------------------------------------------------------------------------ *
+
+    .effects .effect,
+    .counter {
+        @include edge(var(--glacier-r-chip));
+        text-shadow: var(--glacier-hud-shadow);
+        font-variant-numeric: var(--glacier-numeric);
+    }
+
+    .keystrokes .key {
+        @include edge(var(--glacier-r-chip));
+        text-shadow: var(--glacier-hud-shadow);
+        font-weight: 600;
+    }
+
+    // ------------------------------------------------------------------------ *
+    // Hotbar
+    // ------------------------------------------------------------------------ *
+
+    .status,
+    .item-name {
+        @include edge(var(--glacier-r-chip));
+        text-shadow: var(--glacier-hud-shadow);
+        font-variant-numeric: var(--glacier-numeric);
+    }
+
+    .offhand-slot {
+        @include edge(var(--glacier-r-chip));
+    }
+
+    // ------------------------------------------------------------------------ *
+    // Notifications
+    //
+    // The one HUD surface that is transient and demands attention, so it is allowed the
+    // full pane treatment — it is on screen for seconds, not for the whole session.
+    // ------------------------------------------------------------------------ *
+
+    .notification {
+        @include pane(var(--glacier-r-surface), $level: 2);
+        overflow: hidden;
+
+        .title {
+            font-weight: 600;
+            letter-spacing: -0.008em;
+        }
+
+        .message {
+            color: var(--notification-message-color);
+        }
+    }
+}

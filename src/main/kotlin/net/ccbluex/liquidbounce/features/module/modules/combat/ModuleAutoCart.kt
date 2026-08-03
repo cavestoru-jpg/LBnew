@@ -18,165 +18,375 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.combat
 
+import net.ccbluex.liquidbounce.event.events.PacketEvent
+import net.ccbluex.liquidbounce.event.events.TransferOrigin
+import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.event.tickHandler
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
-import net.ccbluex.liquidbounce.injection.mixins.minecraft.client.MinecraftAccessor
+import net.ccbluex.liquidbounce.utils.aiming.RotationManager
+import net.ccbluex.liquidbounce.utils.aiming.RotationTarget
+import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
+import net.ccbluex.liquidbounce.utils.aiming.features.MovementCorrection
+import net.ccbluex.liquidbounce.utils.aiming.features.processors.RotationProcessor
+import net.ccbluex.liquidbounce.utils.block.SwingMode
 import net.ccbluex.liquidbounce.utils.client.Chronometer
 import net.ccbluex.liquidbounce.utils.item.getEnchantment
+import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.minecraft.core.BlockPos
+import net.minecraft.core.Direction
+import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket
+import net.minecraft.world.InteractionHand
 import net.minecraft.world.item.Item
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.Items
 import net.minecraft.world.item.enchantment.Enchantments
+import net.minecraft.world.level.ClipContext
+import net.minecraft.world.level.block.BaseRailBlock
 import net.minecraft.world.phys.BlockHitResult
 import net.minecraft.world.phys.HitResult
+import net.minecraft.world.phys.Vec3
 
 /**
  * AutoCart module
  *
- * While the player is drawing a Flame-enchanted bow and aiming at a block, runs a
- * 3-tick sequence: swap to a rail and right-click (full vanilla use pipeline), swap
- * to a TNT minecart and right-click, then restore the original slot (1s cooldown).
- * Each right-click uses the live crosshair target, exactly like vanilla.
+ * Fire a Flame arrow into the sky with a short draw, and the module places a rail and a TNT
+ * minecart where that arrow is going to land — the arrow comes down onto the cart and sets it off.
  *
- * Ported from Echo client.
+ * The trigger is the *release* of the shot, detected on the outgoing `RELEASE_USE_ITEM` action
+ * while a bow is drawn. At that instant the arrow's flight is simulated with vanilla ballistics
+ * (speed from the draw charge, drag 0.99/tick, gravity 0.05/tick) and the first block it clips is
+ * the landing site. A short draw is what makes the combo work at all: a lobbed arrow lands a few
+ * blocks away — inside placement reach — and its long hang time pays for the whole placement
+ * sequence many times over.
+ *
+ * Placement then runs as a small per-tick state machine: aim at the landing point (silent STRICT
+ * rotation, so the visible camera stays on the sky shot), place the rail against the face the
+ * arrow will strike, place the TNT cart on that rail, hand the hotbar slot back. Placements are
+ * synthesized [BlockHitResult]s through `interaction.useItemOn` — the same idiom AutoCrystal uses —
+ * because the crosshair is, by construction, pointing at the sky.
  */
+@Suppress("TooManyFunctions")
 object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
 
-    private var active = false
-    private var step = 0
-    private var oldSlot = -1
-    private var railPlaced = false
-    private var tntPlaced = false
-    private val timer = Chronometer()
+    /**
+     * Only trigger on a Flame bow. This is the default because the falling arrow must *ignite* the
+     * cart — an unlit TNT cart under a plain arrow is just a parked minecart.
+     */
+    private val flameOnly by boolean("FlameOnly", true)
+
+    /**
+     * Largest draw (in ticks) that still counts as the deliberate short lob. Below 3 ticks vanilla
+     * does not fire an arrow at all (charge < 0.1), so the effective window is 3..this.
+     */
+    private val maxDraw by int("MaxDraw", 10, 3..20, "ticks")
+
+    /**
+     * How far above the horizon the shot must point to count as "into the sky".
+     */
+    private val minPitch by float("MinPitch", 30f, 0f..90f, "°")
+
+    /**
+     * Degrees the server-side rotation may still be off the placement point before we place
+     * anyway. The synthesized hit does not need the rotation to resolve — this is purely how
+     * long we are willing to wait for the aim to look honest.
+     */
+    private val rotationTolerance by float("RotationTolerance", 15f, 1f..90f, "°")
+
+    private val cooldown = Chronometer()
+
+    private enum class Phase { IDLE, PLACE_RAIL, PLACE_CART, RESTORE }
+
+    private var phase = Phase.IDLE
+    private var landing: BlockHitResult? = null
+    private var railCell: BlockPos? = null
+    private var originalSlot = -1
+    private var phaseTicks = 0
+    private var sequenceTicks = 0
+
+    /**
+     * The release of the shot. Fired on the main thread from `MultiPlayerGameMode.releaseUsingItem`
+     * *before* the player's use state is cleared, so the drawn bow and its charge are still
+     * readable here.
+     */
+    @Suppress("unused", "ComplexCondition")
+    private val releaseHandler = handler<PacketEvent> { event ->
+        if (event.origin != TransferOrigin.OUTGOING) return@handler
+        val packet = event.packet as? ServerboundPlayerActionPacket ?: return@handler
+        if (packet.action != ServerboundPlayerActionPacket.Action.RELEASE_USE_ITEM) return@handler
+
+        if (phase != Phase.IDLE || !cooldown.hasElapsed(COOLDOWN_MS)) return@handler
+
+        val bow = player.useItem
+        if (!player.isUsingItem || !bow.`is`(Items.BOW)) return@handler
+        if (flameOnly && bow.getEnchantment(Enchantments.FLAME) == 0) return@handler
+
+        // No arrow, no shot: vanilla sends the release packet regardless, but nothing will fly.
+        if (player.getProjectile(bow).isEmpty) return@handler
+
+        // Skyward, short draw. The charge floor is vanilla's own — below 0.1 the bow does not fire.
+        if (player.xRot > -minPitch) return@handler
+        val charge = drawCharge(player.ticksUsingItem)
+        if (player.ticksUsingItem > maxDraw || charge < MIN_FIRE_CHARGE) return@handler
+
+        val hit = simulateArrowLanding(charge * ARROW_SPEED_PER_CHARGE) ?: return@handler
+
+        // Out of placement reach — a flat shot, or a lob over a cliff. Self-gates the "sky" intent:
+        // only a genuinely lobbed arrow comes down close enough.
+        if (hit.location.distanceTo(player.eyePosition) > player.blockInteractionRange()) return@handler
+
+        landing = hit
+        railCell = hit.blockPos.relative(hit.direction)
+        originalSlot = player.inventory.selectedSlot
+        phase = Phase.PLACE_RAIL
+        phaseTicks = 0
+        sequenceTicks = 0
+    }
 
     @Suppress("unused")
-    private val tickHandler = tickHandler {
-        if (!active && player.isUsingItem && player.useItem.`is`(Items.BOW)) {
-            // Trigger requires the drawn bow to have the Flame enchantment
-            if (player.useItem.getEnchantment(Enchantments.FLAME) == 0) {
-                return@tickHandler
-            }
-
-            // The crosshair target is only used as a trigger validity check;
-            // the placements themselves use the live hit result via startUseItem
-            if (getTarget() == null) {
-                return@tickHandler
-            }
-
-            if (!timer.hasElapsed(1000)) {
-                return@tickHandler
-            }
-
-            active = true
-            step = 0
-            oldSlot = player.inventory.selectedSlot
-            railPlaced = false
-            tntPlaced = false
-        }
-
-        if (!active) {
+    private val sequenceHandler = tickHandler {
+        if (phase == Phase.IDLE) {
             return@tickHandler
         }
 
-        when (step) {
-            0 -> placeRail()
-            1 -> placeTnt()
-            2 -> reset()
-        }
-
-        step++
-    }
-
-    private fun placeRail() {
-        if (railPlaced) {
-            return
-        }
-
-        val slot = findRailSlot()
-        if (slot == -1) {
-            return
-        }
-
-        player.inventory.selectedSlot = slot
-        (mc as MinecraftAccessor).callStartUseItem()
-        railPlaced = true
-    }
-
-    private fun placeTnt() {
-        if (tntPlaced) {
-            return
-        }
-
-        val slot = findItemSlot(Items.TNT_MINECART)
-        if (slot == -1) {
-            return
-        }
-
-        player.inventory.selectedSlot = slot
-        (mc as MinecraftAccessor).callStartUseItem()
-        tntPlaced = true
-    }
-
-    private fun reset() {
-        if (oldSlot != -1) {
-            mc.player?.inventory?.setSelectedSlot(oldSlot)
-        }
-
-        active = false
-        step = 0
-        railPlaced = false
-        tntPlaced = false
-        timer.reset()
-    }
-
-    override fun onEnabled() {
-        reset()
-    }
-
-    override fun onDisabled() {
-        if (active) {
+        sequenceTicks++
+        if (sequenceTicks > SEQUENCE_TIMEOUT_TICKS) {
             reset()
+            return@tickHandler
+        }
+
+        when (phase) {
+            Phase.PLACE_RAIL -> tickPlaceRail()
+            Phase.PLACE_CART -> tickPlaceCart()
+            Phase.RESTORE -> {
+                restoreSlot()
+                reset()
+            }
+            Phase.IDLE -> Unit
         }
     }
 
-    private fun getTarget(): BlockPos? {
-        val hitResult = mc.hitResult ?: return null
+    // ---------------------------------------------------------------- phases
 
-        if (hitResult.type == HitResult.Type.BLOCK && hitResult is BlockHitResult) {
-            return hitResult.blockPos.relative(hitResult.direction)
+    private fun tickPlaceRail() {
+        val hit = landing ?: return reset()
+        val cell = railCell ?: return reset()
+
+        // A rail is already sitting there from a previous run — nothing to place, go straight on.
+        if (world.getBlockState(cell).block is BaseRailBlock) {
+            phase = Phase.PLACE_CART
+            phaseTicks = 0
+            return
+        }
+
+        if (!aimSettledAt(hit.location)) {
+            return
+        }
+
+        val slot = findHotbarSlot { isRail(it) } ?: return reset()
+
+        swapAndAnnounce(slot)
+        interaction.useItemOn(player, InteractionHand.MAIN_HAND, hit)
+        // Vanilla swings after the interact packet; HIDE_CLIENT keeps the visible arm still.
+        SwingMode.HIDE_CLIENT.swing(InteractionHand.MAIN_HAND)
+
+        phase = Phase.PLACE_CART
+        phaseTicks = 0
+    }
+
+    private fun tickPlaceCart() {
+        val cell = railCell ?: return reset()
+        val clickPoint = Vec3.atBottomCenterOf(cell.above())
+
+        // The cart click only works against a rail block. If the rail place failed (unsupported
+        // cell, occupied block), waiting will not fix it — let the timeout hand the slot back.
+        if (world.getBlockState(cell).block !is BaseRailBlock) {
+            phaseTicks++
+            return
+        }
+
+        if (!aimSettledAt(clickPoint)) {
+            return
+        }
+
+        val slot = findHotbarSlot { it.`is`(Items.TNT_MINECART) } ?: return reset()
+
+        swapAndAnnounce(slot)
+        interaction.useItemOn(
+            player,
+            InteractionHand.MAIN_HAND,
+            BlockHitResult(clickPoint, hitFaceTowardPlayer(), cell, false)
+        )
+        SwingMode.HIDE_CLIENT.swing(InteractionHand.MAIN_HAND)
+
+        phase = Phase.RESTORE
+        phaseTicks = 0
+    }
+
+    // ---------------------------------------------------------------- aiming
+
+    /**
+     * Requests a silent STRICT rotation at [point] and reports whether the server-side rotation
+     * has caught up (or we are done waiting). The placement itself never needs the rotation — the
+     * hit result is synthesized — but a place packet whose rotation points at the sky is the kind
+     * of thing that files itself with an anticheat.
+     */
+    private fun aimSettledAt(point: Vec3): Boolean {
+        val wanted = Rotation.lookingAt(point, player.eyePosition)
+
+        RotationManager.setRotationTarget(
+            plan = RotationTarget(
+                rotation = wanted,
+                entity = null,
+                processors = listOf(PassThroughRotation),
+                ticksUntilReset = 2,
+                resetThreshold = 1f,
+                considerInventory = false,
+                movementCorrection = MovementCorrection.STRICT
+            ),
+            priority = Priority.IMPORTANT_FOR_USAGE_2,
+            provider = this
+        )
+
+        phaseTicks++
+        return RotationManager.serverRotation.angleTo(wanted) <= rotationTolerance ||
+            phaseTicks >= AIM_TIMEOUT_TICKS
+    }
+
+    /**
+     * Face of the rail cell pointing back at the player, so the cart click looks like it came from
+     * where the player stands rather than always from straight above.
+     */
+    private fun hitFaceTowardPlayer() =
+        Direction.getApproximateNearest(
+            player.eyePosition.subtract(Vec3.atCenterOf(railCell ?: BlockPos.ZERO))
+        )
+
+    // ---------------------------------------------------------------- ballistics
+
+    private fun drawCharge(ticks: Int): Float {
+        val f = ticks / 20f
+        return ((f * f + f * 2f) / 3f).coerceAtMost(1f)
+    }
+
+    /**
+     * Flies the arrow the server is about to spawn and returns the first block it strikes.
+     *
+     * Vanilla per tick: clip the segment `pos → pos + velocity`, then move, then apply drag 0.99
+     * and gravity 0.05. Spawn is at eye height minus 0.1, direction is the exact look vector, and
+     * the shooter's own velocity is inherited (vertical part only while airborne) — all straight
+     * out of `AbstractArrow` / `Projectile.shootFromRotation`. Divergence is ignored: at 1.0 it is
+     * fractions of a degree, far below the size of a block face.
+     */
+    private fun simulateArrowLanding(speed: Float): BlockHitResult? {
+        var pos = player.eyePosition.subtract(0.0, ARROW_SPAWN_EYE_OFFSET, 0.0)
+        var velocity = Vec3(player.lookAngle.x, player.lookAngle.y, player.lookAngle.z)
+            .normalize()
+            .scale(speed.toDouble())
+            .add(
+                player.deltaMovement.x,
+                if (player.onGround()) 0.0 else player.deltaMovement.y,
+                player.deltaMovement.z
+            )
+
+        repeat(MAX_SIMULATION_TICKS) {
+            val next = pos.add(velocity)
+
+            val hit = world.clip(
+                ClipContext(pos, next, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player)
+            )
+            if (hit.type == HitResult.Type.BLOCK) {
+                return hit
+            }
+
+            pos = next
+            velocity = velocity.scale(ARROW_DRAG).subtract(0.0, ARROW_GRAVITY, 0.0)
         }
 
         return null
     }
 
-    private fun findItemSlot(item: Item): Int {
+    // ---------------------------------------------------------------- hotbar
+
+    /**
+     * Real slot change with an immediate carried-item announce — the AutoCrystal idiom. The server
+     * must believe the rail (or cart) is held when the use packet arrives, or the placement
+     * resolves against the bow.
+     */
+    private fun swapAndAnnounce(slot: Int) {
+        player.inventory.selectedSlot = slot
+        interaction.ensureHasSentCarriedItem()
+    }
+
+    private fun restoreSlot() {
+        if (originalSlot in 0..8) {
+            player.inventory.selectedSlot = originalSlot
+            interaction.ensureHasSentCarriedItem()
+        }
+        originalSlot = -1
+    }
+
+    private inline fun findHotbarSlot(predicate: (ItemStack) -> Boolean): Int? {
         for (i in 0..8) {
-            val stack: ItemStack = player.inventory.getItem(i)
-            if (!stack.isEmpty && stack.item == item) {
+            val stack = player.inventory.getItem(i)
+            if (!stack.isEmpty && predicate(stack)) {
                 return i
             }
         }
-
-        return -1
+        return null
     }
 
-    private fun findRailSlot(): Int {
-        for (i in 0..8) {
-            val stack: ItemStack = player.inventory.getItem(i)
-            if (!stack.isEmpty && isRail(stack.item)) {
-                return i
-            }
+    private fun isRail(stack: ItemStack): Boolean =
+        stack.item in RAIL_ITEMS
+
+    // ---------------------------------------------------------------- state
+
+    private fun reset() {
+        restoreSlot()
+        phase = Phase.IDLE
+        landing = null
+        railCell = null
+        phaseTicks = 0
+        sequenceTicks = 0
+        cooldown.reset()
+    }
+
+    override fun onEnabled() {
+        phase = Phase.IDLE
+        landing = null
+        railCell = null
+        originalSlot = -1
+    }
+
+    override fun onDisabled() {
+        if (phase != Phase.IDLE) {
+            reset()
         }
-
-        return -1
     }
 
-    private fun isRail(item: Item): Boolean {
-        return item == Items.RAIL ||
-            item == Items.POWERED_RAIL ||
-            item == Items.DETECTOR_RAIL ||
-            item == Items.ACTIVATOR_RAIL
-    }
+    private val RAIL_ITEMS: Set<Item> = setOf(
+        Items.RAIL, Items.POWERED_RAIL, Items.DETECTOR_RAIL, Items.ACTIVATOR_RAIL
+    )
+
+    private const val COOLDOWN_MS = 1000L
+    private const val MIN_FIRE_CHARGE = 0.1f
+    private const val ARROW_SPEED_PER_CHARGE = 3.0f
+    private const val ARROW_SPAWN_EYE_OFFSET = 0.1
+    private const val ARROW_DRAG = 0.99
+    private const val ARROW_GRAVITY = 0.05
+    private const val MAX_SIMULATION_TICKS = 120
+    private const val AIM_TIMEOUT_TICKS = 5
+    private const val SEQUENCE_TIMEOUT_TICKS = 30
+}
+
+/**
+ * Pass-through processor: the placement aim is a two-tick snap onto a fixed point; smoothing it
+ * would only delay the placement past the arrow.
+ */
+private object PassThroughRotation : RotationProcessor {
+    override fun process(
+        rotationTarget: RotationTarget,
+        currentRotation: Rotation,
+        targetRotation: Rotation
+    ) = targetRotation
 }

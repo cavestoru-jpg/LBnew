@@ -18,8 +18,10 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.render.esp.modes
 
+import com.mojang.blaze3d.pipeline.RenderTarget
 import com.mojang.blaze3d.systems.RenderSystem
 import com.mojang.blaze3d.textures.FilterMode
+import com.mojang.blaze3d.vertex.PoseStack
 import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
 import net.ccbluex.liquidbounce.event.events.WorldRenderEvent
 import net.ccbluex.liquidbounce.event.handler
@@ -32,6 +34,8 @@ import net.ccbluex.liquidbounce.render.engine.LazyRenderTargetHolder
 import net.ccbluex.liquidbounce.render.renderEnvironmentForWorld
 import net.ccbluex.liquidbounce.render.withPositionRelativeToCamera
 import net.ccbluex.liquidbounce.utils.render.writeStd140
+import net.minecraft.world.entity.LivingEntity
+import net.minecraft.world.phys.AABB
 
 /**
  * Hawen-style screen-space shader outline ESP (обводка).
@@ -104,7 +108,23 @@ object EspShaderOutlineMode : EspMode.BoxBased("Outline") {
             }
         }
 
-        // ── Step 2: composite the outline band onto the main RT ───────────────
+        compositeOutline(silhouetteRt, mc.mainRenderTarget, width, height)
+    }
+
+    /**
+     * Step 2: dilate the silhouette into an outline band and composite it onto [dest].
+     *
+     * Split out of the render handler so the ClickGUI visuals preview can run the SAME pass
+     * into its own target at its own size — the world path composites onto the main render
+     * target, which the preview must not touch. [width]/[height] drive the texel size the
+     * shader dilates by, so they must be the SILHOUETTE's dimensions, not the window's.
+     */
+    private fun compositeOutline(
+        silhouetteRt: RenderTarget,
+        dest: RenderTarget,
+        width: Int,
+        height: Int,
+    ) {
         outlineUbo.writeStd140 {
             // params: 1/w, 1/h, thickness(px), fillAlpha
             putFloat(1f / width.toFloat())
@@ -118,12 +138,33 @@ object EspShaderOutlineMode : EspMode.BoxBased("Outline") {
             putFloat(0f)
         }
 
-        mc.mainRenderTarget.createRenderPass({ "OutlineESP Composite" }).use { pass ->
+        dest.createRenderPass({ "OutlineESP Composite" }).use { pass ->
             pass.setPipeline(ClientRenderPipelines.HawenOutline)
             pass.bindTexture("texture0", silhouetteRt.colorTextureView, linearSampler)
             pass.setUniform(ClientUniformDefine.HAWEN_OUTLINE.uboName, outlineUbo)
             pass.draw(0, 3)
         }
+    }
+
+    /**
+     * Renders this mode for a single entity into [dest], for the ClickGUI visuals preview.
+     *
+     * The caller owns [silhouette] because it must match the preview stage rather than the
+     * window, and positions [pose] itself — hence no camera-relative translation. Thickness,
+     * Alpha, Threshold and the Fill group come from the module, so the preview shows them
+     * exactly as configured.
+     */
+    internal fun renderPreview(
+        entity: LivingEntity,
+        localBox: AABB,
+        pose: PoseStack,
+        silhouette: RenderTarget,
+        dest: RenderTarget,
+    ) {
+        renderEnvironmentForWorld(poseStack = pose, renderTarget = silhouette) {
+            drawBox(localBox, faceColor = ModuleESP.getColor(entity).with(a = 255), outlineColor = null)
+        }
+        compositeOutline(silhouette, dest, silhouette.width, silhouette.height)
     }
 
     // ── Lifecycle ─────────────────────────────────────────────────────────────

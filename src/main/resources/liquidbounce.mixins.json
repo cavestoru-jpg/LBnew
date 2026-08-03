@@ -46,6 +46,7 @@
     "minecraft.client.renderer.MixinMappableRingBuffer",
     "minecraft.client.renderer.MixinShaderManager",
     "minecraft.entity.MixinAbstractClientPlayer",
+    "minecraft.entity.MixinAbstractHorse",
     "minecraft.entity.MixinAvatar",
     "minecraft.entity.MixinClientAvatarState",
     "minecraft.entity.MixinCustomHeadLayer",

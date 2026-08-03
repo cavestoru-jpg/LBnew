@@ -1,4 +1,5 @@
 import "./app.scss";
+import "@skin";
 import App from "./App.svelte";
 import {mount} from "svelte";
 

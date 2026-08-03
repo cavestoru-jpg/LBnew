@@ -530,7 +530,8 @@ fun LivingEntity.getEffectiveDamage(
     // the equipment slots to match the damage the server will actually deal.
     val stats = this.getArmorAndProtection(source)
     amount = getDamageAfterArmorAbsorb(amount, stats.armor, stats.toughness)
-    amount = getDamageAfterMagicAbsorb(amount, stats.protection, stats.blastProtection)
+    amount = getDamageAfterResistance(amount, source)
+    amount = getDamageAfterMagicAbsorb(amount, source, stats.protection, stats.blastProtection)
 
     if (includeAbsorption) {
         amount = (amount - this.absorptionAmount).coerceAtLeast(0.0F)
@@ -549,6 +550,63 @@ private data class ArmorAndProtection(
     val protection: Int,
     val blastProtection: Int
 )
+
+/** Diagnostic breakdown of an explosion damage computation against this entity. */
+data class ExplosionDamageBreakdown(
+    val raw: Float,
+    val exposure: Float,
+    val difficulty: String,
+    val afterDifficulty: Float,
+    val armor: Int,
+    val toughness: Float,
+    val protection: Int,
+    val blastProtection: Int,
+    val resistanceAmplifier: Int,
+    val afterArmor: Float,
+    val afterResistance: Float,
+    val afterEnchants: Float,
+)
+
+/**
+ * Recomputes [getEffectiveDamage] step by step for [getDamageFromExplosion] inputs, exposing every
+ * intermediate value. Diagnostic only — not on the hot path.
+ */
+fun LivingEntity.explosionDamageBreakdown(pos: Vec3, power: Float = 6f): ExplosionDamageBreakdown {
+    val range = power * 2f
+    val exposure = net.minecraft.world.level.ServerExplosion.getSeenPercent(pos, this)
+    val decay = 1.0 - (sqrt(this.distanceToSqr(pos)) / range.toDouble())
+    val p = exposure.toDouble() * decay
+    val raw = ((p * p + p) / 2.0 * 7.0 * range.toDouble() + 1.0).toFloat()
+
+    val source = DamageSource(this.level().damageSources().explosion(null).typeHolder(), pos)
+    val stats = getArmorAndProtectionDebug(source)
+    val res = this.getEffect(MobEffects.RESISTANCE)?.amplifier ?: -1
+
+    // Explosion damage scales with difficulty (its damage type is scaling="always"), applied to
+    // the raw value BEFORE armor — the same order the real getEffectiveDamage uses.
+    val difficulty = this.level().difficulty
+    val afterDiff = if (this is Player && source.scalesWithDifficulty()) {
+        when (difficulty) {
+            net.minecraft.world.Difficulty.PEACEFUL -> 0f
+            net.minecraft.world.Difficulty.EASY -> (raw / 2f + 1f).coerceAtMost(raw)
+            net.minecraft.world.Difficulty.HARD -> raw * 3f / 2f
+            else -> raw
+        }
+    } else {
+        raw
+    }
+
+    val afterArmor = getDamageAfterArmorAbsorb(afterDiff, stats.armor, stats.toughness)
+    val afterRes = getDamageAfterResistance(afterArmor, source)
+    val afterEnch = getDamageAfterMagicAbsorb(afterRes, source, stats.protection, stats.blastProtection)
+
+    return ExplosionDamageBreakdown(
+        raw, exposure, difficulty.name, afterDiff, stats.armor, stats.toughness,
+        stats.protection, stats.blastProtection, res, afterArmor, afterRes, afterEnch
+    )
+}
+
+private fun LivingEntity.getArmorAndProtectionDebug(source: DamageSource) = getArmorAndProtection(source)
 
 private fun LivingEntity.getArmorAndProtection(source: DamageSource): ArmorAndProtection {
     if (source.`is`(DamageTypeTags.BYPASSES_ARMOR)) {
@@ -595,26 +653,49 @@ private fun getDamageAfterArmorAbsorb(damage: Float, armor: Int, toughness: Floa
 }
 
 /**
- * Mirrors [net.minecraft.world.damagesource.CombatRules.getDamageAfterMagicAbsorb]
- * and applies Blast Protection's extra reduction against explosions.
+ * The Resistance-effect step of vanilla [net.minecraft.world.entity.LivingEntity]
+ * `getDamageAfterMagicAbsorb`: `damage * (25 - (amplifier + 1) * 5) / 25`, gated on the
+ * BYPASSES_EFFECTS / BYPASSES_RESISTANCE tags. Runs BEFORE the enchantment reduction,
+ * exactly like vanilla. Previously not modeled at all — a gapple's Resistance I alone is a
+ * 20% error on every damage gate.
  */
-private fun getDamageAfterMagicAbsorb(damage: Float, protection: Int, blastProtection: Int): Float {
+private fun LivingEntity.getDamageAfterResistance(damage: Float, source: DamageSource): Float {
+    if (damage <= 0.0f) return damage
+    if (source.`is`(DamageTypeTags.BYPASSES_EFFECTS) || source.`is`(DamageTypeTags.BYPASSES_RESISTANCE)) {
+        return damage
+    }
+
+    val resistance = this.getEffect(MobEffects.RESISTANCE) ?: return damage
+    val points = (resistance.amplifier + 1) * 5
+    return (damage * (25 - points) / 25.0f).coerceAtLeast(0.0f)
+}
+
+/**
+ * Mirrors [net.minecraft.world.damagesource.CombatRules.getDamageAfterMagicAbsorb] with the
+ * vanilla EPF model: Protection contributes 1 point per level against everything, Blast
+ * Protection 2 points per level against explosion damage; the points are SUMMED and applied
+ * as ONE multiplier `1 - clamp(epf, 0, 20) / 25`.
+ *
+ * The previous version applied two sequential multipliers and priced Blast Protection at
+ * 0.5 points per level — a full Blast Prot IV kit reduces explosion damage to x0.2 in
+ * vanilla, while this computed x0.68: a 3.4x overestimate that made every MinDamage gate
+ * lie against blast-protected targets.
+ */
+private fun getDamageAfterMagicAbsorb(
+    damage: Float,
+    source: DamageSource,
+    protection: Int,
+    blastProtection: Int
+): Float {
     if (damage <= 0.0f) return 0.0f
-    var amount = damage
 
-    if (protection > 0) {
-        val clamped = protection.toFloat().coerceIn(0.0f, 20.0f)
-        amount *= (1.0f - clamped / 25.0f)
+    var epf = protection.toFloat()
+    if (source.`is`(DamageTypeTags.IS_EXPLOSION)) {
+        epf += blastProtection * 2.0f
     }
 
-    if (blastProtection > 0) {
-        // Vanilla Blast Protection: 1 level = 0.5 damage reduction per hit,
-        // capped at 20 (in reality max 16, but clamped for safety).
-        val blastReduction = (blastProtection * 0.5f).coerceAtMost(20.0f)
-        amount *= (1.0f - blastReduction / 25.0f)
-    }
-
-    return amount
+    if (epf <= 0.0f) return damage
+    return damage * (1.0f - epf.coerceIn(0.0f, 20.0f) / 25.0f)
 }
 
 /**

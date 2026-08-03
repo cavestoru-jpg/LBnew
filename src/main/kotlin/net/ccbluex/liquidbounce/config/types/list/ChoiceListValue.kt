@@ -20,6 +20,7 @@
 package net.ccbluex.liquidbounce.config.types.list
 
 import com.google.gson.Gson
+import net.ccbluex.liquidbounce.utils.client.logger
 import com.google.gson.JsonElement
 import it.unimi.dsi.fastutil.objects.Object2ObjectRBTreeMap
 import net.ccbluex.fastutil.mapToArray
@@ -46,9 +47,15 @@ class ChoiceListValue<T : Tagged>(
     private val choiceByName = choices.makeLookupTable()
 
     override fun deserializeFrom(gson: Gson, element: JsonElement) {
-        val name = element.asString
+        // A sibling value sharing this value's name can leave a non-string payload in
+        // the config map (name collisions keep the LAST entry). Skip it instead of
+        // throwing - aborting here silently reverts the choice to its default.
+        if (!element.isJsonPrimitive || !element.asJsonPrimitive.isString) {
+            logger.warn("Choice value '$name' got a non-string config payload, keeping current value")
+            return
+        }
 
-        setByString(name)
+        setByString(element.asString)
     }
 
     override fun setByString(string: String) {

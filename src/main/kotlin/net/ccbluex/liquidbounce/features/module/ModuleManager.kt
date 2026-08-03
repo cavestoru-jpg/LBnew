@@ -123,6 +123,7 @@ import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleItemScroller
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleMacros
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleMiddleClickAction
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleNotifier
+import net.ccbluex.liquidbounce.features.module.modules.misc.ModulePvpHelper
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModulePacketLogger
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleSpammer
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleTargetLock
@@ -150,7 +151,7 @@ import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleNoClip
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleNoJumpDelay
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleNoPose
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleNoPush
-import net.ccbluex.liquidbounce.features.module.modules.movement.pathfinder.ModulePathFinder
+import net.ccbluex.liquidbounce.features.module.modules.movement.nav.ModuleNav
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleParkour
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleSafeWalk
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleSneak
@@ -578,6 +579,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleNameProtect,
             ModuleTextFieldProtect,
             ModuleNotifier,
+            ModulePvpHelper,
             ModuleSpammer,
             ModuleAutoAccount,
             ModuleTeams,
@@ -636,7 +638,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleSpider,
             ModuleTargetStrafe,
             ModuleAnchor,
-            ModulePathFinder,
+            ModuleNav,
 
             // Player
             ModuleAntiVoid,

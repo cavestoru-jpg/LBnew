@@ -28,7 +28,6 @@ import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.renderEnvironmentForWorld
 import net.ccbluex.liquidbounce.render.withPositionRelativeToCamera
 import net.ccbluex.liquidbounce.utils.aiming.RotationsValueGroup
-import net.ccbluex.liquidbounce.utils.block.SwingMode
 import net.ccbluex.liquidbounce.utils.block.getState
 import net.ccbluex.liquidbounce.utils.block.isCharged
 import net.ccbluex.liquidbounce.utils.client.Chronometer
@@ -56,7 +55,7 @@ import kotlin.math.sqrt
  * Ported from ThunderHack-Recode and rewritten to respect LiquidBounce's rotation,
  * raycast, placement and delay abstractions.
  */
-@Suppress("MagicNumber")
+@Suppress("MagicNumber", "TooManyFunctions")
 object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
 
     private val autoCharge by boolean("AutoCharge", true)
@@ -68,10 +67,10 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
     private val highlight by boolean("Highlight", true)
     private val range by float("Range", 4.0f, 1.0f..6.0f)
     private val wallsRange by float("WallsRange", 3.0f, 0.0f..6.0f)
-    private val placeDelay by int("PlaceDelay", 250, 0..1000, "ms")
-    private val chargeDelay by int("ChargeDelay", 350, 0..1000, "ms")
-    private val detonateDelay by int("DetonateDelay", 250, 0..1000, "ms")
-    private val actionRate by int("ActionRate", 4, 1..20)
+    private val placeDelay by int("PlaceDelay", 100, 0..1000, "ms")
+    private val chargeDelay by int("ChargeDelay", 50, 0..1000, "ms")
+    private val detonateDelay by int("DetonateDelay", 50, 0..1000, "ms")
+    private val actionRate by int("ActionRate", 12, 1..20)
     private val minDamage by float("MinDamage", 6.0f, 0.0f..36.0f)
     private val maxSelfDamage by float("MaxSelfDamage", 8.0f, 0.0f..36.0f)
 
@@ -102,6 +101,7 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
     }
 
     override fun onDisabled() {
+        AutoAnchorInteractor.flushRestore()
         currentTarget = null
         targetAnchor = null
         targetBase = null
@@ -112,6 +112,10 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
     }
 
     private val tickHandler = handler<GameTickEvent> {
+        // Hand back the hotbar slot owed from the previous tick's interaction FIRST — never a
+        // held-item change in the same tick-window as a use packet (Grim PacketOrderE).
+        AutoAnchorInteractor.tickRestore()
+
         val target = AutoAnchorFinder.findTarget(range) ?: run {
             clearTarget()
             return@handler
@@ -132,38 +136,47 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
         val anchor = AutoAnchorFinder.findBestAnchor(target, range, minDamage, maxSelfDamage,
             antiFriend, noSelfDamage)
 
-        if (anchor != null) {
+        val state = anchor?.getState()
+        val block = state?.block as? RespawnAnchorBlock
+
+        if (anchor != null && block != null) {
             targetAnchor = anchor
             targetBase = null
             renderAnchor = anchor
             renderBase = null
 
-            val state = anchor.getState() ?: return@handler
-            val block = state.block
-            if (block !is RespawnAnchorBlock) return@handler
             val charged = block.isCharged(state)
 
-            if (autoDetonate && charged && detonateChronometer.hasAtLeastElapsed(detonateDelay.toLong() + jitter)) {
-                if (onlyAirborne && target.onGround()) return@handler
-
-                if (tryDetonate(anchor)) {
-                    detonateChronometer.reset()
-                    chargeChronometer.reset()
-                    placeChronometer.reset()
-                    actionsThisWindow++
-                    lastActionTick = player.tickCount
-                    return@handler
-                }
-            }
-
-            if (autoCharge && !charged && chargeChronometer.hasAtLeastElapsed(chargeDelay.toLong() + jitter)) {
-                if (tryCharge(anchor)) {
+            // Commit to an anchor we are working: while it still needs charging or detonating,
+            // this handler owns the whole tick and NEVER falls through to placement. Otherwise a
+            // charge/detonate that merely aims this tick (rotation not settled), or waits on its
+            // delay or the airborne gate, would drop into the place branch and spam fresh anchors
+            // instead of finishing the one already down — exactly the "places 3, charges none" bug.
+            if (!charged && autoCharge) {
+                if (chargeChronometer.hasAtLeastElapsed(chargeDelay.toLong() + jitter) && tryCharge(anchor)) {
                     chargeChronometer.reset()
                     actionsThisWindow++
                     lastActionTick = player.tickCount
                     renderCharge = anchor
-                    return@handler
                 }
+                return@handler
+            }
+
+            if (charged && autoDetonate) {
+                // Waiting for the target to leave the ground is a deliberate hold, not a reason to
+                // keep placing — we already have a charged anchor ready for the moment they jump.
+                if (!onlyAirborne || !target.onGround()) {
+                    if (detonateChronometer.hasAtLeastElapsed(detonateDelay.toLong() + jitter) &&
+                        tryDetonate(anchor)
+                    ) {
+                        detonateChronometer.reset()
+                        chargeChronometer.reset()
+                        placeChronometer.reset()
+                        actionsThisWindow++
+                        lastActionTick = player.tickCount
+                    }
+                }
+                return@handler
             }
         }
 
@@ -247,13 +260,29 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
             return false
         }
         val hit = AutoAnchorInteractor.buildPlacementHit(base, Direction.UP) ?: return false
-        AutoAnchorInteractor.clickBlockAvoidingDuplicateSlot(hit, slot, SwingMode.HIDE_BOTH)
-        return true
+        return AutoAnchorInteractor.useOnBlock(hit, slot)
     }
 
     private fun tryDetonate(anchor: BlockPos): Boolean {
-        val slot = getSlot(Items.RESPAWN_ANCHOR) ?: return false
+        val slot = findDetonateSlot() ?: return false
         return interactWithAnchor(anchor, slot)
+    }
+
+    /**
+     * Anything that is not glowstone detonates a charged anchor — an empty hand included.
+     * Prefer the slot already selected (zero swap traffic); the old requirement of a spare
+     * respawn anchor made detonation silently impossible once the anchors ran out.
+     */
+    private fun findDetonateSlot(): Int? {
+        val selected = player.inventory.selectedSlot
+        if (!player.inventory.getItem(selected).`is`(Items.GLOWSTONE)) return selected
+
+        for (slot in 0..8) {
+            if (slot != selected && !player.inventory.getItem(slot).`is`(Items.GLOWSTONE)) {
+                return slot
+            }
+        }
+        return null
     }
 
     private fun tryCharge(anchor: BlockPos): Boolean {
@@ -268,7 +297,6 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
             return false
         }
 
-        AutoAnchorInteractor.interactBlock(hit, slot, SwingMode.HIDE_BOTH)
-        return true
+        return AutoAnchorInteractor.useOnBlock(hit, slot)
     }
 }

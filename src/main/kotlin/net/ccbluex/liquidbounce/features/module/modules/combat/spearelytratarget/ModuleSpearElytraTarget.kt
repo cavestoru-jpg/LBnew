@@ -72,7 +72,15 @@ object ModuleSpearElytraTarget : ClientModule("SpearElytraTarget", ModuleCategor
 
     private val targetTracker = tree(SpearElytraTargetTracker)
 
-    private val glidingOnly by boolean("GlidingTargetsOnly", true)
+    /**
+     * Restricts targeting to opponents who are themselves gliding.
+     *
+     * Off by default, and the name is about *our* delivery method, not theirs: the ram works just
+     * as well on someone standing on the ground, which is exactly what the dive-and-climb half of
+     * [Recovery] is for. Defaulting this on made the module silently pick nobody against a target
+     * on foot — and made that whole recovery branch unreachable.
+     */
+    private val glidingOnly by boolean("GlidingTargetsOnly", false)
     private val playersOnly by boolean("PlayersOnly", true)
     private val maxTargetRange by float("MaxTargetRange", 96f, 16f..256f, "blocks")
 
@@ -212,6 +220,15 @@ object ModuleSpearElytraTarget : ClientModule("SpearElytraTarget", ModuleCategor
     }
 
     private fun advanceClose(target: LivingEntity, profile: SpearKinetics.Profile) {
+        // Already too close to reach past the shaft's near edge, so no charge started from here can
+        // land. Without this the run keeps aiming at a target it can no longer hit and circles it
+        // at point-blank until something else breaks the loop — several seconds of orbiting in
+        // plain view, which is exactly what a wing never does by accident.
+        if (SpearKinetics.isInsideDeadZone(target, profile)) {
+            beginRecover(target)
+            return
+        }
+
         val ticksOut = SpearKinetics.ticksUntilStrikeBand(target, profile) ?: return
         val inWindow = ticksOut <= profile.delayTicks + chargeLeadTicks
         val fastEnough = !requireStrikeSpeed || SpearKinetics.hasStrikeSpeed(target, profile)
@@ -255,7 +272,43 @@ object ModuleSpearElytraTarget : ClientModule("SpearElytraTarget", ModuleCategor
             phase = Phase.CLOSE
             breakAwayPoint = null
             chargeLeadTicks = chargeLead.random()
+            return
         }
+
+        // The break-away point is reachable, and once reached, still aiming at it means turning
+        // back onto it — an orbit around a fixed point that holds until the tick cap expires.
+        // Push it further out along the same heading instead, so the recovery stays a straight
+        // climbing extension until the gap and the height are genuinely there.
+        if (hasReached(breakAwayPoint)) {
+            extendBreakAway(target)
+        }
+    }
+
+    private fun hasReached(point: Vec3?): Boolean {
+        if (point == null) {
+            return false
+        }
+
+        val toPoint = point.subtract(player.position())
+        if (toPoint.lengthSqr() <= REACHED_RADIUS * REACHED_RADIUS) {
+            return true
+        }
+
+        // Overshot without passing close to it — a wing at ram speed can miss a point by more than
+        // the radius, and turning back for it is the same orbit by another route.
+        val heading = flatten(SpearKinetics.motionOf(player)) ?: return false
+        return heading.dot(toPoint.normalize()) < OVERSHOT_DOT
+    }
+
+    private fun extendBreakAway(target: LivingEntity) {
+        val heading = flatten(SpearKinetics.motionOf(player)) ?: return
+        val grounded = isGrounded(target)
+        val extend = if (grounded) Recovery.groundExtend else Recovery.airExtend
+        val climb = if (grounded) Recovery.groundClimb else Recovery.airClimb
+
+        breakAwayPoint = player.position()
+            .add(heading.scale(extend.toDouble()))
+            .add(0.0, climb.toDouble(), 0.0)
     }
 
     /**
@@ -369,7 +422,17 @@ object ModuleSpearElytraTarget : ClientModule("SpearElytraTarget", ModuleCategor
         val c = relative.lengthSqr()
 
         val meetTime = solveMeetTime(a, b, c) ?: return aimAt
-        return aimAt.add(targetVelocity.scale(meetTime.coerceAtMost(MAX_LEAD_TICKS)))
+
+        // Two gliders travel at almost the same speed, which drives the quadratic's leading term to
+        // zero and lets the meet time run away. Worse, its sign flips as the target crosses our
+        // line of approach, so the aim point jumps from far ahead of them to far behind between
+        // neighbouring ticks and the wing weaves instead of closing. Cap the lead by how long pure
+        // pursuit would take: no honest intercept is far longer than that, and a runaway solution
+        // is exactly what this bound discards.
+        val pursuitTicks = relative.length() / ourSpeed
+        val cap = minOf(MAX_LEAD_TICKS, pursuitTicks * LEAD_CAP_FACTOR)
+
+        return aimAt.add(targetVelocity.scale(meetTime.coerceAtMost(cap)))
     }
 
     // ---------------------------------------------------------------- weapon
@@ -505,6 +568,15 @@ object ModuleSpearElytraTarget : ClientModule("SpearElytraTarget", ModuleCategor
     private const val MAX_RECOVER_TICKS = 80
     private const val MIN_INTERCEPT_SPEED = 0.05
     private const val MAX_LEAD_TICKS = 40.0
+
+    /** Ceiling on the intercept lead, as a multiple of the pure-pursuit time to the target. */
+    private const val LEAD_CAP_FACTOR = 2.0
+
+    /** How close counts as having arrived at the break-away point. */
+    private const val REACHED_RADIUS = 4.0
+
+    /** Heading-vs-target dot below which the point counts as flown past rather than approached. */
+    private const val OVERSHOT_DOT = -0.3
 
     /**
      * How the break-away is flown. The two sets exist because the geometry genuinely differs: a

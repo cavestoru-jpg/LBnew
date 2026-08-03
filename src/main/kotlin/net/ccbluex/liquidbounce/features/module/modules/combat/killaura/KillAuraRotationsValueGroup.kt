@@ -22,8 +22,10 @@ import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.utils.aiming.RotationTarget
 import net.ccbluex.liquidbounce.utils.aiming.RotationsValueGroup
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
+import net.ccbluex.liquidbounce.utils.aiming.features.processors.RotationProcessor
 import net.ccbluex.liquidbounce.utils.client.RestrictedSingleUseAction
 import net.minecraft.world.entity.Entity
+import kotlin.random.Random
 
 object KillAuraRotationsValueGroup : RotationsValueGroup(ModuleKillAura, combatSpecific = true) {
 
@@ -41,62 +43,69 @@ object KillAuraRotationsValueGroup : RotationsValueGroup(ModuleKillAura, combatS
 
     private const val SNAP_TICKS_UNTIL_RESET = 1
 
-    /** Single tick the override is held past the aim phase so the click goes out on target. */
-    private const val TICKED_STRIKE_TICKS = 1
-
-    // --- TICKED timing mode ------------------------------------------------------------------
+    // --- GRIM_SNAP timing mode ---------------------------------------------------------------
     //
-    // A discrete, predictable rotate → strike → release cycle measured in ticks. [aimTicks] is
-    // how many ticks the AngleSmooth gets to home onto the target before the hit lands; the
-    // override is then held for one more tick so the click actually goes out *on* the target
-    // rotation, and on the tick after that the override expires and RotationManager snaps the
-    // crosshair straight back to the player's real (cursor) rotation.
-    //
-    // With the minimum [aimTicks] of 1 the cycle is exactly three ticks:
-    //   tick C      — aim tick (AngleSmooth moves toward the target)
-    //   tick C + 1  — strike tick (override still live → the click goes out on target)
-    //   tick C + 2  — release tick (override expired → instant snap back to the cursor)
-    // Larger [aimTicks] just extend the homing phase by that many ticks before the same
-    // strike + release. The click is gated to land `aimTicks` ticks ahead, and the override is
-    // forced to live exactly `aimTicks + 1` ticks so it covers the aim phase plus the strike
-    // tick and nothing more.
+    // Grim-focused snap cycle. Between hits the aim rests on the player's own cursor — the
+    // target is never held. When the weapon will be ready within [snapTime], the crosshair
+    // walks onto the target in equal per-tick steps sized to LAND exactly on the strike tick;
+    // the click itself is additionally gated on the rotation ON THE WIRE raytracing the
+    // hitbox (see ModuleKillAura.attackTarget), so the hit can never fire off a client-side
+    // plan the server has not seen. After the strike the override expires within one tick and
+    // the same stepping walks the aim back to the cursor inside the same time budget.
+
+    /** Time budget for the snap-in (and the release), rounded up to whole ticks. */
+    private val snapTime by int("SnapTime", 100, 50..400, "ms")
+
+    internal val snapTicks: Int
+        get() = ((snapTime + MS_PER_TICK - 1) / MS_PER_TICK).coerceAtLeast(1)
 
     /**
-     * How many ticks the AngleSmooth has to home onto the target before the click fires.
-     * Minimum 1 → a 3-tick cycle (1 aim + 1 strike + 1 instant release to cursor).
+     * Open only when the weapon will be ready within the snap window — driven by the item
+     * cooldown itself (extrapolated `attackStrengthTicker`), not the CPS plan, so the snap
+     * starts exactly [snapTicks] ticks before the sword recharges and the hit lands the tick
+     * it is ready.
      */
-    private val aimTicks by int("AimTicks", 1, 1..20, "ticks")
+    fun grimSnapGateOpen(): Boolean =
+        ModuleKillAura.clicker.itemCooldown?.isCooldownPassed(snapTicks) != false
+
+    private const val MS_PER_TICK = 50
 
     /**
-     * HvH option: when on, the cycle is gated on **weapon cooldown readiness** instead of the
-     * click scheduler's CPS plan.
-     *
-     * The CPS scheduler (Stabilized/Spamming/etc.) decides tick-by-tick whether a click is
-     * "scheduled", and that decision lags behind the weapon's actual attack-speed cooldown: the
-     * sword may be ready while the scheduler hasn't planned a click, so the override is never set
-     * and the hit is delayed by however long the pattern takes to catch up. For HvH that delay is
-     * unacceptable — you want to hit the very tick the weapon is ready.
-     *
-     * With Instant on, the gate asks the weapon's [net.ccbluex.liquidbounce.utils.clicking.ItemCooldown]
-     * whether it will be ready in [aimTicks] ticks (it extrapolates `attackStrengthTicker` forward,
-     * so it predicts readiness just like the cooldown-gated click path does). As soon as the weapon
-     * will be ready, the rotate → strike → release cycle starts and the hit fires on the strike
-     * tick with zero CPS lag. The strike tick itself is already enforced by [isEnforcedClick]
-     * (cooldown-ready forces a click), so the whole cycle runs at full attack speed.
+     * Per-tick step of the GrimSnap cycle: divides the remaining angle evenly over the ticks
+     * left until the weapon is ready, so the aim arrives on the strike tick and not before —
+     * 100 ms means two flyings of roughly half the angle each. There is no grid or modulo
+     * signature for Grim's AimProcessor in that (the GCD dither in [Rotation.normalize] stays
+     * on top), and the per-tick jitter keeps consecutive snaps from sharing a step profile.
+     * On the release path the same stepping walks back to the cursor within the same budget.
      */
-    private val instant by boolean("Instant", true)
+    private object GrimSnapStep : RotationProcessor {
+        override fun process(
+            rotationTarget: RotationTarget,
+            currentRotation: Rotation,
+            targetRotation: Rotation
+        ): Rotation {
+            val ticksLeft = ticksUntilReady().coerceIn(1, snapTicks)
+            val angle = currentRotation.angleTo(targetRotation)
+            if (angle < ANGLE_EPSILON) {
+                return targetRotation
+            }
 
-    /**
-     * Gate is open only while a hit is coming up exactly [aimTicks] ticks ahead — giving the
-     * AngleSmooth exactly [aimTicks] homing ticks before the strike tick.
-     *
-     * With [instant] the gate is driven by weapon cooldown readiness (HvH — no CPS lag); without
-     * it, by the click scheduler's CPS plan (legit — humanized click cadence).
-     */
-    fun tickedGateOpen(): Boolean = if (instant) {
-        ModuleKillAura.clicker.itemCooldown?.isCooldownPassed(aimTicks) != false
-    } else {
-        ModuleKillAura.clicker.willClickAt(aimTicks)
+            val step = angle / ticksLeft * (1.0f - STEP_JITTER + Random.nextFloat() * 2 * STEP_JITTER)
+            return currentRotation.towardsLinear(targetRotation, step, step)
+        }
+
+        private fun ticksUntilReady(): Int {
+            val cooldown = ModuleKillAura.clicker.itemCooldown ?: return 1
+            for (t in 0..snapTicks) {
+                if (cooldown.isCooldownPassed(t)) {
+                    return t
+                }
+            }
+            return snapTicks
+        }
+
+        private const val ANGLE_EPSILON = 0.01f
+        private const val STEP_JITTER = 0.15f
     }
 
     override fun toRotationTarget(
@@ -119,13 +128,14 @@ object KillAuraRotationsValueGroup : RotationsValueGroup(ModuleKillAura, combatS
                 base.movementCorrection,
                 base.whenReached
             )
-            KillAuraRotationTiming.TICKED -> RotationTarget(
+            KillAuraRotationTiming.GRIM_SNAP -> RotationTarget(
                 base.rotation,
                 base.entity,
-                base.processors,
-                // Cover the [aimTicks] homing phase plus the one strike tick, then expire so the
-                // next tick is an instant release back to the cursor rotation.
-                aimTicks + TICKED_STRIKE_TICKS,
+                // The snap owns its motion: equal steps landing on the strike tick. The group's
+                // AngleSmooth and humanizers are bypassed on purpose — they are shaped for held
+                // aim, and holding is exactly what this mode exists to avoid.
+                listOf(GrimSnapStep),
+                SNAP_TICKS_UNTIL_RESET,
                 base.resetThreshold,
                 base.considerInventory,
                 base.movementCorrection,
@@ -139,7 +149,7 @@ object KillAuraRotationsValueGroup : RotationsValueGroup(ModuleKillAura, combatS
         NORMAL("Normal"),
         SNAP("Snap"),
         ON_TICK("OnTick"),
-        TICKED("Ticked")
+        GRIM_SNAP("GrimSnap")
     }
 
 }
