@@ -25,6 +25,7 @@ import net.ccbluex.liquidbounce.utils.aiming.RotationManager
 import net.ccbluex.liquidbounce.utils.aiming.RotationTarget
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.aiming.features.MovementCorrection
+import net.ccbluex.liquidbounce.utils.client.chat
 import net.ccbluex.liquidbounce.utils.client.mc
 import net.ccbluex.liquidbounce.utils.client.player
 import net.ccbluex.liquidbounce.utils.client.world
@@ -47,6 +48,7 @@ import net.minecraft.world.phys.AABB
 import net.minecraft.world.phys.BlockHitResult
 import net.minecraft.world.phys.HitResult
 import net.minecraft.world.phys.Vec3
+import kotlin.math.sqrt
 
 /**
  * Xbow mode of [ModuleAutoCart] — the lava cart bomb.
@@ -127,14 +129,34 @@ private const val PROJECTILE_SPAWN_DROP = 0.1
 
 /** Outgoing rail placement — the trap is built around whatever rail the player just put down. */
 internal fun ModuleAutoCart.xbowOnRailPlace(hitResult: BlockHitResult, hand: InteractionHand) {
-    if (active || !isRailStack(player.getItemInHand(hand))) return
+    if (active) return debug("already running a sequence")
 
     val clicked = hitResult.blockPos
     val placePos = if (isRail(clicked)) clicked else clicked.relative(hitResult.direction)
-    if (player.eyePosition.distanceToSqr(Vec3.atCenterOf(placePos)) > Xbow.range * Xbow.range) return
 
+    // The client predicts the placement — and consumes the item — BEFORE this packet is sent
+    // (`MultiPlayerGameMode.startPrediction` runs `predict(...)` and only then `send(...)`). So on
+    // the LAST rail of a stack the hand is already empty here, and a hand-only test misses exactly
+    // the placement we care about. Accept that case via the block the prediction just wrote.
+    val held = player.getItemInHand(hand)
+    if (!isRailStack(held) && !(held.isEmpty && isRail(placePos))) {
+        return debug("not a rail placement — hand=${held.item}, target=${placePos.toShortString()}")
+    }
+    val distSq = player.eyePosition.distanceToSqr(Vec3.atCenterOf(placePos))
+    if (distSq > Xbow.range * Xbow.range) {
+        return debug("rail out of Range (${sqrt(distSq).toInt()}+ blocks, Range=${Xbow.range})")
+    }
+
+    debug("rail queued at ${placePos.toShortString()}")
     pendingRail = placePos.immutable()
     pendingTicks = 0
+}
+
+/** Chat trace for the silent gates; costs nothing while [Xbow.debug] is off. */
+private fun ModuleAutoCart.debug(message: String) {
+    if (Xbow.debug) {
+        chat("§8[Xbow] §7$message", this)
+    }
 }
 
 // ── Tick (RotationUpdateEvent — before RotationManager.update, before the movement packet) ──
@@ -292,18 +314,29 @@ private fun ModuleAutoCart.awaitPendingRail() {
         return
     }
     if (++pendingTicks > PENDING_TIMEOUT_TICKS) {
+        debug("no rail appeared at ${pending.toShortString()} within $PENDING_TIMEOUT_TICKS ticks")
         pendingRail = null
         pendingTicks = 0
     }
 }
 
 private fun ModuleAutoCart.xbowStart(rail: BlockPos) {
-    if (!hasAllItems()) return
+    if (!hasAllItems()) {
+        return debug(
+            "missing items — cart=${findHotbarItem(Items.TNT_MINECART) != -1} " +
+                "slab=${findSlabSlot() != -1} lava=${findHotbarItem(Items.LAVA_BUCKET) != -1} " +
+                "chargedXbow=${findChargedCrossbow() != -1}"
+        )
+    }
 
-    val slab = findSlabCell(rail) ?: return
-    if (!isLookingAt(rail)) return
-    if (!canPlaceLavaAt(slab)) return
-    if (!hasShootingLine(rail, slab)) return
+    val slab = findSlabCell(rail) ?: return debug(
+        "no slab cell between you and the rail — step back so there is a free block in between"
+    )
+    if (!isLookingAt(rail)) return debug("not looking at the rail")
+    if (!canPlaceLavaAt(slab)) return debug("cannot place lava above ${slab.toShortString()}")
+    if (!hasShootingLine(rail, slab)) return debug("no shooting line clearing the slab through lava into the cart")
+
+    debug("armed: rail=${rail.toShortString()} slab=${slab.toShortString()}")
 
     railPos = rail.immutable()
     slabPos = slab.immutable()

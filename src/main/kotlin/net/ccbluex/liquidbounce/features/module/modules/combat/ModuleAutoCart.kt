@@ -37,6 +37,7 @@ import net.ccbluex.liquidbounce.utils.aiming.features.MovementCorrection
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.RotationProcessor
 import net.ccbluex.liquidbounce.utils.block.SwingMode
 import net.ccbluex.liquidbounce.utils.client.Chronometer
+import net.ccbluex.liquidbounce.utils.client.chat
 import net.ccbluex.liquidbounce.utils.item.getEnchantment
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.minecraft.core.BlockPos
@@ -105,6 +106,9 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
 
         /** How far from the eye a rail placement is still adopted as a trap site. */
         val range by float("Range", 5.0f, 1.0f..8.0f)
+
+        /** Chat-prints the exact gate that rejected a rail, instead of failing silently. */
+        val debug by boolean("Debug", false)
     }
 
     init {
@@ -156,10 +160,19 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
         if (event.origin != TransferOrigin.OUTGOING) return@handler
 
         // Xbow builds its trap around a rail the player places by hand.
+        val useOn = event.packet as? ServerboundUseItemOnPacket
+        if (useOn != null && Xbow.debug) {
+            // Deliberately outside the mode check: this is what distinguishes "wrong mode" from
+            // "the packet never reaches the module at all".
+            chat(
+                "§8[Xbow] §7use-on seen §8| §7mode=§f$mode §8| §7hand=§f" +
+                    "${player.getItemInHand(useOn.hand).item}",
+                this@ModuleAutoCart
+            )
+        }
+
         if (mode == CartMode.XBOW) {
-            (event.packet as? ServerboundUseItemOnPacket)?.let {
-                xbowOnRailPlace(it.hitResult, it.hand)
-            }
+            useOn?.let { xbowOnRailPlace(it.hitResult, it.hand) }
             return@handler
         }
 
