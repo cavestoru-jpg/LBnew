@@ -230,7 +230,8 @@ private fun ModuleAutoCart.stepSlab() {
 private fun ModuleAutoCart.stepLava() {
     val slab = slabPos ?: return xbowFinish()
     if (hasLava(slab)) {
-        enterShootStep()
+        // Nothing was used this tick, so the next aim may still ride out on this tick's flying.
+        enterShootStep(pipelineAim = true)
         return
     }
     if (!isSlab(slab)) return retryAim(slabTopAim())
@@ -241,7 +242,7 @@ private fun ModuleAutoCart.stepLava() {
 
     if (!swapTo(findHotbarItem(Items.LAVA_BUCKET))) return
     useInAir()
-    enterShootStep()
+    enterShootStep(pipelineAim = false)
 }
 
 private fun ModuleAutoCart.stepShoot() {
@@ -278,10 +279,24 @@ private fun ModuleAutoCart.enterLavaStep() {
     if (slabPos != null) aimAt(slabTopAim())
 }
 
-private fun ModuleAutoCart.enterShootStep() {
+/**
+ * Grim BadPacketsJ (`use_item_rotation_mismatch`, NOT experimental — on by default) compares the
+ * yaw/pitch carried by a `ServerboundUseItemPacket` against the rotation of that tick. LiquidBounce
+ * fills the packet from `RotationManager.currentRotation` at construction time
+ * (`MixinServerboundUseItemPacket`), and we build it from `RotationUpdateEvent` — i.e. BEFORE
+ * `update()` steps the rotation. So pipelining the next aim in the same tick as a use-item makes the
+ * packet carry the old angle while the tick's flying carries the new one, and the two disagree.
+ *
+ * Block placements are unaffected: the check only looks at `USE_ITEM`, never at
+ * `PLAYER_BLOCK_PLACEMENT`. So only the bucket step has to give the pipeline up, and only for the
+ * one tick it uses the bucket — costing a single tick on the shot's aim.
+ */
+private fun ModuleAutoCart.enterShootStep(pipelineAim: Boolean) {
     phase = XbowPhase.SHOOT
     aimTicks = 0
-    shootTarget()?.let { aimAt(it) }
+    if (pipelineAim) {
+        shootTarget()?.let { aimAt(it) }
+    }
 }
 
 /** Top face of the block the slab will rest on. */
