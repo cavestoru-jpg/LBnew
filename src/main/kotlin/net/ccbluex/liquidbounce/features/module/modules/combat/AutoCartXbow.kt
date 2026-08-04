@@ -116,6 +116,9 @@ private var age = 0
 private var aimTicks = 0
 private var lastSwapTick = Int.MIN_VALUE
 
+/** Tick the rail placement was seen on — the zero point every Debug timing is measured from. */
+private var triggerTick = -1
+
 internal val xbowActive: Boolean get() = active
 
 private const val PENDING_TIMEOUT_TICKS = 10
@@ -148,9 +151,13 @@ internal fun ModuleAutoCart.xbowOnRailPlace(hitResult: BlockHitResult, hand: Int
     }
 
     debug("rail queued at ${placePos.toShortString()}")
+    triggerTick = player.tickCount
     pendingRail = placePos.immutable()
     pendingTicks = 0
 }
+
+/** Ticks since the rail went down. The whole point of the Debug timings is to check this budget. */
+private fun elapsed(): Int = if (triggerTick < 0) -1 else player.tickCount - triggerTick
 
 /** Chat trace for the silent gates; costs nothing while [Xbow.debug] is off. */
 private fun ModuleAutoCart.debug(message: String) {
@@ -200,6 +207,7 @@ private fun ModuleAutoCart.stepCart() {
 
     if (!swapTo(findHotbarItem(Items.TNT_MINECART))) return
     useOn(hit)
+    debug("cart §f+${elapsed()}t")
     enterSlabStep()
 }
 
@@ -219,6 +227,7 @@ private fun ModuleAutoCart.stepSlab() {
 
     if (!swapTo(findSlabSlot())) return
     useOn(hit)
+    debug("slab §f+${elapsed()}t")
     enterLavaStep()
 }
 
@@ -242,6 +251,7 @@ private fun ModuleAutoCart.stepLava() {
 
     if (!swapTo(findHotbarItem(Items.LAVA_BUCKET))) return
     useInAir()
+    debug("lava §f+${elapsed()}t")
     enterShootStep(pipelineAim = false)
 }
 
@@ -262,6 +272,7 @@ private fun ModuleAutoCart.stepShoot() {
 
     if (!swapTo(findChargedCrossbow())) return
     useInAir()
+    debug("§ashot §f+${elapsed()}t §7— total from rail to bolt (+1-2t flight to the blast)")
     phase = XbowPhase.RESTORE
 }
 
