@@ -24,13 +24,16 @@ import net.ccbluex.liquidbounce.event.events.WorldRenderEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
+import net.ccbluex.liquidbounce.features.module.modules.combat.AnchorRotationsValueGroup.AnchorRotationTiming.GRIM_SNAP
+import net.ccbluex.liquidbounce.features.module.modules.combat.AnchorRotationsValueGroup.AnchorRotationTiming.NORMAL
+import net.ccbluex.liquidbounce.features.module.modules.combat.AnchorRotationsValueGroup.AnchorRotationTiming.ON_TICK
+import net.ccbluex.liquidbounce.features.module.modules.combat.AnchorRotationsValueGroup.AnchorRotationTiming.SNAP
 import net.ccbluex.liquidbounce.render.drawBox
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.renderEnvironmentForWorld
 import net.ccbluex.liquidbounce.render.withPositionRelativeToCamera
 import net.ccbluex.liquidbounce.utils.aiming.PostRotationExecutor
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
-import net.ccbluex.liquidbounce.utils.aiming.RotationsValueGroup
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.combat.autoanchor.AnchorAimSearch
 import net.ccbluex.liquidbounce.utils.combat.autoanchor.RotationConvergenceTracker
@@ -40,6 +43,7 @@ import net.ccbluex.liquidbounce.utils.inventory.Slots
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.ccbluex.liquidbounce.utils.world.respawnAnchorWorks
 import net.minecraft.core.BlockPos
+import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket
 import net.minecraft.world.InteractionHand
 import net.minecraft.world.InteractionResult
 import net.minecraft.world.entity.Entity
@@ -64,6 +68,10 @@ import kotlin.math.min
  *
  * Fully automatic respawn-anchor detonation: finds an already-placed anchor in reach, charges it
  * with glowstone if it is empty, and detonates it on the next tick.
+ *
+ * By default ([ignoreDamage]) it does not care what the explosion achieves — no minimum damage, no
+ * target needed at all — only that it does not blow US up ([antiSuicide], [maxSelfDamage]). Turn
+ * that off to make it a damage-driven combat module that only fires on a real target.
  *
  * **Why "optimizer":** vanilla `RespawnAnchorBlock.explode` always explodes with power `5.0F`,
  * regardless of the charge level — so a second, third or fourth glowstone adds exactly zero damage.
@@ -137,12 +145,24 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
     /** First-seen stamp for an anchor that entered the scan volume already built. */
     private const val ALREADY_THERE = Long.MIN_VALUE
 
+    /** Score for an anchor accepted with no target to measure it against (see [ignoreDamage]). */
+    private const val NO_TARGET_SCORE = 0f
+
     // ── Reach / targeting ────────────────────────────────────────────────────
 
     private val range by float("Range", 4.5f, 1.0f..6.0f)
     private val targetRange by float("TargetRange", 10.0f, 3.0f..16.0f)
 
     // ── Damage model ─────────────────────────────────────────────────────────
+
+    /**
+     * Drops the output requirement entirely: [minDamage] stops being checked AND a fresh anchor is
+     * detonated even with no valid target anywhere near it.
+     *
+     * This never relaxes the SELF-damage side — [antiSuicide] and [maxSelfDamage] still hold, so the
+     * module can refuse to blow itself up but will happily detonate an anchor that hits nobody.
+     */
+    private val ignoreDamage by boolean("IgnoreDamage", true)
 
     private val minDamage by float("MinDamage", 6.0f, 0.0f..36.0f)
     private val maxSelfDamage by float("MaxSelfDamage", 8.0f, 0.0f..36.0f)
@@ -168,7 +188,7 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
      */
     private val actionDelay by intRange("ActionDelay", 1..1, 1..10, " ticks")
 
-    private val rotations = tree(RotationsValueGroup(this))
+    private val rotations = tree(AnchorRotationsValueGroup)
 
     // ── Pauses ───────────────────────────────────────────────────────────────
 
@@ -273,15 +293,22 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
             return@handler
         }
 
+        // GrimSnap needs a runway to walk the aim in over; a freshly spotted anchor has none,
+        // so the first interaction on it is armed SnapTime into the future.
+        if (anchor != activeAnchor && rotations.rotationTiming == GRIM_SNAP) {
+            nextActionTick = maxOf(nextActionTick, player.tickCount + rotations.snapTicks)
+        }
         activeAnchor = anchor
 
         val point = resolveAimPoint(anchor)
-        RotationManager.setRotationTarget(
-            Rotation.lookingAt(point = point, from = player.eyePosition),
-            valueGroup = rotations,
-            priority = Priority.IMPORTANT_FOR_PLAYER_LIFE,
-            provider = this@ModuleAnchorOptimizer
-        )
+        if (shouldSubmitAim()) {
+            RotationManager.setRotationTarget(
+                Rotation.lookingAt(point = point, from = player.eyePosition),
+                valueGroup = rotations,
+                priority = Priority.IMPORTANT_FOR_PLAYER_LIFE,
+                provider = this@ModuleAnchorOptimizer
+            )
+        }
 
         if (player.tickCount < nextActionTick) {
             queueRestoreIfOwed()
@@ -291,6 +318,55 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         // Fire right after the movement packet that carries the aim above: the rotation Grim
         // validates the interaction against is then the freshest one it has.
         postMove { runAction(anchor) }
+    }
+
+    /** Ticks until the schedule allows the next interaction; 0 once it is due. Read by GrimSnap. */
+    internal fun ticksUntilAction(): Int =
+        (nextActionTick - (mc.player?.tickCount ?: 0)).coerceAtLeast(0)
+
+    /**
+     * Whether the silent aim is fed to [RotationManager] this tick.
+     *
+     * `Normal` always holds it. `Snap` engages only once the interaction is due (costing a tick,
+     * because the aim still has to reach the wire before the raytrace gate opens). `GrimSnap`
+     * engages [AnchorRotationsValueGroup.snapTicks] ahead so its stepping lands on the action tick.
+     * `OnTick` never engages — it spoofs the rotation around the interaction instead.
+     */
+    private fun shouldSubmitAim(): Boolean = when (rotations.rotationTiming) {
+        NORMAL -> true
+        SNAP -> ticksUntilAction() <= 1
+        GRIM_SNAP -> ticksUntilAction() <= rotations.snapTicks
+        ON_TICK -> false
+    }
+
+    /**
+     * `OnTick` only: sends a rotation packet carrying the anchor aim, so the interaction that
+     * follows is validated against it. [RotationManager] tracks outgoing move packets, so
+     * `serverRotation` — and therefore the raytrace gate — picks this up immediately.
+     *
+     * @return true when a packet actually went out and [restoreRotationOnWire] is owed.
+     */
+    private fun spoofAimOnWire(anchor: BlockPos): Boolean {
+        val aim = Rotation.lookingAt(point = resolveAimPoint(anchor), from = player.eyePosition).normalize()
+        network.send(
+            ServerboundMovePlayerPacket.PosRot(
+                player.x, player.y, player.z,
+                aim.yaw, aim.pitch,
+                player.onGround(), player.horizontalCollision
+            )
+        )
+        return true
+    }
+
+    /** Puts the player's real rotation back on the wire after an `OnTick` interaction. */
+    private fun restoreRotationOnWire() {
+        network.send(
+            ServerboundMovePlayerPacket.PosRot(
+                player.x, player.y, player.z,
+                player.yRot, player.xRot,
+                player.onGround(), player.horizontalCollision
+            )
+        )
     }
 
     /**
@@ -336,9 +412,16 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
             return
         }
 
+        // OnTick: put the aim on the wire right now, so the gate below sees it. This is the extra
+        // flying vanilla never sends — the mode's documented cost.
+        val spoofed = rotations.rotationTiming == ON_TICK && spoofAimOnWire(anchor)
+
         // Grim RotationPlace / PositionPlace: the ray of the rotation the SERVER holds has to land
         // on the anchor. A half-converged aim or a wall in the way just skips this tick.
-        val hitResult = readyHit(anchor) ?: return
+        val hitResult = readyHit(anchor) ?: run {
+            if (spoofed) restoreRotationOnWire()
+            return
+        }
 
         // Grim DuplicateRotPlace: never interact on a tick whose rotation delta repeats the
         // previous interaction's delta.
@@ -351,6 +434,10 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
             chargeAnchor(hitResult)
         } else {
             detonateAnchor(hitResult)
+        }
+
+        if (spoofed) {
+            restoreRotationOnWire()
         }
     }
 
@@ -551,7 +638,15 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         isRespawnFuel(player.offhandItem) &&
             state.getValue(RespawnAnchorBlock.CHARGE) < MAX_ANCHOR_CHARGES
 
-    /** Damage this anchor would deal to the best eligible target, or null when it is rejected. */
+    /**
+     * Score for the anchor at [pos] — the damage it would deal to the best eligible target — or null
+     * when it is rejected.
+     *
+     * With [ignoreDamage] on, a missing target is not a rejection: the anchor still scores (as 0,
+     * since there is nothing to rank by) and gets detonated. The self-damage gates always apply,
+     * including on that path — [ignoreDamage] relaxes what the explosion has to ACHIEVE, never what
+     * it is allowed to do to us.
+     */
     private fun evaluateAnchor(pos: BlockPos): Float? {
         val explosionPos = Vec3.atCenterOf(pos)
         // Vanilla removes the anchor block before exploding, so it must not occlude its own rays.
@@ -569,8 +664,10 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
                 best = damage
             }
         }
+        if (best != null) return best
 
-        return best
+        if (!ignoreDamage) return null
+        return NO_TARGET_SCORE.takeIf { selfDamage <= maxSelfDamage }
     }
 
     /** Damage [entity] would take, or null when it is no target of ours or the trade is rejected. */
@@ -591,7 +688,10 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         // A lethal hit is always worth taking (AntiSuicide above already had its say).
         if (damage >= totalHealth(entity)) return damage
 
-        return damage.takeIf { damage >= minDamage && selfDamage <= maxSelfDamage }
+        if (selfDamage > maxSelfDamage) return null
+        // [ignoreDamage] drops the output requirement, but the score stays the real damage so
+        // several anchors in reach still rank against each other properly.
+        return damage.takeIf { ignoreDamage || damage >= minDamage }
     }
 
     private fun totalHealth(entity: LivingEntity): Float = entity.health + entity.absorptionAmount
