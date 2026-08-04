@@ -18,12 +18,18 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.combat
 
+import net.ccbluex.liquidbounce.config.types.group.ValueGroup
+import net.ccbluex.liquidbounce.config.types.list.Tagged
+import net.ccbluex.liquidbounce.event.events.MouseRotationEvent
+import net.ccbluex.liquidbounce.event.events.MovementInputEvent
 import net.ccbluex.liquidbounce.event.events.PacketEvent
+import net.ccbluex.liquidbounce.event.events.RotationUpdateEvent
 import net.ccbluex.liquidbounce.event.events.TransferOrigin
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.event.tickHandler
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
+import net.ccbluex.liquidbounce.utils.movement.DirectionalInput
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
 import net.ccbluex.liquidbounce.utils.aiming.RotationTarget
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
@@ -36,6 +42,7 @@ import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket
+import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket
 import net.minecraft.world.InteractionHand
 import net.minecraft.world.item.Item
 import net.minecraft.world.item.ItemStack
@@ -68,6 +75,41 @@ import net.minecraft.world.phys.Vec3
  */
 @Suppress("TooManyFunctions")
 object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
+
+    /**
+     * Which combo to run. The two share nothing but the TNT minecart:
+     *
+     * - [CartMode.SKY_SHOT] — the original behaviour of this module: lob a Flame arrow into the
+     *   sky and build rail + cart under where it will land, so the arrow comes down and lights it.
+     * - [CartMode.XBOW] — the lava cart bomb: you place a rail, the module adds the cart, a slab
+     *   between you and it, lava on the slab, then threads a crossbow bolt through the lava into
+     *   the cart. See `AutoCartXbow.kt`.
+     */
+    internal val mode by enumChoice("Mode", CartMode.SKY_SHOT)
+
+    internal enum class CartMode(override val tag: String) : Tagged {
+        SKY_SHOT("SkyShot"),
+        XBOW("Xbow")
+    }
+
+    /** Settings that only apply to [CartMode.XBOW]. */
+    internal object Xbow : ValueGroup("Xbow") {
+        /** Keep the visible camera still while the module aims (silent rotations). */
+        val silent by boolean("Silent", true)
+
+        /** Freeze movement input for the length of the sequence. */
+        val lockWalk by boolean("LockWalk", true)
+
+        /** Swallow mouse input for the length of the sequence, so the aim is not fought. */
+        val lockMouse by boolean("LockMouse", true)
+
+        /** How far from the eye a rail placement is still adopted as a trap site. */
+        val range by float("Range", 5.0f, 1.0f..8.0f)
+    }
+
+    init {
+        tree(Xbow)
+    }
 
     /**
      * Only trigger on a Flame bow. This is the default because the falling arrow must *ignite* the
@@ -112,6 +154,15 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
     @Suppress("unused", "ComplexCondition")
     private val releaseHandler = handler<PacketEvent> { event ->
         if (event.origin != TransferOrigin.OUTGOING) return@handler
+
+        // Xbow builds its trap around a rail the player places by hand.
+        if (mode == CartMode.XBOW) {
+            (event.packet as? ServerboundUseItemOnPacket)?.let {
+                xbowOnRailPlace(it.hitResult, it.hand)
+            }
+            return@handler
+        }
+
         val packet = event.packet as? ServerboundPlayerActionPacket ?: return@handler
         if (packet.action != ServerboundPlayerActionPacket.Action.RELEASE_USE_ITEM) return@handler
 
@@ -143,9 +194,24 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
         sequenceTicks = 0
     }
 
+    /**
+     * Xbow runs here rather than on the plain tick handler, and the difference is load-bearing:
+     * [net.ccbluex.liquidbounce.event.events.RotationUpdateEvent] fires immediately BEFORE
+     * `RotationManager.update()`, so a rotation submitted now is stepped this same tick and rides
+     * out on this tick's movement packet — one tick to reach the wire instead of two. It is also
+     * ahead of `handleKeybinds` and of vanilla's sprint/sneak actions, which is what keeps our
+     * hotbar swap the first conflicting packet in its window (Grim PacketOrderE).
+     */
+    @Suppress("unused")
+    private val xbowHandler = handler<RotationUpdateEvent> {
+        if (mode == CartMode.XBOW) {
+            xbowTick()
+        }
+    }
+
     @Suppress("unused")
     private val sequenceHandler = tickHandler {
-        if (phase == Phase.IDLE) {
+        if (mode == CartMode.XBOW || phase == Phase.IDLE) {
             return@tickHandler
         }
 
@@ -351,17 +417,36 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
         cooldown.reset()
     }
 
+    /** Movement lock for the Xbow sequence — the trap geometry assumes you stay put. */
+    @Suppress("unused")
+    private val movementHandler = handler<MovementInputEvent> { event ->
+        if (mode != CartMode.XBOW || !Xbow.lockWalk || !xbowActive) return@handler
+        event.directionalInput = DirectionalInput.NONE
+        event.jump = false
+        event.sneak = false
+    }
+
+    /** Mouse lock, so the player cannot drag the aim off the trap mid-sequence. */
+    @Suppress("unused")
+    private val mouseHandler = handler<MouseRotationEvent> { event ->
+        if (mode == CartMode.XBOW && Xbow.lockMouse && xbowActive) {
+            event.cancelEvent()
+        }
+    }
+
     override fun onEnabled() {
         phase = Phase.IDLE
         landing = null
         railCell = null
         originalSlot = -1
+        xbowReset()
     }
 
     override fun onDisabled() {
         if (phase != Phase.IDLE) {
             reset()
         }
+        xbowReset()
     }
 
     private val RAIL_ITEMS: Set<Item> = setOf(
