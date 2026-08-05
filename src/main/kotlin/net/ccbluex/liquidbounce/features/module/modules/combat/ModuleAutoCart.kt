@@ -25,6 +25,7 @@ import net.ccbluex.liquidbounce.event.events.MovementInputEvent
 import net.ccbluex.liquidbounce.event.events.PacketEvent
 import net.ccbluex.liquidbounce.event.events.RotationUpdateEvent
 import net.ccbluex.liquidbounce.event.events.TransferOrigin
+import net.ccbluex.liquidbounce.event.events.UseCooldownEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.event.tickHandler
 import net.ccbluex.liquidbounce.features.module.ClientModule
@@ -103,6 +104,16 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
 
         /** Swallow mouse input for the length of the sequence, so the aim is not fought. */
         val lockMouse by boolean("LockMouse", true)
+
+        /**
+         * Swallow the USE key for the length of the sequence.
+         *
+         * The sequence holds the hotbar on its own items, so any right-click of yours that lands
+         * mid-sequence fires with OUR item at whatever you are looking at — most visibly, a click
+         * while looking at the slab we just placed puts a second slab into it and vanilla merges
+         * the two into a full block. Autoclickers make it near-certain. Leave this on.
+         */
+        val lockUse by boolean("LockUse", true)
 
         /** How far from the eye a rail placement is still adopted as a trap site. */
         val range by float("Range", 5.0f, 1.0f..8.0f)
@@ -447,6 +458,19 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
         }
     }
 
+    /**
+     * The other half of the use-key lock. Eating `keyUse.clickCount` kills queued clicks, but
+     * vanilla also re-fires while the key is simply held down, once `rightClickDelay` reaches zero.
+     * This event lands right after `startUseItem` sets that delay, so holding it up for the rest of
+     * the sequence stops the repeat.
+     */
+    @Suppress("unused")
+    private val useCooldownHandler = handler<UseCooldownEvent> { event ->
+        if (mode == CartMode.XBOW && Xbow.lockUse && xbowActive) {
+            event.cooldown = maxOf(event.cooldown, HELD_USE_LOCK_TICKS)
+        }
+    }
+
     override fun onEnabled() {
         phase = Phase.IDLE
         landing = null
@@ -475,6 +499,7 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
     private const val MAX_SIMULATION_TICKS = 120
     private const val AIM_TIMEOUT_TICKS = 5
     private const val SEQUENCE_TIMEOUT_TICKS = 30
+    private const val HELD_USE_LOCK_TICKS = 4
 }
 
 /**

@@ -43,6 +43,9 @@ import net.minecraft.world.item.Item
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.Items
 import net.minecraft.world.level.ClipContext
+import net.minecraft.world.level.block.Block
+import net.minecraft.world.level.block.SlabBlock
+import net.minecraft.world.level.block.state.properties.SlabType
 import net.minecraft.world.level.material.Fluids
 import net.minecraft.world.phys.AABB
 import net.minecraft.world.phys.BlockHitResult
@@ -174,6 +177,14 @@ internal fun ModuleAutoCart.xbowTick() {
         if (!active) return
     }
 
+    // Runs ahead of `handleKeybinds`, so queued use-key clicks (yours, or an autoclicker's) are
+    // eaten before vanilla can consume them. Without this they fire with the hotbar WE are holding:
+    // a click while looking at the slab we just placed puts a second slab into that cell, and
+    // vanilla merges the pair into a full block — which also seals the bolt's line.
+    if (Xbow.lockUse) {
+        mc.options.keyUse.clickCount = 0
+    }
+
     if (++age > SEQUENCE_TIMEOUT_TICKS) {
         xbowFinish()
         return
@@ -225,7 +236,15 @@ private fun ModuleAutoCart.stepSlab() {
     if (hit == null || hit.direction != Direction.UP) return retryAim(slabSupportAim())
     if (!inReach(support)) return xbowFinish()
 
-    if (!swapTo(findSlabSlot())) return
+    // Avoid handing the placement a slab that would merge with the support instead of sitting on it.
+    val merging = mergingSlabBlock(support)
+    val slot = findSlabSlot(merging)
+    if (slot == -1) {
+        debug("only slab in the hotbar would merge with the one below into a double block")
+        return xbowFinish()
+    }
+
+    if (!swapTo(slot)) return
     useOn(hit)
     debug("slab §f+${elapsed()}t")
     enterLavaStep()
@@ -359,6 +378,10 @@ private fun ModuleAutoCart.xbowStart(rail: BlockPos) {
         "no slab cell between you and the rail — step back so there is a free block in between"
     )
     if (!isLookingAt(rail)) return debug("not looking at the rail")
+    // Checked before the cart goes down: finding this out at the slab step wastes a minecart.
+    if (!isSlab(slab) && findSlabSlot(mergingSlabBlock(slab.below())) == -1) {
+        return debug("only slab in the hotbar would merge with the one below ${slab.toShortString()}")
+    }
     if (!canPlaceLavaAt(slab)) return debug("cannot place lava above ${slab.toShortString()}")
     if (!hasShootingLine(rail, slab)) return debug("no shooting line clearing the slab through lava into the cart")
 
@@ -611,12 +634,30 @@ private fun findHotbarItem(item: Item): Int {
     return -1
 }
 
-private fun findSlabSlot(): Int {
+/**
+ * Vanilla `SlabBlock.canBeReplaced`: clicking the UP face of a **BOTTOM** slab while holding the
+ * **same** slab item merges the two into a double slab instead of placing above. The result is two
+ * slabs spent, a full block where the support was, and the cell we wanted still empty — and since
+ * the trap's whole point is a HALF block the bolt can clear, that quietly ruins the geometry too.
+ *
+ * Only that exact combination merges (a TOP slab clicked on its UP face places above as normal), so
+ * this reports the block to steer clear of rather than refusing the spot outright.
+ */
+private fun mergingSlabBlock(support: BlockPos): Block? {
+    val state = world.getBlockState(support)
+    if (!state.hasProperty(SlabBlock.TYPE)) return null
+    if (state.getValue(SlabBlock.TYPE) != SlabType.BOTTOM) return null
+    return state.block
+}
+
+/** Hotbar slab, optionally skipping the one type that would merge with the support ([avoid]). */
+private fun findSlabSlot(avoid: Block? = null): Int {
     for (i in 0..<9) {
         val stack = player.inventory.getItem(i)
+        val block = (stack.item as? BlockItem)?.block
+        if (avoid != null && block === avoid) continue
         if (stack.`is`(ItemTags.SLABS)) return i
-        val block = (stack.item as? BlockItem)?.block ?: continue
-        if (block.defaultBlockState().`is`(BlockTags.SLABS)) return i
+        if (block != null && block.defaultBlockState().`is`(BlockTags.SLABS)) return i
     }
     return -1
 }
