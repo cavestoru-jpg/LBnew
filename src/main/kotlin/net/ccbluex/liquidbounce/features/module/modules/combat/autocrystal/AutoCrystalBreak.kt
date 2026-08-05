@@ -24,6 +24,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.autocrystal.Modul
 import net.ccbluex.liquidbounce.features.module.modules.world.speedmine.ModuleSpeedMine
 import net.ccbluex.liquidbounce.utils.block.SwingMode
 import net.ccbluex.liquidbounce.utils.combat.attackEntity
+import net.ccbluex.liquidbounce.utils.math.getNearestPoint
 import net.minecraft.core.BlockPos
 import net.minecraft.network.protocol.game.ServerboundAttackPacket
 import net.minecraft.world.InteractionHand
@@ -31,6 +32,7 @@ import net.minecraft.world.entity.boss.enderdragon.EndCrystal
 import net.minecraft.world.entity.player.Player
 import net.minecraft.world.level.block.Blocks
 import net.minecraft.world.phys.AABB
+import net.minecraft.world.phys.Vec3
 
 // Vanilla/Grim entity reach is 3.0 to the bounding box; keep 2.95 for margin (Grim Reach).
 private const val MAX_ATTACK_REACH_SQ = 2.95 * 2.95
@@ -382,6 +384,35 @@ internal fun ModuleAutoCrystal.findBestCrystal(target: Player): EndCrystal? {
 
 // ── Actions ──────────────────────────────────────────────────────────────
 
+/**
+ * Where to aim on a crystal's hitbox: the point NEAREST the eye, not the box centre.
+ *
+ * The gate is a box raytrace, so every point inside the box is equally valid as a target — and the
+ * nearest one is the cheapest to turn to, which is exactly what decides whether the attack leaves
+ * this tick or the next. It is also what a player does: you flick onto the near face of the thing in
+ * front of you, you do not sight through it to its middle.
+ *
+ * Two guards. The box is deflated first so the aim lands a little INSIDE it — sighting the exact
+ * surface point makes the ray graze the boundary, where float rounding decides whether it counts as
+ * an intersection, for our own gate and for the server's. And when the eye is inside the box the
+ * nearest point IS the eye, leaving the look vector undefined; a crystal hitbox is 2x2x2, so simply
+ * standing against one puts you in it. Both fall back to the centre.
+ */
+internal fun ModuleAutoCrystal.crystalAimPoint(box: AABB): Vec3 {
+    val eye = player.eyePosition
+    val inner = box.deflate(AIM_INSET)
+    if (inner.contains(eye)) return box.center
+
+    val nearest = inner.getNearestPoint(eye)
+    return if (nearest.distanceToSqr(eye) < MIN_AIM_DISTANCE_SQ) box.center else nearest
+}
+
+/** How far inside the hitbox the aim sits, so the ray never grazes the boundary. */
+private const val AIM_INSET = 0.15
+
+/** Below this the eye is effectively on the aim point and the look vector degenerates. */
+private const val MIN_AIM_DISTANCE_SQ = 0.01
+
 internal fun ModuleAutoCrystal.attackCrystal(crystal: EndCrystal): Boolean {
     // Grim PacketOrderJ / MultiInteractA (experimental): one action per tick-window.
     if (experimentalChecks && actedThisTick) return false
@@ -399,7 +430,7 @@ internal fun ModuleAutoCrystal.attackCrystal(crystal: EndCrystal): Boolean {
     // already passes, where the old 3-degree point check against the crystal CENTER forced
     // a full tick of re-aiming between every place and its break.
     if (rotateBreak && !rotationIntersects(crystal.boundingBox)) {
-        aimAt(crystal.boundingBox.center)
+        aimAt(crystalAimPoint(crystal.boundingBox))
         return false
     }
     if (!rateLimit()) return false
@@ -407,7 +438,7 @@ internal fun ModuleAutoCrystal.attackCrystal(crystal: EndCrystal): Boolean {
     if (rotateBreak) {
         // Refresh the rotation target so it cannot expire mid-work (RotationsValueGroup
         // drops targets after 5 ticks).
-        aimAt(crystal.boundingBox.center)
+        aimAt(crystalAimPoint(crystal.boundingBox))
     }
     attackEntity(crystal, SwingMode.HIDE_CLIENT)
     recentlyAttacked[crystal.id] = System.currentTimeMillis()
