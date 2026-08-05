@@ -304,27 +304,9 @@
   "liquidbounce.command.autodisable.subcommand.remove.result.moduleNotPresent": "模块\"%s\"未被添加。",
   "liquidbounce.command.autodisable.subcommand.remove.result.moduleRemoved": "已移除模块\"%s\"。",
 
-  "liquidbounce.command.models.subcommand.create.result.modelExists": "❌ 模型%s已存在。",
-  "liquidbounce.command.models.subcommand.create.result.trainingStart": "⚡ 开始训练模型%s…",
-  "liquidbounce.command.models.subcommand.create.result.samplesLoaded": "✔ 已加载%s个样本，用时%s。",
-  "liquidbounce.command.models.subcommand.create.result.noSamples": "❌ 您目前没有样本。使用 [DebugRecorder] 录制一些。",
-  "liquidbounce.command.models.subcommand.create.result.preparedData": "✔ 已在%s内准备好数据集。",
-  "liquidbounce.command.models.subcommand.create.result.trainingEnd": "✔ 模型%s训练完成并成功保存，用时%s。",
-  "liquidbounce.command.models.subcommand.create.result.trainingFailed": "❌ 训练失败，错误信息：%s",
-  "liquidbounce.command.models.subcommand.create.result.invalidName": "❌ 模型名称无效。模型名称必须为字母数字且不包含空格。",
 
-  "liquidbounce.command.models.subcommand.improve.result.modelNotFound": "❌ 未找到模型%s。",
-  "liquidbounce.command.models.subcommand.improve.result.trainingStart": "⚡ 开始训练模型%s…",
-  "liquidbounce.command.models.subcommand.improve.result.noSamples": "❌ 未找到该型号的模型 %s.",
-  "liquidbounce.command.models.subcommand.improve.result.samplesLoaded": "✔ 已加载%s个样本，用时%s。",
-  "liquidbounce.command.models.subcommand.improve.result.preparedData": "✔ 已在%s内准备好数据集。",
-  "liquidbounce.command.models.subcommand.improve.result.trainingEnd": "✔ 模型%s训练完成并成功保存，用时%s。",
-  "liquidbounce.command.models.subcommand.improve.result.trainingFailed": "❌ 训练失败，错误信息：%s",
 
-  "liquidbounce.command.models.subcommand.reload.result.modelsReloaded": "✔ 模型已重新加载。",
 
-  "liquidbounce.command.models.subcommand.delete.result.modelNotFound": "❌ 未找到模型%s。",
-  "liquidbounce.command.models.subcommand.delete.result.modelDeleted": "✔ 模型%s已删除。",
 
   "liquidbounce.command.marketplace.description": "管理市场物品和与 LiquidBounce 市场的交互。",
 
@@ -402,7 +384,6 @@
   "liquidbounce.command.marketplace.error.updateFailed": "更新物品 #%s 失败：%s",
 
   "liquidbounce.unsupportedDeepLearning": "深度学习引擎尚未初始化。您的系统可能不受支持。",
-  "liquidbounce.rotationSystem.angleSmooth.ai.fallback": "因此会回退到 %s 角度平滑。",
 
   "liquidbounce.commandManager.commandExecuting": "已经在执行命令 \"%s\"，请稍候…",
   "liquidbounce.commandManager.commandNotExecutable": "无法执行命令 \"%s\"。",

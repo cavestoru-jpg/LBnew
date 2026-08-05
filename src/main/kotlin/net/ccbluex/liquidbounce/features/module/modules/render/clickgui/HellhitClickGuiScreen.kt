@@ -40,14 +40,18 @@ import net.ccbluex.liquidbounce.config.types.list.MutableListValue
 import net.ccbluex.liquidbounce.config.types.list.RegistryListValue
 import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.features.module.ClientModule
+import net.ccbluex.liquidbounce.features.global.GlobalManager
 import net.ccbluex.liquidbounce.features.module.ModuleManager
 import net.ccbluex.liquidbounce.features.module.modules.render.WatermarkFont
 import net.ccbluex.liquidbounce.render.drawCircle
+import net.ccbluex.liquidbounce.render.drawCustomElement
 import net.ccbluex.liquidbounce.render.drawQuad
 import net.ccbluex.liquidbounce.render.drawRoundedRect
+import net.ccbluex.liquidbounce.render.drawSweepRoundedRect
 import net.ccbluex.liquidbounce.render.drawTexQuad
 import net.ccbluex.liquidbounce.render.drawTriangle
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
+import net.ccbluex.liquidbounce.render.getBoundsXYWH
 import net.ccbluex.liquidbounce.utils.client.logger
 import net.ccbluex.liquidbounce.utils.client.mc
 import net.ccbluex.liquidbounce.utils.input.InputBind
@@ -75,6 +79,7 @@ import net.minecraft.world.phys.Vec3
 import org.joml.Vector2f
 import org.joml.Vector2fc
 import org.lwjgl.glfw.GLFW
+import java.awt.Color
 import java.util.Collections
 import java.util.IdentityHashMap
 import kotlin.math.abs
@@ -110,7 +115,13 @@ import kotlin.math.roundToInt
  * produces fewer than two non-empty groups renders flat (no tabs, no captions).
  */
 @Suppress("LargeClass", "TooManyFunctions")
-class HellhitClickGuiScreen : Screen("ClickGUI".asPlainText()) {
+class HellhitClickGuiScreen :
+    Screen("ClickGUI".asPlainText()),
+    net.ccbluex.liquidbounce.integration.screen.NativeClientScreen,
+    ClickGuiSearchAware {
+
+    override val isSearchFocused: Boolean get() = searchActive
+
 
     // ------------------------------------------------------------------ *
     // Palette
@@ -184,6 +195,7 @@ class HellhitClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         const val SCROLL_TAU = 0.03f
 
         const val THEMES_KEY = "Themes"
+        const val SETTINGS_KEY = "Settings"
 
         // - UI state persisted between openings (in-memory; positions/theme go to disk) -
         val panelOrder = ArrayList<String>()
@@ -315,7 +327,7 @@ class HellhitClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             }
             // client/meta modules living in Render, and packet tricks from Player
             for (name in listOf(
-                "ClickGUI", "HUD", "Hud2", "HudTheme", "Rotations", "Debug", "Blink",
+                "ClickGUI", "HUD", "Hud2", "HellhitHud", "HudTheme", "Rotations", "Debug", "Blink",
             )) {
                 put(name, "Utility")
             }
@@ -506,6 +518,12 @@ class HellhitClickGuiScreen : Screen("ClickGUI".asPlainText()) {
 
     private val hits = ArrayList<Hit>(192)
     private var activeSlider: SliderDrag? = null
+
+    /** Free 2D pointer capture used by the colour picker (fed the virtual mouse each frame). */
+    private var pointerDrag: ((vmx: Float, vmy: Float) -> Unit)? = null
+
+    /** Cached HSV state per colour value while its picker is open (RGB is lossy for hue). */
+    private val colorHsv = IdentityHashMap<Value<Color4b>, FloatArray>()
     private var panelDrag: PanelDrag? = null
     private var pendingBind: Value<InputBind>? = null
     private var pendingKey: Value<InputConstants.Key>? = null
@@ -615,6 +633,7 @@ class HellhitClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         openModulePage.entries.removeAll { it.key !in keys || it.value !in moduleNames }
         openDropdowns.clear()
         dropdownProgress.clear()
+        colorHsv.clear()
         groupProgress.clear()
         hoverProgress.clear()
         openPicker.clear()
@@ -630,6 +649,7 @@ class HellhitClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         for (spec in Panels.SPECS) {
             if (Panels.modulesOf(spec).isNotEmpty()) add(spec.key)
         }
+        add(SETTINGS_KEY)
         add(THEMES_KEY)
     }
 
@@ -679,13 +699,15 @@ class HellhitClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         // position, release exactly when the button is up
         val leftDown = GLFW.glfwGetMouseButton(mc.window.handle(), GLFW.GLFW_MOUSE_BUTTON_1) == GLFW.GLFW_PRESS
         if (!leftDown) {
-            if (panelDrag != null || activeSlider != null) {
+            if (panelDrag != null || activeSlider != null || pointerDrag != null) {
                 panelDrag = null
                 activeSlider = null
+                pointerDrag = null
                 HellhitClickGuiSettings.flushDirty()
             }
         } else {
             activeSlider?.let { it.update(((vmx - it.trackX) / it.trackW).coerceIn(0f, 1f)) }
+            pointerDrag?.invoke(vmx, vmy)
             panelDrag?.let { drag ->
                 val pos = panelPos[drag.key] ?: return@let
                 pos[0] = (vmx - drag.offX).coerceIn(2f, vw - PANEL_W - 2f)
@@ -774,8 +796,13 @@ class HellhitClickGuiScreen : Screen("ClickGUI".asPlainText()) {
     @Suppress("CognitiveComplexMethod")
     private fun advanceAnimations(dtSec: Float) {
         fun step(cur: Float, target: Float, sec: Float): Float {
+            // Must settle EXACTLY at the target. If cur == target the value is done;
+            // the old `if (target > cur) up else down` fell into the down branch at
+            // rest (cur == target == 1), dropping to 1-delta and bouncing back next
+            // frame — a permanent 1px shimmer under any fully-open group.
+            if (cur == target) return target
             val delta = dtSec / sec
-            return if (target > cur) (cur + delta).coerceAtMost(1f) else (cur - delta).coerceAtLeast(0f)
+            return if (target > cur) (cur + delta).coerceAtMost(target) else (cur - delta).coerceAtLeast(target)
         }
 
         for (key in hoverProgress.keys.toList()) {
@@ -827,10 +854,12 @@ class HellhitClickGuiScreen : Screen("ClickGUI".asPlainText()) {
 
         // resolve the content mode once; the pinned chrome and the body both need it
         val isThemes = key == THEMES_KEY
-        val picker = if (isThemes) null else openPicker[key]
-        val page = if (isThemes || picker != null) null else openPageModule(key)
+        val isSettings = key == SETTINGS_KEY
+        val special = isThemes || isSettings
+        val picker = if (special) null else openPicker[key]
+        val page = if (special || picker != null) null else openPageModule(key)
         var listGroups: List<ModuleGroup>? = null
-        if (!isThemes && picker == null && page == null) {
+        if (!special && picker == null && page == null) {
             Panels.byKey(key)?.let { spec ->
                 var groups = panelGroupsCache.getOrPut(key) {
                     Panels.groupsOf(spec, Panels.modulesOf(spec))
@@ -854,6 +883,7 @@ class HellhitClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         // regardless of scroll — only the body below them moves
         val pinnedH = when {
             isThemes -> 3f + TABS_H + 3f
+            isSettings -> 2f
             picker != null -> 2f + PAGE_HEAD_H + 4f + SET_ROW_H + 3f + TABS_H + 3f
             page != null -> 2f + PAGE_HEAD_H + 6f
             grouped -> 3f + TABS_H + 3f
@@ -946,7 +976,11 @@ class HellhitClickGuiScreen : Screen("ClickGUI".asPlainText()) {
     private fun drawPanelHeader(ctx: GuiGraphicsExtractor, key: String, x: Float, y: Float, w: Float) {
         val cy = y + HEAD_H / 2f
         val title = key
-        val iconTag = if (key == THEMES_KEY) "hellhit/palette" else (Panels.byKey(key)?.iconTag ?: "hellhit/utility")
+        val iconTag = when (key) {
+            THEMES_KEY -> "hellhit/palette"
+            SETTINGS_KEY -> "hellhit/gear"
+            else -> Panels.byKey(key)?.iconTag ?: "hellhit/utility"
+        }
         val titleW = textWidth(WatermarkFont.BRAND, title, FONT_TITLE)
         val iconSize = 7.5f
         val blockW = iconSize + 3f + titleW
@@ -994,6 +1028,7 @@ class HellhitClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         x: Float, w: Float, mx: Float, my: Float,
     ): Float = when {
         key == THEMES_KEY -> layoutThemesBody(null, x, 0f, w, mx, my)
+        key == SETTINGS_KEY -> layoutSettings(null, GlobalManager, x, 0f, w, mx, my)
         picker != null -> layoutPickerRows(null, key, picker, x, 0f, w, mx, my)
         page != null -> layoutPageBody(null, page, x, 0f, w, mx, my)
         listGroups != null -> layoutModuleList(null, key, listGroups, x, 0f, w, mx, my)
@@ -1012,6 +1047,7 @@ class HellhitClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         try {
             when {
                 key == THEMES_KEY -> layoutThemesBody(ctx, x, y, w, mx, my)
+                key == SETTINGS_KEY -> layoutSettings(ctx, GlobalManager, x, y, w, mx, my)
                 picker != null -> layoutPickerRows(ctx, key, picker, x, y, w, mx, my)
                 // NOTE: bodies draw with no sliding offsets. Text glyphs are pixel-snapped,
                 // so a sub-unit slide re-snaps every frame and reads as jitter, not motion.
@@ -1043,7 +1079,7 @@ class HellhitClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         if (value == searchQuery) return
         searchQuery = value
         for (key in panelOrder) {
-            if (key != THEMES_KEY && openPicker[key] == null && openModulePage[key] == null) {
+            if (key != THEMES_KEY && key != SETTINGS_KEY && openPicker[key] == null && openModulePage[key] == null) {
                 contentFade[key] = minOf(contentFade[key] ?: 1f, 0.55f)
             }
         }
@@ -2008,43 +2044,211 @@ class HellhitClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         return y + h
     }
 
+    /** HSV state kept while a picker is open, so hue survives at s=0 / v=0. */
+    private fun hsvOf(value: Value<Color4b>): FloatArray = colorHsv.getOrPut(value) {
+        val c = value.get()
+        Color.RGBtoHSB(c.r, c.g, c.b, null)
+    }
+
+    @Suppress("LongMethod")
     private fun drawColorRow(
         ctx: GuiGraphicsExtractor?, value: Value<Color4b>,
         x: Float, y: Float, w: Float,
     ): Float {
         val h = SET_ROW_H
+        val open = value in openDropdowns
+        val t = easeInOutCubic(dropdownProgress[value] ?: 0f)
+        val cur = value.get()
+
         if (ctx != null && rowVisible(y, h)) {
             val cy = y + h / 2f
             drawTextCentered(
                 ctx, WatermarkFont.TEXT,
                 clipText(WatermarkFont.TEXT, value.name, FONT_SET, w * 0.45f), x + 1f, cy, FONT_SET, Palette.desc,
             )
-            val cur = value.get()
             val fieldKey = "color:${System.identityHashCode(value)}"
             val editing = focusedFieldKey == fieldKey
             val hex = "#%02X%02X%02X".format(cur.r, cur.g, cur.b)
             val display = if (editing) editBuffer + CARET else hex
             val tw = textWidth(WatermarkFont.TEXT, display, FONT_CTRL)
-            // swatch
-            val sw = 7f
+            // swatch (opens the picker); alpha shown as a checker-free flat tint over black
+            val sw = 8f
             val sx = x + w - sw - 1f
-            ctx.drawRoundedRect(sx, cy - sw / 2f, sx + sw, cy + sw / 2f, 2f, cur.with(a = 255), Palette.hairline, 1f)
+            val swatchBorder = watchColor("csw:$fieldKey", if (open) accent else Palette.hairline)
+            ctx.drawRoundedRect(sx, cy - sw / 2f, sx + sw, cy + sw / 2f, 2f, cur.with(a = 255), swatchBorder, 1f)
             drawTextCentered(
                 ctx, WatermarkFont.TEXT, display, sx - tw - 3f, cy, FONT_CTRL,
                 if (editing) Palette.white else Palette.textOff,
             )
+            // whole row (minus swatch) edits hex; the swatch toggles the picker
             addHit(x, y, x + w, y + h) { button ->
                 if (button == 0) {
                     beginKeyedEdit(fieldKey, hex.removePrefix("#")) { text ->
-                        parseHexColor(text, cur.a)?.let { value.set(it) }
+                        parseHexColor(text, value.get().a)?.let { value.set(it) }
                     }
                     true
                 } else {
                     false
                 }
             }
+            addHit(sx - 2f, y, x + w, y + h) { button ->
+                if (button == 0 || button == 1) {
+                    if (!openDropdowns.add(value)) {
+                        openDropdowns.remove(value)
+                    } else {
+                        colorHsv.remove(value) // re-sync from the live colour
+                    }
+                    commitEdit()
+                    true
+                } else {
+                    false
+                }
+            }
         }
-        return y + h
+
+        var yEnd = y + h
+        if (open || t > 0.001f) {
+            yEnd = drawColorPickerBody(ctx, value, x, y + h, w, t)
+        }
+        return yEnd
+    }
+
+    /** The expanding HSV + alpha picker body, sized for the Hellhit panel. */
+    @Suppress("LongMethod")
+    private fun drawColorPickerBody(
+        ctx: GuiGraphicsExtractor?, value: Value<Color4b>,
+        x: Float, yTop: Float, w: Float, t: Float,
+    ): Float {
+        val svH = 42f
+        val barH = 7f
+        val bodyTop = yTop + SET_GAP
+        val svTop = bodyTop
+        val hueTop = svTop + svH + SET_GAP
+        val alphaTop = hueTop + barH + SET_GAP
+        val fullH = (alphaTop + barH) - yTop
+        val shownH = fullH * t
+
+        if (ctx == null || shownH <= 1f) {
+            return yTop + shownH
+        }
+
+        val cx0 = floor(toRealX(x).toDouble())
+        val cy0 = floor(toRealY(yTop).toDouble())
+        val clip = ScreenRectangle(
+            cx0.toInt(), cy0.toInt(),
+            (ceil(toRealX(x + w).toDouble()) - cx0).toInt(),
+            (ceil(toRealY(yTop + shownH).toDouble()) - cy0).toInt().coerceAtLeast(1),
+        )
+        ctx.scissorStack.push(clip)
+        val prevClip = clipBottomForHits
+        clipBottomForHits = minOf(clipBottomForHits, yTop + shownH)
+        try {
+            val state = hsvOf(value)
+            val cur = value.get()
+
+            // saturation / value area
+            drawSvArea(ctx, x, svTop, w, svH, state[0])
+            val knobX = x + state[1] * w
+            val knobY = svTop + (1f - state[2]) * svH
+            ctx.drawCircle(knobX.coerceIn(x + 2f, x + w - 2f), knobY.coerceIn(svTop + 2f, svTop + svH - 2f), 2.9f) {
+                Palette.white.argb
+            }
+            ctx.drawCircle(knobX.coerceIn(x + 2f, x + w - 2f), knobY.coerceIn(svTop + 2f, svTop + svH - 2f), 1.8f) {
+                Color4b(cur.r, cur.g, cur.b, 255).argb
+            }
+            addHit(x, svTop, x + w, svTop + svH) { button ->
+                if (button == 0) {
+                    pointerDrag = { vmx, vmy ->
+                        val st = hsvOf(value)
+                        st[1] = ((vmx - x) / w).coerceIn(0f, 1f)
+                        st[2] = (1f - (vmy - svTop) / svH).coerceIn(0f, 1f)
+                        value.set(Color4b.ofHSB(st[0], st[1], st[2], value.get().a / 255f))
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+
+            // hue bar
+            drawHueBar(ctx, x, hueTop, w, barH)
+            val hueX = (x + state[0] * w).coerceIn(x + 2f, x + w - 2f)
+            ctx.drawCircle(hueX, hueTop + barH / 2f, 3f) { Palette.white.argb }
+            ctx.drawCircle(hueX, hueTop + barH / 2f, 1.9f) { Color4b.ofHSB(state[0], 1f, 1f).argb }
+            addHit(x, hueTop, x + w, hueTop + barH) { button ->
+                if (button == 0) {
+                    pointerDrag = { vmx, _ ->
+                        val st = hsvOf(value)
+                        st[0] = ((vmx - x) / w).coerceIn(0f, 0.9999f)
+                        value.set(Color4b.ofHSB(st[0], st[1], st[2], value.get().a / 255f))
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+
+            // alpha bar
+            drawAlphaBar(ctx, x, alphaTop, w, barH, cur)
+            val aX = (x + (cur.a / 255f) * w).coerceIn(x + 2f, x + w - 2f)
+            ctx.drawCircle(aX, alphaTop + barH / 2f, 3f) { Palette.white.argb }
+            ctx.drawCircle(aX, alphaTop + barH / 2f, 1.9f) { cur.with(a = 255).argb }
+            addHit(x, alphaTop, x + w, alphaTop + barH) { button ->
+                if (button == 0) {
+                    pointerDrag = { vmx, _ ->
+                        val a = (((vmx - x) / w).coerceIn(0f, 1f) * 255f).roundToInt()
+                        if (a != value.get().a) value.set(value.get().with(a = a))
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+        } finally {
+            clipBottomForHits = prevClip
+            ctx.scissorStack.pop()
+        }
+        return yTop + shownH
+    }
+
+    /** Smooth saturation (x) / brightness (y) gradient at [hue]. */
+    private fun drawSvArea(ctx: GuiGraphicsExtractor, x: Float, y: Float, w: Float, h: Float, hue: Float) {
+        val cols = 12
+        val rows = 6
+        ctx.drawCustomElement(bounds = ctx.getBoundsXYWH(x, y, w, h)) { pose ->
+            for (row in 0 until rows) {
+                for (col in 0 until cols) {
+                    val x0 = x + w * col / cols
+                    val x1 = x + w * (col + 1) / cols
+                    val y0 = y + h * row / rows
+                    val y1 = y + h * (row + 1) / rows
+                    val s0 = col.toFloat() / cols
+                    val s1 = (col + 1f) / cols
+                    val v0 = 1f - row.toFloat() / rows
+                    val v1 = 1f - (row + 1f) / rows
+                    addVertexWith2DPose(pose, x0, y0).setColor(Color4b.ofHSB(hue, s0, v0).argb)
+                    addVertexWith2DPose(pose, x0, y1).setColor(Color4b.ofHSB(hue, s0, v1).argb)
+                    addVertexWith2DPose(pose, x1, y1).setColor(Color4b.ofHSB(hue, s1, v1).argb)
+                    addVertexWith2DPose(pose, x1, y0).setColor(Color4b.ofHSB(hue, s1, v0).argb)
+                }
+            }
+        }
+        ctx.drawRoundedRect(x, y, x + w, y + h, R_CTRL, null, Palette.hairline, 1f)
+    }
+
+    private fun drawHueBar(ctx: GuiGraphicsExtractor, x: Float, y: Float, w: Float, h: Float) {
+        ctx.drawSweepRoundedRect(x, y, x + w, y + h, h / 2f, columns = 24) { fraction ->
+            Color4b.ofHSB(fraction.coerceAtMost(0.999f), 1f, 1f).argb
+        }
+        ctx.drawRoundedRect(x, y, x + w, y + h, h / 2f, null, Palette.hairline, 1f)
+    }
+
+    private fun drawAlphaBar(ctx: GuiGraphicsExtractor, x: Float, y: Float, w: Float, h: Float, color: Color4b) {
+        ctx.drawRoundedRect(x, y, x + w, y + h, h / 2f, Palette.well, null)
+        ctx.drawSweepRoundedRect(x + 1f, y + 1f, x + w - 1f, y + h - 1f, (h - 2f) / 2f, columns = 16) { fraction ->
+            color.with(a = (fraction * 255f).toInt().coerceIn(0, 255)).argb
+        }
+        ctx.drawRoundedRect(x, y, x + w, y + h, h / 2f, null, Palette.hairline, 1f)
     }
 
     private fun parseHexColor(text: String, keepAlpha: Int): Color4b? {
@@ -2550,7 +2754,7 @@ class HellhitClickGuiScreen : Screen("ClickGUI".asPlainText()) {
 
     override fun mouseClicked(click: MouseButtonEvent, doubled: Boolean): Boolean {
         if (isClosing) return true
-        if (activeSlider != null || panelDrag != null) return true
+        if (activeSlider != null || panelDrag != null || pointerDrag != null) return true
 
         pendingBind?.let { bind ->
             bind.set(bind.get().copy(boundKey = InputConstants.Type.MOUSE.getOrCreate(click.button())))
@@ -2581,6 +2785,7 @@ class HellhitClickGuiScreen : Screen("ClickGUI".asPlainText()) {
     override fun mouseReleased(click: MouseButtonEvent): Boolean {
         if (click.button() == 0) {
             activeSlider = null
+            pointerDrag = null
             panelDrag = null
             HellhitClickGuiSettings.flushDirty()
         }
@@ -2589,6 +2794,10 @@ class HellhitClickGuiScreen : Screen("ClickGUI".asPlainText()) {
 
     override fun mouseDragged(click: MouseButtonEvent, offsetX: Double, offsetY: Double): Boolean {
         if (click.button() == 0) {
+            pointerDrag?.let { drag ->
+                drag(toVirtualX(click.x.toFloat()), toVirtualY(click.y.toFloat()))
+                return true
+            }
             activeSlider?.let { slider ->
                 val vx = toVirtualX(click.x.toFloat())
                 slider.update(((vx - slider.trackX) / slider.trackW).coerceIn(0f, 1f))
@@ -2623,6 +2832,30 @@ class HellhitClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         return true
     }
 
+    /**
+     * Scrolls the panel under the cursor by [delta]; if none is hovered, the first
+     * scrollable panel. Used by the arrow / page keys (keyboard scrolling).
+     */
+    private fun scrollHovered(delta: Float) {
+        fun apply(key: String, frame: PanelFrame) {
+            scrollTargetMap[key] = ((scrollTargetMap[key] ?: 0f) + delta).coerceIn(0f, frame.maxScroll)
+        }
+        for (key in panelOrder.asReversed()) {
+            val frame = panelFrames[key] ?: continue
+            if (mxNow >= frame.x && mxNow <= frame.x + frame.w && myNow >= frame.y && myNow <= frame.y + frame.h) {
+                apply(key, frame)
+                return
+            }
+        }
+        for (key in panelOrder.asReversed()) {
+            val frame = panelFrames[key] ?: continue
+            if (frame.maxScroll > 0f) {
+                apply(key, frame)
+                return
+            }
+        }
+    }
+
     @Suppress("ReturnCount", "CognitiveComplexMethod", "LongMethod")
     override fun keyPressed(input: KeyEvent): Boolean {
         if (isClosing) return true
@@ -2649,9 +2882,18 @@ class HellhitClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             return true
         }
 
+        // arrow / page keys scroll the panel under the cursor, like the mouse wheel
+        when (key) {
+            GLFW.GLFW_KEY_UP -> { scrollHovered(-28f); return true }
+            GLFW.GLFW_KEY_DOWN -> { scrollHovered(28f); return true }
+            GLFW.GLFW_KEY_PAGE_UP -> { scrollHovered(-210f); return true }
+            GLFW.GLFW_KEY_PAGE_DOWN -> { scrollHovered(210f); return true }
+        }
+
         if (focusedFieldKey != null) {
             when (key) {
-                GLFW.GLFW_KEY_BACKSPACE -> if (editBuffer.isNotEmpty()) editBuffer = editBuffer.dropLast(1)
+                GLFW.GLFW_KEY_BACKSPACE ->
+                    editBuffer = if (isCtrlDown()) deleteWordBackward(editBuffer) else editBuffer.dropLast(1)
                 GLFW.GLFW_KEY_ENTER -> commitEdit()
                 GLFW.GLFW_KEY_ESCAPE -> cancelEdit()
             }
@@ -2662,7 +2904,7 @@ class HellhitClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             when (key) {
                 GLFW.GLFW_KEY_BACKSPACE -> {
                     val cur = pickerSearch[panel] ?: ""
-                    if (cur.isNotEmpty()) pickerSearch[panel] = cur.dropLast(1)
+                    pickerSearch[panel] = if (isCtrlDown()) deleteWordBackward(cur) else cur.dropLast(1)
                 }
                 GLFW.GLFW_KEY_ESCAPE -> searchFocusPanel = null
                 GLFW.GLFW_KEY_ENTER -> searchFocusPanel = null
@@ -2680,7 +2922,8 @@ class HellhitClickGuiScreen : Screen("ClickGUI".asPlainText()) {
 
         if (searchActive) {
             when (key) {
-                GLFW.GLFW_KEY_BACKSPACE -> if (searchQuery.isNotEmpty()) setSearchQuery(searchQuery.dropLast(1))
+                GLFW.GLFW_KEY_BACKSPACE ->
+                    setSearchQuery(if (isCtrlDown()) deleteWordBackward(searchQuery) else searchQuery.dropLast(1))
                 GLFW.GLFW_KEY_ESCAPE -> {
                     setSearchQuery("")
                     searchActive = false
@@ -2740,6 +2983,17 @@ class HellhitClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         val window = mc.window
         return InputConstants.isKeyDown(window, GLFW.GLFW_KEY_LEFT_CONTROL) ||
             InputConstants.isKeyDown(window, GLFW.GLFW_KEY_RIGHT_CONTROL)
+    }
+
+    /**
+     * Windows-style Ctrl+Backspace: drop the trailing run of non-word chars, then the
+     * word before it — so `mc.hypixel.net` deletes to `mc.hypixel.`, then `mc.`, ...
+     */
+    private fun deleteWordBackward(s: String): String {
+        var i = s.length
+        while (i > 0 && !s[i - 1].isLetterOrDigit()) i--
+        while (i > 0 && s[i - 1].isLetterOrDigit()) i--
+        return s.substring(0, i)
     }
 
     private val keyNameCache = HashMap<InputConstants.Key, String>()

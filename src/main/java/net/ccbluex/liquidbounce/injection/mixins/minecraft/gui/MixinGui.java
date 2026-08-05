@@ -99,7 +99,8 @@ public abstract class MixinGui {
      */
     @Inject(method = "extractEffects", at = @At("HEAD"), cancellable = true)
     private void hud2$hideVanillaEffects(GuiGraphicsExtractor context, DeltaTracker tickCounter, CallbackInfo ci) {
-        if (net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud2.shouldHideVanillaEffects()) {
+        if (net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud2.shouldHideVanillaEffects()
+                || net.ccbluex.liquidbounce.features.module.modules.render.ModuleHellhitHud.shouldHideVanillaEffects()) {
             ci.cancel();
         }
     }

@@ -40,6 +40,8 @@ object CommandClient : Command.Factory {
             .subcommand(CommandClientIntegrationSubcommand.integrationCommand())
             .subcommand(CommandClientLanguageSubcommand.languageCommand())
             .subcommand(CommandClientThemeSubcommand.themeCommand())
+            .subcommand(CommandClientInterfaceSubcommand.interfaceCommand())
+            .subcommand(CommandClientReconnectSubcommand.reconnectCommand())
             .subcommand(CommandClientAppearanceSubcommand.appearanceCommand())
             .subcommand(CommandClientPrefixSubcommand.prefixCommand())
             .subcommand(CommandClientDestructSubcommand.destructCommand())

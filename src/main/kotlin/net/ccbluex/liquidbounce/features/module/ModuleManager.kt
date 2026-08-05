@@ -124,7 +124,6 @@ import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleItemScroller
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleMacros
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleMiddleClickAction
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleNotifier
-import net.ccbluex.liquidbounce.features.module.modules.misc.clonerecorder.ModuleCloneRecorder
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModulePerfLog
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModulePvpHelper
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModulePacketLogger
@@ -134,6 +133,7 @@ import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleTeams
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleTextFieldProtect
 import net.ccbluex.liquidbounce.features.module.modules.misc.antibot.ModuleAntiBot
 import net.ccbluex.liquidbounce.features.module.modules.misc.betterchat.ModuleBetterChat
+import net.ccbluex.liquidbounce.features.module.modules.misc.clonerecorder.ModuleCloneRecorder
 import net.ccbluex.liquidbounce.features.module.modules.misc.debugrecorder.ModuleDebugRecorder
 import net.ccbluex.liquidbounce.features.module.modules.misc.nameprotect.ModuleNameProtect
 import net.ccbluex.liquidbounce.features.module.modules.misc.reporthelper.ModuleReportHelper
@@ -258,6 +258,7 @@ import net.ccbluex.liquidbounce.features.module.modules.render.ModuleStorageESP
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleTNTTimer
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleTracers
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleTrueSight
+import net.ccbluex.liquidbounce.features.module.modules.render.ModuleHellhitHud
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud2
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleVoidESP
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleXRay
@@ -584,7 +585,6 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleNameProtect,
             ModuleTextFieldProtect,
             ModuleNotifier,
-            ModuleCloneRecorder,
             ModulePerfLog,
             ModulePvpHelper,
             ModuleSpammer,
@@ -599,6 +599,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleFlagCheck,
             ModulePacketLogger,
             ModuleDebugRecorder,
+            ModuleCloneRecorder,
             ModuleAntiCheatDetect,
             ModuleEasyPearl,
             ModuleCrystalOptimizer,
@@ -731,6 +732,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleTrueSight,
             ModuleVoidESP,
             ModuleHud2,
+            ModuleHellhitHud,
             ModuleXRay,
             ModuleDebug,
             ModuleZoom,

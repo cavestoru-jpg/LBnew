@@ -322,33 +322,16 @@
   "liquidbounce.command.autodisable.subcommand.remove.result.moduleNotPresent": "Module \"%s\" is not present.",
   "liquidbounce.command.autodisable.subcommand.remove.result.moduleRemoved": "Module \"%s\" has been removed.",
 
-  "liquidbounce.command.models.subcommand.create.description": "Creates a new DL model.",
-  "liquidbounce.command.models.subcommand.create.result.modelExists": "Model %s already exists.",
-  "liquidbounce.command.models.subcommand.create.result.trainingStart": "Starting training for model %s...",
-  "liquidbounce.command.models.subcommand.create.result.samplesLoaded": "Loaded %s samples in %s.",
-  "liquidbounce.command.models.subcommand.create.result.noSamples": "You currently have no samples. Use [DebugRecorder's Combat or CombatTrainer] to record some.",
-  "liquidbounce.command.models.subcommand.create.result.preparedData": "Prepared dataset in %s.",
-  "liquidbounce.command.models.subcommand.create.result.trainingEnd": "Model %s trained and saved successfully in %s.",
-  "liquidbounce.command.models.subcommand.create.result.trainingFailed": "Training failed with error: %s",
-  "liquidbounce.command.models.subcommand.create.result.invalidName": "Invalid model name. Model name must be alphanumeric and contain no spaces.",
-
-  "liquidbounce.command.models.subcommand.improve.description": "Improves a DL model.",
-  "liquidbounce.command.models.subcommand.improve.result.modelNotFound": "Model %s not found.",
-  "liquidbounce.command.models.subcommand.improve.result.trainingStart": "Starting training for model %s...",
-  "liquidbounce.command.models.subcommand.improve.result.noSamples": "No samples found for model %s.",
-  "liquidbounce.command.models.subcommand.improve.result.samplesLoaded": "Loaded %s samples in %s.",
-  "liquidbounce.command.models.subcommand.improve.result.preparedData": "Prepared dataset in %s.",
-  "liquidbounce.command.models.subcommand.improve.result.trainingEnd": "Model %s trained and saved successfully in %s.",
-  "liquidbounce.command.models.subcommand.improve.result.trainingFailed": "Training failed with error: %s",
-
-  "liquidbounce.command.models.subcommand.reload.description": "Reloads all DL models from disk.",
-  "liquidbounce.command.models.subcommand.reload.result.modelsReloaded": "Models reloaded.",
-
-  "liquidbounce.command.models.subcommand.delete.description": "Deletes a DL model.",
-  "liquidbounce.command.models.subcommand.delete.result.modelNotFound": "Model %s not found.",
-  "liquidbounce.command.models.subcommand.delete.result.modelDeleted": "Model %s deleted.",
-
-  "liquidbounce.command.models.subcommand.browse.description": "Opens the DL models directory.",
+  "liquidbounce.command.clone.description": "Trains and inspects aim clones learned from your own recorded aim.",
+  "liquidbounce.command.clone.subcommand.train.description": "Trains a new clone from a recorded profile.",
+  "liquidbounce.command.clone.subcommand.improve.description": "Continues training an existing clone.",
+  "liquidbounce.command.clone.subcommand.eval.description": "Checks whether a classifier can tell the clone from you.",
+  "liquidbounce.command.clone.subcommand.evalmode.description": "Checks whether a classifier can tell an aim smoother from you.",
+  "liquidbounce.command.clone.subcommand.info.description": "Prints what a clone was trained on.",
+  "liquidbounce.command.clone.subcommand.list.description": "Lists clones and recorded profiles.",
+  "liquidbounce.command.clone.subcommand.delete.description": "Deletes a clone.",
+  "liquidbounce.command.clone.subcommand.reload.description": "Reloads all clones from disk.",
+  "liquidbounce.command.clone.subcommand.browse.description": "Opens the clone and dataset directories.",
 
   "liquidbounce.command.marketplace.description": "Manage marketplace items and interact with the LiquidBounce marketplace.",
 
@@ -426,7 +409,8 @@
   "liquidbounce.command.marketplace.error.updateFailed": "Failed to update item #%s: %s",
 
   "liquidbounce.unsupportedDeepLearning": "The AI engine has not been initialized. Your system might not be supported.",
-  "liquidbounce.rotationSystem.angleSmooth.ai.fallback": "Therefore falling back to %s angle smoothing.",
+  "liquidbounce.rotationSystem.angleSmooth.clone.noModel": "No aim clone selected. Record a profile with [CloneRecorder], then run .clone train.",
+  "liquidbounce.rotationSystem.angleSmooth.clone.fallback": "Therefore falling back to %s angle smoothing.",
 
   "liquidbounce.commandManager.commandExecuting": "Command \"%s\" is already executing, please wait...",
   "liquidbounce.commandManager.commandNotExecutable": "Command \"%s\" is not executable.",

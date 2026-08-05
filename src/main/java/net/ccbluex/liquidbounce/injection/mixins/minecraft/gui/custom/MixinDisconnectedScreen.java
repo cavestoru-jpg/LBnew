@@ -21,6 +21,7 @@ package net.ccbluex.liquidbounce.injection.mixins.minecraft.gui.custom;
 
 import net.ccbluex.liquidbounce.features.misc.HideAppearance;
 import net.ccbluex.liquidbounce.injection.mixins.minecraft.gui.MixinScreen;
+import net.ccbluex.liquidbounce.integration.screen.ReconnectActions;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.screens.DisconnectedScreen;
 import net.minecraft.client.gui.screens.Screen;
@@ -52,6 +53,12 @@ public abstract class MixinDisconnectedScreen extends MixinScreen {
     @Unique
     private Button disconnectButton;
 
+    @Unique
+    private Button reconnectButton;
+
+    @Unique
+    private Button reconnectAltButton;
+
     @Inject(method = "init", at = @At("HEAD"))
     private void injectButtons(final CallbackInfo callback) {
         if (HideAppearance.INSTANCE.isHidingNow()) {
@@ -70,6 +77,21 @@ public abstract class MixinDisconnectedScreen extends MixinScreen {
                 Button.builder(TO_TITLE, button -> this.minecraft.setScreen(new TitleScreen()))
         ).bounds(x, y, 120, 20).build();
         addRenderableWidget(disconnectButton);
+
+        // Reconnect to the last server, optionally on a fresh random cracked alt
+        if (ReconnectActions.canReconnect()) {
+            reconnectButton = Button.builder(
+                    Component.literal("Reconnect"),
+                    button -> ReconnectActions.reconnect()
+            ).bounds(20, this.height - 55, 120, 20).build();
+            addRenderableWidget(reconnectButton);
+
+            reconnectAltButton = Button.builder(
+                    Component.literal("Reconnect with alt"),
+                    button -> ReconnectActions.reconnectWithRandomAlt()
+            ).bounds(20, this.height - 30, 120, 20).build();
+            addRenderableWidget(reconnectAltButton);
+        }
     }
 
     @Inject(method = "repositionElements", at = @At("HEAD"))
@@ -79,6 +101,12 @@ public abstract class MixinDisconnectedScreen extends MixinScreen {
             int x = this.width - 140;
             int y = this.height - 30;
             disconnectButton.setPosition(x, y);
+        }
+        if (reconnectButton != null) {
+            reconnectButton.setPosition(20, this.height - 55);
+        }
+        if (reconnectAltButton != null) {
+            reconnectAltButton.setPosition(20, this.height - 30);
         }
     }
 

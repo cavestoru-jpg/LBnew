@@ -2419,6 +2419,7 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
         private val scale by float("Scale", 1f, 0.5f..3f)
         private val showHearts by boolean("Hearts", true)
         private val showFood by boolean("Food", true)
+        private val showSaturation by boolean("Saturation", true)
         private val showXp by boolean("Experience", true)
         private val showAir by boolean("Air", true)
         private val showItemName by boolean("ItemName", true)
@@ -2801,6 +2802,40 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
                             )
                         }
                         ctx.pose().popMatrix()
+                    }
+                }
+
+                // Saturation: a thin AppleSkin-style line along the bottom of the food row,
+                // right-aligned and draining right→left like hunger. A dark 1px shadow keeps
+                // it legible over the bright drumsticks; the line yellows normally and turns
+                // olive under the Hunger effect (which drains saturation).
+                if (showFood && showSaturation) {
+                    val saturation = player.foodData.saturationLevel.coerceIn(0f, 20f)
+                    if (saturation > 0.05f) {
+                        val hunger = player.hasEffect(net.minecraft.world.effect.MobEffects.HUNGER)
+                        val satW = saturation * (HEART_STEP / 2f)
+                        val xr = ROW_WIDTH - 1f
+                        val xl = xr - satW
+                        val yb = STATS_Y + HEART_SIZE.toFloat()
+                        val lineColor = if (hunger) 0xF0C8B44C.toInt() else 0xF0FFF2A8.toInt()
+                        ctx.guiRenderState.addGuiElement(
+                            WatermarkGuiElement(
+                                RenderPipelines.GUI,
+                                TextureSetup.noTexture(),
+                                Matrix3x2f(ctx.pose()),
+                                ctx.scissorStack.peek(),
+                                ctx.watermarkBounds(xl - 1f, yb - 3f, xr + 1f, yb + 1f),
+                            ) { pose ->
+                                val shadow = buildContour(xl, yb - 2f, xr, yb, 0f, 0f)
+                                emitFill(shadow, (xl + xr) * 0.5f, yb - 1f) { vx, vy ->
+                                    addVertexWith2DPose(pose, vx, vy).setColor(0xB0000000.toInt())
+                                }
+                                val line = buildContour(xl, yb - 2f, xr, yb - 1f, 0f, 0f)
+                                emitFill(line, (xl + xr) * 0.5f, yb - 1.5f) { vx, vy ->
+                                    addVertexWith2DPose(pose, vx, vy).setColor(lineColor)
+                                }
+                            }
+                        )
                     }
                 }
 

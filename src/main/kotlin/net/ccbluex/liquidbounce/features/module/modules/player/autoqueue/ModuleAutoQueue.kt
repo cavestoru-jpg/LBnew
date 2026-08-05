@@ -51,11 +51,8 @@ object ModuleAutoQueue : ClientModule("AutoQueue", ModuleCategories.PLAYER, alia
 
     private enum class PauseCondition(override val tag: String) : Tagged, BooleanSupplier {
         CLICK_GUI_OPEN("ClickGuiOpen") {
-            override fun getAsBoolean(): Boolean {
-                val screen = mc.screen
-                return screen is CustomSharedMinecraftScreen && screen.screenType == CustomScreenType.CLICK_GUI ||
-                    screen is CustomStandaloneMinecraftScreen && screen.screenType == CustomScreenType.CLICK_GUI
-            }
+            override fun getAsBoolean(): Boolean =
+                net.ccbluex.liquidbounce.features.module.modules.render.ModuleClickGui.isClickGuiScreen(mc.screen)
         },
         CHAT_SCREEN_OPEN("ChatScreenOpen") {
             override fun getAsBoolean() = mc.screen is ChatScreen

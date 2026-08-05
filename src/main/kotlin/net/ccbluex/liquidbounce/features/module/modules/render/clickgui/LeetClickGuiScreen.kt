@@ -116,7 +116,13 @@ import kotlin.math.roundToInt
  * (see [guiSettingCard]): the icon-style rows pair a lavender live icon + dimmed category
  * name with a fixed-width style dropdown whose option list previews every style's icon.
  */
-class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
+class LeetClickGuiScreen :
+    Screen("ClickGUI".asPlainText()),
+    net.ccbluex.liquidbounce.integration.screen.NativeClientScreen,
+    ClickGuiSearchAware {
+
+    override val isSearchFocused: Boolean get() = searchFocused
+
 
     // - Theme -
     private object Theme {
@@ -3727,6 +3733,23 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
 
     private fun maxScroll(): Float = (contentHeight - (viewBottom - viewTop)).coerceAtLeast(0f)
 
+    private fun isCtrlDown(): Boolean {
+        val window = mc.window
+        return InputConstants.isKeyDown(window, GLFW.GLFW_KEY_LEFT_CONTROL) ||
+            InputConstants.isKeyDown(window, GLFW.GLFW_KEY_RIGHT_CONTROL)
+    }
+
+    /**
+     * Windows-style Ctrl+Backspace: drop the trailing run of non-word chars, then the
+     * word before it — so `mc.hypixel.net` deletes to `mc.hypixel.`, then `mc.`, ...
+     */
+    private fun deleteWordBackward(s: String): String {
+        var i = s.length
+        while (i > 0 && !s[i - 1].isLetterOrDigit()) i--
+        while (i > 0 && s[i - 1].isLetterOrDigit()) i--
+        return s.substring(0, i)
+    }
+
     override fun keyPressed(input: KeyEvent): Boolean {
         if (isClosing) return true
         val key = input.key
@@ -3755,10 +3778,19 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
             return true
         }
 
+        // arrow / page keys scroll the module pane, like the mouse wheel
+        when (key) {
+            GLFW.GLFW_KEY_UP -> { scrollTarget = (scrollTarget - 28f).coerceIn(0f, maxScroll()); return true }
+            GLFW.GLFW_KEY_DOWN -> { scrollTarget = (scrollTarget + 28f).coerceIn(0f, maxScroll()); return true }
+            GLFW.GLFW_KEY_PAGE_UP -> { scrollTarget = (scrollTarget - 210f).coerceIn(0f, maxScroll()); return true }
+            GLFW.GLFW_KEY_PAGE_DOWN -> { scrollTarget = (scrollTarget + 210f).coerceIn(0f, maxScroll()); return true }
+        }
+
         // text field editing (buffer-based; commit on Enter, cancel on Escape)
         if (focusedFieldKey != null) {
             when (key) {
-                GLFW.GLFW_KEY_BACKSPACE -> if (editBuffer.isNotEmpty()) editBuffer = editBuffer.dropLast(1)
+                GLFW.GLFW_KEY_BACKSPACE ->
+                    editBuffer = if (isCtrlDown()) deleteWordBackward(editBuffer) else editBuffer.dropLast(1)
                 GLFW.GLFW_KEY_ENTER -> commitEdit()
                 GLFW.GLFW_KEY_ESCAPE -> cancelEdit()
             }
@@ -3769,7 +3801,7 @@ class LeetClickGuiScreen : Screen("ClickGUI".asPlainText()) {
         if (searchFocused) {
             when (key) {
                 GLFW.GLFW_KEY_BACKSPACE -> {
-                    if (searchQuery.isNotEmpty()) searchQuery = searchQuery.dropLast(1)
+                    searchQuery = if (isCtrlDown()) deleteWordBackward(searchQuery) else searchQuery.dropLast(1)
                     return true
                 }
                 GLFW.GLFW_KEY_ESCAPE -> {

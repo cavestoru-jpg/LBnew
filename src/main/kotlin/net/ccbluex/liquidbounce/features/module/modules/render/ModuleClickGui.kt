@@ -35,6 +35,7 @@ import net.ccbluex.liquidbounce.event.waitSeconds
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.ModuleManager
+import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.ClickGuiSearchAware
 import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.HellhitClickGuiScreen
 import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.LeetClickGuiScreen
 import net.ccbluex.liquidbounce.integration.interop.protocol.rest.v1.game.isTyping
@@ -88,13 +89,23 @@ object ModuleClickGui :
         EventManager.callEvent(ClickGuiValueChangeEvent(this))
     }
 
+    /** Whether [screen] is ANY of the client's ClickGUI screens (browser or native). */
+    fun isClickGuiScreen(screen: net.minecraft.client.gui.screens.Screen?): Boolean =
+        screen is CustomSharedMinecraftScreen && screen.screenType == CustomScreenType.CLICK_GUI ||
+            screen is CustomStandaloneMinecraftScreen && screen.screenType == CustomScreenType.CLICK_GUI ||
+            screen is LeetClickGuiScreen ||
+            screen is HellhitClickGuiScreen
+
     val isInSearchBar: Boolean
         get() {
+            val screen = mc.screen
+            // native GUIs report their search focus directly
+            if (screen is ClickGuiSearchAware && screen.isSearchFocused) {
+                return true
+            }
             if (!isTyping) {
                 return false
             }
-
-            val screen = mc.screen ?: return false
             return screen is CustomSharedMinecraftScreen && screen.screenType == CustomScreenType.CLICK_GUI ||
                 screen is CustomStandaloneMinecraftScreen && screen.screenType == CustomScreenType.CLICK_GUI
         }

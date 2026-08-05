@@ -36,11 +36,15 @@ import net.ccbluex.liquidbounce.features.misc.HideAppearance
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleClickGui
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud
 import net.ccbluex.liquidbounce.integration.backend.BrowserBackendManager
+import net.ccbluex.liquidbounce.integration.backend.isBrowserDisabled
 import net.ccbluex.liquidbounce.integration.backend.browser.Browser
 import net.ccbluex.liquidbounce.integration.backend.browser.BrowserState
 import net.ccbluex.liquidbounce.integration.backend.browser.GlobalBrowserSettings
 import net.ccbluex.liquidbounce.integration.backend.browser.IntegrationBrowserSettings
 import net.ccbluex.liquidbounce.integration.interop.ClientInteropServer
+import net.ccbluex.liquidbounce.integration.screen.native.InterfaceMode
+import net.ccbluex.liquidbounce.integration.screen.native.InterfaceSettings
+import net.ccbluex.liquidbounce.integration.screen.native.NativeScreens
 import net.ccbluex.liquidbounce.integration.screen.impl.CustomSharedMinecraftScreen
 import net.ccbluex.liquidbounce.integration.screen.impl.CustomStandaloneMinecraftScreen
 import net.ccbluex.liquidbounce.integration.screen.impl.InternetExplorerScreen
@@ -264,7 +268,9 @@ object ScreenManager : EventListener {
 
     @Suppress("unused")
     private val fpsLimitHandler = handler<FpsLimitEvent> { event ->
-        if (this.mainBrowser == null || !browserSettings.syncGameFps || !isClientScreen(mc.screen)) {
+        if (this.mainBrowser == null || !browserSettings.syncGameFps || !isClientScreen(mc.screen) ||
+            mc.screen is NativeClientScreen
+        ) {
             return@handler
         }
 
@@ -315,7 +321,7 @@ object ScreenManager : EventListener {
             }
         }
 
-        if (screen is CustomSharedMinecraftScreen) {
+        if (screen is CustomSharedMinecraftScreen || screen is NativeClientScreen) {
             return false
         }
 
@@ -331,11 +337,42 @@ object ScreenManager : EventListener {
     /**
      * @return should cancel the minecraft screen
      */
+    @Suppress("ReturnCount")
     private fun handleCurrentMinecraftScreen(minecraftScreen: Screen): Boolean {
         val customScreenType = CustomScreenType.recognize(minecraftScreen)
         if (customScreenType == null) {
             closeScreen()
             return false
+        }
+
+        when (InterfaceSettings.effectiveMode) {
+            InterfaceMode.NATIVE -> {
+                val replacement = NativeScreens.replacementFor(customScreenType, minecraftScreen)
+                return if (replacement != null) {
+                    mc.setScreen(replacement)
+                    true
+                } else {
+                    closeScreen()
+                    false
+                }
+            }
+            InterfaceMode.VANILLA -> {
+                closeScreen()
+                return false
+            }
+            InterfaceMode.BROWSER -> {
+                // Browser path is only valid when the browser can actually render.
+                // Previously a disabled browser with a live interop produced BLANK
+                // menus (screens swapped, nothing drawn) — degrade to vanilla instead.
+                if (ClientInteropServer.isSkipping ||
+                    isBrowserDisabled ||
+                    InterfaceSettings.browserUnavailable
+                ) {
+                    closeScreen()
+                    return false
+                }
+                // fall through to the theme routing below
+            }
         }
 
         val name = customScreenType.routeName
@@ -376,5 +413,6 @@ object ScreenManager : EventListener {
     fun isClientScreen(screen: Screen?) = screen is CustomSharedMinecraftScreen
         || screen is CustomStandaloneMinecraftScreen
         || screen is InternetExplorerScreen
+        || screen is NativeClientScreen
 
 }
