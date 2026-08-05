@@ -121,6 +121,7 @@
     "minecraft.render.blockentity.MixinBeaconRenderer",
     "minecraft.render.blockentity.MixinSpawnerRenderer",
     "minecraft.render.MixinCamera",
+    "minecraft.render.MixinProjection",
     "minecraft.render.MixinEnchantTableRenderer",
     "minecraft.render.MixinEndCrystalModel",
     "minecraft.render.MixinEntityHitboxDebugRenderer",
