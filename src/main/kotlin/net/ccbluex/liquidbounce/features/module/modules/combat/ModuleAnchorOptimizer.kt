@@ -250,6 +250,19 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
     /** Tick of the last emitted SetCarriedItem — vanilla resolves the hotbar once per tick. */
     private var lastSwapTick = Int.MIN_VALUE
 
+    /**
+     * Our own tick clock, because `player.tickCount` is NOT one.
+     *
+     * That field is the age of the player ENTITY, and the entity is rebuilt on respawn, on a
+     * dimension change and on reconnect — at which point it restarts near zero while any tick number
+     * we stored is still in the thousands. Everything scheduled against it then sits in a future
+     * that has already passed: the module reports "waiting 1199 ticks" and never acts again.
+     *
+     * This counter only ever moves forward for as long as the module is enabled, so a schedule made
+     * against it stays meaningful across all three.
+     */
+    private var clock = 0
+
     private val rotationTracker = RotationConvergenceTracker()
 
     /**
@@ -275,6 +288,7 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
     override fun onEnabled() {
         rotationTracker.reset()
         resetSequence()
+        clock = 0
         nextActionTick = Int.MIN_VALUE
         lastSwapTick = Int.MIN_VALUE
         // Everything standing around at enable time is "already there", never freshly placed: with
@@ -307,6 +321,8 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
 
     @Suppress("unused")
     private val rotationUpdateHandler = handler<RotationUpdateEvent> { _ ->
+        clock++
+
         // Must sample at tick HEAD, before this tick's rotation is applied and sent.
         rotationTracker.update()
 
@@ -322,7 +338,7 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         // GrimSnap needs a runway to walk the aim in over; a freshly spotted anchor has none,
         // so the first interaction on it is armed SnapTime into the future.
         if (anchor != activeAnchor && rotations.rotationTiming == GRIM_SNAP) {
-            nextActionTick = maxOf(nextActionTick, player.tickCount + rotations.snapTicks)
+            nextActionTick = maxOf(nextActionTick, clock + rotations.snapTicks)
         }
         activeAnchor = anchor
 
@@ -336,8 +352,8 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
             )
         }
 
-        if (player.tickCount < nextActionTick) {
-            debug("waiting ${nextActionTick - player.tickCount}t before the next action")
+        if (clock < nextActionTick) {
+            debug("waiting ${nextActionTick - clock}t before the next action")
             queueRestoreIfOwed()
             return@handler
         }
@@ -349,7 +365,7 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
 
     /** Ticks until the schedule allows the next interaction; 0 once it is due. Read by GrimSnap. */
     internal fun ticksUntilAction(): Int =
-        (nextActionTick - (mc.player?.tickCount ?: 0)).coerceAtLeast(0)
+        (nextActionTick - clock).coerceAtLeast(0)
 
     /**
      * Whether the silent aim is fed to [RotationManager] this tick.
@@ -535,7 +551,7 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         // the tick budget is spent even when the interaction turns out to be a no-op. Pacing on the
         // ATTEMPT rather than on the success is what keeps a rejected interaction from becoming a
         // once-per-tick packet loop.
-        nextActionTick = player.tickCount + actionDelay.random().coerceAtLeast(1)
+        nextActionTick = clock + actionDelay.random().coerceAtLeast(1)
 
         val result = interaction.useItemOn(player, InteractionHand.MAIN_HAND, hitResult)
         if (!result.consumesAction()) {
@@ -847,9 +863,9 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
             pendingSwapBack = null
             return true
         }
-        if (player.tickCount == lastSwapTick) return false
+        if (clock == lastSwapTick) return false
 
-        lastSwapTick = player.tickCount
+        lastSwapTick = clock
         player.inventory.selectedSlot = slot
         interaction.ensureHasSentCarriedItem()
         pendingSwapBack = null

@@ -125,6 +125,12 @@ object ModuleDiveBomb : ClientModule("DiveBomb", ModuleCategories.PLAYER) {
     private var savedSlot = -1
     private var lastSwapTick = Int.MIN_VALUE
 
+    /**
+     * Own tick clock; `player.tickCount` restarts near zero on respawn, dimension change and
+     * reconnect, which would leave the one-swap-per-tick cap comparing against a stale number.
+     */
+    private var clock = 0
+
     private var instantPhase: InstantPhase? = null
     private var instantTicks = 0
     private var restoreOffhand = false
@@ -157,6 +163,8 @@ object ModuleDiveBomb : ClientModule("DiveBomb", ModuleCategories.PLAYER) {
 
     @Suppress("unused")
     private val tickHandler = handler<RotationUpdateEvent> { _ ->
+        clock++
+
         if (mc.screen != null) {
             return@handler
         }
@@ -349,9 +357,9 @@ object ModuleDiveBomb : ClientModule("DiveBomb", ModuleCategories.PLAYER) {
     private fun swapTo(slot: Int): Boolean {
         if (slot !in 0..8) return false
         if (player.inventory.selectedSlot == slot) return true
-        if (player.tickCount == lastSwapTick) return false
+        if (clock == lastSwapTick) return false
 
-        lastSwapTick = player.tickCount
+        lastSwapTick = clock
         player.inventory.selectedSlot = slot
         interaction.ensureHasSentCarriedItem()
         return true

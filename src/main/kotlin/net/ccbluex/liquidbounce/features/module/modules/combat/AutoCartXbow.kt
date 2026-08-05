@@ -122,6 +122,13 @@ private var lastSwapTick = Int.MIN_VALUE
 /** Tick the rail placement was seen on — the zero point every Debug timing is measured from. */
 private var triggerTick = -1
 
+/**
+ * Own tick clock. `player.tickCount` is the age of the player ENTITY and restarts near zero on
+ * respawn, dimension change and reconnect, which would leave the one-swap-per-tick cap comparing
+ * against a stale number and the Debug timings printing nonsense.
+ */
+private var clock = 0
+
 internal val xbowActive: Boolean get() = active
 
 private const val PENDING_TIMEOUT_TICKS = 10
@@ -154,13 +161,13 @@ internal fun ModuleAutoCart.xbowOnRailPlace(hitResult: BlockHitResult, hand: Int
     }
 
     debug("rail queued at ${placePos.toShortString()}")
-    triggerTick = player.tickCount
+    triggerTick = clock
     pendingRail = placePos.immutable()
     pendingTicks = 0
 }
 
 /** Ticks since the rail went down. The whole point of the Debug timings is to check this budget. */
-private fun elapsed(): Int = if (triggerTick < 0) -1 else player.tickCount - triggerTick
+private fun elapsed(): Int = if (triggerTick < 0) -1 else clock - triggerTick
 
 /** Chat trace for the silent gates; costs nothing while [Xbow.debug] is off. */
 private fun ModuleAutoCart.debug(message: String) {
@@ -172,6 +179,8 @@ private fun ModuleAutoCart.debug(message: String) {
 // ── Tick (RotationUpdateEvent — before RotationManager.update, before the movement packet) ──
 
 internal fun ModuleAutoCart.xbowTick() {
+    clock++
+
     if (!active) {
         awaitPendingRail()
         if (!active) return
@@ -414,6 +423,7 @@ internal fun xbowReset() {
     pendingRail = null
     pendingTicks = 0
     lastSwapTick = Int.MIN_VALUE
+    clock = 0
     xbowFinish()
 }
 
@@ -612,7 +622,7 @@ private fun ModuleAutoCart.aimAt(point: Vec3) {
 private fun swapTo(slot: Int): Boolean {
     if (slot !in 0..8) return false
     if (player.inventory.selectedSlot == slot) return true
-    val tick = player.tickCount
+    val tick = clock
     if (tick == lastSwapTick) return false
 
     lastSwapTick = tick
