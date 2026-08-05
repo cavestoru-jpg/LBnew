@@ -199,6 +199,7 @@ import net.ccbluex.liquidbounce.features.module.modules.player.ModuleAutoGap
 import net.ccbluex.liquidbounce.features.module.modules.player.ModuleItemBind
 import net.ccbluex.liquidbounce.features.module.modules.player.ModuleReplenish
 import net.ccbluex.liquidbounce.features.module.modules.player.ModuleSmartEat
+import net.ccbluex.liquidbounce.features.module.modules.player.ModuleDiveBomb
 import net.ccbluex.liquidbounce.features.module.modules.player.antivoid.ModuleAntiVoid
 import net.ccbluex.liquidbounce.features.module.modules.player.autobuff.ModuleAutoBuff
 import net.ccbluex.liquidbounce.features.module.modules.player.autoqueue.ModuleAutoQueue
@@ -667,6 +668,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleNoSlotSet,
             ModuleReach,
             ModuleAutoQueue,
+            ModuleDiveBomb,
             ModuleSmartEat,
             ModuleAutoGap,
             ModuleItemBind,
