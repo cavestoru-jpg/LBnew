@@ -124,6 +124,7 @@ import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleItemScroller
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleMacros
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleMiddleClickAction
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleNotifier
+import net.ccbluex.liquidbounce.features.module.modules.misc.ModulePerfLog
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModulePvpHelper
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModulePacketLogger
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleSpammer
@@ -582,6 +583,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleNameProtect,
             ModuleTextFieldProtect,
             ModuleNotifier,
+            ModulePerfLog,
             ModulePvpHelper,
             ModuleSpammer,
             ModuleAutoAccount,
