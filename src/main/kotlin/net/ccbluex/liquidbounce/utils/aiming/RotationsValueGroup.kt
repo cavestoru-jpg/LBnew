@@ -26,10 +26,9 @@ import net.ccbluex.liquidbounce.utils.aiming.features.MovementCorrection
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.FailRotationProcessor
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.JitterRotationProcessor
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.ShortStopRotationProcessor
+import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.AngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.AccelerationAngleSmooth
-import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.AiAngleSmooth
-import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.ChaoticAngleSmooth
-import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.HumanAngleSmooth
+import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.CloneAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.InterpolationAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.LinearAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.MultipointAngleSmooth
@@ -56,21 +55,36 @@ open class RotationsValueGroup(
             SigmoidAngleSmooth(it),
             interpolationAngleSmooth,
             AccelerationAngleSmooth(it),
-            HumanAngleSmooth(it),
-            ChaoticAngleSmooth(it),
             NaturalAngleSmooth(it),
             MultipointAngleSmooth(it),
-            if (combatSpecific) AiAngleSmooth(it, interpolationAngleSmooth ?: linearAngleSmooth) else null
+            if (combatSpecific) CloneAngleSmooth(it) else null
         ).toTypedArray()
     }
 
     /**
      * True when the active smoother wants a randomized (fanned) aim anchor rather than the single
-     * deterministic best point — currently Human, Chaotic and Natural.
-     * See [AngleSmooth.prefersFannedAimPoint].
+     * deterministic best point. See [AngleSmooth.prefersFannedAimPoint] for which modes ask for it
+     * and why Clone deliberately does not.
      */
     val prefersFannedAimPoint: Boolean
         get() = angleSmooth.activeMode.prefersFannedAimPoint
+
+    /**
+     * The smoother currently driving this config. Exposed so a clicker can ask a learned smoother
+     * whether the player would swing on this tick.
+     */
+    val activeAngleSmooth: AngleSmooth
+        get() = angleSmooth.activeMode
+
+    /**
+     * Every smoother this config offers, in the order the menu lists them, whether selected or not.
+     *
+     * The list above is where smoothers are enumerated and there is no second place that knows
+     * about all of them, so anything that has to work over the whole set — a tool that scores each
+     * one, a menu that describes them — has to read it from an instance.
+     */
+    val angleSmoothModes: List<AngleSmooth>
+        get() = angleSmooth.modes
 
     private val shortStop = if (combatSpecific) tree(ShortStopRotationProcessor(owner)) else null
     private val fail = if (combatSpecific) tree(FailRotationProcessor(owner)) else null
@@ -88,12 +102,16 @@ open class RotationsValueGroup(
     ) = RotationTarget(
         rotation,
         entity,
-        listOfNotNull(
-            angleSmooth.activeMode,
-            fail?.takeIf { it.running },
-            shortStop?.takeIf { it.running },
-            jitter?.takeIf { it.running }
-        ),
+        if (angleSmooth.activeMode.suppressesPostProcessors) {
+            listOf(angleSmooth.activeMode)
+        } else {
+            listOfNotNull(
+                angleSmooth.activeMode,
+                fail?.takeIf { it.running },
+                shortStop?.takeIf { it.running },
+                jitter?.takeIf { it.running }
+            )
+        },
         ticksUntilReset,
         resetThreshold,
         considerInventory,

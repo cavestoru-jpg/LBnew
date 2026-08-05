@@ -170,8 +170,19 @@ open class Clicker<T>(
      * Clicks [cps] times per call (tick). If the cooldown is not passed, it will not click.
      * [block] should return true if the click was successful. Otherwise, it will not count as a click.
      */
+    /**
+     * When set, this many clicks are executed instead of the scheduled count.
+     *
+     * Exists so a learned click policy can be the source of truth for a tick rather than being
+     * intersected with the schedule: overriding only [isClickTick] left `click` still reading the
+     * plan, so a decision could be suppressed by it but never created, and one decision could turn
+     * into two attacks under a burst pattern.
+     */
+    protected open val clickAmountOverride: Int?
+        get() = null
+
     fun click(block: () -> Boolean) {
-        val clicks = getClickAmount()
+        val clicks = clickAmountOverride ?: getClickAmount()
 
         debugParameter("Current Clicks") { clicks }
         debugParameter("Peek Clicks") { clickArray.get(1) }
@@ -202,7 +213,7 @@ open class Clicker<T>(
      * This uses the same gating logic as [click] before invoking [block].
      */
     fun canExecuteClickNow(): Boolean {
-        if (getClickAmount() <= 0) {
+        if ((clickAmountOverride ?: getClickAmount()) <= 0) {
             return false
         }
 

@@ -38,11 +38,30 @@ abstract class AngleSmooth(
 
     /**
      * Whether this smoother wants a *fanned* (randomized) aim anchor instead of the single
-     * deterministic best point. Strong humanizers (Human, Chaotic) move the crosshair so
-     * convincingly that a fixed per-click anchor becomes their weakest tell — the click target
-     * is identical every time for the same geometry. Returning true makes KillAura pick a random
-     * spot from the few closest valid points each click, killing that determinism while keeping
-     * misses low (picks stay visible, in-range, near the current rotation).
+     * deterministic best point. A smoother that moves the crosshair convincingly makes a fixed
+     * per-click anchor its weakest tell — the click target is identical every time for the same
+     * geometry. Returning true makes KillAura pick a random spot from the few closest valid points
+     * each click, killing that determinism while keeping misses low (picks stay visible, in-range,
+     * near the current rotation).
      */
     open val prefersFannedAimPoint: Boolean get() = false
+
+    /**
+     * Whether the humanization processors (Fail, ShortStop, Jitter) should be left out of the
+     * chain. True only for smoothers whose output is already a complete, self-consistent movement —
+     * layering hand-made deviations on top of a learned distribution replaces the thing that made
+     * it convincing with a signature of its own.
+     */
+    open val suppressesPostProcessors: Boolean get() = false
+
+    /**
+     * Whether the point this smoother aims at comes from
+     * [net.ccbluex.liquidbounce.utils.aiming.RotationTarget.entity] rather than from the target
+     * rotation it is handed.
+     *
+     * True only where the smoother has its own idea of what to look at and overrides the caller's.
+     * That makes it impossible to drive over anything but a live entity — hand it recorded
+     * geometry and it will aim at whatever entity happens to be in the target instead.
+     */
+    open val derivesTargetFromEntity: Boolean get() = false
 }

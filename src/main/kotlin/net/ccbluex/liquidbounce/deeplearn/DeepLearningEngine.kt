@@ -49,6 +49,13 @@ object DeepLearningEngine {
         mkdirs()
     }
 
+    /**
+     * Recorded aim profiles, one sub-folder per profile name.
+     */
+    val datasetsFolder = deepLearningFolder.resolve("datasets").apply {
+        mkdirs()
+    }
+
     init {
         System.setProperty("DJL_CACHE_DIR", djlCacheFolder.absolutePath)
         System.setProperty("ENGINE_CACHE_DIR", enginesCacheFolder.absolutePath)
@@ -60,8 +67,6 @@ object DeepLearningEngine {
         System.setProperty("DJL_DEFAULT_ENGINE", "PyTorch")
         // Enforce CPU pytorch flavor (CUDA often conflicts with NVIDIA CUDA and is too large for our use case)
         System.setProperty("PYTORCH_FLAVOR", "cpu")
-
-        ModelManager
     }
 
     @JvmStatic

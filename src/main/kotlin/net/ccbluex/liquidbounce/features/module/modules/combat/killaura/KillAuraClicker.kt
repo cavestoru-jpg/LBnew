@@ -37,6 +37,7 @@ import net.ccbluex.liquidbounce.utils.client.mc
 import net.ccbluex.liquidbounce.utils.client.network
 import net.ccbluex.liquidbounce.utils.client.player
 import net.ccbluex.liquidbounce.utils.network.send1_11_1OpenInventory
+import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.CloneAngleSmooth
 import net.ccbluex.liquidbounce.utils.network.sendCloseInventory
 import net.ccbluex.liquidbounce.utils.entity.PositionExtrapolation
 import net.ccbluex.liquidbounce.utils.entity.getBoundingBoxAt
@@ -52,8 +53,35 @@ object KillAuraClicker : Clicker<ModuleKillAura>(
     KillAuraClickerItemCooldown()
 ) {
 
+    /**
+     * When the Clone smoother is driving the aim it also decides the clicks, so that a swing
+     * happens *because* the crosshair arrived rather than because a scheduler said so. The
+     * pairing of the two is what a classifier checks; learned aim on top of a scheduled cadence
+     * leaves that pairing as bot-shaped as it ever was.
+     *
+     * Its decision only covers the current tick. Anything that asks about a future tick
+     * ([willClickAt], and through it the SNAP rotation gates and TickBase) still uses the
+     * scheduled plan, because the model cannot predict a tick it has not seen.
+     */
     override val isClickTick: Boolean
-        get() = super.isClickTick && (!VelocityReduce.running || VelocityReduce.remainingAttackCount == 0)
+        get() {
+            if (VelocityReduce.running && VelocityReduce.remainingAttackCount != 0) {
+                return false
+            }
+
+            val clone = KillAuraRotationsValueGroup.activeAngleSmooth as? CloneAngleSmooth
+            return clone?.attackDecisionThisTick ?: super.isClickTick
+        }
+
+    /**
+     * Exactly one swing when the clone asked for one, and none otherwise — rather than the
+     * schedule's count, which would both drop decisions on ticks the plan had marked empty and
+     * turn a single decision into a burst.
+     */
+    override val clickAmountOverride: Int?
+        get() = (KillAuraRotationsValueGroup.activeAngleSmooth as? CloneAngleSmooth)
+            ?.attackDecisionThisTick
+            ?.let { if (it) 1 else 0 }
 
     private class KillAuraClickerItemCooldown : ItemCooldown() {
 

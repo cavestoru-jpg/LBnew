@@ -1,0 +1,125 @@
+/*
+ * This file is part of LiquidBounce (https://github.com/CCBlueX/LiquidBounce)
+ *
+ * Copyright (c) 2015 - 2026 CCBlueX
+ *
+ * LiquidBounce is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * LiquidBounce is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with LiquidBounce. If not, see <https://www.gnu.org/licenses/>.
+ */
+package net.ccbluex.liquidbounce.deeplearn.clone.data
+
+import com.google.gson.annotations.SerializedName
+import net.ccbluex.liquidbounce.config.gson.util.readJson
+import net.ccbluex.liquidbounce.deeplearn.DeepLearningEngine.datasetsFolder
+import java.io.File
+
+/**
+ * An unbroken run of recorded ticks.
+ *
+ * A sequence is the training unit: the model is recurrent, so ticks are only meaningful next to
+ * the ticks they actually followed. Anything that breaks the continuity of the player's hand on
+ * the mouse — a world change, an opened screen, a sensitivity change, the bot taking over the
+ * rotation — ends the current sequence and starts a new one rather than being papered over.
+ *
+ * [gcd] is stored per sequence because it is what converts the integer [AimTick.dx] counts back
+ * into degrees, and it changes whenever the player changes their sensitivity.
+ */
+@JvmRecord
+data class AimSequence(
+    @SerializedName("v")
+    val version: Int,
+    @SerializedName("prof")
+    val profile: String,
+    @SerializedName("g")
+    val gcd: Double,
+    @SerializedName("sens")
+    val sensitivity: Double,
+    @SerializedName("ts")
+    val timestamp: Long,
+    @SerializedName("t")
+    val ticks: List<AimTick>
+) {
+
+    /**
+     * Share of ticks where an enemy was tracked. The rest is approach, disengage and idle — real
+     * behaviour, but not what the clone is deployed for, so a profile dominated by it trains a
+     * model on the wrong regime.
+     */
+    val targetFraction: Float
+        get() = if (ticks.isEmpty()) 0f else ticks.count { it.hasTarget }.toFloat() / ticks.size
+
+    companion object {
+        /**
+         * Bump whenever [AimTick] or the recording convention changes in a way that makes older
+         * dumps mean something different. Mismatched sequences are dropped at load rather than
+         * silently trained on.
+         */
+        const val VERSION = 4
+
+        /**
+         * Shortest sequence worth keeping: one whole training window.
+         *
+         * Was 24 on the false reasoning that the warmup sits outside the window — it is inside it.
+         * Anything shorter produced zero training windows while still being counted in the loaded
+         * tick total and folded into the normalization and coverage statistics, so a profile of
+         * many short fights reported data that trained nothing.
+         */
+        const val MIN_LENGTH = 64
+
+        fun folderOf(profile: String): File = datasetsFolder.resolve(profile)
+
+        fun profiles(): List<String> = datasetsFolder
+            .listFiles { file -> file.isDirectory }
+            ?.map { it.name }
+            ?.sorted()
+            ?: emptyList()
+
+        /**
+         * What a profile actually yielded, including what had to be thrown away.
+         *
+         * Discards are reported rather than swallowed: a recording made before a schema change
+         * describes a different world than the current features do, and silently training on
+         * three quarters of a profile is the kind of thing that surfaces as a mysteriously poor
+         * model hours later.
+         */
+        class ParseResult(
+            val sequences: List<AimSequence>,
+            /** Recorded by a build whose schema differs — older *or* newer. */
+            val wrongVersion: Int,
+            val tooShort: Int
+        )
+
+        fun parseDetailed(profile: String): ParseResult {
+            val folder = folderOf(profile)
+            if (!folder.isDirectory) {
+                return ParseResult(emptyList(), 0, 0)
+            }
+
+            val all = folder.listFiles { file -> file.isFile && file.extension == "json" }
+                ?.sortedBy { it.name }
+                ?.flatMap { file ->
+                    runCatching { file.readJson<List<AimSequence>>() }.getOrDefault(emptyList())
+                }
+                ?: emptyList()
+
+            val current = all.filter { it.version == VERSION }
+            return ParseResult(
+                sequences = current.filter { it.ticks.size >= MIN_LENGTH },
+                wrongVersion = all.size - current.size,
+                tooShort = current.count { it.ticks.size < MIN_LENGTH }
+            )
+        }
+
+        fun parse(profile: String): List<AimSequence> = parseDetailed(profile).sequences
+    }
+}

@@ -57,7 +57,7 @@ import kotlin.math.sqrt
  * one intuitive set of knobs ([baseTime]/[distanceScaling]/[targetWidth]) instead of an ω fighting
  * a separate angular cap.
  *
- * Unlike [HumanAngleSmooth] / [ChaoticAngleSmooth] the randomization is **its own**, not a
+ * Unlike the removed Human / Chaotic smoothers the randomization is **its own**, not a
  * perpendicular gaussian bulge or a per-tick sign-flip:
  *
  *  - **Sub-movements (waypoints).** A swing is decomposed Meyer-style into a large ballistic

@@ -56,9 +56,11 @@ import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug.debug
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug.debugParameter
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.renderEnvironmentForWorld
+import net.minecraft.world.InteractionHand
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.aiming.data.RotationWithVector
+import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.CloneAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.point.PointTracker
 import net.ccbluex.liquidbounce.utils.aiming.preference.LeastDifferencePreference
 import net.ccbluex.liquidbounce.utils.aiming.utils.raytraceBox
@@ -316,6 +318,51 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
     }
 
     /**
+     * Sends a swing the clone asked for but which cannot land.
+     *
+     * The aura only lets an attack packet through once its own raytrace says the crosshair is on
+     * the hitbox, so it never misses — and a swing that always connects is not a subtle tell but a
+     * recorded field: Shard 2.0 collects `raytrace_hit` and `raytrace_miss_distance` per attack. A
+     * person swings at air regularly, and the learned model reproduces *when* they do, because it
+     * was trained on every attack they made including the ones that whiffed.
+     *
+     * What goes out is what a human miss puts on the wire: the swing animation with no attack
+     * packet behind it. Only the Clone smoother reaches this — every other mode keeps the old
+     * behaviour untouched.
+     */
+    private fun swingCloneMiss(target: Entity) {
+        val clone = rotations.activeAngleSmooth as? CloneAngleSmooth ?: return
+        if (clone.attackDecisionThisTick != true) {
+            return
+        }
+
+        // Vanilla refuses to swing again for ten ticks after a miss, and every other clicker in
+        // the client reads the same global counter. Writing it without first honouring it turned
+        // this into an unbounded swing every tick the crosshair was off — a blatant signal in its
+        // own right, and it froze the schedulers of unrelated modules for as long as it lasted.
+        if (mc.missTime > 0) {
+            return
+        }
+
+        // The same guards `dealWithFakeSwing` applies. A swing while a container is open or an
+        // item is in use is not something a player produces, and it is exactly what the checks
+        // watching for interaction-while-busy are looking for.
+        if (mc.screen != null || player.isUsingItem) {
+            return
+        }
+        if (target.isRemoved || target !is LivingEntity || target.isDeadOrDying) {
+            return
+        }
+
+        KillAuraAutoBlock.makeSeemBlock()
+
+        if (interaction.hasMissTime()) {
+            mc.missTime = 10
+        }
+        player.swing(InteractionHand.MAIN_HAND)
+    }
+
+    /**
      * Target is not hittable this tick: reset the reaction delay, then either keep blocking while it
      * is merely within scan range, or unblock and optionally fake a swing.
      */
@@ -363,6 +410,7 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
         debugParameter("Is In Range") { isInRange }
 
         if (!isInRange) {
+            swingCloneMiss(target)
             handleOutOfRange(target)
             return
         }
