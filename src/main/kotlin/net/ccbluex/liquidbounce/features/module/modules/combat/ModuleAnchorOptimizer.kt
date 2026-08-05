@@ -37,6 +37,7 @@ import net.ccbluex.liquidbounce.utils.aiming.RotationManager
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.combat.autoanchor.AnchorAimSearch
 import net.ccbluex.liquidbounce.utils.combat.autoanchor.RotationConvergenceTracker
+import net.ccbluex.liquidbounce.utils.client.chat
 import net.ccbluex.liquidbounce.utils.combat.shouldBeAttacked
 import net.ccbluex.liquidbounce.utils.entity.getDamageFromExplosion
 import net.ccbluex.liquidbounce.utils.inventory.Slots
@@ -202,6 +203,29 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
 
     // ── Render ───────────────────────────────────────────────────────────────
 
+    /**
+     * Chat-prints the gate that stopped the sequence, throttled to once a second.
+     *
+     * There are about ten places this module can bail out of silently, and from the outside they all
+     * look identical: nothing happens. Without this, "it does not swap" cannot be told apart from
+     * "it never found an anchor" or "it never got past the raytrace".
+     */
+    private val debug by boolean("Debug", false)
+
+    private var lastDebugMs = 0L
+
+    private fun debug(message: String) {
+        if (!debug) {
+            return
+        }
+        val now = System.currentTimeMillis()
+        if (now - lastDebugMs < 1000L) {
+            return
+        }
+        lastDebugMs = now
+        chat("§8[AnchorOptimizer] §7$message", this)
+    }
+
     private val highlight by boolean("Highlight", true)
     private val fillColor by color("FillColor", Color4b(255, 70, 0, 90))
     private val outlineColor by color("OutlineColor", Color4b(255, 170, 60, 160))
@@ -286,8 +310,10 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         // Must sample at tick HEAD, before this tick's rotation is applied and sent.
         rotationTracker.update()
 
-        val anchor = if (canRun()) findBestAnchor() else null
+        val runnable = canRun()
+        val anchor = if (runnable) findBestAnchor() else null
         if (anchor == null) {
+            debug(if (runnable) "no usable anchor (${anchorsInRange()} in range)" else "paused: canRun() false")
             releaseSequence()
             queueRestoreIfOwed()
             return@handler
@@ -311,6 +337,7 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         }
 
         if (player.tickCount < nextActionTick) {
+            debug("waiting ${nextActionTick - player.tickCount}t before the next action")
             queueRestoreIfOwed()
             return@handler
         }
@@ -419,6 +446,7 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         // Grim RotationPlace / PositionPlace: the ray of the rotation the SERVER holds has to land
         // on the anchor. A half-converged aim or a wall in the way just skips this tick.
         val hitResult = readyHit(anchor) ?: run {
+            debug("raytrace: server rotation does not hit the anchor yet")
             if (spoofed) restoreRotationOnWire()
             return
         }
@@ -426,6 +454,7 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         // Grim DuplicateRotPlace: never interact on a tick whose rotation delta repeats the
         // previous interaction's delta.
         if (!rotationTracker.isDuplicateRotPlaceSafe(ROTATION_SETTLE_THRESHOLD)) {
+            debug("waiting for the rotation to settle (DuplicateRotPlace gate)")
             return
         }
 
@@ -452,6 +481,7 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         }
 
         val glowstoneSlot = Slots.Hotbar.findSlot(Items.GLOWSTONE)?.hotbarIndex ?: run {
+            debug("no glowstone in the hotbar")
             releaseSequence()
             return
         }
@@ -460,6 +490,7 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
             slotBeforeCharge = player.inventory.selectedSlot
         }
         if (!swapTo(glowstoneSlot) || player.mainHandItem.item !== Items.GLOWSTONE) {
+            debug("swap to glowstone slot $glowstoneSlot blocked (one swap per tick)")
             return
         }
 
@@ -478,6 +509,7 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
 
         // Guard against a stale inventory read: glowstone in hand would recharge, not detonate.
         if (!swapTo(slot) || isRespawnFuel(player.mainHandItem)) {
+            debug("swap to detonation slot $slot blocked")
             return
         }
 
@@ -525,6 +557,33 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
      * only block-state lookups; the expensive vanilla exposure raycast runs solely for positions
      * that actually hold an anchor.
      */
+    /**
+     * Raw count of anchor blocks in reach, ignoring every gate.
+     *
+     * Separating "there is no anchor at all" from "there is one but something rejected it" is the
+     * first fork in any diagnosis here, and the scan itself cannot report it — it returns a single
+     * winner and says nothing about what it threw away.
+     */
+    private fun anchorsInRange(): Int {
+        val eyePos = player.eyePosition
+        val maxDist = min(range.toDouble(), player.blockInteractionRange() - 0.05)
+        val r = ceil(maxDist).toInt()
+        val center = BlockPos.containing(eyePos)
+
+        var count = 0
+        for (x in -r..r) {
+            for (y in -r..r) {
+                for (z in -r..r) {
+                    val pos = center.offset(x, y, z)
+                    if (world.getBlockState(pos).block !== Blocks.RESPAWN_ANCHOR) continue
+                    if (AABB(pos).distanceToSqr(eyePos) > maxDist * maxDist) continue
+                    count++
+                }
+            }
+        }
+        return count
+    }
+
     private fun findBestAnchor(): BlockPos? {
         val eyePos = player.eyePosition
         val maxDist = min(range.toDouble(), player.blockInteractionRange() - 0.05)
