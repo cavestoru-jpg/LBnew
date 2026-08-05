@@ -38,7 +38,9 @@ import net.ccbluex.liquidbounce.render.drawGradientCircle
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.renderEnvironmentForWorld
 import net.ccbluex.liquidbounce.render.withPositionRelativeToCamera
+import net.ccbluex.liquidbounce.utils.client.chat
 import net.ccbluex.liquidbounce.utils.combat.TargetSelector
+import net.ccbluex.liquidbounce.utils.combat.shouldBeAttacked
 import net.ccbluex.liquidbounce.utils.entity.anyHorizontal
 import net.ccbluex.liquidbounce.utils.entity.horizontalSpeed
 import net.ccbluex.liquidbounce.utils.entity.initial
@@ -46,6 +48,7 @@ import net.ccbluex.liquidbounce.utils.entity.interpolateCurrentPosition
 import net.ccbluex.liquidbounce.utils.entity.untransformed
 import net.ccbluex.liquidbounce.utils.entity.withStrafe
 import net.ccbluex.liquidbounce.utils.entity.wouldFallIntoVoid
+import net.ccbluex.liquidbounce.utils.kotlin.EventPriorityConvention.CRITICAL_MODIFICATION
 import net.ccbluex.liquidbounce.utils.kotlin.EventPriorityConvention.MODEL_STATE
 import net.ccbluex.liquidbounce.utils.math.horizontalDistanceTo
 import net.ccbluex.liquidbounce.utils.movement.DirectionalInput
@@ -56,6 +59,7 @@ import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.entity.MoverType
 import net.minecraft.world.phys.Vec3
 import java.lang.Math.toDegrees
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.floor
@@ -74,6 +78,8 @@ object ModuleTargetStrafe : ClientModule("TargetStrafe", ModuleCategories.MOVEME
         val strafeVec: Vec3,
         val pointCoords: Vec3,
         val pointValid: Boolean,
+        /** Stand still: already at the wanted distance, so neither in nor out (see [Combo]). */
+        val hold: Boolean = false,
     )
 
     private val renderState = object {
@@ -107,6 +113,38 @@ object ModuleTargetStrafe : ClientModule("TargetStrafe", ModuleCategories.MOVEME
         ModuleKillAura.targetTracker.target
             ?: ModuleAimbot.targetTracker.target
             ?: targetSelector.targets().firstOrNull()
+            ?: comboTarget()
+
+    /**
+     * Target search for [Combo], which needs a wider net than the rest of the module.
+     *
+     * [targetSelector] validates candidates against the orbit `Range` — 2.95 by default — but Combo
+     * deliberately spends most of its cycle further out than that, at `RetreatRange`. Selecting
+     * through the orbit range alone means the target stops existing the moment we back off, so the
+     * module would either never start (standing beyond 2.95 with no KillAura target) or stall the
+     * instant the retreat carried it out of range. This looks out to the follow range instead.
+     */
+    private fun comboTarget(): LivingEntity? {
+        if (!Combo.enabled) {
+            return null
+        }
+
+        val reach = effectiveFollowRange.toDouble()
+        var best: LivingEntity? = null
+        var bestDistance = Double.MAX_VALUE
+
+        for (entity in world.entitiesForRendering()) {
+            if (entity !is LivingEntity || entity === player || entity.isRemoved) continue
+            if (!entity.shouldBeAttacked()) continue
+
+            val distance = player.position().horizontalDistanceTo(entity.position())
+            if (distance > reach || distance >= bestDistance) continue
+
+            bestDistance = distance
+            best = entity
+        }
+        return best
+    }
 
     private val requirementsMet
         get() = requirements.all { it.meets() }
@@ -119,8 +157,146 @@ object ModuleTargetStrafe : ClientModule("TargetStrafe", ModuleCategories.MOVEME
         }
 
         tree(Planner)
+        tree(Combo)
         tree(Visuals)
     }
+
+    /**
+     * Hit-and-run pacing, for 1.9+ combat.
+     *
+     * The base module orbits at a fixed radius, which is the 1.8 shape: you are always in reach
+     * because you can always swing. With an attack cooldown that is the wrong shape — for most of
+     * the cycle your weapon is not charged, so standing in your opponent's reach buys you nothing
+     * and costs you their hits. What good players do instead is move on the cooldown: sit out at
+     * distance while the weapon recharges, close in as it finishes, hit, and drift back out.
+     *
+     * That is purely a change of ORBIT RADIUS, which is why it lives here rather than in a module of
+     * its own — [computeDirectionVec] already turns the radius into a radial component
+     * (`distance - range`) on top of the tangential strafe, so swinging the radius with the cooldown
+     * produces the approach and the retreat for free, and the circling carries on underneath.
+     *
+     * Nothing here touches packets: the movement still comes out of [DirectionalInput] and vanilla
+     * physics, so the server sees ordinary key presses.
+     */
+    private object Combo : ToggleableValueGroup(ModuleTargetStrafe, "Combo", false) {
+        /** Radius held while the weapon is charged — inside your reach, ready to swing. */
+        val hitRange by float("HitRange", 2.6f, 0.0f..6.0f)
+
+        /** Radius backed off to while the weapon recharges — outside theirs, ideally. */
+        val retreatRange by float("RetreatRange", 4.2f, 0.0f..8.0f)
+
+        /**
+         * Attack strength (0..1) at which we commit to closing in.
+         *
+         * Not 1.0 on purpose: the approach has to be STARTED early enough to arrive on time. The gap
+         * is `retreatRange - hitRange` — about 1.6 blocks by default — which a sprint covers in
+         * roughly 6 ticks, against a ~12 tick sword cooldown. Committing just past half charge lands
+         * you at hit range about as the weapon finishes charging. Raise it to hang back longer,
+         * lower it to crowd more.
+         */
+        val commitCharge by float("CommitCharge", 0.55f, 0.0f..1.0f)
+
+        /**
+         * Half-width of the band around the wanted radius where we simply stand.
+         *
+         * Without it the radial term never settles: land within a few centimetres of the radius and
+         * the sign of `distance - range` flips every tick, so you would shuffle in and out on the
+         * spot. This is the "or nothing" of in / out / nothing.
+         */
+        val holdZone by float("HoldZone", 0.35f, 0.0f..2.0f)
+
+        /** Chat-prints the gate that stopped the plan, throttled to once a second. */
+        val debug by boolean("Debug", false)
+    }
+
+    private var lastDebugMs = 0L
+
+    /** Combo has several silent bail-outs; without this "nothing happens" is impossible to place. */
+    private fun comboDebug(message: String) {
+        if (!Combo.enabled || !Combo.debug) {
+            return
+        }
+        val now = System.currentTimeMillis()
+        if (now - lastDebugMs < 1000L) {
+            return
+        }
+        lastDebugMs = now
+        chat("§8[TargetStrafe] §7$message", this)
+    }
+
+    /**
+     * Combo walks the player itself.
+     *
+     * The rest of the module only ever REDIRECTS movement you were already making — both modes bail
+     * when no keys are held. That is wrong for a hit-and-run rhythm, where the whole point is that
+     * the approach and the retreat happen on the weapon's schedule rather than on yours: you should
+     * be able to hold nothing and still be carried in for the swing and back out afterwards.
+     *
+     * So this fills in the directional input when you are not steering, and only then — press a key
+     * and control returns to you immediately, with the normal redirect on top.
+     *
+     * It runs at [CRITICAL_MODIFICATION], ahead of the modes at [MODEL_STATE], so [InputMode] sees a
+     * moving input and treats it like any other. [MotionMode] gates on the RAW key state
+     * (`input.initial`, captured before this event) and so ignores what we inject — which is fine,
+     * because the movement then simply comes from vanilla physics acting on the input, the same as
+     * if the key were held.
+     *
+     * That is also what keeps it safe: nothing here fabricates velocity. The server sees key presses
+     * it could have received from a human, and the prediction resolves normally.
+     */
+    @Suppress("unused")
+    private val autoDriveHandler = handler<MovementInputEvent>(priority = CRITICAL_MODIFICATION) { event ->
+        if (!Combo.enabled || event.directionalInput.isMoving) {
+            return@handler
+        }
+
+        val plan = computeStrafePlan(
+            speed = player.horizontalSpeed.coerceAtLeast(COMBO_DRIVE_SPEED),
+            controlInput = DirectionalInput.NONE
+        ) ?: return@handler
+
+        // Holding inside the band means standing, which is already what an empty input says.
+        if (!plan.pointValid || plan.hold) {
+            return@handler
+        }
+
+        event.directionalInput = getDirectionalInputForDegrees(
+            directionalInput = DirectionalInput.NONE,
+            dgs = getDegreesRelativeToView(plan.strafeVec, player.yRot)
+        )
+    }
+
+    /**
+     * Nominal speed used while standing still. The radial term clamps the retreat at `-speed`
+     * ([computeDirectionVec]), so a literal zero would leave the player unable to start backing off
+     * at all — there would be nothing to clamp against.
+     */
+    private const val COMBO_DRIVE_SPEED = 0.1
+
+    /**
+     * Orbit radius for this tick: the plain Range, or the cooldown-driven one when [Combo] is on.
+     */
+    private fun currentOrbitRadius(): Float {
+        if (!Combo.enabled) {
+            return targetSelector.maxRange
+        }
+
+        // getAttackStrengthScale(0) is the charge as it stands this tick: 0 right after a swing,
+        // climbing to 1 when the weapon is ready again.
+        return if (player.getAttackStrengthScale(0f) >= Combo.commitCharge) {
+            Combo.hitRange
+        } else {
+            Combo.retreatRange
+        }
+    }
+
+    /**
+     * How far the target may be before we disengage. [Combo] has to be able to reach its retreat
+     * distance without the module dropping the target on the way out — otherwise it would let go
+     * mid-retreat and simply stop strafing.
+     */
+    private val effectiveFollowRange: Float
+        get() = if (Combo.enabled) maxOf(followRange, Combo.retreatRange) else followRange
 
     private object Visuals : ToggleableValueGroup(ModuleTargetStrafe, "Visuals", true) {
 
@@ -279,6 +455,13 @@ object ModuleTargetStrafe : ClientModule("TargetStrafe", ModuleCategories.MOVEME
                 return@handler
             }
 
+            // Hold: kill the horizontal motion but leave Y alone, so gravity still applies. This is
+            // the same end state as releasing the movement keys, which is always predictable.
+            if (strafePlan.hold) {
+                event.movement = event.movement.multiply(0.0, 1.0, 0.0)
+                return@handler
+            }
+
             // Perform the strafing movement
             if (hypixel && ModuleSpeed.running) {
                 val minSpeed = if (player.onGround()) {
@@ -331,6 +514,12 @@ object ModuleTargetStrafe : ClientModule("TargetStrafe", ModuleCategories.MOVEME
                 return@handler
             }
 
+            // Standing still is simply no keys — nothing exotic for the server to reconcile.
+            if (strafePlan.hold) {
+                event.directionalInput = DirectionalInput.NONE
+                return@handler
+            }
+
             val movementDegrees = getDegreesRelativeToView(strafePlan.strafeVec, player.yRot)
             event.directionalInput = getDirectionalInputForDegrees(
                 directionalInput = DirectionalInput.NONE,
@@ -345,12 +534,14 @@ object ModuleTargetStrafe : ClientModule("TargetStrafe", ModuleCategories.MOVEME
     @Suppress("CognitiveComplexMethod")
     private fun computeStrafePlan(speed: Double, controlInput: DirectionalInput): StrafePlan? {
         if (!requirementsMet) {
+            comboDebug("Requirements not met")
             renderState.reset()
             return null
         }
 
         // Get the target entity, requires a locked target
         val target = firstTarget() ?: run {
+            comboDebug("no target in reach")
             renderState.reset()
             return null
         }
@@ -360,7 +551,11 @@ object ModuleTargetStrafe : ClientModule("TargetStrafe", ModuleCategories.MOVEME
         val distance = playerPos.horizontalDistanceTo(targetPos)
 
         // return if we're too far
-        if (distance > followRange) {
+        if (distance > effectiveFollowRange) {
+            comboDebug(
+                "target %.1f away, past FollowRange %.1f"
+                    .format(java.util.Locale.ROOT, distance, effectiveFollowRange)
+            )
             renderState.reset()
             return null
         }
@@ -387,10 +582,11 @@ object ModuleTargetStrafe : ClientModule("TargetStrafe", ModuleCategories.MOVEME
                 strafeVec = strafeVec,
                 pointCoords = pointCoords,
                 pointValid = Planner.Validation.validatePoint(pointCoords),
+                hold = Combo.enabled && abs(distance - range) < Combo.holdZone,
             )
         }
 
-        var plan = createPlan(targetSelector.maxRange)
+        var plan = createPlan(currentOrbitRadius())
 
         if (!plan.pointValid) {
             if (!Planner.AdaptiveRange.enabled) {
@@ -433,6 +629,14 @@ object ModuleTargetStrafe : ClientModule("TargetStrafe", ModuleCategories.MOVEME
         val encirclement = maxOf(-speed, distance - range)
         val encirclementX = -sin(yaw) * encirclement
         val encirclementZ = cos(yaw) * encirclement
+
+        // Combo moves on a line through the target: in, out, or planted. The tangential term below
+        // is precisely what makes the orbit, so it is dropped rather than scaled — circling while
+        // trading is what the mode exists to stop.
+        if (Combo.enabled) {
+            return Vec3(encirclementX, 0.0, encirclementZ)
+        }
+
         val strafeX = -sin(strafeYaw) * speed * direction
         val strafeZ = cos(strafeYaw) * speed * direction
         return Vec3(encirclementX + strafeX, 0.0, encirclementZ + strafeZ)
