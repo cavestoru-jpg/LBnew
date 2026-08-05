@@ -67,41 +67,49 @@ build/deploy workflow changes.
 - Echo-module ports in `combat/` — see commit "faithfully re-port the seven
   echo modules" for the list.
 - `utils/aiming/features/processors/anglesmooth/impl/MultipointAngleSmooth.kt` —
-  custom rotation mode whose path IS the hitbox multipoint chain: raycast-
-  validated constellation (skeleton + N random interior points) → entry point →
-  ordered in-box sweep → edge-biased resting anchor. Speed is per-leg Fitts on
-  that leg's own angle (no global turn speed), smoothness is a jerk-limited
-  velocity state, and every emitted step is bent off the box by a radial
-  `Deviation.outward` + perpendicular `Deviation.perStep` (pulled back to stay
-  hittable while `KeepHittable` is on). Both deviation knobs are in ANGULAR
-  RADII OF THE HITBOX, not degrees — absolute degrees are useless here (a player
-  box spans ~11°x33° at 3 blocks and several times that at melee), which is why
-  the first version's sub-degree offsets never visibly left the box; `MaxAngle`
-  caps the result for point-blank. The deviation is spent INSIDE the attack
-  cooldown (`Deviation.Cooldown`, from `attackStrengthTicker /
-  currentItemAttackStrengthDelay`): full right after a hit, smoothstepped to zero
-  `ReturnTicks` before the weapon is ready, so aiming off the box never turns
-  into missing. Registered in `RotationsValueGroup`,
-  shows up in KillAura's AngleSmooth choices as "Multipoint". Invariants, do NOT
-  regress: the reset path (`rotationTarget.entity == null`) must stay free of
-  deviation and noise or `RotationManager` can never converge and release the
-  silent rotation; the chain is stored as box-relative proportions (absolute
-  points would stop tracking a moving target); rebuilds are rate-limited by
-  `MIN_REBUILD_TICKS` because each one raycasts the whole constellation; lead
-  and safety use RELATIVE velocity (target minus player). `Safety` keeps the
-  anchor off the silhouette of a moving box by requiring per-axis angular slack
-  (4 probes per candidate) — the slack MUST stay per-axis and capped at
-  `MAX_SLACK_FRACTION` of that axis' box radius, since a player box is ~3x
-  taller than wide and one shared motion-derived requirement rejects every
-  candidate horizontally; when nothing is safe it degrades to the most CENTRAL
-  point, never the edge-biased one. Speed randomization is non-stationary and
-  per-axis (`Identity`: session pace/axis balance + warmup-fatigue walk +
-  per-leg gains, plus `LegSkew`) — do NOT collapse it back to one shared pace,
-  that makes the trajectory a straight diagonal and the trace fit one fixed
-  distribution. `Shaping` (per-axis accel/decel knees), `Orbit` (Lissajous
-  aim-point wander, must keep the Safety slack) and `LowDeltaFilter` are ported
-  from Catlean's AdvanceRotation; `LowDeltaFilter.Replace` MUST stay below
-  `SETTLE_DEG` or the chain never counts as arrived.
+  rotation mode driven by the MEASURED statistics of one real player's aim
+  (11 470 recorded combat ticks at sensitivity 0.5, one mouse count = 0.15°), not
+  by a physics model. Per tick: a pause/movement state machine with heavy-tailed
+  dwell times (`P(L >= n) = n^-tail`) decides whether the hand moves at all, a
+  gain curve on the remaining angle sets the step (0.22 of the remainder while
+  wide, a ~1.3° plateau, 0.46 of it inside ~3° — the player commits instead of
+  asymptoting), a log-normal spread widens it, and small steps are sometimes
+  dropped so the measured DIP through 1-4 counts survives. Gain is further scaled
+  by distance (tenfold: 0.30 inside three blocks down to 0.03 at 6-7) and by the
+  attack cooldown (1.47× as the weapon returns), both measured.
+  **The step is a process with velocity, not an independent per-tick draw** — this
+  is the load-bearing part and the reason for the rewrite. Real aim autocorrelates
+  at 0.585 / 0.263 / 0.121 (yaw, lags 1-3) and reverses direction on 21.8 % of
+  ticks; a per-tick draw gives a flat ~0.29 and 10 %, and a discriminator separates
+  it on that alone (a boosted tree gave direction reversals 49 % of its importance
+  and the lag-1 terms another 23 %, while the already-matched step-size marginals
+  contributed almost nothing). The measured decay is FASTER than any single-pole
+  filter and at a constant ratio of 0.45, so the velocity is ARMA(1,1)
+  (`Momentum` 0.45, `Carry` 0.65) fed by alternating over/under submovements
+  (`StrokeRate`, `StrokeSwing`) — noise enters the intent, never the output, or it
+  breaks the correlation it is supposed to carry. Every default is a measured
+  number; the KDoc lists which statistic each reproduces.
+  Registered in `RotationsValueGroup`, shows up in KillAura's AngleSmooth choices
+  as "Multipoint". Invariants, do NOT regress: output is quantized to a whole
+  number of `RotationUtil.gcd` and returned `isNormalized = true` (a real mouse
+  cannot emit a fraction of a count, so `Rotation.normalize`'s sub-quantum dither
+  would be the tell) — which is also why it sets `suppressesPostProcessors`,
+  since Fail/ShortStop/Jitter would push the result back off the grid. On the
+  reset path (`rotationTarget.entity == null`) the pause length is capped, the
+  swing and the skip are OFF and only the component of the carried velocity that
+  closes the residual is let out, plus a movement tick always spends at least one
+  count — so the residual strictly decreases whatever the velocity state was when
+  the fight ended; without that `RotationManager` never reaches zero and the
+  silent rotation is never released.
+  Do NOT "improve" the tracking tightness: it looks loose because the player is
+  loose. Measured, the player's crosshair is within 3° of box centre on 2.1 % of
+  ticks, the view ray is inside the hitbox on 44.5 % of melee ticks, and the aim
+  LAGS the target by 3 ticks (~150 ms visuomotor latency — cross-correlation
+  minimum at k = −3, rising monotonically toward the target's future). Predictive
+  lead is a tell in the opposite direction. The pre-rewrite version scored better
+  on hitbox-hit only because its clamp could not overshoot, so it parked on the
+  target — which is exactly the tell being removed, and it showed up
+  independently in all three statistics.
 
 ## Project
 
@@ -133,10 +141,15 @@ support `&&`; chain with `;` or `if ($?) { ... }`.
 - `compileKotlin` alone does **NOT** process resources (shaders) and does
   **NOT** build a runnable jar. Editing a `.fsh` and only running
   `compileKotlin` will appear to "do nothing" in game.
-- Plain `.\gradlew.bat build` currently **fails on `detekt`** due to a
-  pre-existing unrelated lint issue (`ModuleKillAura.kt` `attackTarget`
-  method length 63 > 60). This does not affect the jar; the `:jar` task runs
-  before detekt. Always pass `-x detekt -x test` to get a clean jar build.
+- Plain `.\gradlew.bat build` currently **fails on `detekt`** on ~162
+  pre-existing issues, the bulk of them in `utils/navigation/pathing/**` and
+  `src/test`. This does not affect the jar; the `:jar` task runs before
+  detekt. Always pass `-x detekt -x test` to get a clean jar build. Because
+  the baseline is not clean, "detekt fails" tells you nothing about your own
+  change — grep its output for the files you touched instead:
+  `.\gradlew.bat detekt --console=plain 2>&1 | Select-String 'YourFile'`.
+  Known-inherited in files you are likely to edit: `CloneAngleSmooth.process`
+  length, `CloneEval`/`CommandClone` function counts.
 
 ## Deploy
 
@@ -160,6 +173,23 @@ Then relaunch the Minecraft instance in Prism. If nothing changed in game,
 first suspect: the mods-folder jar is stale — verify its `LastWriteTime` is
 newer than your build.
 
+**Check the game is closed before copying.** The JVM keeps the mod jar open, so
+overwriting it corrupts every class not yet loaded. It surfaces later as
+`RuntimeException: Failed to load class file for '<some LB class>'` caused by
+`ZipException: ZipFile invalid LOC header (bad signature)`, and the named class
+is just whatever loaded next — it points nowhere near the real cause (bitten
+twice: 2026-07-31, 2026-08-01). Do NOT test this by process name — Gradle's own
+daemon is a `java` process and gives a false positive right after a build. Ask
+the file system whether the jar is held instead:
+
+```powershell
+$dst = "C:/Users/caves/AppData/Roaming/PrismLauncher/instances/LB/minecraft/mods/LBnew-0.38.1.jar"
+$locked = $false
+if (Test-Path $dst) {
+  try { $fs = [System.IO.File]::Open($dst, 'Open', 'Write', 'None'); $fs.Close() } catch { $locked = $true }
+}
+```
+
 ## Git
 
 - Remotes: `origin` = GitHub (`cavestoru-jpg/LBnew`), `gitlab` = GitLab
@@ -174,6 +204,34 @@ newer than your build.
   `git commit` (rule of this workspace), even if they approved it for a previous
   task — but once the commit is made, `git push origin main` follows without a
   second confirmation.
+
+## Reproducing UI from reference screenshots (unbiased-agent forensics)
+
+When the task is "make it look exactly like this screenshot", do NOT eyeball
+the reference yourself while holding your own implementation in context —
+you will see what you built, not what is there (confirmed failure mode:
+the first two HellhitHud TargetHUD attempts, 2026-08-03, both "looked right"
+and were both wrong).
+
+Proven workflow instead:
+
+1. Launch a FRESH agent (general-purpose) whose prompt contains ONLY the
+   image path — zero context about the feature, prior attempts, or what the
+   UI is for. Ask for a forensic spec "another person could rebuild from
+   without seeing the image".
+2. Have it upscale the image 4-6x (nearest-neighbor + smooth, via PIL in
+   the scratchpad) and SAMPLE exact pixel colors (`getpixel`) instead of
+   estimating; require bounding boxes in px for every element, spacings,
+   radii, and an explicit "ambiguities" list with alternate readings.
+3. Implement from that spec's numbers (convert device px -> gui units by
+   the screenshot's guiScale, usually /2), not from your memory of the
+   picture. Where the spec lists an ambiguity, pick the conservative
+   reading and tell the user what was left out.
+
+What this catches that self-reading misses: translucency (a "brown" panel
+was black-over-wood), bars disguised as underlines, engraved 2x2 grids read
+as icon rows, frameless icons read as slots, and font sizes ~2x smaller
+than assumed.
 
 ## Splitting large modules for parallel agent work
 
