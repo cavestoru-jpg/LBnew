@@ -55,6 +55,7 @@ import net.ccbluex.liquidbounce.features.creativetab.tabs.HeadsCreativeModeTab
 import net.ccbluex.liquidbounce.features.global.GlobalManager
 import net.ccbluex.liquidbounce.features.marketplace.MarketplaceManager
 import net.ccbluex.liquidbounce.features.misc.FriendManager
+import net.ccbluex.liquidbounce.features.misc.HideAppearance
 import net.ccbluex.liquidbounce.features.misc.proxy.ProxyManager
 import net.ccbluex.liquidbounce.features.module.ModuleManager
 import net.ccbluex.liquidbounce.features.spoofer.SpooferManager
@@ -435,6 +436,16 @@ object LiquidBounce : EventListener {
         if (!isInitialized) {
             return
         }
+
+        // A destruct already tore the client down (and may have wiped the config folder). This method
+        // also runs from the JVM shutdown hook, where re-saving would recreate the folder and re-dirty
+        // the logs the wipe just cleaned — and would serialize a now-cleared ModuleManager over the
+        // user's config. Bail before any of that.
+        if (HideAppearance.isDestructed) {
+            isInitialized = false
+            return
+        }
+
         isInitialized = false
         logger.info("Shutting down client...")
 

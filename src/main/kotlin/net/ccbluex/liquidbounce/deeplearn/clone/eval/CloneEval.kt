@@ -106,6 +106,28 @@ object CloneEval {
     )
 
     /**
+     * The shape of the click stream rather than its rate.
+     *
+     * A rate is the one thing a scheduler matches without trying. What it cannot reproduce is where
+     * the swings *sit*: a hard mode in the gaps at the weapon's recharge, and almost no swings at
+     * all on a weapon that has not recharged. Both are read directly by an attack-window-centred
+     * anticheat, which cuts its features around each attack packet and therefore sees the cooldown
+     * a swing went out on before it sees anything about the aim.
+     */
+    class ClickRhythm(
+        /** Share of the gaps between consecutive swings landing in each [INTERVAL_LABELS] bucket. */
+        val intervals: FloatArray,
+        val gaps: Int,
+
+        /**
+         * Share of ticks that carried a swing, per fifth of the attack cooldown, over ticks with a
+         * target inside [COOLDOWN_RANGE] blocks. Further out a swing cannot land, so whether one
+         * went out says nothing about when this player commits.
+         */
+        val byCooldown: FloatArray
+    )
+
+    /**
      * Where inside the hitbox the crosshair sat when a swing went out, as a fraction of the box
      * from its centre.
      *
@@ -129,6 +151,14 @@ object CloneEval {
         val source: String,
 
         /**
+         * What the model was sampled at, or `null` for a source that has no such setting. Reported
+         * because it is not a property of the model: the same clone is a different generator at
+         * 0.8 than at 1.0, and a report that did not say which one it described was describing
+         * neither.
+         */
+        val temperature: Float?,
+
+        /**
          * Whether the generated stream's swings were the source's own decision. When false the
          * attack channel was replayed from the recording, so click *cadence* is not a property of
          * the source and only the pairing of aim with those swings means anything.
@@ -146,6 +176,8 @@ object CloneEval {
         val offGridSteps: Int,
         val realClicks: ClickStats,
         val cloneClicks: ClickStats,
+        val realRhythm: ClickRhythm,
+        val cloneRhythm: ClickRhythm,
 
         /**
          * Median crosshair travel per degree of angle actually closed, over completed approaches.
@@ -193,7 +225,7 @@ object CloneEval {
         seed: Long = CloneTrainer.DEFAULT_SEED
     ): Report? {
         val random: RandomGenerator = Random(seed).asJavaRandom()
-        return evaluate(ModelAimSource(model, temperature, random), sequences, seed)
+        return evaluate(ModelAimSource(model, temperature, random), sequences, seed, temperature)
     }
 
     /**
@@ -213,7 +245,8 @@ object CloneEval {
     fun evaluate(
         source: AimSource,
         sequences: List<AimSequence>,
-        seed: Long = CloneTrainer.DEFAULT_SEED
+        seed: Long = CloneTrainer.DEFAULT_SEED,
+        temperature: Float? = null
     ): Report? {
         val usable = sequences.filter { it.ticks.size >= MIN_TICKS }
         if (usable.isEmpty()) {
@@ -235,7 +268,17 @@ object CloneEval {
             offGrid += countOffGrid(listOf(rollout.rawSteps), sequence.gcd)
         }
 
-        return report(source, usable.size, realStreams, cloneStreams, gcds, offGrid, seed, hits)
+        return report(
+            source = source,
+            sequences = usable,
+            realStreams = realStreams,
+            cloneStreams = cloneStreams,
+            gcds = gcds,
+            offGrid = offGrid,
+            seed = seed,
+            hits = hits,
+            temperature = temperature
+        )
     }
 
     /** The hitbox counts for both streams, filled in the same pass that builds them. */
@@ -244,13 +287,14 @@ object CloneEval {
     @Suppress("LongParameterList")
     private fun report(
         source: AimSource,
-        sequences: Int,
+        sequences: List<AimSequence>,
         realStreams: List<FloatArray>,
         cloneStreams: List<FloatArray>,
         gcds: List<Double>,
         offGrid: Int,
         seed: Long,
-        hits: Hits
+        hits: Hits,
+        temperature: Float?
     ): Report {
         val realYawSteps = axis(realStreams, C_DX)
         val realPitchSteps = axis(realStreams, C_DY)
@@ -259,8 +303,9 @@ object CloneEval {
 
         return Report(
             ticks = realStreams.sumOf { it.size / CHANNELS },
-            sequences = sequences,
+            sequences = sequences.size,
             source = source.label,
+            temperature = temperature,
             decidesAttacks = source.decidesAttacks,
             realYaw = statsOf(realYawSteps),
             cloneYaw = statsOf(cloneYawSteps),
@@ -273,6 +318,8 @@ object CloneEval {
             offGridSteps = offGrid,
             realClicks = clickStats(realStreams),
             cloneClicks = clickStats(cloneStreams),
+            realRhythm = rhythm(realStreams, sequences),
+            cloneRhythm = rhythm(cloneStreams, sequences),
             realPathEfficiency = medianEfficiency(realStreams),
             clonePathEfficiency = medianEfficiency(cloneStreams),
             realAimPoint = aimPointStats(realStreams),
@@ -378,6 +425,97 @@ object CloneEval {
     }
 
     private const val TICKS_PER_SECOND = 20f
+
+    /**
+     * Both halves of [ClickRhythm] in one pass over the streams.
+     *
+     * The cooldown and the range come off the recording rather than out of a stream channel,
+     * because they are the same on both sides: the replay holds the target's geometry fixed and the
+     * weapon recharges on its own schedule, so a generated swing sits in exactly the situation the
+     * recorded tick describes. [sequences] must be the streams' own, in order.
+     */
+    private fun rhythm(streams: List<FloatArray>, sequences: List<AimSequence>): ClickRhythm {
+        val intervals = IntArray(INTERVAL_LABELS.size)
+        val attacks = IntArray(COOLDOWN_BUCKETS)
+        val inRange = IntArray(COOLDOWN_BUCKETS)
+        var gaps = 0
+
+        for ((index, stream) in streams.withIndex()) {
+            gaps += countIntervals(stream, intervals)
+            countCooldowns(stream, sequences[index].ticks, attacks, inRange)
+        }
+
+        return ClickRhythm(
+            intervals = FloatArray(intervals.size) {
+                if (gaps == 0) Float.NaN else intervals[it].toFloat() / gaps
+            },
+            gaps = gaps,
+            byCooldown = FloatArray(COOLDOWN_BUCKETS) {
+                if (inRange[it] == 0) Float.NaN else attacks[it].toFloat() / inRange[it]
+            }
+        )
+    }
+
+    /** Buckets the gap before each swing that had one before it, and returns how many there were. */
+    private fun countIntervals(stream: FloatArray, into: IntArray): Int {
+        var previous = -1
+        var gaps = 0
+
+        for (i in 0 until stream.size / CHANNELS) {
+            if (stream[i * CHANNELS + C_ATTACKED] < 0.5f) {
+                continue
+            }
+
+            if (previous >= 0) {
+                into[intervalBucket(i - previous)]++
+                gaps++
+            }
+            previous = i
+        }
+
+        return gaps
+    }
+
+    private fun countCooldowns(
+        stream: FloatArray,
+        ticks: List<AimTick>,
+        attacks: IntArray,
+        inRange: IntArray
+    ) {
+        for (i in ticks.indices) {
+            val tick = ticks[i]
+            if (!tick.hasTarget || tick.distance > COOLDOWN_RANGE) {
+                continue
+            }
+
+            val bucket = (tick.attackCooldown * COOLDOWN_BUCKETS).toInt()
+                .coerceIn(0, COOLDOWN_BUCKETS - 1)
+            inRange[bucket]++
+
+            if (stream[i * CHANNELS + C_ATTACKED] >= 0.5f) {
+                attacks[bucket]++
+            }
+        }
+    }
+
+    private fun intervalBucket(interval: Int): Int {
+        for (i in INTERVAL_BOUNDS.indices) {
+            if (interval <= INTERVAL_BOUNDS[i]) {
+                return i
+            }
+        }
+        return INTERVAL_LABELS.size - 1
+    }
+
+    /** Widest gap each bucket admits, in ticks. Everything above the last of them shares a bucket. */
+    private val INTERVAL_BOUNDS = intArrayOf(3, 6, 9, 12, 16, 25, 40)
+
+    val INTERVAL_LABELS = arrayOf("1-3", "4-6", "7-9", "10-12", "13-16", "17-25", "26-40", "41+")
+
+    const val COOLDOWN_BUCKETS = 5
+
+    /** Range a swing can still reach the box from, in blocks. */
+    const val COOLDOWN_RANGE = 4f
 
     /** The generated stream, plus the raw pre-quantization steps for the grid statistic. */
     private class Rollout(val stream: FloatArray, val rawSteps: FloatArray)

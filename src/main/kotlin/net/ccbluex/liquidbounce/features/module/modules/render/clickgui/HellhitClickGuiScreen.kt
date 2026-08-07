@@ -1506,7 +1506,20 @@ class HellhitClickGuiScreen :
             is RangedValue<*> -> y = drawSlider(ctx, value, x, y, w)
 
             is MutableGroupListValueGroup<*> -> {
-                y = drawBadgeRow(ctx, value.name, "${value.entries.size} groups", false, x, y, w) {}
+                // "+ Add" appends a factory entry; each entry is its own toggle group with a
+                // "#N ×" head to remove it (never the last). Entries render via layoutSetting,
+                // so their key/items/chips/sliders all get the normal fields (fixes ItemBind).
+                y = drawBadgeRow(ctx, value.name, "+ Add", false, x, y, w) { value.addEntry() }
+                if (value.entries.isNotEmpty()) {
+                    y = drawGroupBox(ctx, x, y, w) { c, cx, cy, cw ->
+                        var yy = cy
+                        for ((index, entry) in value.entries.withIndex()) {
+                            yy = drawGroupEntryHead(c, value.entries.size > 1, index, value, cx, yy, cw)
+                            yy = layoutSetting(c, entry, cx, yy, cw, mx, my)
+                        }
+                        yy
+                    }
+                }
             }
 
             is ValueGroup -> {
@@ -1568,6 +1581,42 @@ class HellhitClickGuiScreen :
             drawTextCentered(ctx, WatermarkFont.TEXT, text, x + 1f, y + CAP_H / 2f, FONT_CAP, Palette.dim)
         }
         return y + CAP_H
+    }
+
+    /** "#N" label with a hover-red "x" remove hit (suppressed for the last entry). */
+    @Suppress("LongParameterList")
+    private fun drawGroupEntryHead(
+        ctx: GuiGraphicsExtractor?, removable: Boolean, index: Int,
+        group: MutableGroupListValueGroup<*>, x: Float, y: Float, w: Float,
+    ): Float {
+        if (ctx != null && rowVisible(y, CAP_H)) {
+            val cy = y + CAP_H / 2f
+            drawTextCentered(ctx, WatermarkFont.TEXT, "#${index + 1}", x + 1f, cy, FONT_CAP, Palette.dim)
+            if (removable) {
+                val rx = x + w - 6f
+                val hovered = isHover(mxNow, myNow, rx - 4f, y, x + w, y + CAP_H)
+                val rmColor = if (hovered) Color4b(244, 63, 94, 255) else Palette.dim
+                drawTextCentered(ctx, WatermarkFont.TEXT, "x", rx, cy, FONT_CTRL, rmColor)
+                addHit(rx - 4f, y, x + w, y + CAP_H) { button ->
+                    if (button == 0) {
+                        removeGroupEntry(group, index)
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+        }
+        return y + CAP_H
+    }
+
+    /** Removes an entry (never the last one), dropping it from the value tree. */
+    @Suppress("UNCHECKED_CAST")
+    private fun removeGroupEntry(group: MutableGroupListValueGroup<*>, index: Int) {
+        if (group.entries.size <= 1) return
+        val entry = group.entries.getOrNull(index) ?: return
+        group.drop(entry)
+        (group.entries as MutableList<ValueGroup>).removeAt(index)
     }
 
     /** A recessed container for nested settings — the reference's "Auto Weapon" box. */

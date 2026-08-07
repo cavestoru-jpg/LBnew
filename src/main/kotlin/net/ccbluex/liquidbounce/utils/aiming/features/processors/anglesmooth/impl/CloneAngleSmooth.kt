@@ -72,9 +72,12 @@ class CloneAngleSmooth(
     /**
      * Scales both the spread of the sampled step and the sharpness of the mixture choice. `1` is
      * the player as recorded; below that the clone becomes a cleaner, more consistent version of
-     * them, above that a sloppier one.
+     * them, above that a sloppier one. It reaches the aim only — see `CloneModel.sampleAttack`.
+     *
+     * Readable from outside so `.clone eval` can score the clone at the setting it is actually
+     * being run at instead of at one nobody selected.
      */
-    private val temperature by float("Temperature", 1f, 0f..1.5f)
+    val temperature by float("Temperature", 1f, 0f..1.5f)
 
     /**
      * Whether the clone also decides when to click.

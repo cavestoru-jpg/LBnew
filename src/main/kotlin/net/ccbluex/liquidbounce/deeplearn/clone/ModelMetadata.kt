@@ -21,6 +21,9 @@ package net.ccbluex.liquidbounce.deeplearn.clone
 import net.ccbluex.liquidbounce.config.gson.publicGson
 import net.ccbluex.liquidbounce.config.gson.util.readJson
 import java.io.File
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 /**
  * Everything needed to reproduce a model's inputs and interpret its outputs, stored next to the
@@ -102,7 +105,23 @@ data class ModelMetadata(
     val createdAt: Long,
 
     /** Discriminator AUC from the last `.clone eval` run, or `null` if it was never evaluated. */
-    var evalAuc: Float? = null
+    var evalAuc: Float? = null,
+
+    /**
+     * Logit added to the attack head before it is sampled, fitted by [CloneCalibration].
+     *
+     * Boxed and nullable on purpose. This is plain Gson with no Kotlin module, so a field absent
+     * from the file is left at its JVM default and the Kotlin default argument never runs — for a
+     * boxed float that default is `null`, which is what a model built before any of this was
+     * stored should read as. A primitive would arrive as a fitted zero.
+     */
+    var attackBias: Float? = null,
+
+    /** Share of the ticks the fit ran over that the head would swing on without [attackBias]. */
+    var attackBiasRate: Float? = null,
+
+    /** Share of those ticks that actually carried a swing — what [attackBias] reproduces. */
+    var attackBiasTarget: Float? = null
 ) {
 
     val isCompatible: Boolean
@@ -138,9 +157,7 @@ data class ModelMetadata(
 
     fun save(folder: File) {
         folder.mkdirs()
-        folder.resolve(FILE_NAME).bufferedWriter().use { writer ->
-            publicGson.toJson(this, writer)
-        }
+        write(folder.resolve(FILE_NAME), publicGson.toJson(this))
     }
 
     /**
@@ -184,6 +201,28 @@ data class ModelMetadata(
 
         private const val DEFAULT_APPROACH_SPEED = 12f
         private const val MIN_APPROACH_SPEED = 0.5f
+
+        /**
+         * Replaces [file] with [content] by writing beside it and moving over the top.
+         *
+         * A truncating write that fails halfway leaves a model that no longer loads, and the
+         * weights next to it cost twenty minutes to produce.
+         */
+        fun write(file: File, content: String) {
+            val temporary = file.resolveSibling("$FILE_NAME.tmp")
+            temporary.writeText(content)
+
+            try {
+                Files.move(
+                    temporary.toPath(),
+                    file.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(temporary.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+        }
 
         fun load(folder: File): ModelMetadata? {
             val file = folder.resolve(FILE_NAME)

@@ -22,6 +22,7 @@ import ai.djl.Model
 import ai.djl.ndarray.NDArray
 import ai.djl.ndarray.NDList
 import ai.djl.ndarray.NDManager
+import ai.djl.ndarray.index.NDIndex
 import ai.djl.ndarray.types.Shape
 import ai.djl.training.ParameterStore
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.FEATURES
@@ -39,6 +40,7 @@ import java.io.File
 import java.util.random.RandomGenerator
 import kotlin.math.exp
 import kotlin.math.max
+import kotlin.math.min
 
 /**
  * A trained clone, ready to generate one tick of aim at a time.
@@ -56,6 +58,12 @@ class CloneModel private constructor(
 ) : Closeable {
 
     val normalization = metadata.normalization()
+
+    /**
+     * Read once, because [sampleAttack] runs on the tick thread. Zero on a model that carries no
+     * calibration, which leaves the head exactly as it was trained rather than guessing at one.
+     */
+    private val attackBias = metadata.attackBias ?: 0f
 
     private val parameterStore = ParameterStore(model.getNDManager(), false)
 
@@ -127,14 +135,77 @@ class CloneModel private constructor(
      * Sampled rather than thresholded so click timing keeps its natural jitter: a player who
      * clicks at roughly 11 CPS does not click on an exact cadence, and a threshold would turn a
      * learned probability into precisely the kind of metronome the old clicker produces.
+     *
+     * [temperature] deliberately does not scale this, and does not scale the zero-movement heads
+     * either — it belongs to the aim alone. Widening the click distribution would not make the
+     * clone a looser version of the player, it would just make it swing at the wrong moments.
+     * The only thing it decides here is sample versus threshold.
      */
     private fun sampleAttack(temperature: Float, random: RandomGenerator): Boolean {
-        val probability = sigmoid(heads[H_ATTACK])
+        val probability = sigmoid(heads[H_ATTACK] + attackBias)
         return if (temperature <= 0f) {
             probability > 0.5f
         } else {
             random.nextFloat() < probability
         }
+    }
+
+    /**
+     * The attack head's logit on each of [rowCount] raw feature rows in [rows], fed teacher-forced
+     * as one continuous run.
+     *
+     * Raw, without [ModelMetadata.attackBias]: the bias is fitted against exactly these numbers and
+     * added on top of them only at sampling time. Applying it here as well would make each
+     * calibration measure the previous one, and running `.clone recalibrate` twice would stack two
+     * corrections on a head that only ever needed one.
+     *
+     * [rows] is left as it was found, and so is the hidden state [step] carries, so measuring a
+     * model cannot disturb a rollout that is using it.
+     */
+    @Synchronized
+    fun attackLogits(rows: FloatArray, rowCount: Int): FloatArray {
+        require(rows.size >= rowCount * FEATURES) { "Expected $rowCount rows of $FEATURES features" }
+        check(!closed) { "Model '$name' is closed" }
+
+        val result = FloatArray(rowCount)
+
+        // The run is cut into chunks only to bound the size of one forward pass; the state is
+        // carried across the cuts, so the model sees an unbroken sequence either way.
+        val carrier = model.getNDManager().newSubManager()
+        var carried: NDArray? = null
+
+        try {
+            var start = 0
+            while (start < rowCount) {
+                val length = min(LOGIT_CHUNK, rowCount - start)
+                val chunk = rows.copyOfRange(start * FEATURES, (start + length) * FEATURES)
+                for (t in 0 until length) {
+                    normalization.applyFeatures(chunk, t * FEATURES)
+                }
+
+                model.getNDManager().newSubManager().use { scratch ->
+                    val input = scratch.create(chunk, Shape(1, length.toLong(), FEATURES.toLong()))
+                    val inputs = carried?.let { NDList(input, it) } ?: NDList(input)
+                    val output = net.forward(parameterStore, inputs, false)
+
+                    output[0].get(NDIndex(":, :, $H_ATTACK")).toFloatArray().copyInto(result, start)
+
+                    val nextState = output[1]
+                    nextState.detach()
+                    nextState.attach(carrier)
+
+                    carried?.close()
+                    carried = nextState
+                }
+
+                start += length
+            }
+        } finally {
+            carried?.close()
+            carrier.close()
+        }
+
+        return result
     }
 
     /**
@@ -228,6 +299,9 @@ class CloneModel private constructor(
         private const val MAX_STEP_TOLERANCE = 1.1f
 
         private const val MIN_TEMPERATURE = 1e-3f
+
+        /** Ticks per forward pass in [attackLogits]. A held-out split can run to six figures. */
+        private const val LOGIT_CHUNK = 2048
 
         const val PARAMETER_PREFIX = "clone"
 

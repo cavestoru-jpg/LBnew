@@ -386,6 +386,16 @@ object CloneTrainer {
         )
         metadata.save(folder)
 
+        // Off the weights that were just written rather than the ones still in memory, so this is
+        // the same pass `.clone recalibrate` makes over a model that has been on disk for weeks.
+        val calibration = CloneCalibration.calibrate(folder, split.validation)
+        if (calibration == null) {
+            progress.onMessage("Could not reload the model to calibrate its attack head.")
+        } else {
+            calibration.applyTo(metadata)
+            progress.onMessage(calibration.describe())
+        }
+
         return Result(metadata, trainLoss, validationLoss, trainWindows.count, trainWindows.dropped)
     }
 

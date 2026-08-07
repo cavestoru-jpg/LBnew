@@ -327,6 +327,7 @@
   "liquidbounce.command.clone.subcommand.improve.description": "Continues training an existing clone.",
   "liquidbounce.command.clone.subcommand.eval.description": "Checks whether a classifier can tell the clone from you.",
   "liquidbounce.command.clone.subcommand.evalmode.description": "Checks whether a classifier can tell an aim smoother from you.",
+  "liquidbounce.command.clone.subcommand.recalibrate.description": "Refits a clone's attack head to the click rate you recorded.",
   "liquidbounce.command.clone.subcommand.info.description": "Prints what a clone was trained on.",
   "liquidbounce.command.clone.subcommand.list.description": "Lists clones and recorded profiles.",
   "liquidbounce.command.clone.subcommand.delete.description": "Deletes a clone.",

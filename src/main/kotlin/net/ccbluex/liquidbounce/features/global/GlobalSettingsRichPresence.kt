@@ -161,7 +161,7 @@ object GlobalSettingsRichPresence : ToggleableValueGroup(
         }
     }
 
-    private fun shutdownIpc() {
+    internal fun shutdownIpc() {
         val ipcClient = ipcClient
         if (ipcClient == null || ipcClient.status != PipeStatus.CONNECTED) {
             return

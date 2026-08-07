@@ -23,21 +23,22 @@ import kotlinx.coroutines.withContext
 import net.ccbluex.liquidbounce.deeplearn.DeepLearningEngine
 import net.ccbluex.liquidbounce.deeplearn.DeepLearningEngine.datasetsFolder
 import net.ccbluex.liquidbounce.deeplearn.DeepLearningEngine.modelsFolder
+import net.ccbluex.liquidbounce.deeplearn.clone.CloneCalibration
 import net.ccbluex.liquidbounce.deeplearn.clone.CloneModel
 import net.ccbluex.liquidbounce.deeplearn.clone.CloneModels
 import net.ccbluex.liquidbounce.deeplearn.clone.CloneTrainer
 import net.ccbluex.liquidbounce.deeplearn.clone.ModelMetadata
 import net.ccbluex.liquidbounce.deeplearn.clone.data.AimSequence
 import net.ccbluex.liquidbounce.deeplearn.clone.eval.CloneEval
-import net.ccbluex.liquidbounce.deeplearn.clone.eval.HitboxHits
-import net.ccbluex.liquidbounce.deeplearn.clone.eval.ShardSimulation
 import net.ccbluex.liquidbounce.deeplearn.clone.eval.SmoothAimSource
 import net.ccbluex.liquidbounce.features.command.Command
 import net.ccbluex.liquidbounce.features.command.CommandException
 import net.ccbluex.liquidbounce.features.command.CommandExecutor.suspendHandler
+import net.ccbluex.liquidbounce.features.command.Parameter
 import net.ccbluex.liquidbounce.features.command.builder.CommandBuilder
 import net.ccbluex.liquidbounce.features.command.builder.ParameterBuilder
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.KillAuraRotationsValueGroup
+import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.CloneAngleSmooth
 import net.ccbluex.liquidbounce.utils.client.chat
 import net.ccbluex.liquidbounce.utils.client.clickablePath
 import net.ccbluex.liquidbounce.utils.client.markAsError
@@ -71,11 +72,6 @@ object CommandClone : Command.Factory {
 
     private val NAME_PATTERN = Regex("[^a-zA-Z0-9-]")
 
-    private const val TICKS_PER_MINUTE = 20 * 60
-
-    /** Range inside which a swing could still have reached the box the crosshair was on. */
-    private const val HITBOX_REACH = 4
-
     override fun createCommand(): Command = CommandBuilder
         .begin("clone")
         .alias("models")
@@ -84,6 +80,7 @@ object CommandClone : Command.Factory {
         .subcommand(improveCommand())
         .subcommand(evalCommand())
         .subcommand(evalModeCommand())
+        .subcommand(recalibrateCommand())
         .subcommand(infoCommand())
         .subcommand(listCommand())
         .subcommand(deleteCommand())
@@ -153,18 +150,30 @@ object CommandClone : Command.Factory {
     private fun evalCommand(): Command = CommandBuilder
         .begin("eval")
         .parameter(modelParameter(existing = true))
+        .parameter(
+            ParameterBuilder
+                .begin<Float>("temperature")
+                .verifiedBy(TEMPERATURE_VALIDATOR)
+                .optional()
+                .build()
+        )
         .suspendHandler {
             val name = args[0] as String
             val folder = CloneModels.folderOf(name)
             val metadata = ModelMetadata.load(folder)
                 ?: throw CommandException("Model '$name' not found.".asText())
 
+            // Whatever the Clone smoother is set to, unless the user named one. The clone at 0.8 is
+            // a different generator than the clone at 1.0, and a report produced at a default the
+            // client is not running describes something nobody is playing.
+            val temperature = (args.getOrNull(1) as? Float) ?: liveTemperature()
+
             requireEngine()
             chat(regular("Evaluating "), variable(name), regular(" against profile "),
                 variable(metadata.profile), regular("..."))
 
             withContext(Dispatchers.Default) {
-                runCatching { evaluate(name, folder, metadata) }
+                runCatching { evaluate(name, folder, metadata, temperature) }
                     .onFailure { error ->
                         chat(markAsError("Evaluation failed: ${error.localizedMessage}"))
                     }
@@ -218,6 +227,37 @@ object CommandClone : Command.Factory {
         }
         .build()
 
+    /**
+     * Fits the attack head's sampling bias on a model that already exists.
+     *
+     * Calibration needs nothing from training — a forward pass over held-out ticks and a bisection
+     * — so a model that took twenty minutes to produce does not have to be produced again to get
+     * one. Safe to repeat: the fit reads the head's raw logits, never the corrected ones.
+     */
+    private fun recalibrateCommand(): Command = CommandBuilder
+        .begin("recalibrate")
+        .parameter(modelParameter(existing = true))
+        .parameter(profileParameter(required = false))
+        .suspendHandler {
+            val name = args[0] as String
+            val folder = CloneModels.folderOf(name)
+            val metadata = ModelMetadata.load(folder)
+                ?: throw CommandException("Model '$name' not found.".asText())
+            val profile = (args.getOrNull(1) as? String) ?: metadata.profile
+
+            requireEngine()
+            chat(regular("Recalibrating "), variable(name), regular(" against profile "),
+                variable(profile), regular("..."))
+
+            withContext(Dispatchers.Default) {
+                runCatching { recalibrate(name, folder, metadata, profile) }
+                    .onFailure { error ->
+                        chat(markAsError("Recalibration failed: ${error.localizedMessage}"))
+                    }
+            }
+        }
+        .build()
+
     private fun infoCommand(): Command = CommandBuilder
         .begin("info")
         .parameter(modelParameter(existing = true))
@@ -257,6 +297,7 @@ object CommandClone : Command.Factory {
                     metadata.attackRate * 20f
                 )
             )
+            line("Attack bias", describeBias(metadata))
             line("Max step", "yaw %.2f°, pitch %.2f°".format(metadata.maxStep[0], metadata.maxStep[1]))
             line(
                 "Covers",
@@ -417,24 +458,14 @@ object CommandClone : Command.Factory {
         }
     }
 
-    /**
-     * Splits the profile the same way training did — same seed, same fractions — so the sequences
-     * used here are the ones the model never saw. Evaluating on training data would report a clone
-     * that memorized the recording as a perfect one.
-     */
-    private fun evaluate(name: String, folder: java.io.File, metadata: ModelMetadata) {
-        val sequences = AimSequence.parse(metadata.profile)
-        if (sequences.isEmpty()) {
-            chat(markAsError("Profile '${metadata.profile}' has no usable recordings."))
-            return
-        }
-
-        val holdout = CloneTrainer.split(sequences, metadata.seed).validation
-        if (holdout.isEmpty()) {
-            chat(markAsError("Profile '${metadata.profile}' is too short to hold anything out."))
-            chat(regular("Record at least a few minutes in one go, then train again."))
-            return
-        }
+    /** Scores a model over its held-out split at [temperature] and prints what came out. */
+    private fun evaluate(
+        name: String,
+        folder: java.io.File,
+        metadata: ModelMetadata,
+        temperature: Float
+    ) {
+        val holdout = holdoutOf(metadata.profile, metadata.seed) ?: return
 
         val model = CloneModel.load(folder)
         if (model == null) {
@@ -443,7 +474,7 @@ object CommandClone : Command.Factory {
         }
 
         model.use {
-            val report = CloneEval.evaluate(model, holdout)
+            val report = CloneEval.evaluate(model, holdout.sequences, temperature)
             if (report == null) {
                 chat(markAsError("Not enough held-out data to evaluate."))
                 return
@@ -451,7 +482,7 @@ object CommandClone : Command.Factory {
 
             chat(regular("Evaluated on "), variable("${report.ticks}"), regular(" ticks from "),
                 variable("${report.sequences}"), regular(" held-out sequences."))
-            printReport(report, sequences.sumOf { it.ticks.size })
+            CloneReportPrinter.print(report, holdout.profileTicks)
 
             val auc = report.discriminator?.auc
             if (auc != null && !auc.isNaN()) {
@@ -459,6 +490,71 @@ object CommandClone : Command.Factory {
                 metadata.save(folder)
             }
         }
+    }
+
+    /** The held-out slice of a profile, and how many ticks the whole of it holds. */
+    private class Holdout(val sequences: List<AimSequence>, val profileTicks: Int)
+
+    /**
+     * The held-out sequences for a model, or `null` after saying in chat why there are none.
+     *
+     * Split the way training split it — same seed, same fractions — so these are the sequences the
+     * model never saw. Scoring or calibrating on training data would report a clone that memorized
+     * the recording as a perfect one.
+     */
+    private fun holdoutOf(profile: String, seed: Long): Holdout? {
+        val sequences = AimSequence.parse(profile)
+        if (sequences.isEmpty()) {
+            chat(markAsError("Profile '$profile' has no usable recordings."))
+            return null
+        }
+
+        val holdout = CloneTrainer.split(sequences, seed).validation
+        if (holdout.isEmpty()) {
+            chat(markAsError("Profile '$profile' is too short to hold anything out."))
+            chat(regular("Record at least a few minutes in one go, then train again."))
+            return null
+        }
+
+        return Holdout(holdout, sequences.sumOf { it.ticks.size })
+    }
+
+    /**
+     * Fits the attack head's bias against the held-out split and writes it into the model.
+     *
+     * The reload afterwards is not cosmetic: a loaded model reads its bias once, when it is
+     * constructed, so without it the clone in play would keep sampling off the old calibration
+     * while the file on disk said otherwise.
+     */
+    private fun recalibrate(
+        name: String,
+        folder: java.io.File,
+        metadata: ModelMetadata,
+        profile: String
+    ) {
+        val holdout = holdoutOf(profile, metadata.seed) ?: return
+
+        val fit = CloneCalibration.calibrate(folder, holdout.sequences)
+        if (fit == null) {
+            chat(markAsError("Model '$name' could not be loaded."))
+            return
+        }
+
+        CloneModels.reload()
+
+        if (!fit.isFitted) {
+            line("Attack bias", "%+.2f logits — no held-out ticks, so this is only the class weight"
+                .format(fit.bias))
+            return
+        }
+
+        line("Attack bias", "%+.2f logits over %d held-out ticks".format(fit.bias, fit.ticks))
+        line(
+            "Swing rate",
+            ("the head wanted %.2f%% of those ticks; the player swung on %.2f%%, which is what it " +
+                "produces with the bias").format(fit.rateBefore * 100f, fit.observedRate * 100f)
+        )
+        chat(regular("Run "), variable(".clone eval $name"), regular(" to see what it changed."))
     }
 
     /**
@@ -493,157 +589,7 @@ object CommandClone : Command.Factory {
                 "is not: it comes off your own weapon as the run goes past, so whatever a smoother " +
                 "does with it here is not a measurement"
         )
-        printReport(report, sequences.sumOf { it.ticks.size })
-    }
-
-    /**
-     * @param profileTicks everything the profile holds, used only to say how far short it falls
-     *   when the classifier cannot run.
-     */
-    private fun printReport(report: CloneEval.Report, profileTicks: Int) {
-        printMotion(report)
-        printClicks(report)
-        line(
-            "Ray in hitbox",
-            "player %.1f%%, clone %.1f%% of %d tracked ticks; inside %d blocks %.1f%% / %.1f%%".format(
-                report.realHitbox.overall * 100f,
-                report.cloneHitbox.overall * 100f,
-                report.realHitbox.samples,
-                HITBOX_REACH,
-                report.realHitbox.within(HITBOX_REACH) * 100f,
-                report.cloneHitbox.within(HITBOX_REACH) * 100f
-            )
-        )
-        line("Ray in hitbox by range", HitboxHits.byRange(report.realHitbox, report.cloneHitbox))
-        line(
-            "Path efficiency",
-            "player %.2f, clone %.2f (travel per degree closed; 1.0 = a straight line)".format(
-                report.realPathEfficiency,
-                report.clonePathEfficiency
-            )
-        )
-        line("Off-grid steps", "${report.offGridSteps} (must be 0)")
-        printAdversaries(report, profileTicks)
-    }
-
-    private fun printMotion(report: CloneEval.Report) {
-        line(
-            "Still ticks",
-            "player %.1f%% / %.1f%%, clone %.1f%% / %.1f%%".format(
-                report.realYaw.zeroFraction * 100f,
-                report.realPitch.zeroFraction * 100f,
-                report.cloneYaw.zeroFraction * 100f,
-                report.clonePitch.zeroFraction * 100f
-            )
-        )
-        line(
-            "Mean step",
-            "player %.3f° / %.3f°, clone %.3f° / %.3f°".format(
-                report.realYaw.meanAbsStep,
-                report.realPitch.meanAbsStep,
-                report.cloneYaw.meanAbsStep,
-                report.clonePitch.meanAbsStep
-            )
-        )
-        line("Step distribution", "KS yaw %.3f, pitch %.3f (lower is closer)"
-            .format(report.ksYaw, report.ksPitch))
-        line(
-            "Momentum (lag 1)",
-            "player %.3f / %.3f, clone %.3f / %.3f".format(
-                report.realYaw.autocorrelation[0],
-                report.realPitch.autocorrelation[0],
-                report.cloneYaw.autocorrelation[0],
-                report.clonePitch.autocorrelation[0]
-            )
-        )
-        line("Axis coupling", "player %.3f, clone %.3f"
-            .format(report.realAxisCorrelation, report.cloneAxisCorrelation))
-    }
-
-    /**
-     * Click rate belongs to whoever decided the swings. When that was not the generator, saying so
-     * is the whole point — a zero here would read as "never swings", which is a measurement, and
-     * this is the absence of one.
-     */
-    private fun printClicks(report: CloneEval.Report) {
-        if (report.decidesAttacks) {
-            line(
-                "Click rate",
-                "player %.1f cps, clone %.1f cps".format(
-                    report.realClicks.clicksPerSecond,
-                    report.cloneClicks.clicksPerSecond
-                )
-            )
-        } else {
-            line(
-                "Click rate",
-                "not measured — this source only moves the crosshair. The recording's own swings " +
-                    "were replayed onto its aim, so the two figures below say where its crosshair " +
-                    "sat when the player clicked, not when it would have"
-            )
-        }
-
-        line(
-            "Angle at click",
-            "player %.2f°, clone %.2f° (median)".format(
-                report.realClicks.medianAngleAtClick,
-                report.cloneClicks.medianAngleAtClick
-            )
-        )
-        line(
-            "Swings off target",
-            "player %.1f%%, clone %.1f%%".format(
-                report.realClicks.missRate * 100f,
-                report.cloneClicks.missRate * 100f
-            )
-        )
-        line(
-            "Aim point at swing",
-            "player %+.2f/%+.2f ±%.2f/%.2f, clone %+.2f/%+.2f ±%.2f/%.2f (hitbox fractions)"
-                .format(
-                    report.realAimPoint.meanX, report.realAimPoint.meanY,
-                    report.realAimPoint.spreadX, report.realAimPoint.spreadY,
-                    report.cloneAimPoint.meanX, report.cloneAimPoint.meanY,
-                    report.cloneAimPoint.spreadX, report.cloneAimPoint.spreadY
-                )
-        )
-    }
-
-    private fun printAdversaries(report: CloneEval.Report, profileTicks: Int) {
-        val auc = report.discriminator?.auc
-        line("Discriminator", auc?.let { "AUC %.3f".format(it) } ?: "not enough held-out data")
-        chat(regular("Verdict: "), variable(report.verdict))
-
-        report.trees?.let { trees ->
-            line("Tree ensemble", "AUC %.3f over %d windows".format(trees.auc, trees.windows))
-            if (trees.topFeatures.isNotEmpty()) {
-                line(
-                    "Most telling",
-                    trees.topFeatures.joinToString(", ") {
-                        "%s %.0f%%".format(it.first, it.second * 100f)
-                    }
-                )
-            }
-            chat(regular("Tree verdict: "), variable(trees.verdict))
-        }
-
-        reportShard(report.shardV1, "rotation deltas only, 40-tick sliding windows")
-        reportShard(report.shardV2, "attack-centred 32+32 windows, aim in mouse counts")
-
-        if (auc == null) {
-            // The discriminator is the only part of this that answers the real question, so say
-            // plainly what it would take to run it rather than leaving a blank line.
-            val needed = CloneEval.ticksNeededForDiscriminator()
-            chat(
-                regular("The classifier needs about "),
-                variable("$needed"),
-                regular(" recorded ticks (~"),
-                variable("${needed / TICKS_PER_MINUTE} min"),
-                regular(") to run; this profile has "),
-                variable("$profileTicks"),
-                regular(".")
-            )
-        }
+        CloneReportPrinter.print(report, sequences.sumOf { it.ticks.size })
     }
 
     private fun requireEngine() {
@@ -652,35 +598,28 @@ object CommandClone : Command.Factory {
         }
     }
 
-    private fun line(label: String, value: String) {
-        chat(regular("  $label: "), variable(value))
-    }
-
     private fun formatLoss(value: Float?) = value?.let { "%.4f".format(it) } ?: "n/a"
 
-    private fun reportShard(report: ShardSimulation.Report?, description: String) {
-        if (report == null) {
-            return
+    /**
+     * A model with no stored bias gets no correction at all, so it says that rather than printing
+     * a zero, which would read as a calibration that found nothing to fix.
+     */
+    private fun describeBias(metadata: ModelMetadata): String {
+        val bias = metadata.attackBias
+            ?: return "none — this model predates calibration; run .clone recalibrate on it"
+
+        val before = metadata.attackBiasRate
+        val target = metadata.attackBiasTarget
+        if (before == null || target == null) {
+            return "%+.2f logits — the class weight alone; there was no held-out data to fit against"
+                .format(bias)
         }
 
-        chat(regular("Against Shard "), variable(report.version.label), regular(" ($description):"))
-        line("Classifier", "AUC %.3f over %d windows".format(report.auc, report.windows))
-        line(
-            "Over their threshold",
-            "%.1f%% of windows, longest run %d".format(
-                report.thresholdFraction * 100f,
-                report.longestRun
-            )
+        return "%+.2f logits — the head wanted %.2f%% of the held-out ticks, fitted to %.2f%%".format(
+            bias,
+            before * 100f,
+            target * 100f
         )
-        line(
-            "Violation level",
-            "peaked at %.1f of %.0f%s".format(
-                report.peakBuffer,
-                ShardSimulation.FLAG,
-                report.secondsToFirstFlag?.let { " — flagged after ~%.1fs".format(it) } ?: ""
-            )
-        )
-        chat(regular("Shard ${report.version.label} verdict: "), variable(report.verdict))
     }
 
     private fun showProgress(epoch: Int, epochs: Int, fraction: Float) {
@@ -717,12 +656,36 @@ object CommandClone : Command.Factory {
         .required()
         .build()
 
-    private fun profileParameter() = ParameterBuilder
+    private fun profileParameter(required: Boolean = true) = ParameterBuilder
         .begin<String>("profile")
         .verifiedBy(ParameterBuilder.STRING_VALIDATOR)
         .autocompletedFrom { AimSequence.profiles() }
-        .required()
+        .apply { if (required) required() else optional() }
         .build()
+
+    /**
+     * The Temperature the Clone smoother is set to right now, which is what the client will be
+     * running at. Its own default only if the smoother is somehow not built yet.
+     */
+    private fun liveTemperature(): Float = smoothers()
+        .filterIsInstance<CloneAngleSmooth>()
+        .firstOrNull()
+        ?.temperature
+        ?: DEFAULT_TEMPERATURE
+
+    private const val DEFAULT_TEMPERATURE = 1f
+
+    private val TEMPERATURE_VALIDATOR: Parameter.Verificator<Float> = Parameter.Verificator { text ->
+        val value = text.toFloatOrNull()
+        when {
+            value == null -> Parameter.Verificator.Result.Error("'$text' is not a number")
+            value in 0f..MAX_TEMPERATURE -> Parameter.Verificator.Result.Ok(value)
+            else -> Parameter.Verificator.Result.Error("Temperature must be 0 to $MAX_TEMPERATURE")
+        }
+    }
+
+    /** Upper bound of the Temperature slider on the smoother. */
+    private const val MAX_TEMPERATURE = 1.5f
 
     private fun smootherParameter() = ParameterBuilder
         .begin<String>("smoother")
