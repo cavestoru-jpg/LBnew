@@ -37,8 +37,9 @@ import net.minecraft.client.gui.render.TextureSetup
  *
  *  1. snapshots the sharp main target into [sharpTexture],
  *  2. lets vanilla blur the main target (with the radius temporarily forced to [forcedRadius]),
- *  3. copies the blurred result into [blurredTexture],
- *  4. restores the sharp snapshot back onto the main target.
+ *  3. re-runs that blur over its own output [passes] - 1 more times, widening and smoothing it,
+ *  4. copies the blurred result into [blurredTexture],
+ *  5. restores the sharp snapshot back onto the main target.
  *
  * Net effect: the screen stays sharp, while [blurredTexture] holds a blurred copy of the frame
  * that the watermark panel samples only inside its rounded rectangle — true glassmorphism.
@@ -48,6 +49,13 @@ object WatermarkGlass {
     private var requested = false
     private var forcedRadius = 7
     private var savedRadius: Int? = null
+
+    /**
+     * How many times the vanilla blur runs over the frame. Vanilla's is a single box blur, which
+     * reads flat and streaky; composing N of them approximates a gaussian of radius `r * sqrt(N)`,
+     * i.e. a much wider *and* smoother frost for the same per-pass cost.
+     */
+    private var passes = 1
 
     private var sharpTexture: GpuTexture? = null
     private var blurredTexture: GpuTexture? = null
@@ -61,7 +69,8 @@ object WatermarkGlass {
      * `blurBeforeThisStratum()`). Ensures the capture textures exist and returns the
      * texture setup the glass quad should sample, or `null` if unavailable.
      */
-    fun request(strength: Int): TextureSetup? {
+    @JvmOverloads
+    fun request(strength: Int, blurPasses: Int = 1): TextureSetup? {
         if (failed) {
             return null
         }
@@ -70,6 +79,7 @@ object WatermarkGlass {
         return try {
             ensureTextures(main.width, main.height)
             forcedRadius = strength.coerceIn(1, 10)
+            passes = blurPasses.coerceIn(1, 6)
             requested = true
             TextureSetup.singleTexture(
                 blurredView ?: return null,
@@ -124,6 +134,12 @@ object WatermarkGlass {
             return
         }
         requested = false
+
+        // Extra passes while the radius is still forced: each one blurs the already blurred
+        // frame, so the kernel widens and the box-blur banding disappears.
+        repeat(passes - 1) {
+            mc.gameRenderer.processBlurEffect()
+        }
 
         savedRadius?.let { mc.options.menuBackgroundBlurriness().set(it) }
         savedRadius = null

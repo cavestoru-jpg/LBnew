@@ -40,12 +40,14 @@ import net.ccbluex.liquidbounce.render.drawQuad
 import net.ccbluex.liquidbounce.render.drawRoundedRect
 import net.ccbluex.liquidbounce.render.getBoundsXYWH
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
+import net.ccbluex.liquidbounce.render.hud.HudAccent
 import net.ccbluex.liquidbounce.utils.client.mc
 import net.ccbluex.liquidbounce.utils.combat.intel.TargetIntel.nametagHealth
 import net.ccbluex.liquidbounce.utils.render.textureSetup
 import net.minecraft.client.gui.Gui
 import net.minecraft.client.gui.GuiGraphicsExtractor
 import net.minecraft.client.gui.navigation.ScreenRectangle
+import net.minecraft.client.gui.render.TextureSetup
 import net.minecraft.client.gui.screens.ChatScreen
 import net.minecraft.client.player.AbstractClientPlayer
 import net.minecraft.resources.Identifier
@@ -57,6 +59,8 @@ import net.minecraft.world.entity.EquipmentSlot
 import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.Items
+import org.joml.Matrix3x2f
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.exp
 import kotlin.math.floor
@@ -72,11 +76,13 @@ import kotlin.math.sin
  * uses the flat Render2D primitives + [WatermarkFont] — no glass tessellation, no blur.
  * Animation discipline matches the ClickGUI: easeInOutCubic only, alpha fades and
  * scissor reveals; glyphs never slide (pixel-snapped text turns sub-unit motion into
- * jitter).
+ * jitter). The ArrayList is the one exception — its Motion setting defaults to the
+ * original client's horizontal Slide, and offers Reveal for the still-glyph behaviour.
  *
  * v1 elements: TargetHud (reference design: head + name + held items + health with a
  * damage ghost, plus the TARGET's armor with the most-damaged piece's durability),
- * ArrayList, Watermark, Notifications. Positions are module values (auto-persist);
+ * ArrayList (a port of the Rice client's `Interface` module — see [ArrayListColorMode]),
+ * Watermark, Notifications. Positions are module values (auto-persist);
  * dragging works while the chat is open, like [ModuleHud2].
  */
 @Suppress("LargeClass", "TooManyFunctions")
@@ -231,6 +237,73 @@ object ModuleHellhitHud : ClientModule("HellhitHud", ModuleCategories.RENDER) {
                 it.isAlive && !it.isRemoved && self.distanceTo(it) <= TARGET_MAX_DISTANCE
         }
         return moduleTarget ?: tracked
+    }
+
+    // ------------------------------------------------------------------ *
+    // Region blur ("glass")
+    // ------------------------------------------------------------------ *
+
+    /** Vanilla allows blurBeforeThisStratum() once per frame; every element shares one capture. */
+    private var blurMarkedEvent: OverlayRenderEvent? = null
+
+    /**
+     * Marks this frame for the region blur and returns the texture the glass quads sample, or null
+     * when the capture is unavailable. See [WatermarkGlass] for how the sharp frame is preserved.
+     */
+    private fun requestGlass(
+        ctx: GuiGraphicsExtractor,
+        event: OverlayRenderEvent,
+        strength: Int,
+        passes: Int,
+    ): TextureSetup? {
+        if (blurMarkedEvent !== event) {
+            ctx.guiRenderState.blurBeforeThisStratum()
+            blurMarkedEvent = event
+        }
+        return WatermarkGlass.request(strength, passes)
+    }
+
+    /**
+     * Blurred backdrop clipped to the local rect ([x0],[y0])..([x1],[y1]). The current pose is baked
+     * in, so the sampled region tracks the element wherever it is drawn.
+     */
+    @Suppress("LongParameterList")
+    private fun drawGlassRect(
+        ctx: GuiGraphicsExtractor,
+        setup: TextureSetup,
+        x0: Float,
+        y0: Float,
+        x1: Float,
+        y1: Float,
+        alphaF: Float,
+    ) {
+        val texW = WatermarkGlass.textureWidth.toFloat()
+        val texH = WatermarkGlass.textureHeight.toFloat()
+        if (texW <= 0f || texH <= 0f) {
+            return
+        }
+
+        val pose = Matrix3x2f(ctx.pose())
+        val guiScale = mc.window.guiScale.toFloat()
+        // local unit -> device pixel -> UV (the render target texture is y-flipped)
+        val uAt = { lx: Float -> (pose.m00 * lx + pose.m20) * guiScale / texW }
+        val vAt = { ly: Float -> 1f - (pose.m11 * ly + pose.m21) * guiScale / texH }
+        val tint = Color4b.WHITE.alphaF(alphaF).argb
+
+        ctx.guiRenderState.addGuiElement(
+            WatermarkGuiElement(
+                RenderPipelines.GUI_TEXTURED,
+                setup,
+                pose,
+                ctx.scissorStack.peek(),
+                ctx.watermarkBounds(x0, y0, x1, y1),
+            ) { p ->
+                addVertexWith2DPose(p, x0, y0).setUv(uAt(x0), vAt(y0)).setColor(tint)
+                addVertexWith2DPose(p, x0, y1).setUv(uAt(x0), vAt(y1)).setColor(tint)
+                addVertexWith2DPose(p, x1, y1).setUv(uAt(x1), vAt(y1)).setColor(tint)
+                addVertexWith2DPose(p, x1, y0).setUv(uAt(x1), vAt(y0)).setColor(tint)
+            }
+        )
     }
 
     // ------------------------------------------------------------------ *
@@ -861,38 +934,130 @@ object ModuleHellhitHud : ClientModule("HellhitHud", ModuleCategories.RENDER) {
 
     private object ArrayListEl : ToggleableValueGroup(this, "ArrayList", true) {
 
-        private const val ROW_PAD_X = 5f
-        private const val ROW_PAD_Y = 2.5f
-        private const val ROW_GAP = 2f
+        // Reference geometry, in local (pre-Scale) gui units. These are deliberately NOT settings:
+        // the element has exactly one shape — the original client's — and nothing may override it.
+
+        private const val NAME_PX = 7f
+
+        /** Tags render at the same size as the name, only in the lighter face. */
+        private const val TAG_PX = 7f
+
+        /** Padding between a row edge and its text. */
+        private const val PAD_X = 2f
+        private const val PAD_Y = 1.5f
+
+        /** Gap between a module name and its suffix tag. */
+        private const val TAG_GAP = 4f
+
+        /** The `|` on the anchored edge: a hairline of the row's own color, full row height. */
+        private const val BAR_WIDTH = 1f
+        private const val BAR_MARGIN = 1.5f
+
+        /** Vertical inset of the bar: every row gets its own segment, not one long strip. */
+        private const val BAR_INSET = 1.5f
+
+        /** Drop shadow offset — one gui pixel down-right, like the 1.8 font renderer. */
+        private const val SHADOW_OFFSET = 1f
+
+        /** How far past its own width a row travels while sliding out. */
+        private const val SLIDE_MARGIN = 6f
+
+        /** Vertical re-stack speed (exponential settle, per second). */
         private const val GLIDE_SPEED = 14f
+
+        /** Hue delay between neighbouring rows in [ArrayListColorMode.RAINBOW]. */
+        private const val RAINBOW_ROW_DELAY_MS = 500
+        private const val RAINBOW_ROW_DIVISOR = 6
+
+        /** Below this a row contributes nothing but its share of the vertical space. */
+        private const val LIFE_EPSILON = 0.02f
+
+        /** Suffix tags are never themed — they stay the reference's near-white grey. */
+        private val TAG_COLOR = Color4b(204, 204, 204, 255)
 
         private val corner by enumChoice("Corner", Corner.TOP_RIGHT)
         private var offsetX by float("OffsetX", 4f, 0f..1000f)
         private var offsetY by float("OffsetY", 4f, 0f..1000f)
         private val scale by float("Scale", 1f, 0.5f..3f)
+
+        private val colorMode by enumChoice("ColorMode", ArrayListColorMode.FADE)
+        private val motion by enumChoice("Motion", ArrayListMotion.SLIDE)
+        private val moduleFilter by enumChoice("Modules", ArrayListFilter.ALL)
+
+        /**
+         * Follow the HUD theme: both gradient stops are derived from the ClickGUI accent (the second
+         * one hue-rotated by [themeHueShift]), so switching theme recolors the list. Turn it off to
+         * drive [primaryColor] / [secondaryColor] by hand.
+         */
+        private val themeSync by boolean("ThemeSync", true)
+        private val themeHueShift by float("ThemeHueShift", 0.12f, 0f..0.5f)
+        private val primaryColor by color("Primary", Color4b(60, 200, 235, 255))
+        private val secondaryColor by color("Secondary", Color4b(60, 235, 140, 255))
+
         private val showTags by boolean("Tags", true)
+        private val lowercase by boolean("Lowercase", false)
+        private val removeSpaces by boolean("RemoveSpaces", false)
+        private val colorNames by boolean("ColorNames", true)
+        private val slab by boolean("Background", true)
+
+        /** Frosted backdrop behind the rows instead of a flat dark fill. */
+        private val blur by boolean("Blur", true)
+        private val blurStrength by int("BlurStrength", 6, 1..10)
+
+        /** Repeats of the blur. Each pass widens and smooths it; 1 is vanilla's flat box blur. */
+        private val blurPasses by int("BlurPasses", 3, 1..6)
+
+        /** How far the backdrop is darkened under the text. */
+        private val darkening by float("Darkening", 0.32f, 0f..1f)
+        private val sidebar by boolean("Sidebar", true)
 
         val bounds = Bounds()
 
-        private class Entry(val name: String) {
-            var tag: String? = null
+        /** One row: its module, its presence timings and the vertical slot it is gliding toward. */
+        private class Entry(val module: ClientModule) {
             var appearAt = System.currentTimeMillis()
             var removeAt = 0L
             var smoothY = Float.NaN
+
+            var name = ""
+            var rawTag: String? = null
+            var tagText: String? = null
+            var nameWidth = 0f
+
+            /** Tag width *including* the gap that separates it from the name; 0 without a tag. */
+            var tagWidth = 0f
+
+            val contentWidth
+                get() = nameWidth + tagWidth
+        }
+
+        /** Everything the layout derives from the font metrics, resolved once per frame. */
+        private class Layout(
+            val density: Float,
+            val textH: Float,
+            val tagH: Float,
+            val barWidth: Float,
+        ) {
+            val rowH = textH + PAD_Y * 2f
+
+            /** Horizontal space the accent bar and its outer margin take away from the text. */
+            val barSpace = if (barWidth > 0f) barWidth + BAR_MARGIN else 0f
+
+            /** Space a row needs on top of its text: both paddings plus the bar. */
+            val extraWidth = PAD_X * 2f + barSpace
         }
 
         private val entries = LinkedHashMap<String, Entry>()
+        private val alive = HashSet<String>()
         private var lastFrameNs = 0L
 
-        private class Measured(
-            val entry: Entry,
-            val tagText: String?,
-            val nameWidth: Float,
-            val tagWidth: Float,
-        ) {
-            val rowWidth: Float
-                get() = ROW_PAD_X + nameWidth + (if (tagWidth > 0f) 4f + tagWidth else 0f) + ROW_PAD_X
-        }
+        /** First gradient stop: the HUD accent, or the hand-picked color. */
+        private val gradientFrom: Color4b
+            get() = if (themeSync) accent else primaryColor
+
+        /** Second stop: the same accent rotated in hue, or the hand-picked color. */
+        private val gradientTo: Color4b
+            get() = if (themeSync) HudAccent.shiftHue(accent, themeHueShift) else secondaryColor
 
         @Suppress("unused", "detekt:LongMethod", "detekt:CognitiveComplexMethod")
         private val renderHandler = handler<OverlayRenderEvent> { event ->
@@ -900,38 +1065,43 @@ object ModuleHellhitHud : ClientModule("HellhitHud", ModuleCategories.RENDER) {
             val ctx = event.context
             val now = System.currentTimeMillis()
 
-            // sync with enabled modules
-            val active = HashSet<String>()
+            // Sync with the enabled modules; a module that drops out starts its slide-out instead of
+            // vanishing, and one that comes back mid-flight restarts from where it is.
+            alive.clear()
             for (module in ModuleManager) {
-                if (!module.enabled || module.hidden) continue
-                active += module.name
-                val entry = entries.getOrPut(module.name) { Entry(module.name) }
+                if (!module.enabled || module.hidden || !passesFilter(module)) continue
+                alive += module.name
+                val entry = entries.getOrPut(module.name) { Entry(module) }
                 if (entry.removeAt != 0L) {
                     entry.removeAt = 0L
                     entry.appearAt = now
                 }
-                entry.tag = module.tag
+                entry.rawTag = module.tag
             }
             for (entry in entries.values) {
-                if (entry.name !in active && entry.removeAt == 0L) entry.removeAt = now
+                if (entry.module.name !in alive && entry.removeAt == 0L) entry.removeAt = now
             }
             entries.values.removeIf { it.removeAt != 0L && now > it.removeAt + OUT_MS.toLong() }
             if (entries.isEmpty()) return@handler
 
-            val px = 7f
-            val tagPx = 5.8f
             val d = density(scale)
-            val textH = WatermarkFont.BRAND.lineHeight(px, d)
-            val rowH = textH + ROW_PAD_Y * 2f
+            val layout = Layout(
+                density = d,
+                textH = WatermarkFont.BRAND.lineHeight(NAME_PX, d),
+                tagH = WatermarkFont.TEXT.lineHeight(TAG_PX, d),
+                barWidth = if (sidebar) BAR_WIDTH else 0f,
+            )
 
-            val measured = entries.values.map { entry ->
-                val tag = entry.tag.takeIf { showTags && !it.isNullOrEmpty() }
-                Measured(
-                    entry, tag,
-                    WatermarkFont.BRAND.width(entry.name, px, d),
-                    if (tag != null) WatermarkFont.TEXT.width(tag, tagPx, d) else 0f,
-                )
-            }.sortedByDescending { it.rowWidth }
+            for (entry in entries.values) {
+                entry.name = decorate(entry.module.name)
+                entry.nameWidth = WatermarkFont.BRAND.width(entry.name, NAME_PX, d)
+                val tag = entry.rawTag?.takeIf { showTags && it.isNotEmpty() }?.let { decorate(it) }
+                entry.tagText = tag
+                entry.tagWidth = if (tag == null) 0f else TAG_GAP + WatermarkFont.TEXT.width(tag, TAG_PX, d)
+            }
+
+            // Widest first — the staircase along the anchored edge the original is known for.
+            val ordered = entries.values.sortedByDescending { it.contentWidth }
 
             val dt = if (lastFrameNs == 0L) {
                 1f / 60f
@@ -942,18 +1112,17 @@ object ModuleHellhitHud : ClientModule("HellhitHud", ModuleCategories.RENDER) {
 
             var maxW = 0f
             var totalH = 0f
-            val lives = FloatArray(measured.size)
-            val reveals = FloatArray(measured.size)
-            for ((index, row) in measured.withIndex()) {
-                val inT = ((now - row.entry.appearAt) / IN_MS).coerceIn(0f, 1f)
-                val outT = if (row.entry.removeAt == 0L) 0f else ((now - row.entry.removeAt) / OUT_MS).coerceIn(0f, 1f)
-                val reveal = easeInOutCubic(inT) * (1f - easeInOutCubic(outT))
-                reveals[index] = reveal
-                lives[index] = reveal
-                maxW = maxOf(maxW, row.rowWidth)
-                totalH += (rowH + ROW_GAP) * reveal
+            val lives = FloatArray(ordered.size)
+            for ((index, entry) in ordered.withIndex()) {
+                val inT = ((now - entry.appearAt) / IN_MS).coerceIn(0f, 1f)
+                val outT = if (entry.removeAt == 0L) 0f else ((now - entry.removeAt) / OUT_MS).coerceIn(0f, 1f)
+                // A leaving row gives its slot up gradually, so everything below closes the gap.
+                lives[index] = easeInOutCubic(inT) * (1f - easeInOutCubic(outT))
+                maxW = maxOf(maxW, entry.contentWidth + layout.extraWidth)
+                // Rows are flush: the slabs of the whole list form one stepped column.
+                totalH += layout.rowH * lives[index]
             }
-            totalH = (totalH - ROW_GAP).coerceAtLeast(rowH)
+            totalH = totalH.coerceAtLeast(layout.rowH)
 
             val screenW = mc.window.guiScaledWidth.toFloat()
             val screenH = mc.window.guiScaledHeight.toFloat()
@@ -967,67 +1136,159 @@ object ModuleHellhitHud : ClientModule("HellhitHud", ModuleCategories.RENDER) {
             val anchorY = if (corner.isBottom) screenH - offsetY - totalH * scale else offsetY
             bounds.set(anchorX, anchorY, maxW * scale, totalH * scale)
 
+            val glass = if (slab && blur) requestGlass(ctx, event, blurStrength, blurPasses) else null
+
             val glide = 1f - exp(-GLIDE_SPEED * dt)
-            val rowRects = ArrayList<FloatArray>(measured.size)
+            val sliding = motion == ArrayListMotion.SLIDE
+            val rowRects = ArrayList<FloatArray>(ordered.size)
             var targetY = 0f
-            for ((index, row) in measured.withIndex()) {
+            for ((index, entry) in ordered.withIndex()) {
                 val life = lives[index]
-                if (life <= 0.02f) {
-                    targetY += (rowH + ROW_GAP) * life
+                if (life <= LIFE_EPSILON) {
+                    targetY += layout.rowH * life
                     continue
                 }
-                val entry = row.entry
+
                 if (entry.smoothY.isNaN()) {
                     entry.smoothY = targetY
                 } else {
                     entry.smoothY += (targetY - entry.smoothY) * glide
-                    if (kotlin.math.abs(targetY - entry.smoothY) < 0.05f) entry.smoothY = targetY
+                    if (abs(targetY - entry.smoothY) < 0.05f) entry.smoothY = targetY
                 }
 
+                val rowW = entry.contentWidth + layout.extraWidth
                 val rowGuiY = anchorY + entry.smoothY * scale
-                val rowW = row.rowWidth
-                // width-reveal from the anchored (screen-edge) side — glyphs never move
-                val revealW = rowW * reveals[index]
-                val rowGuiX = if (corner.isRight) {
-                    anchorX + (maxW - rowW) * scale + (rowW - revealW) * scale
+                // Rows rest flush against the anchored edge; maxW only sizes the box, never a row.
+                val homeX = if (corner.isRight) anchorX + (maxW - rowW) * scale else anchorX
+                val travel = (rowW + SLIDE_MARGIN) * scale * (1f - life)
+                val contentX = if (!sliding) homeX else homeX + (if (corner.isRight) travel else -travel)
+
+                // Reveal keeps the content still and lets a scissor uncover it from the anchored edge.
+                val visibleW = if (sliding) rowW * scale else rowW * scale * life
+                val clipX = if (sliding || !corner.isRight) contentX else homeX + rowW * scale - visibleW
+                rowRects += floatArrayOf(clipX, rowGuiY, visibleW, layout.rowH * scale)
+
+                if (sliding) {
+                    drawRow(ctx, entry, index, contentX, rowGuiY, rowW, layout, life, glass)
                 } else {
-                    anchorX
-                }
-                rowRects += floatArrayOf(rowGuiX, rowGuiY, revealW * scale, rowH * scale)
-
-                clipGui(ctx, rowGuiX, rowGuiY, revealW * scale, rowH * scale) {
-                    ctx.pose().pushMatrix()
-                    // content is anchored to its FINAL position; the scissor does the reveal
-                    val contentX = if (corner.isRight) {
-                        anchorX + (maxW - rowW) * scale
-                    } else {
-                        anchorX
+                    clipGui(ctx, clipX, rowGuiY, visibleW, layout.rowH * scale) {
+                        drawRow(ctx, entry, index, contentX, rowGuiY, rowW, layout, life, glass)
                     }
-                    ctx.pose().translate(contentX, rowGuiY)
-                    ctx.pose().scale(scale, scale)
-
-                    ctx.drawRoundedRect(0f, 0f, rowW, rowH, R_ROW, P.row.alphaF(0.94f * life), null)
-
-                    val textX = ROW_PAD_X
-                    WatermarkFont.BRAND.submit(ctx, entry.name, textX, ROW_PAD_Y, px, d) {
-                        P.white.alphaF(life).argb
-                    }
-                    val tag = row.tagText
-                    if (tag != null) {
-                        val tagH = WatermarkFont.TEXT.lineHeight(tagPx, d)
-                        WatermarkFont.TEXT.submit(
-                            ctx, tag,
-                            textX + row.nameWidth + 4f,
-                            ROW_PAD_Y + (textH - tagH) * 0.7f, tagPx, d,
-                        ) { P.desc.alphaF(life).argb }
-                    }
-
-                    ctx.pose().popMatrix()
                 }
 
-                targetY += (rowH + ROW_GAP) * life
+                targetY += layout.rowH * life
             }
             bounds.rects = rowRects
+        }
+
+        /** Paints one row at ([guiX], [guiY]); everything inside is in local (pre-scale) units. */
+        @Suppress("LongParameterList")
+        private fun drawRow(
+            ctx: GuiGraphicsExtractor,
+            entry: Entry,
+            index: Int,
+            guiX: Float,
+            guiY: Float,
+            rowW: Float,
+            layout: Layout,
+            life: Float,
+            glass: TextureSetup?,
+        ) {
+            val rowH = layout.rowH
+            // The gradient is driven by the row's own offset in the list, so the pattern does not
+            // change when the element is dragged somewhere else.
+            val color = rowColor(index, entry.smoothY)
+
+            ctx.pose().pushMatrix()
+            ctx.pose().translate(guiX, guiY)
+            ctx.pose().scale(scale, scale)
+
+            if (slab) {
+                // Square and flush, so neighbouring rows merge into one stepped column.
+                if (glass != null) {
+                    drawGlassRect(ctx, glass, 0f, 0f, rowW, rowH, life)
+                }
+                val alpha = (255f * darkening).toInt().coerceIn(0, 255)
+                ctx.drawQuad(0f, 0f, rowW, rowH, Color4b(0, 0, 0, alpha).alphaF(life), null)
+            }
+
+            if (layout.barWidth > 0f) {
+                val barX = if (corner.isRight) rowW - BAR_MARGIN - layout.barWidth else BAR_MARGIN
+                // Inset top and bottom so each row shows its own short bar.
+                ctx.drawQuad(
+                    barX, BAR_INSET, barX + layout.barWidth, rowH - BAR_INSET,
+                    color.alphaF(life), null,
+                )
+            }
+
+            val textX = if (corner.isRight) PAD_X else layout.barSpace + PAD_X
+            val textY = PAD_Y
+            val nameColor = if (colorNames) color else P.white
+
+            drawText(ctx, WatermarkFont.BRAND, entry.name, textX, textY, NAME_PX, layout, nameColor, life)
+
+            val tag = entry.tagText
+            if (tag != null) {
+                val tagY = textY + (layout.textH - layout.tagH) * 0.5f
+                drawText(
+                    ctx, WatermarkFont.TEXT, tag,
+                    textX + entry.nameWidth + TAG_GAP, tagY, TAG_PX, layout, TAG_COLOR, life,
+                )
+            }
+
+            ctx.pose().popMatrix()
+        }
+
+        /** One string plus the 1.8-style drop shadow one unit down-right behind it. */
+        @Suppress("LongParameterList")
+        private fun drawText(
+            ctx: GuiGraphicsExtractor,
+            font: WatermarkFont,
+            text: String,
+            x: Float,
+            y: Float,
+            px: Float,
+            layout: Layout,
+            color: Color4b,
+            life: Float,
+        ) {
+            val shadowColor = shadowOf(color).alphaF(life).argb
+            font.submit(ctx, text, x + SHADOW_OFFSET, y + SHADOW_OFFSET, px, layout.density) { shadowColor }
+
+            val argb = color.alphaF(life).argb
+            font.submit(ctx, text, x, y, px, layout.density) { argb }
+        }
+
+        /** The font renderer's shadow tint: the same hue at a quarter brightness. */
+        private fun shadowOf(color: Color4b) = Color4b(
+            (color.r * 0.25f).toInt(),
+            (color.g * 0.25f).toInt(),
+            (color.b * 0.25f).toInt(),
+            color.a,
+        )
+
+        /** The original's theme math, fed with the HUD accent (or the manual pair). */
+        private fun rowColor(index: Int, localY: Float): Color4b = when (colorMode) {
+            ArrayListColorMode.STATIC -> gradientFrom
+            ArrayListColorMode.FADE ->
+                HudAccent.mix(gradientFrom, gradientTo, HudAccent.blendFactor(y = localY))
+            ArrayListColorMode.BREATHE ->
+                HudAccent.mix(gradientFrom, gradientTo, HudAccent.blendFactor())
+            ArrayListColorMode.RAINBOW ->
+                HudAccent.rainbow(RAINBOW_ROW_DELAY_MS * index / RAINBOW_ROW_DIVISOR)
+        }
+
+        private fun passesFilter(module: ClientModule) = when (moduleFilter) {
+            ArrayListFilter.ALL -> true
+            ArrayListFilter.EXCLUDE_RENDER -> module.category !== ModuleCategories.RENDER
+            ArrayListFilter.ONLY_BOUND -> !module.bind.isUnbound
+        }
+
+        private fun decorate(text: String): String {
+            var result = text
+            if (lowercase) result = result.lowercase()
+            if (removeSpaces) result = result.replace(" ", "")
+            return result
         }
     }
 
