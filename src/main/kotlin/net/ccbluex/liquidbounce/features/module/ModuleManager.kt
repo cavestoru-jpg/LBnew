@@ -37,6 +37,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAnchorOptim
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoAnchor
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoAnchor2
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoCart
+import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoWeb
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoClicker
 import net.ccbluex.liquidbounce.features.module.modules.combat.autocrystal.ModuleAutoCrystal
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoLeave
@@ -505,6 +506,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleAutoBuff,
             ModuleAutoRod,
             ModuleAutoSwap,
+            ModuleAutoWeb,
             ModuleAutoWeapon,
             ModuleFakeLag,
             ModuleCriticals,
