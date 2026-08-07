@@ -33,6 +33,7 @@ import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.entity.player.Player
 import net.minecraft.world.item.Items
 import net.minecraft.world.level.block.LiquidBlock
+import net.minecraft.world.phys.AABB
 
 /**
  * AutoWeb module
@@ -70,7 +71,18 @@ object ModuleAutoWeb : ClientModule("AutoWeb", ModuleCategories.COMBAT) {
     /** Which of the target's two cells to fill. */
     private val face by enumChoice("Face", Face.BOTH)
 
-    private val targetSelector = tree(TargetSelector())
+    /**
+     * Range for the target search — and it has to be given explicitly.
+     *
+     * [TargetSelector] treats a missing range as "no range check at all": `validateRange` returns
+     * true unconditionally when none was registered, so a selector built without one accepts every
+     * entity in render distance. Constructed that way the module happily locked onto a player fifty
+     * blocks off and queued their cells, leaving the placer grinding on positions it could never
+     * reach.
+     */
+    private val targetRange = float("TargetRange", 4.5f, 1f..8f)
+
+    private val targetSelector = tree(TargetSelector(range = targetRange))
 
     /**
      * Above KillAura's, and that is load-bearing rather than a preference.
@@ -138,7 +150,17 @@ object ModuleAutoWeb : ClientModule("AutoWeb", ModuleCategories.COMBAT) {
             positions.add(head)
         }
 
+        // Never queue what cannot be reached. The placer would discard these itself, but only after
+        // a face search and a reach test per position per tick — and the target does not have to be
+        // ours to begin with: in Aura mode it comes from KillAura, whose range is its own setting
+        // and can sit well outside placing distance.
+        positions.removeIf { !inPlacingRange(it) }
         return positions
+    }
+
+    private fun inPlacingRange(pos: BlockPos): Boolean {
+        val reach = maxOf(placer.range, placer.wallRange).toDouble()
+        return AABB(pos).distanceToSqr(player.eyePosition) <= reach * reach
     }
 
     /** Cobweb cannot replace a liquid, so such a position would only stall the placer. */
