@@ -30,6 +30,7 @@ import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.Ang
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.AccelerationAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.CloneAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.InterpolationAngleSmooth
+import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.GrimSnapAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.LinearAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.MultipointAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.NaturalAngleSmooth
@@ -57,6 +58,9 @@ open class RotationsValueGroup(
             AccelerationAngleSmooth(it),
             NaturalAngleSmooth(it),
             MultipointAngleSmooth(it),
+            // Available to every module, not just combat: the profile is about how the turn is
+            // shaped in time, which has nothing to do with there being a target.
+            GrimSnapAngleSmooth(it),
             if (combatSpecific) CloneAngleSmooth(it) else null
         ).toTypedArray()
     }
