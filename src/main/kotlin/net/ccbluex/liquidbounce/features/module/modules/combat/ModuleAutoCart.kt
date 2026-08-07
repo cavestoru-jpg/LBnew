@@ -43,9 +43,11 @@ import net.ccbluex.liquidbounce.utils.item.getEnchantment
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
+import net.minecraft.network.protocol.game.ClientboundAddEntityPacket
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket
 import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket
 import net.minecraft.world.InteractionHand
+import net.minecraft.world.entity.EntityType
 import net.minecraft.world.item.Item
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.Items
@@ -150,6 +152,26 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
      */
     private val rotationTolerance by float("RotationTolerance", 15f, 1f..90f, "°")
 
+    /**
+     * Read the landing off the arrow the SERVER made, instead of predicting it from the shot.
+     *
+     * The prediction cannot be exact, and not because the physics are hard — because the bow is not
+     * deterministic. It fires with `inaccuracy = 1.0`, and `Projectile.getMovementToShoot` adds
+     * `random.triangle(0.0, 0.0172275)` to EACH AXIS of the normalized direction before scaling. That
+     * roll happens server-side when the arrow is created, so at the moment we release we do not have
+     * the number and cannot have it. On a long lob those ~1° of scatter move the landing point by
+     * the better part of a block — enough for the arrow to miss the cart we placed for it, which is
+     * exactly the "sometimes it breaks" failure.
+     *
+     * So instead of guessing, the module waits for the arrow's spawn packet, which carries the real
+     * post-roll velocity, and simulates from that. The cost is the round trip; a lobbed arrow hangs
+     * for sixty ticks or more, so a few of them are affordable — the mode is built on that hang time
+     * paying for the placement sequence many times over.
+     *
+     * Off falls back to predicting at release, which is faster but scatters.
+     */
+    private val exactTrajectory by boolean("ExactTrajectory", true)
+
     private val cooldown = Chronometer()
 
     private enum class Phase { IDLE, PLACE_RAIL, PLACE_CART, RESTORE }
@@ -160,6 +182,53 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
     private var originalSlot = -1
     private var phaseTicks = 0
     private var sequenceTicks = 0
+
+    /** Ticks left to wait for our own arrow's spawn packet; 0 = not expecting one. */
+    private var awaitingArrowTicks = 0
+
+    /**
+     * The arrow the server just made for us, matched by its spawn point.
+     *
+     * Arrows spawn at the shooter's eye minus 0.1, so anything appearing within a metre of ours
+     * right after our release is the shot we are waiting for. Matching on identity would be nicer,
+     * but the spawn packet's owner field is not populated for arrows, and this window is short
+     * enough that another player's arrow cannot plausibly be born inside our own head.
+     */
+    private fun isOurArrow(spawn: Vec3): Boolean =
+        spawn.distanceTo(player.eyePosition.subtract(0.0, ARROW_SPAWN_EYE_OFFSET, 0.0)) <= ARROW_MATCH_RADIUS
+
+    @Suppress("unused")
+    private val arrowSpawnHandler = handler<PacketEvent> { event ->
+        if (mode != CartMode.SKY_SHOT || awaitingArrowTicks <= 0) return@handler
+
+        val packet = event.packet as? ClientboundAddEntityPacket ?: return@handler
+        if (packet.type != EntityType.ARROW && packet.type != EntityType.SPECTRAL_ARROW) return@handler
+
+        val spawn = Vec3(packet.x, packet.y, packet.z)
+        if (!isOurArrow(spawn)) return@handler
+
+        awaitingArrowTicks = 0
+
+        // The velocity in the packet is post-roll: this is the arrow that will actually fly.
+        val hit = simulateArrowFrom(spawn, Vec3(packet.movement.x, packet.movement.y, packet.movement.z))
+            ?: return@handler
+        beginPlacement(hit)
+    }
+
+    private fun beginPlacement(hit: BlockHitResult) {
+        // Out of placement reach — a flat shot, or a lob over a cliff. Self-gates the "sky" intent:
+        // only a genuinely lobbed arrow comes down close enough.
+        if (hit.location.distanceTo(player.eyePosition) > player.blockInteractionRange()) {
+            return
+        }
+
+        landing = hit
+        railCell = hit.blockPos.relative(hit.direction)
+        originalSlot = player.inventory.selectedSlot
+        phase = Phase.PLACE_RAIL
+        phaseTicks = 0
+        sequenceTicks = 0
+    }
 
     /**
      * The release of the shot. Fired on the main thread from `MultiPlayerGameMode.releaseUsingItem`
@@ -204,18 +273,14 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
         val charge = drawCharge(player.ticksUsingItem)
         if (player.ticksUsingItem > maxDraw || charge < MIN_FIRE_CHARGE) return@handler
 
+        if (exactTrajectory) {
+            // Wait for the arrow the server actually created — see [exactTrajectory].
+            awaitingArrowTicks = ARROW_SPAWN_WAIT_TICKS
+            return@handler
+        }
+
         val hit = simulateArrowLanding(charge * ARROW_SPEED_PER_CHARGE) ?: return@handler
-
-        // Out of placement reach — a flat shot, or a lob over a cliff. Self-gates the "sky" intent:
-        // only a genuinely lobbed arrow comes down close enough.
-        if (hit.location.distanceTo(player.eyePosition) > player.blockInteractionRange()) return@handler
-
-        landing = hit
-        railCell = hit.blockPos.relative(hit.direction)
-        originalSlot = player.inventory.selectedSlot
-        phase = Phase.PLACE_RAIL
-        phaseTicks = 0
-        sequenceTicks = 0
+        beginPlacement(hit)
     }
 
     /**
@@ -235,6 +300,10 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
 
     @Suppress("unused")
     private val sequenceHandler = tickHandler {
+        if (awaitingArrowTicks > 0) {
+            awaitingArrowTicks--
+        }
+
         if (mode == CartMode.XBOW || phase == Phase.IDLE) {
             return@tickHandler
         }
@@ -368,9 +437,9 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
      * out of `AbstractArrow` / `Projectile.shootFromRotation`. Divergence is ignored: at 1.0 it is
      * fractions of a degree, far below the size of a block face.
      */
-    private fun simulateArrowLanding(speed: Float): BlockHitResult? {
-        var pos = player.eyePosition.subtract(0.0, ARROW_SPAWN_EYE_OFFSET, 0.0)
-        var velocity = Vec3(player.lookAngle.x, player.lookAngle.y, player.lookAngle.z)
+    private fun simulateArrowLanding(speed: Float): BlockHitResult? = simulateArrowFrom(
+        player.eyePosition.subtract(0.0, ARROW_SPAWN_EYE_OFFSET, 0.0),
+        Vec3(player.lookAngle.x, player.lookAngle.y, player.lookAngle.z)
             .normalize()
             .scale(speed.toDouble())
             .add(
@@ -378,6 +447,15 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
                 if (player.onGround()) 0.0 else player.deltaMovement.y,
                 player.deltaMovement.z
             )
+    )
+
+    /**
+     * Flies an arrow from a known start and returns the first block it strikes. Vanilla per tick:
+     * clip the segment, move, then drag 0.99 and gravity 0.05 — in that order.
+     */
+    private fun simulateArrowFrom(start: Vec3, initialVelocity: Vec3): BlockHitResult? {
+        var pos = start
+        var velocity = initialVelocity
 
         repeat(MAX_SIMULATION_TICKS) {
             val next = pos.add(velocity)
@@ -476,6 +554,7 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
         landing = null
         railCell = null
         originalSlot = -1
+        awaitingArrowTicks = 0
         xbowReset()
     }
 
@@ -494,6 +573,8 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
     private const val MIN_FIRE_CHARGE = 0.1f
     private const val ARROW_SPEED_PER_CHARGE = 3.0f
     private const val ARROW_SPAWN_EYE_OFFSET = 0.1
+    private const val ARROW_SPAWN_WAIT_TICKS = 20
+    private const val ARROW_MATCH_RADIUS = 1.0
     private const val ARROW_DRAG = 0.99
     private const val ARROW_GRAVITY = 0.05
     private const val MAX_SIMULATION_TICKS = 120
