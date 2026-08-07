@@ -50,6 +50,7 @@ import net.ccbluex.liquidbounce.utils.block.targetfinding.findBestBlockPlacement
 import net.ccbluex.liquidbounce.utils.client.SilentHotbar
 import net.ccbluex.liquidbounce.utils.client.mc
 import net.ccbluex.liquidbounce.utils.client.player
+import net.ccbluex.liquidbounce.utils.client.world
 import net.ccbluex.liquidbounce.utils.collection.getSlot
 import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
@@ -250,7 +251,7 @@ class BlockPlacer(
         for (entry in blocks.fastIterator()) {
             val posAsLong = entry.longKey
 
-            if (inaccessible.contains(posAsLong) || isBlocked(posAsLong)) {
+            if (inaccessible.contains(posAsLong) || isBlocked(posAsLong, itemStack)) {
                 continue
             }
 
@@ -262,7 +263,19 @@ class BlockPlacer(
             )
 
             // TODO prioritize faces where sneaking is not required
-            val pos = blockPosCache.set(posAsLong)
+            //
+            // Immutable on purpose. [blockPosCache] is one shared MutableBlockPos for the whole
+            // placer, and this position does not stay local: the rotation mode captures it in the
+            // `whenReached` closure, which runs LATER — after the rotation has converged, through
+            // PostRotationExecutor. By then the cache has been moved on by the next candidate, the
+            // next `isBlocked` call or the next tick's queue update, and [doPlacement] would read
+            // whatever it now holds. The block itself still lands correctly (that comes from
+            // `placementTarget`), but the bookkeeping does not: `blocks.remove(pos.asLong())` and
+            // the `pos.getState().canBeReplaced()` guard would both act on the WRONG position, so a
+            // placed block stays queued while an unplaced one is dropped. With a single candidate
+            // the cache has nowhere else to point and the bug hides; it needs a second position to
+            // show itself.
+            val pos = blockPosCache.set(posAsLong).immutable()
             val placementTarget = findBestBlockPlacementTarget(pos, searchOptions) ?: continue
 
             // Check if we can reach the target
@@ -290,11 +303,22 @@ class BlockPlacer(
         return hasPlaced
     }
 
-    private fun isBlocked(posAsLong: Long): Boolean {
+    private fun isBlocked(posAsLong: Long, itemStack: ItemStack): Boolean {
         val pos = blockPosCache.set(posAsLong)
         if (!pos.getState()!!.canBeReplaced()) {
             inaccessible.add(posAsLong)
             return true
+        }
+
+        // Vanilla only refuses a placement because of entities when the block would actually
+        // COLLIDE with them. `CollisionGetter.isUnobstructed` asks for the state's collision shape
+        // first and short-circuits to true the moment it is empty — the entity loop is never
+        // reached. Cobweb is the obvious case (`noCollision()` in its properties), and it is exactly
+        // why a module placing web onto a player saw nothing happen at all: the positions it wants
+        // are BY CONSTRUCTION the ones the target occupies, so a blanket entity test rejects every
+        // one of them before a rotation is even requested.
+        if (!wouldCollideWithEntities(itemStack, pos)) {
+            return false
         }
 
         val blockedResult = pos.isBlockedByEntitiesReturnCrystal()
@@ -310,6 +334,18 @@ class BlockPlacer(
         }
 
         return false
+    }
+
+    /**
+     * Whether the block this stack would place has a collision shape at [pos] — i.e. whether vanilla
+     * would consult entities at all before allowing the placement.
+     *
+     * Anything that is not a block item is treated as colliding, which keeps the conservative
+     * behaviour for every existing consumer of the placer.
+     */
+    private fun wouldCollideWithEntities(itemStack: ItemStack, pos: BlockPos): Boolean {
+        val block = (itemStack.item as? BlockItem)?.block ?: return true
+        return !block.defaultBlockState().getCollisionShape(world, pos).isEmpty
     }
 
     fun doPlacement(isSupport: Boolean, pos: BlockPos, placementTarget: BlockPlacementTarget) {
