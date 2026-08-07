@@ -70,6 +70,17 @@ object RotationManager : EventListener {
 
     val activeRotationTarget: RotationTarget?
         get() = rotationTarget ?: previousRotationTarget
+
+    /**
+     * Priority of whoever currently owns the rotation, or null when nobody does.
+     *
+     * A provider that loses on priority still gets a rotation back from the pipeline, so it cannot
+     * otherwise tell that something more important is steering. Cosmetic providers need to know:
+     * fighting an aim that is being driven for an ACTION does not just look wrong, it can cost the
+     * action, since the click is validated against the rotation actually on the wire.
+     */
+    val activeRotationPriority: Int?
+        get() = rotationTargetHandler.getActiveRequestPriority()
     internal var previousRotationTarget: RotationTarget? = null
         private set
 

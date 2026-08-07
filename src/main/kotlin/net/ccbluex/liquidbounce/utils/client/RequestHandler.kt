@@ -55,6 +55,16 @@ class RequestHandler<T> {
     }
 
     /**
+     * Priority of the request that currently wins, or null when nothing is active.
+     *
+     * Lets a low-priority provider tell "I am being outranked" from "nobody else wants this", which
+     * losing the value alone does not say — the value it gets back is its own either way. Expiry is
+     * left to [getActiveRequestValue], which runs every tick anyway; peeking a request that is one
+     * tick stale only ever delays a cosmetic provider by that tick.
+     */
+    fun getActiveRequestPriority(): Int? = activeRequests.peek()?.priority
+
+    /**
      * A requested state of the system.
      *
      * Note: A request is deleted when its corresponding module is disabled.

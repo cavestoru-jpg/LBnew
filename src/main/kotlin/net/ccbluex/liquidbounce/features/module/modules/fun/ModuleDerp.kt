@@ -44,11 +44,31 @@ object ModuleDerp : ClientModule("Derp", ModuleCategories.FUN) {
     private val safePitch by boolean("SafePitch", true)
     private val notDuringSprint by boolean("NotDuringSprint", true)
 
+    /**
+     * Stand down while something more important is steering the aim, and resume the moment it lets
+     * go. This is what makes derping compatible with a snap-style aura: the rotation belongs to the
+     * hit while the hit is being made, and to the derp the rest of the time.
+     *
+     * Losing on priority is not enough on its own. Derp asks for a rotation EVERY tick, and with a
+     * randomized yaw it asks for a different one every tick, so the instant the aura pauses — which
+     * a snap timing does as soon as the weapon is ready — the aim is yanked somewhere random. The
+     * click is validated against the rotation actually on the wire, which lags a tick behind, so
+     * that yank lands exactly where it costs the hit: the aura aimed, went to click, and the target
+     * was no longer under the crosshair.
+     *
+     * Off restores the old behaviour of derping unconditionally.
+     */
+    private val yieldToActions by boolean("YieldToActions", true)
+
     // DO NOT USE TREE TO MAKE SURE THAT THE ROTATIONS ARE NOT CHANGED
     private val rotations = RotationsValueGroup(this)
 
     val repeatable = tickHandler {
         if (notDuringSprint && (mc.options.keySprint.isDown || player.isSprinting)) {
+            return@tickHandler
+        }
+
+        if (yieldToActions && isSomeoneElseAiming()) {
             return@tickHandler
         }
 
@@ -63,6 +83,18 @@ object ModuleDerp : ClientModule("Derp", ModuleCategories.FUN) {
 
         RotationManager.setRotationTarget(rotations.toRotationTarget(Rotation(yaw, pitch)),
             Priority.NOT_IMPORTANT, this@ModuleDerp)
+    }
+
+    /**
+     * Whether the rotation currently belongs to someone above us.
+     *
+     * Compared against our OWN priority rather than a fixed value, so it keeps meaning the right
+     * thing if the request priority here is ever changed. Ties do not count as being outranked —
+     * only something strictly more important takes the aim away.
+     */
+    private fun isSomeoneElseAiming(): Boolean {
+        val active = RotationManager.activeRotationPriority ?: return false
+        return active > Priority.NOT_IMPORTANT.priority
     }
 
     private object YawStatic : YawMode("Static") {
