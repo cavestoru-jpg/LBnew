@@ -32,7 +32,6 @@ import net.ccbluex.liquidbounce.render.drawBox
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.renderEnvironmentForWorld
 import net.ccbluex.liquidbounce.render.withPositionRelativeToCamera
-import net.ccbluex.liquidbounce.utils.aiming.PostRotationExecutor
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.combat.autoanchor.AnchorAimSearch
@@ -93,11 +92,10 @@ import kotlin.math.min
  * - anchor already charged → 1 tick (detonate)
  * - anchor at charge 0 → 2 ticks (charge, detonate)
  *
- * Aim is submitted on [RotationUpdateEvent], i.e. BEFORE `RotationManager.update()` steps the
- * rotation, and the interaction is fired from [PostRotationExecutor] right AFTER the movement
- * packet that carries the new angle. So the aim costs zero extra ticks: the rotation the server
- * validates the interaction against is the one it received microseconds earlier, in the same
- * tick-window.
+ * Everything runs on [RotationUpdateEvent], at the head of the client tick: the aim is submitted
+ * before `RotationManager.update()` steps it, and the interaction leaves before that tick's movement
+ * packet. So the server validates the interaction against the rotation from the previous flying —
+ * which is exactly the one [readyHit] gated on, rather than one it never saw.
  *
  * **Anti-flag discipline** (Grim, non-experimental):
  * - *Raytrace* — every interaction re-casts an OUTLINE ray from the eye along
@@ -113,8 +111,8 @@ import kotlin.math.min
  *   two use-item packets inside a single tick (MultiPlace / MultiInteractA).
  * - *Packet sub-order* — SetCarriedItem → UseItemOn → Animation, exactly like vanilla. The swap is
  *   only performed AFTER the raytrace gate has passed, so a rejected tick never leaves a stray
- *   held-item change on the wire; and because every packet is emitted post-move, no tick-window can
- *   ever read `[use, swap]`, only `[swap]`, `[swap, use]` or `[use]` (PacketOrderE). See [postMove].
+ *   held-item change on the wire; and since at most one thing happens per tick, a window reads
+ *   `[swap]`, `[swap, use]` or `[use]` and never `[use, swap]` (PacketOrderE).
  * - *One swap per tick* — vanilla resolves the hotbar selection once per tick in `handleKeybinds`
  *   (see [swapTo]).
  * - *DuplicateRotPlace* — gated through the shared [RotationConvergenceTracker].
@@ -244,7 +242,7 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
     /** Slot held before the charge swap; doubles as the preferred detonation slot. */
     private var slotBeforeCharge = -1
 
-    /** Owed hotbar restore, always emitted post-move (see [postMove]). */
+    /** Owed hotbar restore, flushed on a later tick (see [flushRestoreIfOwed]). */
     private var pendingSwapBack: Int? = null
 
     /** Tick of the last emitted SetCarriedItem — vanilla resolves the hotbar once per tick. */
@@ -331,7 +329,7 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         if (anchor == null) {
             debug(if (runnable) "no usable anchor (${anchorsInRange()} in range)" else "paused: canRun() false")
             releaseSequence()
-            queueRestoreIfOwed()
+            flushRestoreIfOwed()
             return@handler
         }
 
@@ -354,13 +352,11 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
 
         if (clock < nextActionTick) {
             debug("waiting ${nextActionTick - clock}t before the next action")
-            queueRestoreIfOwed()
+            flushRestoreIfOwed()
             return@handler
         }
 
-        // Fire right after the movement packet that carries the aim above: the rotation Grim
-        // validates the interaction against is then the freshest one it has.
-        postMove { runAction(anchor) }
+        runAction(anchor)
     }
 
     /** Ticks until the schedule allows the next interaction; 0 once it is due. Read by GrimSnap. */
@@ -413,32 +409,27 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
     }
 
     /**
-     * Every packet this module emits goes out post-move, which is what keeps each Grim tick-window
-     * well formed. Windows are delimited by flying packets, so a restore emitted at the START of a
-     * tick would land in the PREVIOUS window — right behind the interaction that ran post-move there
-     * — and that is exactly the held-item-change-after-a-use pattern PacketOrderE looks for. Sending
-     * it post-move instead leaves every window as `[swap]`, `[swap, use]` or `[use]`, never
-     * `[use, swap]`.
+     * Everything this module sends leaves BEFORE the tick's movement packet, at the head of the
+     * client tick.
+     *
+     * It used to go through [PostRotationExecutor] instead, which was wrong twice over. That
+     * executor keeps a SINGLE global priority slot, and `NormalRotationMode` and the block placers
+     * write to the same one — whoever writes last in a tick wins, and the loser's action is dropped
+     * without a trace. An anchor sequence sharing a tick with any of them simply did not happen,
+     * which is what "it does not always swap" was.
+     *
+     * The second reason is subtler and matters even alone. The gate in [readyHit] tests
+     * `RotationManager.serverRotation`, which is the rotation the server had at the END of the
+     * PREVIOUS tick. Acting post-move puts this tick's flying — carrying the newly submitted aim —
+     * on the wire first, so the server would validate the interaction against a rotation we never
+     * checked. Sending ahead of the movement packet makes the two the same rotation by construction.
+     *
+     * Window shape is unaffected: at most one thing happens per tick, at the head of it, so a window
+     * reads `[swap]`, `[swap, use]` or `[use]` and never `[use, swap]` (Grim PacketOrderE).
      */
-    private fun postMove(task: Runnable) {
-        PostRotationExecutor.addTask(this, postMove = true, priority = true, task = task)
+    private fun flushRestoreIfOwed() {
+        pendingSwapBack?.let(::swapTo)
     }
-
-    /**
-     * Queues an owed hotbar restore — but only when one is actually owed, because
-     * [PostRotationExecutor] keeps a single global priority slot and a no-op task queued every tick
-     * would starve the other modules that use it.
-     */
-    private fun queueRestoreIfOwed() {
-        if (pendingSwapBack == null) {
-            return
-        }
-        postMove {
-            pendingSwapBack?.let(::swapTo)
-        }
-    }
-
-    // ── The interaction itself (post-move) ───────────────────────────────────
 
     private fun runAction(anchor: BlockPos) {
         if (!canRun() || activeAnchor != anchor) {
