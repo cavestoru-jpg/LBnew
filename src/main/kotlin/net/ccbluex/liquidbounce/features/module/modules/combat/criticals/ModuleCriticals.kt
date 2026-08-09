@@ -163,15 +163,19 @@ object ModuleCriticals : ClientModule("Criticals", ModuleCategories.COMBAT) {
         IGNORE("Ignore"),
         ALWAYS("Always");
 
-        fun isCriticalHit(target: Entity): Boolean {
+        /**
+         * @param ignoreSprint set by callers that drop sprint themselves between this gate and the
+         * attack packet (KillAura's sprint reset does), so [ALWAYS] does not refuse a hit over a
+         * sprint that is about to be gone.
+         */
+        fun isCriticalHit(target: Entity, ignoreSprint: Boolean = false): Boolean {
             return when (this) {
                 IGNORE -> true
                 SMART -> !shouldWaitForCrit(target, ignoreState = true)
                 // Always: only swing when THIS hit will actually be a critical one — the vanilla
                 // conditions must all hold: >90% charged cooldown, airborne AND falling
-                // (fallDistance > 0), not sprinting (KillAura suppresses sprint while airborne
-                // with a target, so this passes at attack time) and no blocking environment.
-                ALWAYS -> wouldDoCriticalHit()
+                // (fallDistance > 0), not sprinting and no blocking environment.
+                ALWAYS -> wouldDoCriticalHit(ignoreSprint)
             }
         }
 

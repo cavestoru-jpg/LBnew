@@ -42,6 +42,8 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.util.FormattedCharSequence;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
+import net.ccbluex.liquidbounce.features.module.modules.combat.crystal.ModuleAutoCrystal;
+import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
 import net.minecraft.world.entity.item.FallingBlockEntity;
 import net.minecraft.world.entity.item.PrimedTnt;
 import net.minecraft.world.phys.Vec3;
@@ -71,6 +73,12 @@ public abstract class MixinEntityRenderer<T extends Entity, S extends EntityRend
         }
 
         if (entity instanceof FallingBlockEntity && !ModuleAntiBlind.canRender(DoRender.FALLING_BLOCKS)) {
+            cir.setReturnValue(false);
+        }
+
+        // FakeCrystalRemove: a crystal we have already attacked is still on screen until the server
+        // confirms it, which hides what is behind it at the moment that matters most.
+        if (entity instanceof EndCrystal && ModuleAutoCrystal.INSTANCE.isHidden(entity.getId())) {
             cir.setReturnValue(false);
         }
     }
@@ -122,6 +130,12 @@ public abstract class MixinEntityRenderer<T extends Entity, S extends EntityRend
 
     @WrapWithCondition(method = "submitNameDisplay(Lnet/minecraft/client/renderer/entity/state/EntityRenderState;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/renderer/state/level/CameraRenderState;I)V", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/SubmitNodeCollector;submitNameTag(Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/world/phys/Vec3;ILnet/minecraft/network/chat/Component;ZIDLnet/minecraft/client/renderer/state/level/CameraRenderState;)V"))
     private boolean disableVanillaNametag(SubmitNodeCollector instance, PoseStack poseStack, Vec3 vec3, int i, Component component, boolean b, int j, double v, CameraRenderState cameraRenderState, @Local(argsOnly = true, name = "state") S state) {
+        // A totem-pop ghost carries the victim's profile so it keeps their skin, which also means it
+        // would render their name a second time right next to the real one.
+        if (ModuleTotemPopESP.isPopGhost(state)) {
+            return false;
+        }
+
         return ModuleNametags.INSTANCE.shouldRenderVanillaNametag(state);
     }
 

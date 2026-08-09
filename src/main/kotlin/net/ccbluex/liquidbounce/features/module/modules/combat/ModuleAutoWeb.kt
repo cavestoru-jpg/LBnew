@@ -21,17 +21,16 @@ package net.ccbluex.liquidbounce.features.module.modules.combat
 import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.events.RotationUpdateEvent
 import net.ccbluex.liquidbounce.event.handler
-import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
+import net.ccbluex.liquidbounce.features.module.modules.combat.crystal.place.CatleanPlaceModule
+import net.ccbluex.liquidbounce.features.module.modules.combat.crystal.place.IgnoreMode
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura
-import net.ccbluex.liquidbounce.utils.block.placer.BlockPlacer
 import net.ccbluex.liquidbounce.utils.combat.TargetSelector
-import net.ccbluex.liquidbounce.utils.inventory.Slots
-import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.minecraft.core.BlockPos
 import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.entity.player.Player
-import net.minecraft.world.item.Items
+import net.minecraft.world.level.block.Block
+import net.minecraft.world.level.block.Blocks
 import net.minecraft.world.level.block.LiquidBlock
 import net.minecraft.world.phys.AABB
 
@@ -60,7 +59,7 @@ import net.minecraft.world.phys.AABB
  * range and wall-range, the rotation modes, swing, cooldown, slot handling and the sneak/interact
  * handling, and it is wired into the rotation machinery this fork validates placements against.
  */
-object ModuleAutoWeb : ClientModule("AutoWeb", ModuleCategories.COMBAT) {
+object ModuleAutoWeb : CatleanPlaceModule("AutoWeb", ModuleCategories.COMBAT) {
 
     /**
      * Where the target comes from. Catlean offers the same pair: ride on the aura's current target,
@@ -84,39 +83,17 @@ object ModuleAutoWeb : ClientModule("AutoWeb", ModuleCategories.COMBAT) {
 
     private val targetSelector = tree(TargetSelector(range = targetRange))
 
-    /**
-     * Above KillAura's, and that is load-bearing rather than a preference.
-     *
-     * KillAura asks for its rotation at [Priority.IMPORTANT_FOR_USAGE_2] every tick it has a target.
-     * At the SAME priority the winner is whatever the queue happens to return — it is ordered by
-     * priority alone — so the aim would flap or simply stay on the aura. And the placer does not
-     * place on request: its Normal rotation mode fires the placement from `whenReached`, only once
-     * the aim has actually ARRIVED. An aim that never arrives is a module that never places, which
-     * is exactly what "it does not place at all" was.
-     *
-     * One step up means the web placement takes the rotation for the tick or two it needs and hands
-     * it straight back, which is the intended behaviour: the trap is worth more than one interrupted
-     * swing.
-     */
-    private val placer = tree(
-        BlockPlacer(
-            name = "Place",
-            module = this,
-            priority = Priority.IMPORTANT_FOR_USAGE_3,
-            slotFinder = { Slots.Hotbar.findSlot(Items.COBWEB) },
-            allowSupportPlacements = false
-        )
-    )
+    override val blocks: List<Block> = listOf(Blocks.COBWEB)
 
     @Suppress("unused")
     private val targetUpdater = handler<RotationUpdateEvent> {
-        val target = findTarget()
-        if (target == null) {
-            placer.update(emptyList())
-            return@handler
-        }
+        val target = findTarget() ?: return@handler
 
-        placer.update(webPositions(target))
+        // Cobweb has no collision shape, so nothing standing in the cell can stop it going in —
+        // which is the entire reason this module wants catlean's placer. Our own vetoes any
+        // occupied position unconditionally, and the position we want is by definition occupied:
+        // it is where the target is standing.
+        place(webPositions(target).toList(), ignore = IgnoreMode.NONE)
     }
 
     /**
@@ -159,17 +136,12 @@ object ModuleAutoWeb : ClientModule("AutoWeb", ModuleCategories.COMBAT) {
     }
 
     private fun inPlacingRange(pos: BlockPos): Boolean {
-        val reach = maxOf(placer.range, placer.wallRange).toDouble()
+        val reach = maxOf(range, wallRange).toDouble()
         return AABB(pos).distanceToSqr(player.eyePosition) <= reach * reach
     }
 
     /** Cobweb cannot replace a liquid, so such a position would only stall the placer. */
     private fun isWebbable(pos: BlockPos): Boolean = world.getBlockState(pos).block !is LiquidBlock
-
-    override fun onDisabled() {
-        placer.update(emptyList())
-        super.onDisabled()
-    }
 
     private enum class TargetMode(override val tag: String) : Tagged {
         /** Follow whatever KillAura is hitting. */

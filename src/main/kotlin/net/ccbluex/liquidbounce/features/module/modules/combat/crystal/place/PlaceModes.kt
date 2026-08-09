@@ -63,10 +63,14 @@ enum class InteractMode(override val tag: String) : Tagged {
 
 /** What happens to the hotbar around the placement. */
 enum class PlaceSwitchMode(override val tag: String) : Tagged {
-    /** Claim the slot and keep it. Nothing is sent back, so the server keeps seeing the new slot. */
+    /**
+     * Claim the slot, place, then hand the previous slot back — so the server never sees us settled
+     * on the placing item. That restore is a second held-item change, and it arrives AFTER the use
+     * packet, which is the shape Grim's `PacketOrderE` looks for.
+     */
     SILENT("Silent"),
 
-    /** Claim the slot, place, then hand the previous slot back. */
+    /** Claim the slot and keep it, as a player who switched would. One held-item change, no restore. */
     NORMAL("Normal"),
 
     /** Swap the stack into the held slot through the inventory instead of changing slots. */

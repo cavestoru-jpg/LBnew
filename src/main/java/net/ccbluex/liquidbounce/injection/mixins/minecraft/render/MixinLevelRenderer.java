@@ -30,6 +30,7 @@ import net.ccbluex.liquidbounce.common.OutlineFlag;
 import net.ccbluex.liquidbounce.event.EventManager;
 import net.ccbluex.liquidbounce.event.events.DrawOutlinesEvent;
 import net.ccbluex.liquidbounce.features.module.modules.render.*;
+import net.ccbluex.liquidbounce.features.module.modules.render.frageffects.FragEffectsShader;
 import net.ccbluex.liquidbounce.render.engine.OutlineShaderRenderer;
 import net.ccbluex.liquidbounce.utils.collection.Pools;
 import net.minecraft.client.DeltaTracker;
@@ -99,6 +100,16 @@ public abstract class MixinLevelRenderer {
     @Inject(method = "lambda$addMainPass$0", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/OutlineBufferSource;endOutlineBatch()V"))
     private void onDrawOutlines(CallbackInfo ci) {
         OutlineShaderRenderer.INSTANCE.drawBlitIfDirty(this.minecraft.getMainRenderTarget());
+    }
+
+    /**
+     * FragEffects desaturation, applied once the main pass has drawn the world so it affects the
+     * scene but not the HUD drawn afterwards — the same place the vanilla post-effect it replaces
+     * used to sit.
+     */
+    @Inject(method = "lambda$addMainPass$0", at = @At("TAIL"))
+    private void onFragEffectsPostProcess(CallbackInfo ci) {
+        FragEffectsShader.apply();
     }
 
     @Inject(method = "lambda$addMainPass$0", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/OutlineBufferSource;endOutlineBatch()V", shift = At.Shift.BEFORE))

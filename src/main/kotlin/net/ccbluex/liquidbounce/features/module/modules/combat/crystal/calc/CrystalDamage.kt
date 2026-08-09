@@ -22,20 +22,23 @@ import net.ccbluex.liquidbounce.features.module.MinecraftShortcuts
 import net.minecraft.core.BlockPos
 import net.minecraft.util.Mth
 import net.minecraft.world.Difficulty
+import net.minecraft.core.registries.Registries
 import net.minecraft.world.damagesource.CombatRules
 import net.minecraft.world.damagesource.DamageSource
 import net.minecraft.world.damagesource.DamageTypes
 import net.minecraft.world.effect.MobEffects
 import net.minecraft.world.entity.EquipmentSlot
+import net.minecraft.world.item.enchantment.EnchantmentHelper
+import net.minecraft.world.item.enchantment.Enchantments
 import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.entity.ai.attributes.Attributes
-import net.minecraft.world.entity.player.Player
 import net.minecraft.world.level.ClipContext
 import net.minecraft.world.level.block.Blocks
 import net.minecraft.world.phys.AABB
 import net.minecraft.world.phys.Vec3
 import net.minecraft.world.phys.HitResult
 import net.minecraft.world.phys.shapes.Shapes
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 
@@ -73,20 +76,14 @@ object CrystalDamage : MinecraftShortcuts {
      */
     private const val INDESTRUCTIBLE_RESISTANCE = 600.0f
 
-    private val ARMOR_SLOTS = arrayOf(
-        EquipmentSlot.HEAD,
-        EquipmentSlot.CHEST,
-        EquipmentSlot.LEGS,
-        EquipmentSlot.FEET
-    )
-
     /** Blocks a single ray may be restarted past before the walk is abandoned as blocked. */
     private const val MAX_CLIP_RESTARTS = 32
 
     /** How far past an ignored block to restart, so the next clip does not find the same one. */
     private const val RESTART_EPSILON = 1.0E-4
 
-    private var explosionSource: DamageSource? = null
+    private const val PLAYER_HALF_WIDTH = 0.3
+    private const val PLAYER_HEIGHT = 1.8
 
     /**
      * Damage [target] would take from a crystal at [explosionPos].
@@ -96,13 +93,19 @@ object CrystalDamage : MinecraftShortcuts {
      */
     fun damage(
         explosionPos: Vec3,
-        target: Player,
-        assumeBestArmor: Boolean = false,
+        target: ConfigState.EntityState,
+        difficulty: Difficulty,
         ghost: List<BlockPos> = emptyList(),
         solid: List<BlockPos> = emptyList(),
         terrainIgnore: Boolean = false
     ): Float {
-        val box = target.boundingBox
+        // Creative players take nothing, so every figure computed for one is a zero the scan spent
+        // hundreds of rays arriving at.
+        if (target.creative) {
+            return 0.0f
+        }
+
+        val box = target.box
 
         // Distance is measured from the target's FEET, not the centre of its box: vanilla puts the
         // reference point at the bottom of the entity.
@@ -113,12 +116,39 @@ object CrystalDamage : MinecraftShortcuts {
             return 0.0f
         }
 
+        // No early-out at zero exposure. The curve does not bottom out at zero — it bottoms out at
+        // one, and the server deals that one point through armour like any other. Short-circuiting
+        // here reported a fully covered player as taking nothing, which then read as a free hit.
         val exposure = seenPercent(explosionPos, box, ghost, solid, terrainIgnore)
-        if (exposure <= 0.0f) {
+
+        return applyMitigation(target, difficulty, rawDamage(distanceRatio, exposure.toDouble()))
+    }
+
+    /**
+     * Damage before armour for somebody standing at [position], sized like a player.
+     *
+     * For friend protection, which asks a different question from targeting: not "how hard would
+     * this hit" but "could this hit them at all". Skipping the mitigation makes it an UPPER bound,
+     * and for a feature whose job is to not hurt teammates, over-estimating is the correct way to be
+     * wrong.
+     */
+    fun unmitigatedDamage(
+        explosionPos: Vec3,
+        position: Vec3,
+        terrainIgnore: Boolean = false
+    ): Float {
+        val box = AABB(
+            position.x - PLAYER_HALF_WIDTH, position.y, position.z - PLAYER_HALF_WIDTH,
+            position.x + PLAYER_HALF_WIDTH, position.y + PLAYER_HEIGHT, position.z + PLAYER_HALF_WIDTH
+        )
+
+        val distanceRatio = position.distanceTo(explosionPos) / BLAST_DIAMETER
+        if (distanceRatio > 1.0) {
             return 0.0f
         }
 
-        return applyMitigation(target, rawDamage(distanceRatio, exposure.toDouble()), assumeBestArmor)
+        val exposure = seenPercent(explosionPos, box, emptyList(), emptyList(), terrainIgnore)
+        return rawDamage(distanceRatio, exposure.toDouble())
     }
 
     /**
@@ -139,25 +169,22 @@ object CrystalDamage : MinecraftShortcuts {
      * is left, resistance scales that, and protection enchantments come last — applying any two of
      * them the other way round produces a different figure.
      */
-    private fun applyMitigation(target: Player, raw: Float, assumeBestArmor: Boolean): Float {
-        var damage = when (world.difficulty) {
+    private fun applyMitigation(
+        target: ConfigState.EntityState,
+        difficulty: Difficulty,
+        raw: Float
+    ): Float {
+        var damage = when (difficulty) {
             Difficulty.PEACEFUL -> return 0.0f
             Difficulty.EASY -> min(raw / 2.0f + 1.0f, raw)
             Difficulty.HARD -> raw * 1.5f
             else -> raw
         }
 
-        val toughness = target.getAttribute(Attributes.ARMOR_TOUGHNESS)?.value?.toFloat() ?: 0.0f
-        damage = CombatRules.getDamageAfterAbsorb(
-            target as LivingEntity,
-            damage,
-            explosionSource(),
-            target.armorValue.toFloat(),
-            toughness
-        )
+        damage = afterArmor(damage, target.armorValue, target.armorToughness)
 
-        target.getEffect(MobEffects.RESISTANCE)?.let { resistance ->
-            val remaining = 25 - (resistance.amplifier + 1) * 5
+        target.resistanceAmplifier?.let { amplifier ->
+            val remaining = 25 - (amplifier + 1) * 5
             damage = max(damage * remaining / 25.0f, 0.0f)
         }
 
@@ -165,32 +192,28 @@ object CrystalDamage : MinecraftShortcuts {
             return 0.0f
         }
 
-        val protection = protectionPoints(target, assumeBestArmor)
-        return if (protection > 0.0f) CombatRules.getDamageAfterMagicAbsorb(damage, protection) else damage
+        return if (target.protectionPoints > 0.0f) {
+            CombatRules.getDamageAfterMagicAbsorb(damage, target.protectionPoints)
+        } else {
+            damage
+        }
     }
 
     /**
-     * Enchantment protection to assume.
+     * Vanilla's armour absorption, reimplemented rather than called.
      *
-     * We cannot read another player's enchantments, so [assumeBestArmor] answers the only question
-     * that matters: guess high or guess low. High means every worn piece counts as fully enchanted —
-     * eight points, the cap — which under-estimates the damage and passes up hits that would have
-     * landed. Low means none of it counts, which over-estimates and wastes crystals. Neither is
-     * right; the setting is which way to be wrong.
+     * `CombatRules.getDamageAfterAbsorb` takes a `LivingEntity`, and reaching through one from the
+     * worker thread is exactly what crashed the client: its attribute map is a set the game thread
+     * is mutating, and the iterator dereferences a field mid-swap. The entity is only used there for
+     * the armour-piercing branch, which needs a non-null `source.getWeaponItem()` and a
+     * `ServerLevel` — an explosion on a client has neither. What remains is this arithmetic,
+     * verified against the bytecode.
      */
-    private fun protectionPoints(target: Player, assumeBestArmor: Boolean): Float {
-        if (!assumeBestArmor) {
-            return 0.0f
-        }
+    private fun afterArmor(damage: Float, armor: Float, toughness: Float): Float {
+        val divisor = 2.0f + toughness / 4.0f
+        val effective = Mth.clamp(armor - damage / divisor, armor * 0.2f, 20.0f)
 
-        var points = 0.0f
-        for (slot in ARMOR_SLOTS) {
-            if (!target.getItemBySlot(slot).isEmpty) {
-                points += ASSUMED_PROTECTION_PER_PIECE
-            }
-        }
-
-        return points
+        return damage * (1.0f - effective / 25.0f)
     }
 
     /**
@@ -218,6 +241,12 @@ object CrystalDamage : MinecraftShortcuts {
             return 0.0f
         }
 
+        // Vanilla nudges every sample by half the leftover of the grid on X and Z, which centres
+        // the sampling inside the box instead of hugging its minimum face. Dropping it shifted every
+        // ray by about a twentieth of a block for a player-sized target.
+        val offsetX = (1.0 - floor(1.0 / stepX) * stepX) / 2.0
+        val offsetZ = (1.0 - floor(1.0 / stepZ) * stepZ) / 2.0
+
         var clear = 0
         var total = 0
 
@@ -226,9 +255,9 @@ object CrystalDamage : MinecraftShortcuts {
             for (y in 0..1) {
                 for (z in 0..1) {
                     val point = Vec3(
-                        Mth.lerp(x.toDouble(), box.minX, box.maxX),
+                        Mth.lerp(x.toDouble(), box.minX, box.maxX) + offsetX,
                         Mth.lerp(y.toDouble(), box.minY, box.maxY),
-                        Mth.lerp(z.toDouble(), box.minZ, box.maxZ)
+                        Mth.lerp(z.toDouble(), box.minZ, box.maxZ) + offsetZ
                     )
                     if (isClear(explosionPos, point, ghost, solid, terrainIgnore)) {
                         clear++
@@ -254,9 +283,9 @@ object CrystalDamage : MinecraftShortcuts {
                 while (c <= 1.0) {
                     if (!isCorner(a, b, c)) {
                         val point = Vec3(
-                            Mth.lerp(a, box.minX, box.maxX),
+                            Mth.lerp(a, box.minX, box.maxX) + offsetX,
                             Mth.lerp(b, box.minY, box.maxY),
-                            Mth.lerp(c, box.minZ, box.maxZ)
+                            Mth.lerp(c, box.minZ, box.maxZ) + offsetZ
                         )
                         if (isClear(explosionPos, point, ghost, solid, terrainIgnore)) {
                             clear++
@@ -361,11 +390,5 @@ object CrystalDamage : MinecraftShortcuts {
 
         return block.explosionResistance < INDESTRUCTIBLE_RESISTANCE
     }
-
-    private fun explosionSource(): DamageSource = explosionSource ?: DamageSource(
-        world.damageSources().damageTypes.getOrThrow(DamageTypes.EXPLOSION),
-        null,
-        null
-    ).also { explosionSource = it }
 
 }

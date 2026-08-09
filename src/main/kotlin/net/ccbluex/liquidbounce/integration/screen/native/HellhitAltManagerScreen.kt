@@ -76,7 +76,7 @@ internal class HellhitAltManagerScreen : HellhitScreen("AltManager") {
     private var lastClickAt = 0L
 
     override fun drawBackdrop(ctx: GuiGraphicsExtractor) {
-        MenuBackgrounds.drawCover(ctx, "bg_worlds", width.toFloat(), height.toFloat())
+        MenuBackgrounds.drawLive(ctx, "bg_worlds", width, height)
     }
 
     // ------------------------------------------------------------------ *

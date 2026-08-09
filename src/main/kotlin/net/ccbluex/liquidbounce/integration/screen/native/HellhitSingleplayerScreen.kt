@@ -73,7 +73,7 @@ internal class HellhitSingleplayerScreen : HellhitScreen("Singleplayer") {
     }
 
     override fun drawBackdrop(ctx: GuiGraphicsExtractor) {
-        MenuBackgrounds.drawCover(ctx, "bg_worlds", width.toFloat(), height.toFloat())
+        MenuBackgrounds.drawLive(ctx, "bg_worlds", width, height)
     }
 
     private fun reload() {

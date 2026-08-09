@@ -51,6 +51,7 @@ import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.renderEnvironmentForWorld
 import net.ccbluex.liquidbounce.render.utils.AnimatedValueGroup
 import net.ccbluex.liquidbounce.render.withPositionRelativeToCamera
+import net.ccbluex.liquidbounce.render.withPush
 import net.ccbluex.liquidbounce.utils.text.asPlainText
 import net.ccbluex.liquidbounce.utils.client.clientStartDurationMs
 import net.ccbluex.liquidbounce.utils.text.plus
@@ -75,6 +76,7 @@ import org.joml.Quaternionf
 import org.joml.Vector2f
 import org.joml.Vector3f
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
@@ -112,6 +114,7 @@ class TargetRenderer(
             TargetRenderAppearance.World.Fireflies(it),
             TargetRenderAppearance.Gui.Text(owner, it),
             TargetRenderAppearance.Gui.Arrow(it),
+            TargetRenderAppearance.Gui.Stipple(it),
         )
     }
 
@@ -963,6 +966,97 @@ private sealed class TargetRenderAppearance<Ctx : Any>(name: String) : Mode(name
                     color,
                     outlineColor,
                 )
+            }
+        }
+
+        /**
+         * Screen-space sprite pinned to the target's mid-height, additively blended and driven by
+         * three out-of-phase sine waves: a slow full rotation, a size pulse and a small wobble that
+         * is subtracted from the rotation. The sprite also shrinks with distance, so a far target
+         * does not cover half the screen.
+         *
+         * The phases are offset per entity id so two targets never animate in lockstep.
+         */
+        class Stipple(override val parent: ModeValueGroup<*>) : Gui("Stipple") {
+
+            private enum class PresetTexture(
+                override val tag: String,
+                val path: String,
+            ) : TextureMode.Builtin.Preset {
+                TRIANGLE_STIPPLE("TriangleStipple", "target_renderer/stipple/trianglestipple.png"),
+                TRIANGLE_STAPPLE("TriangleStapple", "target_renderer/stipple/trianglestapple.png"),
+                QUAD_STAPPLE("QuadStapple", "target_renderer/stipple/quadstapple.png"),
+                FINGER("Finger", "target_renderer/stipple/fuckfinger.png");
+
+                override val texture by lazy(LazyThreadSafetyMode.NONE) {
+                    LiquidBounce.resource(this.path)
+                        .readNativeImage().asTexture { "TargetRenderer Stipple $tag" }
+                }
+            }
+
+            private val textureMode = modes("Source", 1) {
+                arrayOf(
+                    TextureMode.Custom(it),
+                    TextureMode.Builtin(it, PresetTexture.TRIANGLE_STIPPLE, PresetTexture.entries.toEnumSet())
+                )
+            }
+
+            private val size by float("Size", 128f, 8f..512f, "px")
+            private val color by color("Color", Color4b(62, 139, 255, 240))
+            private val hurtColor by color("HurtColor", Color4b(255, 61, 84, 255))
+            private val additive by boolean("Additive", true)
+            private val distanceScaling by boolean("DistanceScaling", true)
+
+            override fun GuiGraphicsExtractor.render(entity: Entity, partialTicks: Float) {
+                val texture = textureMode.activeMode.texture ?: return
+
+                val pos = entity.interpolateCurrentPosition(partialTicks)
+                    .add(0.0, entity.bbHeight * 0.5, 0.0)
+                val screenPos = calculateScreenPos(pos) ?: return
+
+                // Per-target phase offset, so several markers do not pulse in sync.
+                val millis = System.currentTimeMillis() + entity.id * PHASE_OFFSET_MS
+
+                val wobble = (sin(millis / WOBBLE_PERIOD) + 1.0) * 0.5 * WOBBLE_DEGREES
+                val pulse = ((sin(millis / PULSE_PERIOD) + 1.0) * 0.5).coerceIn(MIN_PULSE, 1.0)
+                val spin = (sin(millis / SPIN_PERIOD) + 1.0) * 0.5 * 360.0 - (wobble - WOBBLE_DEGREES * 0.5)
+
+                val distanceFactor = if (distanceScaling) {
+                    val distance = entity.distanceTo(player)
+                    1f - (abs(distance - IDEAL_DISTANCE) / DISTANCE_FALLOFF).coerceIn(0f, MAX_DISTANCE_SHRINK)
+                } else {
+                    1f
+                }
+
+                val half = size * pulse.toFloat() * distanceFactor * 0.5f
+                if (half <= 0.5f) {
+                    return
+                }
+
+                val argb = (if ((entity as? LivingEntity)?.hurtTime?.let { it > 0 } == true) hurtColor else color).argb
+                val pipeline = if (additive) {
+                    ClientRenderPipelines.GUI.TexQuadAdditiveNoCull
+                } else {
+                    ClientRenderPipelines.GUI.TexQuadNoCull
+                }
+
+                pose().withPush {
+                    translate(screenPos.x, screenPos.y)
+                    rotate(spin.toFloat().toRadians())
+                    drawTexQuad(texture.textureSetup, -half, -half, half, half, argb = argb, pipeline = pipeline)
+                }
+            }
+
+            private companion object {
+                const val PHASE_OFFSET_MS = 400L
+                const val WOBBLE_PERIOD = 150.0
+                const val PULSE_PERIOD = 500.0
+                const val SPIN_PERIOD = 1000.0
+                const val WOBBLE_DEGREES = 30.0
+                const val MIN_PULSE = 0.8
+                const val IDEAL_DISTANCE = 6f
+                const val DISTANCE_FALLOFF = 60f
+                const val MAX_DISTANCE_SHRINK = 0.75f
             }
         }
     }

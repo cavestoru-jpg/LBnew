@@ -53,6 +53,16 @@ internal object MenuBackgrounds {
         }
     }
 
+    /**
+     * The live shader background ([MenuShaderBackground]) when it is available, otherwise the
+     * static wallpaper [fallback] — a single entry point for every native menu backdrop.
+     */
+    fun drawLive(ctx: GuiGraphicsExtractor, fallback: String, width: Int, height: Int) {
+        if (!MenuShaderBackground.draw(ctx, width, height)) {
+            drawCover(ctx, fallback, width.toFloat(), height.toFloat())
+        }
+    }
+
     /** Cover-crops the 16:9 wallpaper [name] onto the whole screen; solid ink when missing. */
     fun drawCover(ctx: GuiGraphicsExtractor, name: String, w: Float, h: Float) {
         val setup = get(name)

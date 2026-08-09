@@ -19,8 +19,10 @@
 package net.ccbluex.liquidbounce.features.module.modules.combat.crystal.calc
 
 import net.ccbluex.liquidbounce.config.types.list.Tagged
-import net.minecraft.world.entity.Entity
-import net.minecraft.world.entity.player.Player
+import net.minecraft.core.BlockPos
+import net.minecraft.world.Difficulty
+import net.minecraft.world.phys.AABB
+import net.minecraft.world.phys.Vec3
 
 /**
  * Everything the crystal calculation is allowed to see, frozen at the moment the calculation was
@@ -60,16 +62,76 @@ import net.minecraft.world.entity.player.Player
  * among them. The field type in this class is the reliable signal, not the factory name.
  */
 class ConfigState(
-    /**
-     * Entities considered for damage — both the ones we want to hurt and the ones we must not.
-     *
-     * Snapshotted as a list rather than queried from the world because the world is not safe to walk
-     * from a worker thread.
-     */
-    val entities: List<Entity>,
+    /** Who the calculation is trying to kill, frozen. */
+    val target: EntityState,
 
-    /** Who the calculation is trying to kill. */
-    val target: Player,
+    /** Us, frozen the same way. */
+    val self: EntityState,
+
+    /** Difficulty scales the raw explosion damage before anything else does. */
+    val difficulty: Difficulty,
+
+    /**
+     * The eye position the whole calculation reasons from.
+     *
+     * Snapshotted rather than read live for the same reason as everything else here, and one more:
+     * off the game thread the player keeps moving while the scan runs, so a reach test at the start
+     * and a rotation at the end would be measured from different places.
+     */
+    val eye: Vec3,
+
+    /**
+     * Bounding boxes of entities that stop a crystal being placed, collected on the game thread.
+     *
+     * The entity list is the one thing a worker must not touch: block reads off-thread are merely
+     * risky, but iterating a live entity list while the game mutates it throws. Boxes are enough for
+     * the only question the scan asks of them.
+     */
+    val blockingBoxes: List<AABB>,
+
+    /**
+     * Blocks that are being broken and will be gone by the time the crystal goes off.
+     *
+     * Without this the calculation is a step behind reality: it credits the target with cover that
+     * is already being mined away, and passes up the position that opens up the instant it drops.
+     */
+    val ghostBlocks: List<BlockPos>,
+
+    /**
+     * Where the target is expected to BE when the crystal goes off, not where it is now.
+     *
+     * A crystal placed this tick explodes on a later one, and over that gap a sprinting player moves
+     * about a third of a block per tick. Aiming the calculation at where they were is how an aura
+     * lands full-damage hits on empty air behind a moving target.
+     */
+    val predictedTargetPos: Vec3,
+
+    /**
+     * Where WE are expected to be when the crystal is broken.
+     *
+     * The break happens a tick or more after the placement is decided, and reach is measured from
+     * us. Judging it from where we stand now proposes crystals that have drifted out of reach by the
+     * time there is one to hit.
+     */
+    val predictedSelfPos: Vec3,
+
+    /**
+     * Boxes of players we must not hurt, already filtered to friends on the game thread.
+     *
+     * Kept as boxes for the same reason as [blockingBoxes] — a worker cannot walk the entity list —
+     * and paired with their remaining health so [FriendProtection.ONLY_LETHAL] can tell a scratch
+     * from a kill.
+     */
+    val friendBoxes: List<FriendInfo>,
+
+    /**
+     * Whether to credit the target with fully enchanted armour.
+     *
+     * We cannot read another player's enchantments, so this is which way to be wrong: high
+     * under-estimates the damage and passes up hits that would land, low over-estimates and wastes
+     * crystals.
+     */
+    val assumeBestArmor: Boolean,
 
     val placeRange: Float,
     val explodeRange: Float,
@@ -89,6 +151,9 @@ class ConfigState(
      * down trades a slightly optimistic damage estimate for not passing up hits that would land.
      */
     val armorScale: Float,
+
+    /** Whether any piece the target wears is below [armorScale] percent durability. */
+    val armorAboutToBreak: Boolean,
 
     /** Health at or below which the target is face-placed regardless of self damage. */
     val facePlaceHp: Float,
@@ -128,12 +193,61 @@ class ConfigState(
     val grimBreakRange: Boolean,
 
     val explodeEChestFarm: Boolean,
+
+    /**
+     * Obsidian lying on the ground nearby — the signature of somebody breaking ender chests.
+     *
+     * Resolved here rather than in the scan because it is one answer for the whole tick and it needs
+     * the entity list, which a worker thread must not touch.
+     */
+    val droppedObsidian: Boolean,
+
+    /** An arrow younger than five ticks near the target: they are shooting, not standing. */
+    val freshArrowNearTarget: Boolean,
     val antiPortal: Boolean,
     val antiQuiver: Boolean,
 
     /** How far friends are protected from our own crystals. */
     val friendProtection: FriendProtection
 ) {
+
+    /** A friend and what it would take to kill them. */
+    class FriendInfo(val position: Vec3, val health: Float)
+
+    /**
+     * Everything the calculation needs to know about somebody, copied on the game thread.
+     *
+     * Not a reference to the entity, and that is the entire point. A worker thread reading a live
+     * `LivingEntity` — its attributes, effects or equipment — races the game thread that is ticking
+     * it, and the attribute map is backed by a set whose iterator dereferences a field the other
+     * thread is replacing. That crashes the client outright, in `refreshDirtyAttributes`, with a
+     * stack trace naming whatever entity happened to be ticking.
+     *
+     * So nothing here is lazy and nothing here is a handle. Reading a field of this object cannot
+     * touch the game.
+     */
+    class EntityState(
+        val box: AABB,
+        val position: Vec3,
+        val health: Float,
+        val absorption: Float,
+        val armorValue: Float,
+        val armorToughness: Float,
+
+        /** Amplifier of the resistance effect, or null when there is none. */
+        val resistanceAmplifier: Int?,
+
+        /** Blast protection doubled plus ordinary protection, already summed over the armour. */
+        val protectionPoints: Float,
+        val creative: Boolean,
+        val usingItem: Boolean,
+        val holdingShield: Boolean,
+        val holdingBow: Boolean,
+        val lookAngle: Vec3
+    ) {
+        val effectiveHealth: Float
+            get() = health + absorption
+    }
 
     /** How much a friend standing in the blast is allowed to be hurt. */
     enum class FriendProtection(override val tag: String) : Tagged {

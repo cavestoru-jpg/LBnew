@@ -21,6 +21,7 @@ package net.ccbluex.liquidbounce.features.module.modules.combat.crystal.place
 import net.ccbluex.liquidbounce.event.EventListener
 import net.ccbluex.liquidbounce.event.events.MovementInputEvent
 import net.ccbluex.liquidbounce.event.events.RotationUpdateEvent
+import net.ccbluex.liquidbounce.event.events.WorldChangeEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.features.module.MinecraftShortcuts
@@ -113,8 +114,26 @@ object CatleanBlockPlacer : EventListener, MinecraftShortcuts {
      */
     private val pending = ConcurrentHashMap<BlockPos, Long>()
 
-    /** Snapshot of the eye position for this tick. See the class docs. */
-    private var eye: Vec3 = Vec3.ZERO
+    /**
+     * Snapshot of the eye position for this tick. See the class docs.
+     *
+     * Reads through to the live eye until the first snapshot lands. The handler that fills this only
+     * starts running once the object has been initialised, and the caller that initialises it is
+     * usually mid-calculation — so without the fallback the first pass computes every rotation and
+     * every reach test from the origin of the world.
+     */
+    private var eyeSnapshot: Vec3? = null
+
+    @Suppress("unused")
+    private val worldChangeHandler = handler<WorldChangeEvent> {
+        // A snapshot from the world we just left is worse than none: it would place the first tick
+        // of the new one from an eye position that no longer exists.
+        eyeSnapshot = null
+        pending.clear()
+    }
+
+    private val eye: Vec3
+        get() = eyeSnapshot ?: player.eyePosition
 
     val pendingPositions: Map<BlockPos, Long>
         get() = pending
@@ -142,7 +161,7 @@ object CatleanBlockPlacer : EventListener, MinecraftShortcuts {
         val now = System.currentTimeMillis()
         pending.entries.removeIf { now - it.value > expiry }
 
-        eye = player.eyePosition
+        eyeSnapshot = player.eyePosition
     }
 
     private fun latencyMillis(): Long = (player.playerInfo?.latency ?: 0).coerceAtLeast(0).toLong()
@@ -185,10 +204,31 @@ object CatleanBlockPlacer : EventListener, MinecraftShortcuts {
 
         return Placement(
             rotation = Rotation.lookingAt(hit.location, eye),
-            slot = slot,
+            pos = pos,
             action = { performPlacement(slot, switchMode, hit, mode, pos) }
         )
     }
+
+    /**
+     * A placement for a hit somebody else already solved.
+     *
+     * End crystals need this: their click lands on the support block itself and the item appears in
+     * the cell above, so the neighbour search in [findHitResult] — which exists to find a face that
+     * makes a block appear in the TARGET cell — answers a different question. The crystal
+     * calculation has already worked the face out, and re-deriving it here would only be a chance to
+     * disagree with it.
+     */
+    fun placementFor(
+        hit: BlockHitResult,
+        slot: Int,
+        mode: PlaceMode,
+        switchMode: PlaceSwitchMode,
+        target: BlockPos = hit.blockPos
+    ): Placement = Placement(
+        rotation = Rotation.lookingAt(hit.location, eye),
+        pos = target,
+        action = { performPlacement(slot, switchMode, hit, mode, target) }
+    )
 
     /**
      * Face selection, ported from `placeHitResult`.
@@ -206,6 +246,14 @@ object CatleanBlockPlacer : EventListener, MinecraftShortcuts {
         wallRange: Float,
         calcGhost: List<BlockPos> = emptyList()
     ): BlockHitResult? {
+        // The ledger belonged here all along. It was consulted only by `canPlaceAt`, which has no
+        // callers, so nothing stopped a cell being placed into twice while the first attempt was in
+        // flight. Harmless under `PlaceMode.NORMAL`, where the client's own block prediction hides
+        // it — and a use packet every tick under `PlaceMode.PACKET`, which predicts nothing.
+        if (pending.containsKey(pos)) {
+            return null
+        }
+
         if (isOccupied(pos, ignore)) {
             return null
         }
@@ -426,11 +474,15 @@ object CatleanBlockPlacer : EventListener, MinecraftShortcuts {
      * for the same reason. The caller sees this as [PlacementOutcome.DEFERRED] and simply tries
      * again; the position is not marked pending, so nothing is lost but a tick.
      *
-     * The hotbar is claimed BEFORE anything else and, under [PlaceSwitchMode.SILENT], never handed
-     * back. That is not laziness — Grim's `PacketOrderE` flags a held-item change that arrives after
-     * a conflicting action in the same tick window, and the use packet is one. Swapping first is
-     * clean; swapping back afterwards is exactly the pattern the check looks for, which is why the
-     * silent mode is the one to prefer.
+     * Which mode hands the slot BACK is the opposite of what the names suggest, and it is the
+     * original's: [PlaceSwitchMode.SILENT] restores the previous slot — that is what makes it
+     * silent, the server never sees us settled on the crystal — while [PlaceSwitchMode.NORMAL]
+     * simply stays there, as a player who switched would. [PlaceSwitchMode.ALTERNATIVE] swaps the
+     * stack back through the container.
+     *
+     * Worth knowing when picking one: Grim's `PacketOrderE` flags a held-item change that arrives
+     * after a conflicting action inside the same tick window, and the use packet is one. So the
+     * restore that makes `Silent` silent is also the packet that check looks for.
      */
     private fun performPlacement(
         slot: Int,
@@ -462,8 +514,10 @@ object CatleanBlockPlacer : EventListener, MinecraftShortcuts {
         network.send(ServerboundSwingPacket(InteractionHand.MAIN_HAND))
         pending[target.immutable()] = System.currentTimeMillis()
 
-        if (switchMode == PlaceSwitchMode.NORMAL && slot in 0..8) {
-            selectSlot(previousSlot, switchMode)
+        when {
+            switchMode == PlaceSwitchMode.SILENT && slot in 0..8 -> selectSlot(previousSlot, switchMode)
+            switchMode == PlaceSwitchMode.ALTERNATIVE && slot in 0..8 -> selectSlot(slot, switchMode)
+            else -> Unit
         }
 
         return PlacementOutcome.PLACED
@@ -515,7 +569,9 @@ object CatleanBlockPlacer : EventListener, MinecraftShortcuts {
      */
     class Placement(
         val rotation: Rotation,
-        val slot: Int,
+
+        /** Where the block would end up. Carried so the caller can record what it sent. */
+        val pos: BlockPos,
         val action: () -> PlacementOutcome
     )
 

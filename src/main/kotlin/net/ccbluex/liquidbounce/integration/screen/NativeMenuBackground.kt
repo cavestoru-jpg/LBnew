@@ -40,7 +40,7 @@ object NativeMenuBackground {
         if (InterfaceSettings.effectiveMode != InterfaceMode.NATIVE) {
             return false
         }
-        MenuBackgrounds.drawCover(ctx, "bg_worlds", width.toFloat(), height.toFloat())
+        MenuBackgrounds.drawLive(ctx, "bg_worlds", width, height)
         return true
     }
 

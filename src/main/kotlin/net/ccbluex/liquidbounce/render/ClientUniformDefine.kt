@@ -37,6 +37,8 @@ enum class ClientUniformDefine(val uboName: String, val size: Int) {
     BLEND("BlendData", std140Size { vec4 }),
     THEME_BACKGROUND("ThemeBackgroundData", std140Size { float + vec2 + vec2 }),
     KILL_WAVE("u_KillWave", std140Size { vec4 + vec4 }),
+    /** FragEffects desaturation: x = strength (0..1), rest unused. */
+    FRAG_DESATURATE("FragDesaturateData", std140Size { vec4 }),
     HAWEN_COMPOSITE("HawenCompositeData", std140Size { vec4 + vec4 + vec4 }),
     HAWEN_KAWASE("KawaseBlurData", std140Size { vec4 }),
     HAWEN_OUTLINE("HawenOutlineData", std140Size { vec4 + vec4 }),

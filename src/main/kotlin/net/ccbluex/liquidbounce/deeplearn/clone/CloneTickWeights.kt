@@ -21,20 +21,27 @@ package net.ccbluex.liquidbounce.deeplearn.clone
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.FEATURES
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.F_DELTA_YAW
 import kotlin.math.abs
-import kotlin.math.pow
 
 /**
- * How much a training tick counts, taken from how rare its geometry is.
+ * How much a training tick counts, taken from what the player is doing at that angle off the target.
  *
- * The loss is a mean over ticks, and the error to the target is heavy-tailed: four ticks in five are
- * corrections of under 30°, while the turns that decide a fight are a few percent. An unweighted
- * mean is therefore almost entirely a description of small-correction behaviour, and a clone fitted
- * to it tracks a target well but cannot start a turn — which compounds, because falling behind puts
- * it in exactly the geometry it learnt least about.
+ * The loss is a mean over ticks and the error to the target is heavy-tailed, so an unweighted mean is
+ * almost entirely a description of small-correction behaviour: the clone tracks well and cannot start
+ * a turn, which compounds, because falling behind puts it in exactly the geometry it learnt least
+ * about.
  *
- * Weighting each tick by the inverse frequency of its |yaw error| bucket makes every band of turn
- * size contribute to the gradient comparably, instead of in proportion to how much of the recording
- * the player spent there.
+ * The tempting fix is to weight by inverse frequency, and it is wrong here. Measured across two
+ * profiles, the rarest band is not the one that turns. Past 135° the player is motionless on 40 % of
+ * ticks, is using an item on 42 %, sits four blocks away, and moves an average of 8.5° — *less* than
+ * in the 45-90° band — with three quarters of those ticks inside stretches of eight or more. That is
+ * not a flick, it is disengagement: back turned, eating, walking away. Emphasising it because it is
+ * rare teaches the clone that a target behind it means stand still, which is exactly the behaviour a
+ * rarity-weighted run produces in play.
+ *
+ * So the weight follows the *decisive* geometry instead. It peaks where the recording shows a hand
+ * committing to a turn — 20 to 90°, where the mean step is largest and the hand is idle least — and
+ * falls away on both sides: below it lies tracking the clone already learns from half the recording,
+ * above it lies behaviour we would rather it did not reproduce on purpose.
  */
 class CloneTickWeights(
     /** Upper bound in degrees of every bucket but the last, which catches everything above. */
@@ -49,7 +56,7 @@ class CloneTickWeights(
 
     fun weightFor(errorDegrees: Float) = weights[bucketOf(errorDegrees, edges)]
 
-    /** The bucket that counts for most — the rarest geometry the recording holds. */
+    /** The bucket the objective leans on hardest, for reporting what a run is being pulled toward. */
     val heaviest: Int
         get() = weights.indices.maxBy { weights[it] }
 
@@ -63,48 +70,45 @@ class CloneTickWeights(
     companion object {
 
         /**
-         * Exponent on the inverse frequency.
-         *
-         * A half — the square root of the inverse frequency — is the softened form. Full inverse
-         * frequency would hand a bucket holding 4% of the ticks twenty-five times the weight of one
-         * holding half of them, which stops being emphasis and becomes a different dataset: the
-         * bulk behaviour the clone spends most of a fight producing would be fitted from what is
-         * effectively a handful of samples.
-         */
-        const val TAIL_EMPHASIS = 0.5
-
-        /**
-         * Ceiling on a bucket's weight before the average is taken back to 1.
-         *
-         * A band the player barely entered would otherwise decide whole batches by itself, and the
-         * batches that happened to contain one of its ticks would pull the model further than that
-         * much evidence supports. Six is reached at roughly one tick in thirty-six.
-         */
-        private const val MAX_WEIGHT = 6f
-
-        /**
          * Bucket edges in degrees. Fixed rather than read off the profile's own quantiles: two
          * clones are only comparable if the same geometry falls in the same bucket for both, and
          * quantile edges would make each model's objective private to its recording.
          *
-         * They follow what the aim is doing rather than equal shares of the data. On a measured
-         * profile the shares come out near 47/24/13/8/4/4 percent, which is enough in every bucket
-         * to estimate a share from:
-         *   under 8   — the crosshair is already there; tracking and hand noise
+         * They follow what the aim is doing rather than equal shares of the data. Measured shares
+         * come out near 54/22/12/6/3/4 percent, which is enough in every bucket to fit from:
+         *   under 8   — the crosshair is already there; tracking, hand noise, and where the swings are
          *   8 to 20   — an ordinary correction, the bulk of aiming
-         *   20 to 45  — a turn, deliberate and quick
-         *   45 to 90  — a large turn, the band that decides whether a clone can keep a target
-         *   90 to 135 — most of a spin
-         *   past 135  — the target is behind the player
+         *   20 to 45  — a turn, deliberate and quick; the hand is idle on 9 % of these ticks
+         *   45 to 90  — a large turn, the widest mean step in the recording at 16°
+         *   90 to 135 — half spin, and already half disengagement
+         *   past 135  — the target is behind the player and mostly stays there
          */
         val EDGES = floatArrayOf(8f, 20f, 45f, 90f, 135f)
 
         /**
-         * Counts the ticks of [tensors] per bucket and turns the counts into weights.
+         * Relative emphasis per bucket of [EDGES], before the average is taken back to 1.
          *
-         * Fitted on the training split alone, for the same reason the feature normalization is: a
-         * share taken over the held-out data would fold a property of it into the objective, and the
-         * held-out loss would stop being a measurement.
+         * Read as a shape rather than as six independent numbers: a gentle trough over the bulk, a
+         * peak on the committed turn, and a roll-off past it. The two ends are the deliberate part.
+         * The first bucket holds over half the recording *and* nearly every swing, so pushing it far
+         * down starves the attack head — a run that put it at 0.63 measurably cost clicking. The last
+         * is held below 1 on purpose: it is the only band where less attention is better than more,
+         * because what it contains is a player who has stopped fighting.
+         *
+         * Being fixed rather than derived from the counts also makes a thin band safe. Inverse
+         * frequency has to be capped or a bucket the player barely entered decides whole batches by
+         * itself; a fixed multiple cannot run away no matter how few ticks land in it.
+         */
+        val EMPHASIS = floatArrayOf(0.85f, 1f, 1.6f, 2f, 1f, 0.5f)
+
+        /**
+         * Pairs [EMPHASIS] with the profile's own bucket occupancy so the table averages 1 over it.
+         *
+         * The shape is fixed but the average is not: a profile that spent more of its time in a
+         * heavily weighted band would otherwise inflate the whole loss, and the number a run reports
+         * would stop being comparable with the next one. Counted over the training split alone, for
+         * the same reason the feature normalization is — a count taken over the held-out data folds
+         * a property of it into the objective, and the held-out loss stops being a measurement.
          */
         fun fit(tensors: List<FeatureSchema.RowSource>, edges: FloatArray = EDGES): CloneTickWeights {
             val counts = countBuckets(tensors, edges)
@@ -113,15 +117,9 @@ class CloneTickWeights(
                 return CloneTickWeights(edges, FloatArray(counts.size) { 1f })
             }
 
-            val weights = FloatArray(counts.size) { bucket ->
-                val count = counts[bucket]
-                if (count == 0L) {
-                    // As rare as a bucket can be. The cap is what stops that from meaning infinity.
-                    MAX_WEIGHT
-                } else {
-                    (total.toDouble() / count).pow(TAIL_EMPHASIS).toFloat().coerceAtMost(MAX_WEIGHT)
-                }
-            }
+            // Falls back to flat emphasis for a caller that passed its own edges, since the shape
+            // above is paired with EDGES and means nothing against a different set of boundaries.
+            val weights = FloatArray(counts.size) { EMPHASIS.getOrElse(it) { 1f } }
 
             var mean = 0.0
             for (bucket in weights.indices) {

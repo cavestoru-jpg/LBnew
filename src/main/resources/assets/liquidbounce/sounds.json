@@ -79,5 +79,11 @@
   },
   "squash": {
     "sounds": ["liquidbounce:squash"]
+  },
+  "frageffects-strike": {
+    "sounds": ["liquidbounce:frageffects/strike"]
+  },
+  "frageffects-totem": {
+    "sounds": ["liquidbounce:frageffects/totem"]
   }
 }

@@ -39,7 +39,8 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoAnchor2
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoCart
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoWeb
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoClicker
-import net.ccbluex.liquidbounce.features.module.modules.combat.autocrystal.ModuleAutoCrystal
+import net.ccbluex.liquidbounce.features.module.modules.combat.crystal.ModuleAutoBasePlace
+import net.ccbluex.liquidbounce.features.module.modules.combat.crystal.ModuleAutoCrystal
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoLeave
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoRod
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoShoot
@@ -238,6 +239,8 @@ import net.ccbluex.liquidbounce.features.module.modules.render.ModuleItemChams
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleItemESP
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleItemTags
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleJumpEffect
+import net.ccbluex.liquidbounce.features.module.modules.render.dashtrail.ModuleDashTrail
+import net.ccbluex.liquidbounce.features.module.modules.render.frageffects.ModuleFragEffects
 import net.ccbluex.liquidbounce.features.module.modules.render.killeffect.ModuleKillEffect
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleLogoffSpot
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleMobOwners
@@ -257,7 +260,9 @@ import net.ccbluex.liquidbounce.features.module.modules.render.ModuleSkinChanger
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleSmoothCamera
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleStorageESP
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleTNTTimer
+import net.ccbluex.liquidbounce.features.module.modules.render.ModuleTotemPopESP
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleTracers
+import net.ccbluex.liquidbounce.features.module.modules.render.ModuleTriangular
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleTrueSight
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleHellhitHud
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud2
@@ -501,6 +506,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleAutoCart,
             ModuleAutoClicker,
             ModuleAutoCrystal,
+            ModuleAutoBasePlace,
             AutoMobHeal,
             ModuleAutoLeave,
             ModuleAutoBuff,
@@ -706,6 +712,8 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleHats,
             ModuleItemESP,
             ModuleItemTags,
+            ModuleDashTrail,
+            ModuleFragEffects,
             ModuleJumpEffect,
             ModuleKillEffect,
             ModuleMobOwners,
@@ -729,8 +737,10 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleSilentHotbar,
             ModuleStorageESP,
             ModuleTNTTimer,
+            ModuleTotemPopESP,
             ModuleTracers,
             ModuleTrajectories,
+            ModuleTriangular,
             ModuleTrueSight,
             ModuleVoidESP,
             ModuleHud2,

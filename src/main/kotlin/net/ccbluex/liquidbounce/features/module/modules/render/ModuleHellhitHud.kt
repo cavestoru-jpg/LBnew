@@ -35,7 +35,9 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoClicker
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura
 import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.HellhitClickGuiSettings
 import net.ccbluex.liquidbounce.render.ClientRenderPipelines
+import net.ccbluex.liquidbounce.render.drawCircle
 import net.ccbluex.liquidbounce.render.drawCustomElement
+import net.ccbluex.liquidbounce.render.drawGradientRoundedRect
 import net.ccbluex.liquidbounce.render.drawQuad
 import net.ccbluex.liquidbounce.render.drawRoundedRect
 import net.ccbluex.liquidbounce.render.getBoundsXYWH
@@ -85,6 +87,12 @@ import kotlin.math.sin
  * Watermark, Notifications. Positions are module values (auto-persist);
  * dragging works while the chat is open, like [ModuleHud2].
  */
+/** The Potions element's two looks: Blade's horizontal cards, or the "Effects" panel. */
+enum class PotionStyle(override val tag: String) : Tagged {
+    CARDS("Cards"),
+    PANEL("Effects"),
+}
+
 @Suppress("LargeClass", "TooManyFunctions")
 object ModuleHellhitHud : ClientModule("HellhitHud", ModuleCategories.RENDER) {
 
@@ -302,6 +310,135 @@ object ModuleHellhitHud : ClientModule("HellhitHud", ModuleCategories.RENDER) {
                 addVertexWith2DPose(p, x0, y1).setUv(uAt(x0), vAt(y1)).setColor(tint)
                 addVertexWith2DPose(p, x1, y1).setUv(uAt(x1), vAt(y1)).setColor(tint)
                 addVertexWith2DPose(p, x1, y0).setUv(uAt(x1), vAt(y0)).setColor(tint)
+            }
+        )
+    }
+
+    // ------------------------------------------------------------------ *
+    // Edge haze: the same backdrops, tessellated and feathered to dissolve at the outer edges
+    // ------------------------------------------------------------------ *
+
+    private fun smooth01(x: Float): Float {
+        val t = x.coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+
+    /**
+     * Tessellation break-points for one axis: the tile edges [tLo]/[tHi], a couple of sub-samples
+     * inside each outer band (so the fade curves instead of stepping), and the optional [extraA]/
+     * [extraB] splits (the bottom overhang boundaries). Coarse — the interior is a single span, so
+     * the whole haloed row is a few dozen quads, not a few hundred.
+     */
+    @Suppress("LongParameterList")
+    private fun hazeAxis(lo: Float, tLo: Float, tHi: Float, hi: Float, extraA: Float, extraB: Float): FloatArray {
+        val set = sortedSetOf(lo, tLo, tHi, hi)
+        if (tLo > lo) { set.add(lo + (tLo - lo) / 3f); set.add(lo + 2f * (tLo - lo) / 3f) }
+        if (hi > tHi) { set.add(tHi + (hi - tHi) / 3f); set.add(tHi + 2f * (hi - tHi) / 3f) }
+        if (!extraA.isNaN() && extraA in lo..hi) set.add(extraA)
+        if (!extraB.isNaN() && extraB in lo..hi) set.add(extraB)
+        return set.toFloatArray()
+    }
+
+    /** Smooth, deterministic (no time → no shimmer) waver of the halo edge. */
+    private fun hazeWobbleAt(lx: Float, ly: Float, amp: Float): Float =
+        if (amp <= 0f) 0f else (sin(lx * 1.3f + ly * 0.7f) + sin(ly * 1.9f - lx * 0.5f)) * 0.5f * amp
+
+    /**
+     * Coverage 0..1 over the EXPANDED rect: 1 everywhere inside the tile [[x0]..[x1]]x[[y0]..[y1]],
+     * ramping to 0 across the outer halo of width [fl]/[fr]/[ft]/[fb] added beyond each edge. Sides
+     * multiply, so corners round off. [noisePhase] shifts the optional waver per row.
+     *
+     * The bottom halo is drawn only across [[bFrom]..[bTo]] — the slice of the row's width with no
+     * module beneath it (the staircase overhang). Below the tile outside that slice there is a
+     * next row, so nothing extends there.
+     */
+    @Suppress("LongParameterList", "ReturnCount")
+    private fun hazeCoverage(
+        lx: Float, ly: Float, x0: Float, y0: Float, x1: Float, y1: Float,
+        fl: Float, fr: Float, ft: Float, fb: Float, bFrom: Float, bTo: Float, wob: Float, noisePhase: Float,
+    ): Float {
+        val w = hazeWobbleAt(lx, ly + noisePhase, wob)
+        var m = 1f
+        if (fl > 0f) m *= smooth01((lx - (x0 - fl) + w) / fl)
+        if (fr > 0f) m *= smooth01(((x1 + fr) - lx + w) / fr)
+        if (ft > 0f) m *= smooth01((ly - (y0 - ft) + w) / ft)
+        if (ly > y1) {
+            // In the extended band below the tile: only the exposed overhang slice fades down.
+            if (fb > 0f && lx > bFrom && lx < bTo) m *= smooth01(((y1 + fb) - ly + w) / fb) else return 0f
+        }
+        return m.coerceIn(0f, 1f)
+    }
+
+    /** [drawGlassRect] plus a frosted halo added outside the tile's fed edges (tile stays full). */
+    @Suppress("LongParameterList", "LongMethod")
+    private fun drawGlassRectHazed(
+        ctx: GuiGraphicsExtractor, setup: TextureSetup,
+        x0: Float, y0: Float, x1: Float, y1: Float, alphaF: Float,
+        fl: Float, fr: Float, ft: Float, fb: Float, bFrom: Float, bTo: Float, wob: Float, noisePhase: Float,
+    ) {
+        val texW = WatermarkGlass.textureWidth.toFloat()
+        val texH = WatermarkGlass.textureHeight.toFloat()
+        if (texW <= 0f || texH <= 0f) return
+        val ex0 = x0 - fl
+        val ex1 = x1 + fr
+        val ey0 = y0 - ft
+        val ey1 = y1 + fb
+        val pose = Matrix3x2f(ctx.pose())
+        val guiScale = mc.window.guiScale.toFloat()
+        val uAt = { lx: Float -> (pose.m00 * lx + pose.m20) * guiScale / texW }
+        val vAt = { ly: Float -> 1f - (pose.m11 * ly + pose.m21) * guiScale / texH }
+        val xs = hazeAxis(ex0, x0, x1, ex1, bFrom, bTo)
+        val ys = hazeAxis(ey0, y0, y1, ey1, Float.NaN, Float.NaN)
+
+        ctx.guiRenderState.addGuiElement(
+            WatermarkGuiElement(
+                RenderPipelines.GUI_TEXTURED, setup, pose,
+                ctx.scissorStack.peek(), ctx.watermarkBounds(ex0, ey0, ex1, ey1),
+            ) { p ->
+                fun vtx(vx: Float, vy: Float) {
+                    val cov = hazeCoverage(vx, vy, x0, y0, x1, y1, fl, fr, ft, fb, bFrom, bTo, wob, noisePhase)
+                    val a = (alphaF * cov * 255f).toInt().coerceIn(0, 255)
+                    addVertexWith2DPose(p, vx, vy).setUv(uAt(vx), vAt(vy)).setColor((a shl 24) or 0xFFFFFF)
+                }
+                for (j in 0 until ys.size - 1) {
+                    for (i in 0 until xs.size - 1) {
+                        vtx(xs[i], ys[j]); vtx(xs[i], ys[j + 1]); vtx(xs[i + 1], ys[j + 1]); vtx(xs[i + 1], ys[j])
+                    }
+                }
+            }
+        )
+    }
+
+    /** A flat-color fill with the same outward halo (the row darkening; tile stays full). */
+    @Suppress("LongParameterList", "LongMethod")
+    private fun drawDarkHazed(
+        ctx: GuiGraphicsExtractor,
+        x0: Float, y0: Float, x1: Float, y1: Float, baseAlpha: Float,
+        fl: Float, fr: Float, ft: Float, fb: Float, bFrom: Float, bTo: Float, wob: Float, noisePhase: Float,
+    ) {
+        if (baseAlpha <= 0f) return
+        val ex0 = x0 - fl
+        val ex1 = x1 + fr
+        val ey0 = y0 - ft
+        val ey1 = y1 + fb
+        val pose = Matrix3x2f(ctx.pose())
+        val xs = hazeAxis(ex0, x0, x1, ex1, bFrom, bTo)
+        val ys = hazeAxis(ey0, y0, y1, ey1, Float.NaN, Float.NaN)
+        ctx.guiRenderState.addGuiElement(
+            WatermarkGuiElement(
+                RenderPipelines.GUI, TextureSetup.noTexture(), pose,
+                ctx.scissorStack.peek(), ctx.watermarkBounds(ex0, ey0, ex1, ey1),
+            ) { p ->
+                fun vtx(vx: Float, vy: Float) {
+                    val cov = hazeCoverage(vx, vy, x0, y0, x1, y1, fl, fr, ft, fb, bFrom, bTo, wob, noisePhase)
+                    val a = (baseAlpha * cov).toInt().coerceIn(0, 255)
+                    addVertexWith2DPose(p, vx, vy).setColor(a shl 24)
+                }
+                for (j in 0 until ys.size - 1) {
+                    for (i in 0 until xs.size - 1) {
+                        vtx(xs[i], ys[j]); vtx(xs[i], ys[j + 1]); vtx(xs[i + 1], ys[j + 1]); vtx(xs[i + 1], ys[j])
+                    }
+                }
             }
         )
     }
@@ -1011,6 +1148,15 @@ object ModuleHellhitHud : ClientModule("HellhitHud", ModuleCategories.RENDER) {
         private val darkening by float("Darkening", 0.32f, 0f..1f)
         private val sidebar by boolean("Sidebar", true)
 
+        /**
+         * Extend the frosted backdrop past each outer edge with a soft halo that fades to nothing
+         * — the full tile stays, the haze is *added around it* (draw size = tile + [hazeSize]).
+         * [hazeWobble] can waver the falloff for an organic edge; 0 keeps it a clean dissolve.
+         */
+        private val edgeHaze by boolean("EdgeHaze", true)
+        private val hazeSize by float("HazeSize", 4f, 0f..16f)
+        private val hazeWobble by float("HazeWobble", 0f, 0f..4f)
+
         val bounds = Bounds()
 
         /** One row: its module, its presence timings and the vertical slot it is gliding toward. */
@@ -1138,6 +1284,24 @@ object ModuleHellhitHud : ClientModule("HellhitHud", ModuleCategories.RENDER) {
 
             val glass = if (slab && blur) requestGlass(ctx, event, blurStrength, blurPasses) else null
 
+            // The topmost visible row is the only one whose top edge is exposed (widest-first, so
+            // every other row is fully tucked under the wider one above it).
+            var firstVis = -1
+            for (i in lives.indices) {
+                if (lives[i] > LIFE_EPSILON) {
+                    firstVis = i
+                    break
+                }
+            }
+            // Width of the visible row directly below each row — the bottom halo only covers the
+            // slice of this row that overhangs past it (the staircase step).
+            val nextW = FloatArray(ordered.size) { -1f }
+            var belowW = -1f
+            for (i in ordered.indices.reversed()) {
+                nextW[i] = belowW
+                if (lives[i] > LIFE_EPSILON) belowW = ordered[i].contentWidth + layout.extraWidth
+            }
+
             val glide = 1f - exp(-GLIDE_SPEED * dt)
             val sliding = motion == ArrayListMotion.SLIDE
             val rowRects = ArrayList<FloatArray>(ordered.size)
@@ -1168,11 +1332,23 @@ object ModuleHellhitHud : ClientModule("HellhitHud", ModuleCategories.RENDER) {
                 val clipX = if (sliding || !corner.isRight) contentX else homeX + rowW * scale - visibleW
                 rowRects += floatArrayOf(clipX, rowGuiY, visibleW, layout.rowH * scale)
 
+                val fTop = index == firstVis
+                // The bottom overhang slice (local x) with no module beneath it.
+                val nw = nextW[index]
+                val bFrom: Float
+                val bTo: Float
+                when {
+                    nw < 0f -> { bFrom = 0f; bTo = rowW } // last visible row: whole bottom is exposed
+                    corner.isRight -> { bFrom = 0f; bTo = (rowW - nw).coerceAtLeast(0f) } // right-flush: left steps out
+                    else -> { bFrom = nw.coerceIn(0f, rowW); bTo = rowW } // left-flush: right steps out
+                }
                 if (sliding) {
-                    drawRow(ctx, entry, index, contentX, rowGuiY, rowW, layout, life, glass)
+                    drawRow(ctx, entry, index, contentX, rowGuiY, rowW, layout, life, glass, fTop, bFrom, bTo)
                 } else {
-                    clipGui(ctx, clipX, rowGuiY, visibleW, layout.rowH * scale) {
-                        drawRow(ctx, entry, index, contentX, rowGuiY, rowW, layout, life, glass)
+                    // The reveal scissor must leave room for the outward halo, or it clips the haze.
+                    val m = if (edgeHaze) (hazeSize + 1f) * scale else 0f
+                    clipGui(ctx, clipX - m, rowGuiY - m, visibleW + 2f * m, layout.rowH * scale + 2f * m) {
+                        drawRow(ctx, entry, index, contentX, rowGuiY, rowW, layout, life, glass, fTop, bFrom, bTo)
                     }
                 }
 
@@ -1193,6 +1369,9 @@ object ModuleHellhitHud : ClientModule("HellhitHud", ModuleCategories.RENDER) {
             layout: Layout,
             life: Float,
             glass: TextureSetup?,
+            featherTop: Boolean,
+            bottomFrom: Float,
+            bottomTo: Float,
         ) {
             val rowH = layout.rowH
             // The gradient is driven by the row's own offset in the list, so the pattern does not
@@ -1205,11 +1384,31 @@ object ModuleHellhitHud : ClientModule("HellhitHud", ModuleCategories.RENDER) {
 
             if (slab) {
                 // Square and flush, so neighbouring rows merge into one stepped column.
-                if (glass != null) {
-                    drawGlassRect(ctx, glass, 0f, 0f, rowW, rowH, life)
+                if (edgeHaze) {
+                    // Halo the outer edges; the bottom halo only covers [bottomFrom..bottomTo] — the
+                    // overhang with no module under it — so seams over the next row stay continuous.
+                    val fl = hazeSize
+                    val fr = hazeSize
+                    val ft = if (featherTop) hazeSize else 0f
+                    val fb = if (bottomTo > bottomFrom) hazeSize else 0f
+                    val phase = entry.smoothY
+                    if (glass != null) {
+                        drawGlassRectHazed(
+                            ctx, glass, 0f, 0f, rowW, rowH, life,
+                            fl, fr, ft, fb, bottomFrom, bottomTo, hazeWobble, phase,
+                        )
+                    }
+                    drawDarkHazed(
+                        ctx, 0f, 0f, rowW, rowH, 255f * darkening * life,
+                        fl, fr, ft, fb, bottomFrom, bottomTo, hazeWobble, phase,
+                    )
+                } else {
+                    if (glass != null) {
+                        drawGlassRect(ctx, glass, 0f, 0f, rowW, rowH, life)
+                    }
+                    val alpha = (255f * darkening).toInt().coerceIn(0, 255)
+                    ctx.drawQuad(0f, 0f, rowW, rowH, Color4b(0, 0, 0, alpha).alphaF(life), null)
                 }
-                val alpha = (255f * darkening).toInt().coerceIn(0, 255)
-                ctx.drawQuad(0f, 0f, rowW, rowH, Color4b(0, 0, 0, alpha).alphaF(life), null)
             }
 
             if (layout.barWidth > 0f) {
@@ -1310,6 +1509,7 @@ object ModuleHellhitHud : ClientModule("HellhitHud", ModuleCategories.RENDER) {
         private const val DIV_W = 0.7f
         private const val TIME_PX = 6.5f
 
+        private val style by enumChoice("Style", PotionStyle.CARDS)
         private val corner by enumChoice("Corner", Corner.BOTTOM_RIGHT)
         private var offsetX by float("OffsetX", 4f, 0f..1000f)
         private var offsetY by float("OffsetY", 80f, 0f..1000f)
@@ -1319,6 +1519,33 @@ object ModuleHellhitHud : ClientModule("HellhitHud", ModuleCategories.RENDER) {
 
         private val slab = Color4b(11, 11, 12, 205)
         private val amber = Color4b(245, 191, 79, 255)
+
+        // ---- "Effects" panel style (Figma spec, in local units ≈ half the 2x mockup) ----
+        private const val P_TITLE = "Effects"
+        private const val P_PAD = 6f
+        private const val P_TITLE_H = 11f
+        private const val P_ROW_H = 11f
+        private const val P_ROW_GAP = 1.5f
+        private const val P_ICON = 7.5f
+        private const val P_ICON_BOX = 10f
+        private const val P_NAME_PX = 7f
+        private const val P_LVL_PX = 6f
+        private const val P_TITLE_PX = 7.5f
+        private const val P_TIME_PX = 6f
+        private const val P_CHIP_W = 22f
+        private const val P_CHIP_H = 10f
+        private const val P_R = 3.5f
+        private const val P_CHIP_R = 2.5f
+
+        private val panelBg = Color4b(15, 15, 15, 242)
+        private val panelBorder = Color4b(255, 255, 255, 18)
+        private val chipBg = Color4b(39, 39, 42, 255)
+        private val chipBgHarm = Color4b(71, 32, 32, 255)
+        private val chipBorder = Color4b(255, 255, 255, 10)
+        private val nameGrey = Color4b(200, 200, 200, 255)
+        private val harmName = Color4b(255, 94, 94, 255)
+        private val harmLvl = Color4b(255, 127, 127, 255)
+        private val titleIconBg = Color4b(38, 36, 61, 255)
 
         /** Highest seen duration per effect — reference for the drain bar. */
         private val maxDurations = HashMap<String, Int>()
@@ -1344,6 +1571,12 @@ object ModuleHellhitHud : ClientModule("HellhitHud", ModuleCategories.RENDER) {
                 maxDurations.clear()
                 appearStart.clear()
                 smoothW = -1f
+                return@handler
+            }
+
+            if (style == PotionStyle.PANEL) {
+                val rows = if (effects.isEmpty()) showcasePanel() else buildPanelRows(effects, event.tickDelta, now)
+                if (rows.isNotEmpty()) drawPanel(ctx, rows)
                 return@handler
             }
 
@@ -1481,6 +1714,149 @@ object ModuleHellhitHud : ClientModule("HellhitHud", ModuleCategories.RENDER) {
             Card(Gui.getMobEffectSprite(MobEffects.SPEED), "0:47", 0.4f, harmful = false, appear = 1f),
             Card(Gui.getMobEffectSprite(MobEffects.HUNGER), "0:30", 1f, harmful = true, appear = 1f),
         )
+
+        // ---- "Effects" panel style ---------------------------------------------------------- *
+
+        private class PanelRow(
+            val name: String,
+            val lvl: String,
+            val time: String,
+            val harmful: Boolean,
+            val sprite: Identifier?,
+        )
+
+        private fun buildPanelRows(effects: List<MobEffectInstance>, tickDelta: Float, now: Long): List<PanelRow> {
+            val activeKeys = HashSet<String>(effects.size)
+            val rows = effects.map { instance ->
+                val effect = instance.effect.value()
+                val sprite = Gui.getMobEffectSprite(instance.effect)
+                activeKeys += sprite.toString()
+                maxDurations.merge(sprite.toString(), instance.duration, ::maxOf)
+                val time = if (instance.isInfiniteDuration) {
+                    "inf"
+                } else {
+                    val seconds = instance.duration / 20
+                    "%d:%02d".format(seconds / 60, seconds % 60)
+                }
+                PanelRow(
+                    name = effect.displayName.string,
+                    lvl = "LVL ${instance.amplifier + 1}",
+                    time = time,
+                    harmful = effect.category == MobEffectCategory.HARMFUL,
+                    sprite = sprite,
+                )
+            }
+            maxDurations.keys.retainAll(activeKeys)
+            return rows
+        }
+
+        private fun showcasePanel(): List<PanelRow> = listOf(
+            PanelRow("Fire Resistance", "LVL 1", "7:59", false, Gui.getMobEffectSprite(MobEffects.FIRE_RESISTANCE)),
+            PanelRow("Strength", "LVL 3", "2:26", false, Gui.getMobEffectSprite(MobEffects.STRENGTH)),
+            PanelRow("Poison", "LVL 2", "0:12", true, Gui.getMobEffectSprite(MobEffects.POISON)),
+        )
+
+        @Suppress("detekt:LongMethod")
+        private fun drawPanel(ctx: GuiGraphicsExtractor, rows: List<PanelRow>) {
+            val d = density(scale)
+            val titleH = WatermarkFont.BRAND.lineHeight(P_TITLE_PX, d)
+
+            var contentW = P_ICON_BOX + 4f + WatermarkFont.BRAND.width(P_TITLE, P_TITLE_PX, d)
+            for (r in rows) {
+                val nameW = WatermarkFont.BRAND.width(r.name, P_NAME_PX, d)
+                val lvlW = WatermarkFont.TEXT.width(r.lvl, P_LVL_PX, d)
+                contentW = maxOf(contentW, P_ICON + 3f + nameW + 3f + lvlW + 8f + P_CHIP_W)
+            }
+            val w = P_PAD * 2f + contentW
+            val listTop = P_PAD + P_TITLE_H + 2f
+            val listH = rows.size * P_ROW_H + (rows.size - 1) * P_ROW_GAP
+            val h = listTop + listH + P_PAD
+
+            val screenW = mc.window.guiScaledWidth.toFloat()
+            val screenH = mc.window.guiScaledHeight.toFloat()
+            if (dragging == DragTarget.POTIONS && editMode()) {
+                val nx = mouseGuiX() - grabDX
+                val ny = mouseGuiY() - grabDY
+                offsetX = (if (corner.isRight) screenW - nx - w * scale else nx).coerceIn(0f, 1000f)
+                offsetY = (if (corner.isBottom) screenH - ny - h * scale else ny).coerceIn(0f, 1000f)
+            }
+            val anchorX = if (corner.isRight) screenW - offsetX - w * scale else offsetX
+            val anchorY = if (corner.isBottom) screenH - offsetY - h * scale else offsetY
+            bounds.set(anchorX, anchorY, w * scale, h * scale)
+
+            ctx.pose().pushMatrix()
+            ctx.pose().translate(anchorX, anchorY)
+            ctx.pose().scale(scale, scale)
+
+            // near-solid #0F0F0F card, hairline border, and a faint accent wash from the top-right
+            ctx.drawRoundedRect(0f, 0f, w, h, P_R, panelBg, panelBorder, 1f)
+            ctx.drawGradientRoundedRect(
+                0f, 0f, w, h, P_R,
+                accent.alphaF(0.03f).argb, 0, accent.alphaF(0.015f).argb, accent.alphaF(0.06f).argb,
+            )
+
+            // title: accent-tinted icon square + "Effects"
+            ctx.drawRoundedRect(P_PAD, P_PAD, P_PAD + P_ICON_BOX, P_PAD + P_ICON_BOX, P_CHIP_R, titleIconBg, null)
+            drawPotionGlyph(ctx, P_PAD, P_PAD, P_ICON_BOX)
+            WatermarkFont.BRAND.submit(
+                ctx, P_TITLE, P_PAD + P_ICON_BOX + 4f, P_PAD + (P_ICON_BOX - titleH) / 2f, P_TITLE_PX, d,
+            ) { P.white.argb }
+
+            var y = listTop
+            for (r in rows) {
+                drawPanelRow(ctx, r, P_PAD, y, contentW, d)
+                y += P_ROW_H + P_ROW_GAP
+            }
+            ctx.pose().popMatrix()
+        }
+
+        @Suppress("LongParameterList")
+        private fun drawPanelRow(ctx: GuiGraphicsExtractor, r: PanelRow, x: Float, y: Float, w: Float, d: Float) {
+            val cy = y + P_ROW_H / 2f
+
+            if (r.sprite != null) {
+                ctx.blitSprite(
+                    RenderPipelines.GUI_TEXTURED, r.sprite,
+                    Math.round(x), Math.round(cy - P_ICON / 2f), Math.round(P_ICON), Math.round(P_ICON),
+                )
+            }
+
+            val nameColor = if (r.harmful) harmName else nameGrey
+            val nameH = WatermarkFont.BRAND.lineHeight(P_NAME_PX, d)
+            WatermarkFont.BRAND.submit(ctx, r.name, x + P_ICON + 3f, cy - nameH / 2f, P_NAME_PX, d) { nameColor.argb }
+            val nameW = WatermarkFont.BRAND.width(r.name, P_NAME_PX, d)
+
+            val lvlColor = if (r.harmful) harmLvl else accent
+            val lvlH = WatermarkFont.TEXT.lineHeight(P_LVL_PX, d)
+            WatermarkFont.TEXT.submit(
+                ctx, r.lvl, x + P_ICON + 3f + nameW + 3f, cy - lvlH / 2f, P_LVL_PX, d,
+            ) { lvlColor.argb }
+
+            // time chip, right-aligned: bg (red when harmful), a status dot, the m:ss centred after it
+            val chipX = x + w - P_CHIP_W
+            val chipY = cy - P_CHIP_H / 2f
+            ctx.drawRoundedRect(
+                chipX, chipY, chipX + P_CHIP_W, chipY + P_CHIP_H, P_CHIP_R,
+                if (r.harmful) chipBgHarm else chipBg, chipBorder, 1f,
+            )
+            val dotColor = if (r.harmful) harmLvl else accent
+            ctx.drawCircle(chipX + 4f, cy, 2.2f) { dotColor.argb }
+            val timeW = WatermarkFont.TEXT.width(r.time, P_TIME_PX, d)
+            val timeH = WatermarkFont.TEXT.lineHeight(P_TIME_PX, d)
+            val timeSpaceL = chipX + 7f
+            val timeX = timeSpaceL + ((chipX + P_CHIP_W - 2f) - timeSpaceL - timeW) / 2f
+            WatermarkFont.TEXT.submit(ctx, r.time, timeX, cy - timeH / 2f, P_TIME_PX, d) { nameGrey.argb }
+        }
+
+        /** A tiny accent potion inside the title's icon square. */
+        private fun drawPotionGlyph(ctx: GuiGraphicsExtractor, bx: Float, by: Float, s: Float) {
+            val cx = bx + s / 2f
+            ctx.drawCircle(cx, by + s * 0.62f, s * 0.26f) { accent.argb }
+            ctx.drawRoundedRect(cx - s * 0.09f, by + s * 0.22f, cx + s * 0.09f, by + s * 0.46f, 0.5f, accent, null)
+            ctx.drawRoundedRect(
+                cx - s * 0.13f, by + s * 0.16f, cx + s * 0.13f, by + s * 0.24f, 0.8f, accent.alphaF(0.8f), null,
+            )
+        }
     }
 
     // ================================================================== *

@@ -192,13 +192,15 @@ object CloneTrainer {
         val weighting = continueFrom?.let { ModelMetadata.load(it)?.tickWeights() }
             ?: CloneTickWeights.fit(trainTensors)
         val heaviest = weighting.heaviest
+        val disengaged = weighting.weights.lastIndex
         progress.onMessage(
-            ("Weighting each tick by how rare its turn is — emphasis %.1f, and %s counts %.1fx. " +
-                "Train and validation are weighted means from here, so they only line up roughly " +
-                "with what earlier runs reported.").format(
-                CloneTickWeights.TAIL_EMPHASIS,
+            ("Leaning on the committed turn — %s counts %.1fx, %s only %.1fx. Train and validation " +
+                "are weighted means from here, so they only line up roughly with what earlier runs " +
+                "reported.").format(
                 weighting.describe(heaviest),
-                weighting.weights[heaviest]
+                weighting.weights[heaviest],
+                weighting.describe(disengaged),
+                weighting.weights[disengaged]
             )
         )
 
@@ -572,8 +574,8 @@ object CloneTrainer {
 
                 // The first ticks of a window exist only to give the GRU a state to start from;
                 // scoring them would teach the model to guess from nothing. Every other tick counts
-                // for as much as its geometry is rare — the loss divides by the sum of this channel,
-                // so a weight written here is all it takes to make the objective a weighted mean.
+                // for as much as its angle off the target is worth learning — the loss divides by the
+                // sum of this channel, so a weight written here makes the objective a weighted mean.
                 //
                 // Read off the tensor, in degrees: the copy in `features` has been standardized by
                 // now, and a bucket edge in standard deviations is not an angle.

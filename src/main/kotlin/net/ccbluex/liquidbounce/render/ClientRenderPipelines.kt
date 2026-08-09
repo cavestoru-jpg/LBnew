@@ -217,6 +217,18 @@ object ClientRenderPipelines {
             withCull(false)
         }
 
+        /**
+         * Additive-blended GUI texture quads (`SRC_ALPHA, ONE`), the screen-space counterpart of
+         * [ClientRenderPipelines.GlowTexQuads]. Overlapping sprites brighten instead of stacking
+         * into opaque squares, which is what glow-style overlays drawn on top of the world need.
+         */
+        @JvmField
+        val TexQuadAdditiveNoCull = newPipeline("gui/tex_quad_additive_no_cull") {
+            withSnippet(RenderPipelines.GUI_TEXTURED_SNIPPET)
+            withCull(false)
+            withColorTargetState(ColorTargetState(BlendFunction.LIGHTNING))
+        }
+
         @JvmStatic
         fun lines(cull: Boolean) = if (cull) Lines else LinesNoCull
 
@@ -454,6 +466,21 @@ object ClientRenderPipelines {
         withVertexFormat(DefaultVertexFormat.POSITION, VertexFormat.Mode.TRIANGLES)
         withUniformBuffer(ClientUniformDefine.KILL_WAVE)
         forWorldRender(noDepthTest = false)
+    }
+
+    /**
+     * Full-screen desaturation for FragEffects, standing in for the vanilla `desaturate.json`
+     * post-effect that no longer exists. Samples a copy of the scene, so it must never be pointed at
+     * the target it is drawing into.
+     */
+    @JvmField
+    val FragDesaturate = newPipeline("frageffects/desaturate") {
+        screenQuadSnippet()
+        withFragmentShader(ClientShaders.Fragment.FragDesaturate)
+        withSampler("InSampler")
+        withUniformBuffer(ClientUniformDefine.FRAG_DESATURATE)
+        withColorTargetState(ColorTargetState.DEFAULT)
+        withDepthStencilState(optional())
     }
 
     // Special

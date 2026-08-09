@@ -22,6 +22,8 @@ import com.google.gson.JsonObject
 import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
 import net.ccbluex.liquidbounce.config.types.list.Tagged
 
+import net.ccbluex.liquidbounce.event.events.GameTickEvent
+import net.ccbluex.liquidbounce.event.events.MovementInputEvent
 import net.ccbluex.liquidbounce.event.events.RotationUpdateEvent
 import net.ccbluex.liquidbounce.event.events.SprintEvent
 import net.ccbluex.liquidbounce.event.events.WorldRenderEvent
@@ -31,7 +33,7 @@ import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoWeapon
 import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.ModuleCriticals.CriticalsSelectionMode
-import net.ccbluex.liquidbounce.features.module.modules.combat.autocrystal.ModuleAutoCrystal
+import net.ccbluex.liquidbounce.features.module.modules.combat.crystal.ModuleAutoCrystal
 import net.ccbluex.liquidbounce.features.module.modules.combat.elytratarget.ModuleElytraTarget
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.features.KillAuraSpearReach
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.KillAuraRotationsValueGroup.KillAuraRotationTiming.GRIM_SNAP
@@ -50,6 +52,8 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.features
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.features.KillAuraNotifyWhenFail.renderFailedHits
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.features.KillAuraRange
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.features.KillAuraRangeIndicator
+import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.features.KillAuraSprint
+import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.features.SprintMode
 import net.ccbluex.liquidbounce.features.module.modules.misc.debugrecorder.modes.GenericDebugRecorder
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug.debugGeometry
@@ -77,6 +81,7 @@ import net.ccbluex.liquidbounce.utils.inventory.isInContainerScreen
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.ccbluex.liquidbounce.utils.math.pointAtProportion
 import net.ccbluex.liquidbounce.utils.math.sq
+import net.ccbluex.liquidbounce.utils.movement.DirectionalInput
 
 import net.ccbluex.liquidbounce.utils.raytracing.findEntityInCrosshair
 import net.ccbluex.liquidbounce.utils.raytracing.isLookingAtEntity
@@ -112,8 +117,14 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
 
     // Bypass techniques
     internal val raycast by enumChoice("Raycast", TRACE_ALL)
-    private val criticalsSelectionMode by enumChoice("Criticals", CriticalsSelectionMode.SMART)
+    internal val criticalsSelectionMode by enumChoice("Criticals", CriticalsSelectionMode.SMART)
     private val keepSprint by boolean("KeepSprint", true)
+
+    /**
+     * How sprint is dropped so a hit can crit — see [KillAuraSprint]. Only takes effect while
+     * [criticalsSelectionMode] is not [CriticalsSelectionMode.IGNORE].
+     */
+    internal val sprintMode by enumChoice("Sprint", SprintMode.NORMAL)
 
     // Inventory Handling
     internal val ignoreOpenInventory by boolean("IgnoreOpenInventory", true)
@@ -159,6 +170,7 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
         failedHits.clear()
         KillAuraNotifyWhenFail.failedHitsIncrement = 0
         resetHitDelay()
+        KillAuraSprint.reset()
     }
 
     @Suppress("unused")
@@ -203,8 +215,10 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
         }
 
         if (target == null) {
-            // No target — reset the reaction timer so the next engagement re-rolls its delay.
+            // No target — reset the reaction timer so the next engagement re-rolls its delay,
+            // and drop a sprint reset that has nothing left to reset for.
             resetHitDelay()
+            KillAuraSprint.reset()
 
             val hasUnblocked = KillAuraAutoBlock.stopBlocking()
 
@@ -244,45 +258,48 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
             targetTracker.target = crosshairTarget
         }
 
-        prepareSprintForCrit()
-        attackTarget(crosshairTarget, rotation)
+        // The Legit sprint reset owns the ticks it spends with the key up: it withholds the attack
+        // until the release window is over. ElytraTarget flies the player itself, so a reset there
+        // would fight it for control — gated on isControlling, not running, because ElytraTarget
+        // counts as running the moment it is enabled, including on foot.
+        val canAttack = if (ModuleElytraTarget.isControlling) {
+            true
+        } else {
+            KillAuraSprint.onLegitSprint(canAttack = true)
+        }
+
+        attackTarget(crosshairTarget, rotation, canAttack)
     }
-
-    // True while sprint should be suppressed for an upcoming crit.
-    // Active whenever we're in the air with a live target in any non-Ignore crit mode,
-    // unless we're in the post-attack recovery window that lets the player sprint briefly
-    // between hits. Sprint is stopped via the SprintEvent handler (vanilla movement-tick
-    // path) — no explicit STOP_SPRINTING packet is sent directly before the attack.
-    // Gated on isControlling, not running: ElytraTarget counts as running the moment it is enabled
-    // (including on foot), and testing that would disable crit sprint control on the ground too.
-    val shouldBlockSprinting
-        get() = !ModuleElytraTarget.isControlling
-            && criticalsSelectionMode != CriticalsSelectionMode.IGNORE
-            && !player.onGround()
-            && targetTracker.target != null
-            && !isInSprintRecoveryWindow
-
-    // After each crit attack, allow the player to sprint for this many ticks before
-    // blocking sprint again. Keeps the sprint pattern natural between hits.
-    private val sprintRecoverTicks by intRange("SprintRecoverTicks", 0..0, 0..20, "ticks")
-    private var sprintBlockUntilTick: Int = Int.MIN_VALUE
-    private val isInSprintRecoveryWindow: Boolean
-        get() = (mc.player?.tickCount ?: Int.MAX_VALUE) < sprintBlockUntilTick
 
     private var heldFanProp: Vec3? = null
     private var fanTicksLeft = 0
 
+    /**
+     * Holds ModuleSprint (and the vanilla input path) off for the length of a Legit reset. Default
+     * priority, so it runs after ModuleSprint's CRITICAL_MODIFICATION handler and gets the last
+     * word. The NETWORK source is left alone on purpose: during the release the server *should*
+     * learn that we stopped sprinting, which vanilla reports on its own.
+     */
     @Suppress("unused")
     private val sprintHandler = handler<SprintEvent> { event ->
-        if (shouldBlockSprinting && (event.source == SprintEvent.Source.MOVEMENT_TICK ||
+        if (KillAuraSprint.blockSprint && (event.source == SprintEvent.Source.MOVEMENT_TICK ||
                 event.source == SprintEvent.Source.INPUT)) { event.sprint = false
         }
     }
 
-    private fun prepareSprintForCrit() {
-        if (!shouldBlockSprinting) return
-        if (!player.isSprinting) return
-        player.isSprinting = false
+    /**
+     * The "kill the motion" half of the Legit reset — the same thing a released W does.
+     */
+    @Suppress("unused")
+    private val movementInputHandler = handler<MovementInputEvent> { event ->
+        if (KillAuraSprint.isMotionStopped) {
+            event.directionalInput = DirectionalInput.NONE
+        }
+    }
+
+    @Suppress("unused")
+    private val sprintTickHandler = handler<GameTickEvent> {
+        KillAuraSprint.tick()
     }
 
     /**
@@ -387,7 +404,8 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
     }
 
     @Suppress("CognitiveComplexMethod", "CyclomaticComplexMethod")
-    private fun attackTarget(target: Entity, rotation: Rotation) { KillAuraAutoBlock.makeSeemBlock()
+    private fun attackTarget(target: Entity, rotation: Rotation, canAttack: Boolean) {
+        KillAuraAutoBlock.makeSeemBlock()
         debugParameter("Rotation") { rotation }
         debugParameter("Target") { target.scoreboardName }
         // GrimSnap strikes with the rotation actually ON THE WIRE: the click gate raytraces
@@ -427,7 +445,7 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
             return
         }
 
-        if (clicker.isClickTick && canAttackNow(target, mainHandStack) &&
+        if (canAttack && clicker.isClickTick && canAttackNow(target, mainHandStack) &&
             !KillAuraAutoBlock.isPrioritizingBlocking) {
             clicker.prepareForAttack(rotation) {
                 if (!canAttackNow(target, mainHandStack)) {
@@ -436,11 +454,10 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
 
                 KillAuraSpearReach.engage(reachSlot)
 
-                attackEntity(target, SwingMode.DO_NOT_HIDE, keepSprint && !shouldBlockSprinting)
-                if (criticalsSelectionMode != CriticalsSelectionMode.IGNORE) {
-                    val recover = sprintRecoverTicks.random()
-                    if (recover > 0) sprintBlockUntilTick = player.tickCount + recover
-                }
+                KillAuraSprint.preAttack()
+                attackEntity(target, SwingMode.DO_NOT_HIDE, keepSprint)
+                KillAuraSprint.postAttack()
+
                 range.update()
                 KillAuraNotifyWhenFail.failedHitsIncrement = 0
                 KillAuraAutoBlock.hasBlockedSinceAttack = false
@@ -685,7 +702,10 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
             return false
         }
 
-        val criticalHitAllowed = target == null || player.isFallFlying || criticalsSelectionMode.isCriticalHit(target)
+        // The sprint reset drops sprint between this gate and the attack packet, so a crit mode
+        // that demands "not sprinting" must not judge on the sprint we are about to lose.
+        val criticalHitAllowed = target == null || player.isFallFlying ||
+            criticalsSelectionMode.isCriticalHit(target, KillAuraSprint.willStopSprintBeforeAttack)
         if (!criticalHitAllowed) {
             return false
         }

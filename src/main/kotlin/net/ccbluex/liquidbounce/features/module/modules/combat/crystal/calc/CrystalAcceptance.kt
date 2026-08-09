@@ -18,7 +18,6 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.combat.crystal.calc
 
-import net.ccbluex.liquidbounce.features.module.MinecraftShortcuts
 
 /**
  * Whether a position is worth using, given what it would do to them and to us (`su.catlean.k5`).
@@ -31,7 +30,7 @@ import net.ccbluex.liquidbounce.features.module.MinecraftShortcuts
  * - [acceptsDamage] — under the minimum damage, allowed because it kills.
  * - [isEfficient] — the ordinary damage-for-damage trade, skipped entirely for the above.
  */
-object CrystalAcceptance : MinecraftShortcuts {
+object CrystalAcceptance {
 
     /** Damage below which a hit is never worth a crystal, whatever else is true. */
     private const val NEGLIGIBLE_DAMAGE = 0.6f
@@ -65,14 +64,15 @@ object CrystalAcceptance : MinecraftShortcuts {
             return false
         }
 
-        val targetHp = config.target.health + config.target.absorptionAmount
+        val targetHp = config.target.effectiveHealth
         if (targetDamage * config.lethalMultiplier <= targetHp) {
             return false
         }
 
-        // Trading our own life for theirs is not a trade. Absorption counts on both sides.
-        val ownHp = player.health + player.absorptionAmount
-        return selfDamage < ownHp
+        // Trading our own life for theirs is not a trade. Absorption counts on both sides, and both
+        // come from the snapshot: this runs on the worker thread, where reading a live entity is
+        // what crashes the client.
+        return selfDamage < config.self.effectiveHealth
     }
 
     /**
@@ -82,14 +82,27 @@ object CrystalAcceptance : MinecraftShortcuts {
      * it finishes the target — subject to [CONFIDENT_LETHAL_DAMAGE], which keeps the aura from
      * spending crystals on a kill it only believes in because its health reading is stale.
      *
-     * NOT PORTED YET: the original has a further branch that treats a target as softer when their
-     * armour durability has fallen below `ArmorPercent`. Its accept/reject direction could not be
-     * read — the expression it turns on multiplies by the obfuscator's own class key, which the
-     * deobfuscator left unresolved. Leaving it out only ever makes this stricter, so it costs hits
-     * rather than causing wrong ones.
+     * The armour-durability branch is the third way in: if ANY worn piece has less than
+     * `ArmorPercent` of its durability left, the minimum stops applying. Their armour is about to
+     * break, so the small hits are worth taking now.
+     *
+     * The percentage multiplier in the source is an obfuscator constant that did not survive, but it
+     * is pinned by the setting around it: the multiplicand is a fraction in 0..1 and the setting
+     * ranges 0..40 with a default of 5, which only reads as a percentage if the multiplier is 100.
      */
     fun acceptsDamage(targetDamage: Float, config: ConfigState, engagedInMelee: Boolean): Boolean {
-        if (targetDamage >= config.minDamage) {
+        if (targetDamage > config.minDamage) {
+            return true
+        }
+
+        // Face place: below this much health the minimum stops applying entirely. A target that low
+        // dies to accumulation, and holding out for a big hit gives them the time to heal instead.
+        val targetHp = config.target.effectiveHealth
+        if (targetHp <= config.facePlaceHp && targetDamage >= NEGLIGIBLE_DAMAGE && !engagedInMelee) {
+            return true
+        }
+
+        if (config.armorAboutToBreak) {
             return true
         }
 
@@ -97,12 +110,15 @@ object CrystalAcceptance : MinecraftShortcuts {
             return false
         }
 
-        val targetHp = config.target.health + config.target.absorptionAmount
         if (targetDamage * config.lethalMultiplier <= targetHp) {
             return false
         }
 
-        return targetDamage > CONFIDENT_LETHAL_DAMAGE || engagedInMelee
+        // NOT `|| engagedInMelee`. The source accepts a small lethal hit only when the melee aura is
+        // NOT already swinging: if it is, the target is about to die to the sword anyway and a
+        // crystal spent on them is a crystal wasted. Reading this backwards had it spend crystals in
+        // exactly the situation the condition exists to avoid.
+        return targetDamage > CONFIDENT_LETHAL_DAMAGE || !engagedInMelee
     }
 
     /**
@@ -120,6 +136,13 @@ object CrystalAcceptance : MinecraftShortcuts {
     ): Boolean {
         if (selfDamageOverridden) {
             return true
+        }
+
+        // The suicide guard, and it sits BEFORE the efficiency ratio on purpose: a crystal that
+        // kills us is never an efficient trade whatever it does to them. Only the lethal override
+        // above may pass a position this expensive, and only because it ends the fight.
+        if (selfDamage > config.self.effectiveHealth) {
+            return false
         }
 
         // No self damage at all is a free hit, and dividing by it would not be.

@@ -19,6 +19,7 @@
 package net.ccbluex.liquidbounce.injection.mixins.minecraft.registry;
 
 import net.ccbluex.liquidbounce.features.creativetab.CustomCreativeModeTabs;
+import net.ccbluex.liquidbounce.features.module.modules.render.frageffects.FragEffectsSounds;
 import net.ccbluex.liquidbounce.features.module.modules.render.hitfx.HitFXRegistry;
 import net.minecraft.core.registries.BuiltInRegistries;
 import org.spongepowered.asm.mixin.Mixin;
@@ -33,6 +34,7 @@ public abstract class MixinBuiltInRegistries {
     private static void injectInitializeTabs(CallbackInfo ci) {
         CustomCreativeModeTabs.INSTANCE.init();
         HitFXRegistry.registerAll();
+        FragEffectsSounds.registerAll();
     }
 
 }

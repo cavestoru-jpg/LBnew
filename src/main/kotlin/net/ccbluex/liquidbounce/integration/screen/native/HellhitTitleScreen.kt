@@ -86,7 +86,7 @@ internal class HellhitTitleScreen : HellhitScreen("Title") {
         val w = width.toFloat()
         val h = height.toFloat()
 
-        MenuBackgrounds.drawCover(ctx, "bg$background", w, h)
+        MenuBackgrounds.drawLive(ctx, "bg$background", width, height)
 
         if (background == 3) {
             drawWaveform(ctx, w, h)

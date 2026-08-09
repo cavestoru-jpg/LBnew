@@ -21,15 +21,20 @@ package net.ccbluex.liquidbounce.features.module.modules.combat.crystal.place
 import net.ccbluex.liquidbounce.config.types.group.ValueGroup
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategory
+import net.ccbluex.liquidbounce.features.module.modules.combat.crystal.CrystalTickGuard
 import net.ccbluex.liquidbounce.features.module.modules.player.ModuleBlink
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
 import net.ccbluex.liquidbounce.utils.aiming.RotationTarget
 import net.ccbluex.liquidbounce.utils.aiming.features.MovementCorrection
-import net.ccbluex.liquidbounce.utils.client.RestrictedSingleUseAction
 import net.ccbluex.liquidbounce.utils.inventory.InventoryManager
 import net.ccbluex.liquidbounce.utils.inventory.Slots
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.minecraft.core.BlockPos
+import net.minecraft.network.protocol.game.ServerboundAttackPacket
+import net.minecraft.network.protocol.game.ServerboundSwingPacket
+import net.minecraft.world.InteractionHand
+import net.minecraft.world.entity.boss.enderdragon.EndCrystal
+import net.minecraft.world.phys.AABB
 import net.minecraft.world.item.Item
 import net.minecraft.world.level.block.Block
 
@@ -96,8 +101,18 @@ abstract class CatleanPlaceModule(
     /** Ticks still owed to [delayPerAction] before the next action may run. */
     private var actionDelay = 0
 
+
     private companion object {
-        /** How far the aim may be dragged off before the plan is abandoned. */
+        /**
+         * How far the rotation already on the wire may be from the one a placement was computed for.
+         *
+         * Tight on purpose: Grim's `RotationPlace` ray-traces from the rotation to the block and
+         * rejects a placement that does not hit it, so slack here is slack in "am I looking at it".
+         * The rotation is instant, so one tick after it is requested it is already on the wire.
+         */
+        const val AIM_TOLERANCE = 2.0f
+
+        /** How far the aim may be dragged off by something else before the plan is abandoned. */
         const val RESET_THRESHOLD = 2.0f
     }
 
@@ -130,7 +145,7 @@ abstract class CatleanPlaceModule(
     protected fun place(
         positions: List<BlockPos>,
         blockList: List<Block> = blocks,
-        ignore: IgnoreMode = IgnoreMode.ALL,
+        ignore: IgnoreMode = IgnoreMode.ONLY_CRYSTALS,
         calcGhost: List<BlockPos> = emptyList()
     ): Boolean {
         if (actionDelay > 0) {
@@ -158,19 +173,19 @@ abstract class CatleanPlaceModule(
             }
 
             placedAny = true
+            budget--
+            actionDelay = delayPerAction
 
-            // Vanilla pacing is one placement per tick, so the budget never comes into play.
+            // Vanilla pacing is one placement per tick; the budget only matters to Instant.
             if (timing != PlaceTiming.INSTANT) {
                 break
             }
-
-            budget--
-            actionDelay = delayPerAction
         }
 
         return placedAny
     }
 
+    @Suppress("ReturnCount")
     private fun placeOne(
         pos: BlockPos,
         slot: Int,
@@ -189,40 +204,99 @@ abstract class CatleanPlaceModule(
             calcGhost = calcGhost
         ) ?: return false
 
-        if (!rotate) {
-            return placement.action() == CatleanBlockPlacer.PlacementOutcome.PLACED
+        // Only once the position is known to be placeable. Attacking first meant a cell that could
+        // never be filled — out of reach, no clickable support — still cost the crystal in front of
+        // it an attack every tick, forever.
+        if (ignore == IgnoreMode.ONLY_CRYSTALS && !breakCrystalAt(pos)) {
+            return false
         }
 
-        // Instant snaps and clicks in the same tick. Vanilla hands the aim to the rotation manager
-        // and lets it click only once the aim has ARRIVED — the original relies on the next pass
-        // finding the same placement, which fires the click a tick early whenever the turn is
-        // longer than one tick. `whenReached` is the fork's way of saying the same thing exactly.
-        val instant = timing == PlaceTiming.INSTANT
+        if (!rotate) {
+            return send(placement)
+        }
 
+        // Instant and server-side, as catlean's is: the outgoing rotation changes, the player's own
+        // aim does not, and nothing is spread over ticks. See the note on AutoCrystal's `aimAt` for
+        // why the fork's AngleSmooth was fitted here and then removed again.
         RotationManager.setRotationTarget(
             RotationTarget(
                 rotation = placement.rotation,
                 ticksUntilReset = 1,
                 resetThreshold = RESET_THRESHOLD,
                 considerInventory = Pause.inventory,
-                movementCorrection = MovementCorrection.SILENT,
-                whenReached = if (instant) {
-                    null
-                } else {
-                    RestrictedSingleUseAction({ running }, { placement.action() })
-                }
+                movementCorrection = MovementCorrection.SILENT
             ),
             Priority.IMPORTANT_FOR_USAGE_2,
             this
         )
 
-        if (!instant) {
-            // Reported as placed: the click is committed to `whenReached`, and reporting false
-            // would make the caller retry the same position every tick until the aim lands.
-            return true
+        // The click used to be handed to the rotation target's `whenReached`, which fires only for
+        // the request that WINS the priority queue. Every module here asks at the same priority, and
+        // ties are settled by registration order — so AutoBasePlace, registered after AutoCrystal,
+        // never won and never placed anything, while `place()` cheerfully reported success. Sending
+        // it directly removes the race entirely.
+        //
+        // What is kept is the guard that made the rotation meaningful: the interaction goes out
+        // before this tick's movement packet, so the server validates it against the rotation from
+        // the previous one, and it is not sent until that rotation is close enough to be explained
+        // by a hand.
+        if (RotationManager.serverRotation.angleTo(placement.rotation) > AIM_TOLERANCE) {
+            return false
         }
 
-        return placement.action() == CatleanBlockPlacer.PlacementOutcome.PLACED
+        return send(placement)
+    }
+
+    /**
+     * Send the placement, unless something already put an entity interaction in this tick.
+     *
+     * The guard is shared across every module that sends one, because the server sees a single
+     * packet stream: AutoCrystal attacking and this module placing in the same tick is the
+     * block-and-entity pair `MultiActionsF` looks for, with neither module doing anything wrong by
+     * itself.
+     */
+    private fun send(placement: CatleanBlockPlacer.Placement): Boolean {
+        if (CrystalTickGuard.attackedThisTick) {
+            return false
+        }
+
+        if (placement.action() != CatleanBlockPlacer.PlacementOutcome.PLACED) {
+            return false
+        }
+
+        CrystalTickGuard.markPlaced()
+        return true
+    }
+
+    /**
+     * Attack a crystal standing where we want to build, and report whether the way is clear NOW.
+     *
+     * True only when there was nothing there to begin with. When there was, the attack goes out and
+     * the placement waits for the next tick — see the comment at the send for why they must not
+     * share one.
+     */
+    private fun breakCrystalAt(pos: BlockPos): Boolean {
+        // Matched against the crystal's own base cell rather than its 2x2x2 hitbox: querying the
+        // hitbox meant a crystal standing one cell over counted as "in the way" and got attacked for
+        // a placement it was nowhere near.
+        val crystal = world
+            .getEntitiesOfClass(EndCrystal::class.java, AABB(pos).inflate(1.0, 1.0, 1.0)) { it.isAlive }
+            .firstOrNull { BlockPos.containing(it.position()) == pos }
+            ?: return true
+
+        if (CrystalTickGuard.placedThisTick) {
+            return false
+        }
+
+        network.send(ServerboundAttackPacket(crystal.id))
+        network.send(ServerboundSwingPacket(InteractionHand.MAIN_HAND))
+        CrystalTickGuard.markAttacked()
+
+        // And that is the tick. Placing straight afterwards is what the original does, but it puts a
+        // block interaction and an entity interaction in one tick window — `MultiActionsF` and
+        // `PacketOrderJ` both look for exactly that pair. The cell is free next tick anyway, so the
+        // whole cost of waiting is one tick.
+        return false
     }
 
     /** Whether the module draws anything over its positions. */

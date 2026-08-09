@@ -20,6 +20,7 @@ package net.ccbluex.liquidbounce.features.module.modules.combat.crystal.calc
 
 import net.minecraft.core.BlockPos
 import net.minecraft.world.entity.boss.enderdragon.EndCrystal
+import net.minecraft.world.phys.BlockHitResult
 
 /**
  * What a crystal at some point is worth (`su.catlean.kn`).
@@ -51,17 +52,31 @@ class DamageData(
 /**
  * The outcome of one calculation (`su.catlean.wv`): what to do, and what it is worth.
  *
- * [target] is deliberately loose — a [BlockPos] when the answer is "place here", an [EndCrystal] when
- * it is "blow that up". The two are ranked against each other by the same damage numbers, so they
- * have to be able to come back through the same channel.
+ * [target] is deliberately loose — a [BlockHitResult] when the answer is "place here", an
+ * [EndCrystal] when it is "blow that up". The two are ranked against each other by the same damage
+ * numbers, so they have to be able to come back through the same channel.
+ *
+ * The place case carries the whole hit result rather than the position, and that is not incidental:
+ * the calculation has already worked out which face to click and where on it, and throwing that away
+ * would mean solving it a second time at a moment when the player may have moved.
  */
 class CalcResult(
     val target: Any?,
     val damageData: DamageData
 ) {
 
+    val placeHit: BlockHitResult?
+        get() = target as? BlockHitResult
+
+    /**
+     * Where the crystal would stand.
+     *
+     * Present in both place shapes: with a support to click the position comes out of the hit
+     * result, and when the support does not exist yet the calculation could not produce a hit and
+     * carried the bare position instead. Base-placing is the caller that asks for the second.
+     */
     val placePos: BlockPos?
-        get() = target as? BlockPos
+        get() = placeHit?.blockPos ?: target as? BlockPos
 
     val breakTarget: EndCrystal?
         get() = target as? EndCrystal

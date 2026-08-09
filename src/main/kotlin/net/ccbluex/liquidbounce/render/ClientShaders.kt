@@ -128,6 +128,9 @@ sealed class ClientShaders(val type: ShaderType) : ShaderSource {
         val KillWave = "kill_wave"("shaders/kill_effect/wave.fsh")
 
         @JvmField
+        val FragDesaturate = "frag_desaturate"("shaders/frageffects/desaturate.frag")
+
+        @JvmField
         val HawenComposite = "hawen_composite"("shaders/hawenesp/composite.fsh")
 
         @JvmField

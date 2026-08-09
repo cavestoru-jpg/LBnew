@@ -144,6 +144,11 @@ public abstract class MixinLivingEntityRenderer<T extends LivingEntity, S extend
             tintedColor = ESP_TRUE_SIGHT_REQUIREMENT_COLOR;
         }
 
+        var popTint = ModuleTotemPopESP.tintFor(state);
+        if (popTint != null) {
+            tintedColor = popTint;
+        }
+
         var trueSightModule = ModuleTrueSight.INSTANCE;
         var trueSight = trueSightModule.getRunning() && trueSightModule.getEntities();
         if (ModuleTrueSight.canRenderEntities(state)) {
@@ -161,7 +166,7 @@ public abstract class MixinLivingEntityRenderer<T extends LivingEntity, S extend
 
     @ModifyReturnValue(method = "getRenderType", at = @At("RETURN"))
     private RenderType injectTrueSight(RenderType original, S state, boolean showBody, boolean translucent, boolean showOutline) {
-        if (ModuleLogoffSpot.INSTANCE.isLogoffEntity(state)) {
+        if (ModuleLogoffSpot.INSTANCE.isLogoffEntity(state) || ModuleTotemPopESP.isPopGhost(state)) {
             return RenderTypes.entityTranslucentCullItemTarget(this.getTextureLocation(state));
         }
 
