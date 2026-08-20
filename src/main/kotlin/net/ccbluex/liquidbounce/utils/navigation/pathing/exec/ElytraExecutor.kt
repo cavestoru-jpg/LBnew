@@ -115,6 +115,17 @@ class ElytraExecutor(
      */
     private var aborting = false
 
+    /**
+     * Gives up on this flight without abandoning the aircraft.
+     *
+     * For the service, when it has decided the request is over while the player is still gliding.
+     * The wing keeps being flown — it is the only thing that can put the player down — and the leg
+     * ends the moment it is on the ground.
+     */
+    fun abort() {
+        aborting = true
+    }
+
     /** Rockets this flight has actually lit, for the debug overlay. */
     var rocketsUsed = 0
         private set
@@ -286,7 +297,11 @@ class ElytraExecutor(
         if (NavHotbar.wearingElytra() && player.deltaMovement.y < 0.0) {
             startGliding()
             recastCooldown = RECAST_COOLDOWN
-            phase = Phase.LANDING
+            // Whatever phase the flight was in, it is still in. A wing that blinks out for a tick
+            // over a forest three thousand blocks from home has not begun its approach: forcing
+            // LANDING there threw away every remaining waypoint, refused all further rockets and
+            // pointed the nose at a destination that was still an hour away — through, on an
+            // enclosed route, the walls the search had gone round.
         }
         return NavExecStatus.RUNNING
     }
@@ -546,8 +561,16 @@ class ElytraExecutor(
         /** Ticks before another rocket may be lit, in case the entity has not spawned in yet. */
         const val FIREWORK_COOLDOWN = 10
 
-        /** Ticks before asking again for a rocket that has to come out of the pack. */
-        const val FETCH_RETRY_TICKS = 3
+        /**
+         * Ticks before asking again for a rocket that has to come out of the pack.
+         *
+         * A whole swap-use-swap chain, run through the inventory scheduler at its configured
+         * timings, takes considerably longer than the three ticks this used to wait — so the flight
+         * asked again while the first chain was still being carried out, and two or three rockets
+         * went up for one request. A second is comfortably longer than the default chain and still
+         * far shorter than a glide's patience.
+         */
+        const val FETCH_RETRY_TICKS = 20
 
         /** Ticks between attempts to recast a wing that dropped out mid-air. */
         const val RECAST_COOLDOWN = 5

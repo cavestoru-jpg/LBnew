@@ -28,6 +28,7 @@ import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.render.FontFace
 import net.ccbluex.liquidbounce.render.engine.font.dynamic.DynamicFontCacheManager
 import net.ccbluex.liquidbounce.render.engine.font.dynamic.DynamicGlyphPage
+import net.ccbluex.liquidbounce.utils.client.logger
 import kotlin.math.ceil
 
 private val BASIC_CHARS = '\u0000'..'\u0200'
@@ -53,6 +54,9 @@ class FontGlyphPageManager(
 
     private val availableFonts: Map<FontFace, FontGlyphRegistry>
     private val dynamicallyLoadedGlyphs = Long2ObjectOpenHashMap<GlyphDescriptor>()
+
+    /** Faces already reported by [getFont], so the fallback warns once instead of every frame. */
+    private val unregisteredFontsWarned = ObjectOpenHashSet<FontFace>()
 
     init {
         this.dynamicFontManager.startThread()
@@ -94,8 +98,21 @@ class FontGlyphPageManager(
         FontGlyphRegistry(array, array[0]['?']!!)
     }
 
+    /**
+     * [availableFonts] is a snapshot taken when the manager was created
+     * (`FontManager.createGlyphManager`), but fonts can still be added afterwards — a theme loads
+     * its own through `FontManager.queueFontFromStream`. Throwing here would abort the frame from
+     * inside the renderer, so an unregistered face falls back to the first registered one instead;
+     * the text renders in the wrong typeface rather than not at all.
+     */
     private fun getFont(font: FontFace): FontGlyphRegistry {
-        return availableFonts[font] ?: error("Font $font is not registered")
+        availableFonts[font]?.let { return it }
+
+        if (unregisteredFontsWarned.add(font)) {
+            logger.warn("Font ${font.name} was registered after the glyph manager was built; falling back.")
+        }
+
+        return availableFonts.values.first()
     }
 
     fun requestGlyph(font: FontFace, style: @FontStyle Int, ch: Char): GlyphDescriptor? {
@@ -119,6 +136,11 @@ class FontGlyphPageManager(
     }
 
     fun unload() {
+        // Stop the worker BEFORE closing the atlas: it writes glyphs into `dynamicPage.texture`
+        // from its own thread, and a daemon thread outliving its manager would keep doing so
+        // against a closed texture (and pin the 2048x2048 image pair for the rest of the session).
+        this.dynamicFontManager.stopThread()
+
         this.dynamicPage.texture.close()
         this.staticPage.forEach { it.texture.close() }
     }

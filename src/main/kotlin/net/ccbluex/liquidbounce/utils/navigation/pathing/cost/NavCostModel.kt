@@ -32,8 +32,10 @@ import kotlin.math.sqrt
  * allowing it, and pick whichever looked better. With costs that actually mean something, a single
  * search prefers walking over digging on its own, and does so for the right reason.
  *
- * Every value here is in ticks and must respect [NavTiming.MIN_COST_PER_BLOCK]; `NavCostModelTest`
- * enforces that, because the heuristics depend on it for optimality.
+ * Every value here is in ticks and must respect [NavTiming.MIN_COST_PER_BLOCK] per block of
+ * horizontal travel; `GroundPlannerTest` enforces that over random terrain, because the heuristics
+ * depend on it for optimality. Falling is the one exception and is deliberately below the floor —
+ * which is exactly why no goal may price a descent.
  */
 object NavCostModel {
 
@@ -138,19 +140,23 @@ object NavCostModel {
      * against the longer way around — and refused outright if it could kill.
      */
     fun fallCost(blocks: Int, landingClass: Int, caps: NavCaps): Double {
-        val damage = fallDamage(blocks, landingClass)
-
-        if (damage <= 0.0) {
-            // Harmless either because the drop is short or because water or cobweb caught us. Only
-            // the caller's own distance cap still applies, and soft landings are exempt from it.
-            val withinCap = blocks <= caps.maxFallBlocks || NavBlockClass.breaksFall(landingClass)
-            return if (withinCap) fallTicks(blocks) else Double.POSITIVE_INFINITY
+        // The distance cap applies to every drop, not only to the harmless ones. Checking it inside
+        // the damage-free branch made it dead above three blocks — which is every drop that hurts at
+        // all — so the setting appeared to run to twenty and in fact did nothing past its fourth
+        // notch. Soft landings are exempt, because water at the bottom of a ravine is a way down
+        // rather than a risk.
+        if (blocks > caps.maxFallBlocks && !NavBlockClass.breaksFall(landingClass)) {
+            return Double.POSITIVE_INFINITY
         }
 
-        if (!caps.allowFallDamage) return Double.POSITIVE_INFINITY
-        // Never plan a drop that could kill; the margin covers the health lost to anything else
-        // going on while we walk.
-        if (damage >= caps.health - LETHAL_HEALTH_MARGIN) return Double.POSITIVE_INFINITY
+        val damage = fallDamage(blocks, landingClass)
+        if (damage <= 0.0) return fallTicks(blocks)
+
+        // Damage has to be permitted, and never enough to be the thing that kills us — the margin
+        // covers the health lost to whatever else is going on while we walk.
+        if (!caps.allowFallDamage || damage >= caps.health - LETHAL_HEALTH_MARGIN) {
+            return Double.POSITIVE_INFINITY
+        }
 
         return fallTicks(blocks) + damage * TICKS_PER_HALF_HEART
     }

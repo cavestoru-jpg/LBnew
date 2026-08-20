@@ -148,6 +148,17 @@ object BurningHandsRenderer {
     /** Trail decay is hardcoded in the source (not exposed as a setting). */
     private const val TRAIL_DECAY = 0.94f
 
+    /**
+     * Wrap period of the shader clock. One hour rather than the 100 s the source used: the shaders
+     * animate straight off this value, so every wrap is a visible jump in the fire. It cannot be
+     * unbounded either — as a float, seconds-since-epoch has ~0.06 s of resolution, which would
+     * quantize the animation outright.
+     */
+    private const val TIME_WRAP_MS = 3_600_000L
+
+    /** Start of the shader-clock epoch; re-seeded by [reset]. */
+    private var timeOriginMs = 0L
+
     @JvmStatic
     fun canCapture(): Boolean =
         ModuleBurningHands.running &&
@@ -306,7 +317,14 @@ object BurningHandsRenderer {
             val width = mask.width
             val height = mask.height
             val fire = module.fireColor
-            val time = (System.currentTimeMillis() % 100000L).toFloat() / 1000.0f
+
+            // Seconds since the effect started, anchored to the module rather than the wall clock,
+            // so the wrap lands an hour after enabling instead of at an arbitrary moment.
+            val nowMs = System.currentTimeMillis()
+            if (timeOriginMs == 0L) {
+                timeOriginMs = nowMs
+            }
+            val time = ((nowMs - timeOriginMs) % TIME_WRAP_MS).toFloat() / 1000.0f
 
             burnUbo.writeStd140 {
                 // Screen
@@ -388,6 +406,7 @@ object BurningHandsRenderer {
         trailValid = false
         writeTrailA = true
         failureLogged = false
+        timeOriginMs = 0L
         vanillaModelView = null
         vanillaProjection = null
         vanillaProjectionType = null

@@ -18,6 +18,7 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.combat.killaura.features
 
+import net.ccbluex.liquidbounce.config.types.group.ValueGroup
 import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.features.module.MinecraftShortcuts
 import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.ModuleCriticals
@@ -26,8 +27,6 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.KillAura
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug.debugParameter
 import net.ccbluex.liquidbounce.utils.input.InputTracker.isPressedOnAny
-import net.ccbluex.liquidbounce.utils.network.sendStartSprinting
-import net.ccbluex.liquidbounce.utils.network.sendStopSprinting
 
 /**
  * How the aura drops sprint so a hit can crit.
@@ -35,236 +34,268 @@ import net.ccbluex.liquidbounce.utils.network.sendStopSprinting
 enum class SprintMode(override val tag: String) : Tagged {
 
     /**
-     * A real reset: the sprint key is released, movement input is dropped and re-sprinting is
-     * blocked until the hit goes out, exactly like a person w-tapping. Costs momentum and delays
-     * the hit by a few ticks, but nothing about it is server-only.
-     */
-    LEGIT("Legit"),
-
-    /**
-     * A packet-side w-tap: `STOP_SPRINTING` immediately before the attack packet and
-     * `START_SPRINTING` immediately after. Local movement is untouched — the client keeps its
-     * sprint speed while the server resolves the hit as a non-sprint (and therefore crittable)
-     * one, with knockback dealt as if we were not sprinting.
+     * Sprint is held off for as long as a crit is on the table — airborne with a live target — and
+     * comes back the moment it is not. One stop on the way up, one start on landing, and the player
+     * keeps full control of movement throughout. The cheap one, and the default.
      */
     NORMAL("Normal"),
+
+    /**
+     * A discrete w-tap around individual hits: the sprint key physically lifts, the attack waits a
+     * couple of ticks so the stop is unmistakably in front of it, and everything comes back once the
+     * hit is out. Optionally drops the movement input too. Costs momentum and rate of fire, so it is
+     * rationed by a cooldown rather than fired on every swing.
+     */
+    LEGIT("Legit"),
 }
 
 /**
  * KillAura sprint reset.
  *
- * You cannot crit while the server thinks you are sprinting, so every hit that should crit has to
- * be preceded by a sprint drop. This is the whole of that logic — the module only forwards the
- * three call sites ([preAttack], [postAttack], [onLegitSprint]) plus a per-tick [tick].
+ * You cannot crit while the server thinks you are sprinting, so a hit that should crit has to be
+ * preceded by a sprint drop.
  *
- * Both modes are gated on crits actually being wanted and possible ([critsWanted]): with
- * `Criticals = Ignore` there is nothing to reset for and the whole feature stays out of the way.
+ * The rule the whole thing is built around: the client really stops sprinting, and the packet saying
+ * so is the one vanilla sends by itself. `LocalPlayer.sendPosition` opens with
+ * `sendIsSprintingIfNeeded`, so a real client emits at most one sprint packet per tick, immediately
+ * ahead of that tick's movement packet. Hand-rolling a STOP/START pair around the attack puts two of
+ * them in a single tick in a slot vanilla never uses and, worse, leaves the client moving at sprint
+ * speed while the server has been told otherwise — which is exactly the divergence a
+ * movement-prediction anticheat measures. So nothing here sends a sprint packet. It only decides
+ * *when* the player is not sprinting and lets vanilla report it.
+ *
+ * That fixes the ordering for free. The aura runs at the head of `Minecraft.tick`, before the player
+ * moves and before `sendPosition`, so the drop is armed one tick ahead of the swing:
+ *
+ *     tick T    STOP_SPRINTING, move            <- armed here
+ *     tick T+1  ATTACK, ..., START_SPRINTING, move
+ *
+ * Both modes are gated on crits being wanted and possible ([critsWanted]): with `Criticals = Ignore`
+ * there is nothing to reset for and the feature stays out of the way entirely.
  */
-internal object KillAuraSprint : MinecraftShortcuts {
+internal object KillAuraSprint : ValueGroup("Sprint"), MinecraftShortcuts {
+
+    val mode by enumChoice("Mode", SprintMode.NORMAL)
 
     /**
-     * How long the attack is withheld during a [SprintMode.LEGIT] reset. Three ticks is enough for
-     * the server to register the stop and for the fall to keep going.
+     * [SprintMode.LEGIT]: how long the attack waits after the key lifts. One tick is the minimum
+     * that puts the stop in front of the swing; more looks less mechanical, at the cost of rate.
      */
-    private const val WITHHOLD_TICKS = 3
+    private val releaseTicks by int("ReleaseTicks", 2, 1..6, "ticks")
 
     /**
-     * How much longer than [WITHHOLD_TICKS] the key stays up while waiting for the hit to actually
-     * go out.
+     * [SprintMode.LEGIT]: also drop WASD for the release, so the momentum really dies instead of
+     * only the sprint flag.
      *
-     * The two are deliberately not the same number. Releasing the key the moment the attack becomes
-     * allowed puts the re-sprint in `aiStep` *before* the hit — the game tick event fires at the
-     * head of `Minecraft.tick`, the player moves afterwards — so the reset would be undone one tick
-     * too early and the hit would land sprinting, which cannot crit. Worse, with `Criticals =
-     * Always` that hit is then refused for sprinting and the next tick starts the reset over: a
-     * loop that never lands a hit. So the hold outlives the withhold and [postAttack] is what
-     * normally ends it; this is only the ceiling for when no hit ever comes.
+     * Off by default, and deliberately so — it is the difference between a tap and being unable to
+     * play. It only ever covers [releaseTicks], never the whole window.
      */
-    private const val HOLD_GRACE_TICKS = 4
+    private val stopMotion by boolean("StopMotion", false)
 
     /**
-     * Only reset once we are genuinely falling. Above this the hit would land on the way up or at
-     * the apex, where it cannot crit anyway, and the reset would be pure lost momentum.
+     * [SprintMode.LEGIT]: shortest gap between two taps. A person w-taps a few times a second, not
+     * once per swing, and re-arming on every swing turns the wire into a sprint-packet strobe.
+     */
+    private val tapCooldown by int("TapCooldown", 6, 0..20, "ticks")
+
+    /**
+     * Only tap once we are genuinely falling. Above this the hit lands on the way up or at the apex
+     * where it cannot crit anyway, and the tap would be pure lost momentum.
      */
     private const val FALL_THRESHOLD = -0.07
 
-    private const val NOT_RELEASING = Int.MIN_VALUE
+    /**
+     * Ceiling on a [SprintMode.LEGIT] tap, in case the swing it was armed for never happens.
+     */
+    private const val TAP_TIMEOUT_TICKS = 10
 
     /**
-     * True between [preAttack] and [postAttack] of a [SprintMode.NORMAL] hit — the server has been
-     * told we stopped and still owes a `START_SPRINTING`.
+     * How long the aura may go without asking before whatever is held gets handed back. Two rather
+     * than one because [tick] and the aura's attack pass are separate `GameTickEvent` listeners with
+     * no guaranteed order between them.
      */
-    private var restoreSprintAfterAttack = false
+    private const val STALE_TICKS = 2
 
-    /**
-     * `player.tickCount` when the current release started, or [NOT_RELEASING].
-     *
-     * The elapsed time is read off the player's own tick counter rather than counted down by a
-     * handler, because [tick] and the aura's attack pass are both `GameTickEvent` listeners on the
-     * same module and nothing guarantees which of them the dispatcher reaches first. A clock both
-     * of them merely *read* gives the same answer either way.
-     */
-    private var releaseStartedAt = NOT_RELEASING
+    private const val NO_TICK = Int.MIN_VALUE
 
-    private val isReleasing
-        get() = releaseStartedAt != NOT_RELEASING
-
-    private val ticksSinceRelease
-        get() = player.tickCount - releaseStartedAt
+    private var tapStartedAt = NO_TICK
+    private var lastUpdateAt = NO_TICK
+    private var tapCooldownUntil = NO_TICK
+    private var keyForcedUp = false
 
     /**
      * While set, the client may not (re-)start sprinting. Read by the `SprintEvent` handler in
-     * [ModuleKillAura], which is what actually holds ModuleSprint off.
+     * [ModuleKillAura], which is what actually holds ModuleSprint and the vanilla input path off.
      */
     var blockSprint = false
         private set
 
     /**
-     * While set, movement input is dropped. This is the "kill the motion" half of the legit reset:
-     * a released W decelerates through normal friction, which is a movement the server can predict.
-     * Zeroing the velocity outright would not be.
+     * While set, movement input is dropped — the "kill the momentum" half of a legit tap. Only ever
+     * true when [stopMotion] is on.
      */
     var isMotionStopped = false
         private set
 
-    private val mode
-        get() = ModuleKillAura.sprintMode
+    private val isTapping
+        get() = tapStartedAt != NO_TICK
+
+    private val ticksSinceTap
+        get() = player.tickCount - tapStartedAt
+
+    private val ticksSinceUpdate
+        get() = if (lastUpdateAt == NO_TICK) Int.MAX_VALUE else player.tickCount - lastUpdateAt
 
     /**
-     * Whether a crit is both wanted and physically possible right now. `Criticals = Ignore` means
-     * we do not care about crits at all, and the environment checks cover water, cobwebs, ladders,
+     * Whether a crit is both wanted and physically possible right now. `Criticals = Ignore` means we
+     * do not care about crits at all, and the environment checks cover water, cobwebs, ladders,
      * levitation and the rest — [ModuleCriticals.allowsCriticalHit] is asked to ignore the ground
-     * because every caller tests airborne-ness itself.
+     * because the callers test airborne-ness themselves.
      */
     private val critsWanted
         get() = ModuleKillAura.criticalsSelectionMode != CriticalsSelectionMode.IGNORE &&
             ModuleCriticals.allowsCriticalHit(ignoreOnGround = true)
 
     /**
-     * True when [preAttack] is going to drop sprint for the hit that is being gated right now.
-     *
-     * `Criticals = Always` refuses to swing unless *this* hit will crit, and vanilla will not crit
-     * while sprinting — but in [SprintMode.NORMAL] the sprint is only dropped once the attack is
-     * already committed, one step after that gate. Without this the two would deadlock: no hit
-     * because we sprint, and no sprint drop because there is no hit.
+     * Called once per tick while a target is held, before the click decision is used. Returns
+     * whether the aura may still attack this tick.
      */
-    val willStopSprintBeforeAttack
-        get() = mode == SprintMode.NORMAL && player.wasSprinting && !player.onGround() && critsWanted
+    fun update(canAttack: Boolean): Boolean {
+        lastUpdateAt = player.tickCount
+        ModuleKillAura.debugParameter("Sprint Blocked") { blockSprint }
 
-    /**
-     * Runs immediately before the attack packet.
-     *
-     * [SprintMode.NORMAL] only: tell the server we stopped sprinting so it resolves the hit as a
-     * non-sprint one. `wasSprinting` is deliberately left alone — it still describes what the
-     * server will believe once [postAttack] has sent the matching start, so vanilla's
-     * `sendIsSprintingIfNeeded` stays quiet instead of adding a third packet.
-     */
-    fun preAttack() {
-        if (!willStopSprintBeforeAttack) {
-            return
-        }
-
-        restoreSprintAfterAttack = true
-        player.isSprinting = false
-        network.sendStopSprinting()
-    }
-
-    /**
-     * Runs immediately after the attack packet: closes the [SprintMode.NORMAL] w-tap, and for
-     * [SprintMode.LEGIT] hands movement back and re-sprints if the player is still walking forward.
-     */
-    fun postAttack() {
-        if (restoreSprintAfterAttack) {
-            player.isSprinting = true
-            network.sendStartSprinting()
-            restoreSprintAfterAttack = false
-        }
-
-        // The hit is what a legit reset was waiting for, so it — not the timer — is what normally
-        // ends the hold. Re-sprint straight away if the player is still walking forward, which is
-        // what makes it a *reset* rather than a stop.
-        if (mode == SprintMode.LEGIT && isReleasing) {
-            endRelease()
-            player.isSprinting = mc.options.keyUp.isPressedOnAny
+        return when (mode) {
+            SprintMode.NORMAL -> {
+                updateWindow()
+                canAttack
+            }
+            SprintMode.LEGIT -> updateTap(canAttack)
         }
     }
 
     /**
-     * The attack gate, consulted once per tick before the click decision is used.
+     * [SprintMode.NORMAL]: hold sprint off for the whole airborne stretch.
      *
-     * In [SprintMode.LEGIT] the reset has to happen *before* the hit, so on the tick the clicker
-     * says it will click next, the key goes up and the attack is withheld for [WITHHOLD_TICKS].
-     * Returns the incoming [canAttack] untouched in every other case.
+     * Re-asserting `isSprinting` every tick rather than once is deliberate — blocking `SprintEvent`
+     * only stops a sprint from *starting*, so a sprint already under way when the window opens has
+     * to be cleared by hand. Both are no-ops once the flag is down, so no packet comes of it.
      */
-    fun onLegitSprint(canAttack: Boolean): Boolean {
-        if (mode != SprintMode.LEGIT) {
+    private fun updateWindow() {
+        if (critsWanted && !player.onGround()) {
+            blockSprint = true
+            player.isSprinting = false
+        } else if (blockSprint) {
+            releaseSprint()
+        }
+    }
+
+    /**
+     * [SprintMode.LEGIT]: arm a tap on the tick before the planned swing, then withhold the swing
+     * until the stop has had its tick.
+     */
+    private fun updateTap(canAttack: Boolean): Boolean {
+        if (isTapping) {
+            ModuleKillAura.debugParameter("Sprint Tap Ticks") { ticksSinceTap }
+
+            // Movement comes back as soon as the release has served its purpose, even if the swing
+            // it was armed for is still waiting on range or the click plan. Holding WASD down for
+            // the whole tap is what made this unplayable.
+            val released = ticksSinceTap >= releaseTicks
+            if (released) {
+                isMotionStopped = false
+            }
+
+            return canAttack && released
+        }
+
+        if (!shouldTap()) {
             return canAttack
         }
 
-        // A reset is already running. It owns these ticks: nothing goes out while the attack is
-        // still withheld, and no second reset starts on top of the first.
-        if (isReleasing) {
-            return canAttack && ticksSinceRelease >= WITHHOLD_TICKS
-        }
-
-        if (!shouldLegitReset()) {
-            return canAttack
-        }
-
-        beginRelease()
+        beginTap()
         return false
     }
 
     /**
-     * Ticks the reset down. Driven from a plain game-tick handler rather than a scheduled task so
-     * that it keeps running through the ticks the aura itself bails out of.
+     * Runs immediately after the attack packet. The hit is what a tap was waiting for, so it — not
+     * the timeout — is what normally ends it.
+     *
+     * Nothing re-sprints by hand: clearing [blockSprint] lets `aiStep` pick the sprint back up later
+     * in this same tick if the player is still asking for it, and vanilla reports that at
+     * `sendPosition`. Forcing the flag here would be one more client-side lie about movement.
      */
-    fun tick() {
-        if (!isReleasing) {
-            return
-        }
-
-        ModuleKillAura.debugParameter("Sprint Release Ticks") { ticksSinceRelease }
-
-        if (ticksSinceRelease >= WITHHOLD_TICKS + HOLD_GRACE_TICKS) {
-            endRelease()
+    fun postAttack() {
+        if (isTapping) {
+            endTap()
         }
     }
 
     /**
-     * Drops every reset in progress. Called when the module is disabled and whenever the target is
-     * lost — a half-finished release must never outlive the fight that started it.
+     * Expires a tap whose swing never came, and — more importantly — hands sprint back when the aura
+     * simply stops asking.
+     *
+     * [update] only runs on ticks the aura gets as far as having a target: it is skipped while combat
+     * is paused, while ElytraTarget is flying, on a dead or spectating player, and on any other early
+     * return. Sprint pinned off by a caller that then walked away is the one failure of this feature
+     * the player cannot do anything about, so it is caught here rather than at each of those exits.
      */
-    fun reset() {
-        restoreSprintAfterAttack = false
+    fun tick() {
+        if (isTapping && ticksSinceTap >= TAP_TIMEOUT_TICKS) {
+            endTap()
+            return
+        }
 
-        if (isReleasing || blockSprint || isMotionStopped) {
-            endRelease()
+        if ((blockSprint || isTapping) && ticksSinceUpdate >= STALE_TICKS) {
+            reset()
         }
     }
 
-    private fun shouldLegitReset() = critsWanted &&
+    /**
+     * Drops everything in progress — module disabled, or the target is gone.
+     */
+    fun reset() {
+        lastUpdateAt = NO_TICK
+
+        if (isTapping) {
+            endTap()
+        } else if (blockSprint) {
+            releaseSprint()
+        }
+    }
+
+    private fun shouldTap() = critsWanted &&
         !player.onGround() &&
         player.isSprinting &&
         player.deltaMovement.y < FALL_THRESHOLD &&
+        player.tickCount >= tapCooldownUntil &&
         KillAuraClicker.willClickAt(1)
 
-    private fun beginRelease() {
-        releaseStartedAt = player.tickCount
+    private fun beginTap() {
+        tapStartedAt = player.tickCount
         blockSprint = true
-        isMotionStopped = true
-
         player.isSprinting = false
+
+        keyForcedUp = true
         mc.options.keySprint.isDown = false
+
+        isMotionStopped = stopMotion
     }
 
-    private fun endRelease() {
-        releaseStartedAt = NOT_RELEASING
-        blockSprint = false
+    private fun endTap() {
+        mc.player?.let { tapCooldownUntil = it.tickCount + tapCooldown }
+        tapStartedAt = NO_TICK
         isMotionStopped = false
+        releaseSprint()
+    }
 
-        // Hand the key back to the hardware rather than to whatever we forced it to.
-        mc.options.keySprint.isDown = mc.options.keySprint.isPressedOnAny
+    private fun releaseSprint() {
+        blockSprint = false
+
+        if (keyForcedUp) {
+            // Hand the key back to the hardware rather than to whatever we forced it to.
+            mc.options.keySprint.isDown = mc.options.keySprint.isPressedOnAny
+            keyForcedUp = false
+        }
     }
 
 }

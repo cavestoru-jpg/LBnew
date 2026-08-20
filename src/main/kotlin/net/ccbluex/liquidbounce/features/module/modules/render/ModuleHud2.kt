@@ -59,7 +59,7 @@ import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.entity.player.Player
 import net.minecraft.world.item.Item
 import net.minecraft.world.item.ItemStack
-import java.awt.Image
+import java.awt.RenderingHints
 import java.awt.image.BufferedImage
 import org.joml.Matrix3x2f
 import java.time.LocalTime
@@ -1082,8 +1082,8 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
 
         /**
          * Builds and caches a one-row strip texture with the row's items downscaled from the
-         * 64 px [ItemImageAtlas] bake to an exact device-pixel size with SCALE_SMOOTH
-         * (area averaging) — the best quality possible for fractional icon sizes.
+         * 64 px [ItemImageAtlas] bake to an exact device-pixel size, so fractional icon sizes stay
+         * clean.
          */
         private object SuperSampledIcons {
             private var keyItems: List<Item?> = emptyList()
@@ -1115,22 +1115,42 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
                 val strip = BufferedImage(deviceSize * slots, deviceSize, BufferedImage.TYPE_INT_ARGB)
                 val graphics = strip.createGraphics()
                 try {
+                    // Scale during the blit with bilinear + quality hints instead of
+                    // Image.getScaledInstance(SCALE_SMOOTH): that returns a *lazily produced*
+                    // image, so drawing it with a null ImageObserver can commit a half-finished
+                    // downscale, and its AreaAveragingScaleFilter is the slowest path in AWT.
+                    graphics.setRenderingHint(
+                        RenderingHints.KEY_INTERPOLATION,
+                        RenderingHints.VALUE_INTERPOLATION_BILINEAR,
+                    )
+                    graphics.setRenderingHint(
+                        RenderingHints.KEY_RENDERING,
+                        RenderingHints.VALUE_RENDER_QUALITY,
+                    )
+
                     for ((index, stack) in items.withIndex()) {
                         if (stack.isEmpty) {
                             continue
                         }
                         val source = ItemImageAtlas.getItemImage(stack.item) ?: continue
-                        val scaled = source.getScaledInstance(deviceSize, deviceSize, Image.SCALE_SMOOTH)
-                        graphics.drawImage(scaled, index * deviceSize, 0, null)
+                        val x = index * deviceSize
+                        graphics.drawImage(
+                            source,
+                            x, 0, x + deviceSize, deviceSize,
+                            0, 0, source.width, source.height,
+                            null,
+                        )
                     }
                 } finally {
                     graphics.dispose()
                 }
 
                 val nativeImage = NativeImage(NativeImage.Format.RGBA, strip.width, strip.height, false)
+                val row = IntArray(strip.width)
                 for (py in 0 until strip.height) {
+                    strip.getRGB(0, py, strip.width, 1, row, 0, strip.width)
                     for (px in 0 until strip.width) {
-                        nativeImage.setPixel(px, py, strip.getRGB(px, py))
+                        nativeImage.setPixel(px, py, row[px])
                     }
                 }
                 texture?.close()

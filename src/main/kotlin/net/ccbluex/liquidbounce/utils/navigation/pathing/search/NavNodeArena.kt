@@ -147,7 +147,9 @@ class NavNodeArena(initialCapacity: Int = DEFAULT_CAPACITY) {
 
     private fun ensureCapacity(required: Int) {
         if (required <= positions.size) return
-        var grown = positions.size
+        // Doubling from zero is still zero, which is a hang rather than a crash — and on the search
+        // thread, where nothing would ever report it. NavHeap guards the same case.
+        var grown = if (positions.isEmpty()) DEFAULT_CAPACITY else positions.size
         while (grown < required) grown = grown shl 1
 
         positions = positions.copyOf(grown)

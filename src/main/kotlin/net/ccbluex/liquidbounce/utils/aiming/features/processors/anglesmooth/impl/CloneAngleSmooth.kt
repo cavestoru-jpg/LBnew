@@ -31,6 +31,7 @@ import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.Ang
 import net.ccbluex.liquidbounce.utils.aiming.utils.RotationUtil
 import net.ccbluex.liquidbounce.utils.client.Chronometer
 import net.ccbluex.liquidbounce.utils.client.chat
+import net.ccbluex.liquidbounce.utils.client.clientLogger
 import net.ccbluex.liquidbounce.utils.client.markAsError
 import net.ccbluex.liquidbounce.utils.entity.box
 import net.ccbluex.liquidbounce.utils.entity.lastPos
@@ -103,12 +104,13 @@ class CloneAngleSmooth(
     )
 
     /**
-     * Only while a model is actually driving. With none selected the output comes from the
-     * fallback, and stripping Fail/ShortStop/Jitter off a plain linear turn would leave the
-     * least human option in the client rather than the most.
+     * Only while a model is actually driving. With none selected — or with one that keeps
+     * failing, see [reportStepFailure] — the output comes from the fallback, and stripping
+     * Fail/ShortStop/Jitter off a plain linear turn would leave the least human option in the
+     * client rather than the most.
      */
     override val suppressesPostProcessors: Boolean
-        get() = modelChoice.activeMode.model != null
+        get() = modelChoice.activeMode.model != null && stepFailures < STEP_FAILURE_LIMIT
 
     /**
      * The anchor is taken from the target entity's hitbox centre and the passed target rotation is
@@ -124,9 +126,28 @@ class CloneAngleSmooth(
     private var previousAction = floatArrayOf(0f, 0f)
     private var previousTarget: TargetGeometry? = null
 
+    /**
+     * The aim step sampled last tick, grid-quantized, waiting to be applied this tick.
+     *
+     * In the recording, the movement paired with the situation at tick head T happens during the
+     * frames *after* T and reaches the wire in the packet of tick T+1. Applying a fresh sample in
+     * the same tick it was drawn put it on the wire one tick early — a clone whose every learned
+     * reaction ran 50 ms faster than the person it was cloned from. Holding one step restores the
+     * training pairing exactly. The attack decision is the other half of the same sample and is
+     * *not* delayed: the label it was trained on ("an attack packet went out during tick T") is a
+     * this-tick quantity.
+     */
+    private var pendingStep: FloatArray? = null
+
     private var attackTick = -1
     private var attackDecision = false
+
+    /** Consecutive [CloneModel.step] failures; see [reportStepFailure]. */
+    private var stepFailures = 0
+
     private var outOfCoverage = 0
+    private var coverageWindowTicks = 0
+    private var coverageWindowOut = 0
 
     private class TargetGeometry(val yaw: Float, val pitch: Float, val distance: Float)
 
@@ -151,22 +172,30 @@ class CloneAngleSmooth(
         val entity = rotationTarget.entity
 
         // With no entity this is the reset, where the silent rotation is handed back to the
-        // player's real one. The model must not drive it, for two reasons that compound:
+        // player's real one. The fallback drives it, not the model: every target-derived feature
+        // would be a fabrication, and the model's output is a sample with real probability mass on
+        // exactly zero, so it can park a couple of degrees short forever — RotationManager only
+        // releases once the residual reaches zero. The recorded disengage behaviour is trained but
+        // deliberately not deployed here; convergence outranks style on the hand-off.
         //
-        // It was never trained for it — every target-derived feature here is a fabrication, and
-        // the angular velocity would be computed from the player's own mouse motion mislabelled
-        // as the target's. And it cannot be trusted to finish: its output is a sample with real
-        // probability mass on exactly zero, so it can park a couple of degrees short forever.
-        // RotationManager only releases once the residual reaches zero, and it only snaps the
-        // last bit shut inside ResetThreshold — park outside that and the override is held for
-        // good, with every movement packet carrying a rotation the player never made.
+        // The GRU state is NOT wiped here. Wiping it on the first targetless tick was an
+        // event-aligned artefact — memory died at exactly the moment an anticheat can see a target
+        // change. The state now survives brief gaps (lastTick freezes below, and the grace rule on
+        // re-engage decides); what cannot survive is the per-engagement context: the buffered step
+        // belongs to the aborted engagement, and the target reference has no continuity.
         if (entity == null) {
-            model.resetState()
-            lastEntityId = null
+            val result = fallback.process(rotationTarget, currentRotation, targetRotation)
+
+            pendingStep = null
             previousTarget = null
-            previousAction[0] = 0f
-            previousAction[1] = 0f
-            return fallback.process(rotationTarget, currentRotation, targetRotation)
+            lastEntityId = null
+
+            // The wire moved by the fallback's delta, so that is what the model's history must
+            // say the hand did if the engagement resumes within the grace window.
+            previousAction[0] = RotationUtil.angleDifference(result.yaw, currentRotation.yaw)
+            previousAction[1] = result.pitch - currentRotation.pitch
+
+            return result
         }
 
         val tick = player.tickCount
@@ -177,67 +206,71 @@ class CloneAngleSmooth(
             lastTick = Int.MIN_VALUE
         }
 
-        // Only a genuine gap in the tick stream resets the memory. A target *switch* deliberately
-        // does not: a person swinging between two opponents does not reset their arm, and wiping
-        // the hidden state mid-motion would restart the acceleration profile at exactly the moment
-        // an anticheat can see a target change — an event-aligned artefact, which is far easier to
-        // detect than any statistical one.
-        if (tick - lastTick > 1) {
+        // Only a real break in the model's tick stream resets the memory, and only past a small
+        // grace. A target *switch* deliberately does not: a person swinging between two opponents
+        // does not reset their arm, and a switch often produces one or two targetless ticks that
+        // the grace lets the memory survive. Past it the state is genuinely stale — training's
+        // 8-tick warmup is what makes the cold start after a longer gap recoverable.
+        if (tick - lastTick > STATE_GRACE_TICKS) {
             model.resetState()
             previousAction[0] = 0f
             previousAction[1] = 0f
             previousTarget = null
+            pendingStep = null
         }
         lastTick = tick
 
         // The target's angular velocity is a difference between two consecutive positions *of the
         // same target*. Across a switch there is no such quantity, so the reference is dropped
         // even though the model's memory is not.
-        val entityId = entity?.id
-        if (entityId != lastEntityId) {
+        if (entity.id != lastEntityId) {
             previousTarget = null
         }
-        lastEntityId = entityId
+        lastEntityId = entity.id
 
-        // The anchor is the hitbox centre, not the point KillAura picked. The model was trained
-        // against where the *player* aimed, so conditioning it on the bot's choice would feed the
-        // bot's own behaviour back into it.
-        val target = if (entity != null) {
-            Rotation.lookingAt(point = entity.box.center, from = player.eyePosition)
-        } else {
-            targetRotation
-        }
+        // Apply the step sampled *last* tick — see [pendingStep] for why. What the history sees
+        // must be what actually happened to the rotation, so the pitch delta is measured after
+        // the clamp rather than assumed.
+        val applied = pendingStep
+        pendingStep = null
+        val appliedYaw = applied?.get(0) ?: 0f
+        val newYaw = currentRotation.yaw + appliedYaw
+        val newPitch = (currentRotation.pitch + (applied?.get(1) ?: 0f)).coerceIn(-90f, 90f)
+        previousAction[0] = appliedYaw
+        previousAction[1] = newPitch - currentRotation.pitch
+        val result = Rotation(newYaw, newPitch, isNormalized = true)
+
+        // The situation at this tick head, described with the rotation that is going on the wire
+        // this tick — the recorder captured `player.rotation` at exactly this phase. The anchor is
+        // the hitbox centre, not the point KillAura picked: the model was trained against where
+        // the *player* aimed, so conditioning it on the bot's choice would feed the bot's own
+        // behaviour back into it.
+        val target = Rotation.lookingAt(point = entity.box.center, from = player.eyePosition)
         val previous = previousTarget
+        val distance = player.eyePosition.distanceTo(entity.box.center).toFloat()
 
-        // With no entity this is the reset path, where the silent rotation is being handed back to
-        // the player's real one. That is still mouse movement on the wire and has to look like the
-        // player's, so the model drives it too — the angle it has to close is in distribution even
-        // though there is nothing to measure a distance to. Reusing the last known distance keeps
-        // that feature plausible instead of feeding a zero the model has only ever seen paired
-        // with "no target at all".
-        val distance = when {
-            entity != null -> player.eyePosition.distanceTo(entity.box.center).toFloat()
-            previous != null -> previous.distance
-            else -> DEFAULT_DISTANCE
-        }
-
-        // Movement is resolved in the player's own frame, so "strafing around the target" and
-        // "walking at it" are distinguishable — they produce visibly different mouse motion.
+        // Movement is resolved in the frame of the rotation on the wire. With movement correction
+        // on, the player's velocity is built from the silent rotation (RotationManager's strafe
+        // handler), and in the recording the wire rotation and the camera were the same thing —
+        // the camera frame here would rotate forward/strafe by however far the real look happens
+        // to sit from the silent aim.
         val movement = FeatureSchema.toLocalMovement(
             player.x - player.lastPos.x,
             player.z - player.lastPos.z,
-            player.yRot
+            newYaw
         )
 
         FeatureSchema.fillFromGeometry(
             out = features,
             prevDxDeg = previousAction[0],
             prevDyDeg = previousAction[1],
-            ownYaw = currentRotation.yaw,
-            ownPitch = currentRotation.pitch,
+            ownYaw = newYaw,
+            ownPitch = newPitch,
             moveForward = movement[0],
             moveStrafe = movement[1],
-            attackedPrev = attackDecision && attackTick == tick - 1,
+            // The real wire, not the model's intention: KillAura's gates can veto a decision, and
+            // a history claiming an attack that sent no packet means nothing the model trained on.
+            attackedPrev = CloneCombatSignals.attackedLastTick,
             hasTarget = true,
             targetYaw = target.yaw,
             targetPitch = target.pitch,
@@ -247,7 +280,7 @@ class CloneAngleSmooth(
             prevTargetPitch = previous?.pitch ?: 0f,
             prevDistance = previous?.distance ?: 0f,
             hurtTime = (entity as? LivingEntity)?.hurtTime ?: 0,
-            onTarget = entity != null && isInCrosshair(entity, currentRotation, distance),
+            onTarget = isInCrosshair(entity, result, distance),
             cooldown = player.getAttackStrengthScale(0f),
             sprinting = player.isSprinting,
             usingItem = player.isUsingItem,
@@ -262,39 +295,91 @@ class CloneAngleSmooth(
         // hand-written smoother would put its signature back on the wire. It is surfaced instead,
         // because "the clone spends half the fight extrapolating" is a fact about the recording
         // that the user can act on and the model cannot.
-        if (hypot(features[FeatureSchema.F_DELTA_YAW], features[FeatureSchema.F_DELTA_PITCH])
-            > model.metadata.coverageAngle
-        ) {
-            outOfCoverage++
-        }
+        trackCoverage(
+            hypot(features[FeatureSchema.F_DELTA_YAW], features[FeatureSchema.F_DELTA_PITCH])
+                > model.metadata.coverageAngle
+        )
 
-        // `.clone reload` can close this model from another thread between ticks. Falling back for
-        // one tick is a far better outcome than letting that race take the aim pipeline down.
+        // Sample the step for the *next* tick. `.clone reload` can close this model from another
+        // thread between ticks, so a failure falls back for the tick — but persistent failure is
+        // reported rather than swallowed, see [reportStepFailure].
         val step = runCatching { model.step(features, temperature, ThreadLocalRandom.current()) }
-            .getOrElse { return fallback.process(rotationTarget, currentRotation, targetRotation) }
+            .getOrElse { error ->
+                reportStepFailure(error)
+                return fallback.process(rotationTarget, currentRotation, targetRotation)
+            }
+        stepFailures = 0
 
         // Back onto the grid. The model works in degrees so it survives a sensitivity change, but
         // what leaves this method has to be a whole number of counts at the *current* sensitivity.
         val gcd = RotationUtil.gcd
-        val deltaYaw = (step.deltaYaw / gcd).roundToInt() * gcd
-        val deltaPitch = (step.deltaPitch / gcd).roundToInt() * gcd
-
-        previousAction[0] = deltaYaw.toFloat()
-        previousAction[1] = deltaPitch.toFloat()
+        pendingStep = floatArrayOf(
+            ((step.deltaYaw / gcd).roundToInt() * gcd).toFloat(),
+            ((step.deltaPitch / gcd).roundToInt() * gcd).toFloat()
+        )
 
         attackDecision = step.attack
         attackTick = tick
 
-        ModuleDebug.debugParameter(this, "DeltaYaw", deltaYaw)
-        ModuleDebug.debugParameter(this, "DeltaPitch", deltaPitch)
+        ModuleDebug.debugParameter(this, "DeltaYaw", previousAction[0])
+        ModuleDebug.debugParameter(this, "DeltaPitch", previousAction[1])
         ModuleDebug.debugParameter(this, "Attack", step.attack)
         ModuleDebug.debugParameter(this, "OutOfCoverage", outOfCoverage)
 
-        return Rotation(
-            currentRotation.yaw + deltaYaw.toFloat(),
-            (currentRotation.pitch + deltaPitch.toFloat()).coerceIn(-90f, 90f),
-            isNormalized = true
-        )
+        return result
+    }
+
+    /**
+     * Counts how often the fight sits outside the geometry the profile covers, and tells the user
+     * when it is a habit rather than a moment — a fact about the recording only they can fix.
+     */
+    private fun trackCoverage(outside: Boolean) {
+        if (outside) {
+            outOfCoverage++
+            coverageWindowOut++
+        }
+
+        if (++coverageWindowTicks < COVERAGE_WINDOW) {
+            return
+        }
+
+        val share = coverageWindowOut.toFloat() / coverageWindowTicks
+        coverageWindowTicks = 0
+        coverageWindowOut = 0
+
+        if (share > COVERAGE_WARN_SHARE && coverageChronometer.hasElapsed(COVERAGE_WARN_INTERVAL)) {
+            coverageChronometer.reset()
+            chat(
+                markAsError(
+                    ("Clone: %.0f%% of the last minute of combat sat outside the profile's " +
+                        "recorded geometry — the model is extrapolating. Record more fights " +
+                        "like this one and retrain.").format(share * 100f)
+                )
+            )
+        }
+    }
+
+    /**
+     * A failing model must not degrade silently: with the post-processors suppressed, a permanent
+     * fallback would run an un-humanized linear aim for the rest of the session with nobody told.
+     * The first failure is logged with its cause; past [STEP_FAILURE_LIMIT] in a row the user is
+     * told and [suppressesPostProcessors] releases the humanization processors back to the
+     * fallback.
+     */
+    private fun reportStepFailure(error: Throwable) {
+        stepFailures++
+
+        if (stepFailures == 1) {
+            logger.error("Clone step failed, falling back for this tick.", error)
+        }
+        if (stepFailures == STEP_FAILURE_LIMIT) {
+            chat(
+                markAsError(
+                    "Clone model keeps failing — running the ${fallback.name} fallback with " +
+                        "humanization processors re-enabled. See the log for the cause."
+                )
+            )
+        }
     }
 
     override fun calculateTicks(currentRotation: Rotation, targetRotation: Rotation): Int {
@@ -344,19 +429,35 @@ class CloneAngleSmooth(
     }
 
     companion object {
+        private val logger = clientLogger("AI/CloneSmooth")
+
         private const val NOTIFICATION_INTERVAL = 5000L
         private const val MAX_TICKS = 30
 
         /** Slack past the box centre so the ray reaches the near face. Matches the recorder's. */
         private const val CROSSHAIR_RANGE_MARGIN = 1.0
 
-        /** Stand-in for the reset path before any target has been seen. Typical melee range. */
-        private const val DEFAULT_DISTANCE = 3f
+        /**
+         * Ticks the GRU memory survives without the model running. Covers the targetless hole a
+         * target switch punches in the stream; anything longer is a real break in the hand's
+         * continuity and starts cold, which the training warmup makes recoverable.
+         */
+        private const val STATE_GRACE_TICKS = 3
+
+        /** Consecutive failures after which the degradation is announced and de-suppressed. */
+        private const val STEP_FAILURE_LIMIT = 20
+
+        /** One minute of combat ticks per coverage measurement. */
+        private const val COVERAGE_WINDOW = 1200
+        private const val COVERAGE_WARN_SHARE = 0.3f
+        private const val COVERAGE_WARN_INTERVAL = 300_000L
 
         // Knockback used to be inferred here from horizontal speed, which ordinary sprint-jumping
         // exceeds — so a column that was near-always zero in training was near-always one in
-        // play. Both sides now read CloneCombatSignals.
+        // play. Both sides now read CloneCombatSignals; the attack history flag joined it for the
+        // same reason.
 
         private val notificationChronometer = Chronometer()
+        private val coverageChronometer = Chronometer()
     }
 }

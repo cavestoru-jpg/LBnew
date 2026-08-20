@@ -22,6 +22,7 @@ package net.ccbluex.liquidbounce.features.module.modules.combat.spearelytratarge
 import net.ccbluex.liquidbounce.additions.shooter
 import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
 import net.ccbluex.liquidbounce.config.types.group.ValueGroup
+import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.events.GameTickEvent
 import net.ccbluex.liquidbounce.event.events.RotationUpdateEvent
 import net.ccbluex.liquidbounce.event.handler
@@ -63,6 +64,16 @@ import kotlin.math.sqrt
  *   └────────────────── contact cooldown spent, gap reopened ────────────────────────┘
  * ```
  *
+ * How wide that cycle is drawn is the one real choice, and it is [Mode]:
+ *
+ * - [Mode.HIT_AND_RUN] flies the classic bomber pattern — strike, break away twenty-odd blocks,
+ *   climb, turn, come back. Every pass arrives at full speed, and speed is damage, but the target
+ *   spends most of the engagement out of reach and free to do as it likes.
+ * - [Mode.CLINCH] refuses to leave. It carries only the few blocks past the target it takes to get
+ *   the tip back outside the band, turns straight around and comes back in through the far edge.
+ *   Each stab lands for less, but they land every contact cooldown instead of every fly-past, and
+ *   the target never gets the twenty blocks of quiet the other mode hands it.
+ *
  * The module is self-contained: its own target tracker, its own aim, its own attack timing. It
  * needs no KillAura and does not care whether one is running — KillAura swings, and swinging is not
  * how this weapon works.
@@ -71,6 +82,18 @@ import kotlin.math.sqrt
 object ModuleSpearElytraTarget : ClientModule("SpearElytraTarget", ModuleCategories.COMBAT) {
 
     private val targetTracker = tree(SpearElytraTargetTracker)
+
+    /**
+     * How far the cycle is allowed to swing out between passes. See the class docs; everything else
+     * about the two modes is identical, because the weapon does not change — only the distance the
+     * recovery is willing to spend does.
+     */
+    private val mode by enumChoice("Mode", Mode.HIT_AND_RUN).apply { tagBy(this) }
+
+    enum class Mode(override val tag: String) : Tagged {
+        HIT_AND_RUN("HitAndRun"),
+        CLINCH("Clinch")
+    }
 
     /**
      * Restricts targeting to opponents who are themselves gliding.
@@ -115,6 +138,16 @@ object ModuleSpearElytraTarget : ClientModule("SpearElytraTarget", ModuleCategor
     private var chargeLeadTicks = 3
 
     /**
+     * How far ahead of the current tick the aim is built, in ticks of both aircraft's own motion.
+     *
+     * One is the honest default: the rotation chosen this tick steers this tick's flight and is
+     * raycast against a target that has also moved on by then. Zero aims at where everything was,
+     * which trails the pass; much above one starts leading a target that has not committed to
+     * anything yet, and a wing cannot correct a lead it flew into.
+     */
+    private val aimLead by float("AimLead", 1f, 0f..3f, "ticks")
+
+    /**
      * Refuse to charge when we are too slow for the hit to register anyway. Off means charge on
      * geometry alone, which looks right and deals nothing.
      */
@@ -124,6 +157,7 @@ object ModuleSpearElytraTarget : ClientModule("SpearElytraTarget", ModuleCategor
 
     init {
         tree(Recovery)
+        tree(Clinch)
         tree(Boost)
         tree(AutoLaunch)
     }
@@ -160,6 +194,9 @@ object ModuleSpearElytraTarget : ClientModule("SpearElytraTarget", ModuleCategor
     /** Set each tick by the aim pass, consumed by the input pass later in the same tick. */
     private var wantsCharge = false
 
+    /** Ticks the use must stay released before the next one counts as a genuinely new charge. */
+    private var rechargeTicks = 0
+
     internal val target: LivingEntity?
         get() = targetTracker.target
 
@@ -169,6 +206,11 @@ object ModuleSpearElytraTarget : ClientModule("SpearElytraTarget", ModuleCategor
     @Suppress("unused")
     private val rotationUpdateHandler = handler<RotationUpdateEvent> {
         Boost.tickCooldown()
+
+        if (rechargeTicks > 0) {
+            rechargeTicks--
+        }
+
         updateTarget()
 
         if (!player.isFallFlying) {
@@ -191,7 +233,7 @@ object ModuleSpearElytraTarget : ClientModule("SpearElytraTarget", ModuleCategor
         advancePhase(target, profile)
         aim(target)
 
-        wantsCharge = phase == Phase.STRIKE
+        wantsCharge = wantsCharge(target)
         applySpearSlot(profile)
 
         if (Boost.running) {
@@ -261,6 +303,11 @@ object ModuleSpearElytraTarget : ClientModule("SpearElytraTarget", ModuleCategor
     private fun advanceRecover(target: LivingEntity, profile: SpearKinetics.Profile) {
         recoverTicks++
 
+        if (mode == Mode.CLINCH) {
+            advanceClinch(target, profile)
+            return
+        }
+
         val gapOpen = SpearKinetics.gapTo(target) >= Recovery.returnDistance
         val cooled = recoverTicks >= profile.contactCooldownTicks
 
@@ -284,13 +331,46 @@ object ModuleSpearElytraTarget : ClientModule("SpearElytraTarget", ModuleCategor
         }
     }
 
+    /**
+     * The clinch turn-around, which is the whole of [Mode.CLINCH] that differs.
+     *
+     * Nothing here waits for altitude or for two dozen blocks of separation. The pass is over the
+     * moment the tip goes past the target, and only two things are worth waiting for: the contact
+     * cooldown, because a re-entry sooner than that cannot deal damage however perfect the line is,
+     * and enough room to come back in **through** the far edge of the band — a turn started from
+     * inside the dead zone flies the whole approach with the shaft already behind the target.
+     *
+     * Both are short. The cooldown is ten ticks on a vanilla spear and the room needed is the band's
+     * own far edge, so the swing-out is a handful of blocks rather than a departure.
+     */
+    private fun advanceClinch(target: LivingEntity, profile: SpearKinetics.Profile) {
+        val cooled = recoverTicks >= profile.contactCooldownTicks
+        val roomToStab = SpearKinetics.reachTo(target) >= profile.farEdge(0.0)
+
+        if (cooled && roomToStab || recoverTicks >= Clinch.maxTurnTicks) {
+            phase = Phase.CLOSE
+            breakAwayPoint = null
+            chargeLeadTicks = chargeLead.random()
+            return
+        }
+
+        // Once the swing-out has been flown, drop it: the aim falls back to the intercept and the
+        // wing turns back onto the target on its own. Pushing the point further out — what
+        // hit-and-run does here — is precisely the flying-away this mode exists not to do.
+        if (hasReached(breakAwayPoint)) {
+            breakAwayPoint = null
+        }
+    }
+
     private fun hasReached(point: Vec3?): Boolean {
         if (point == null) {
             return false
         }
 
+        val radius = if (mode == Mode.CLINCH) CLINCH_REACHED_RADIUS else REACHED_RADIUS
+
         val toPoint = point.subtract(player.position())
-        if (toPoint.lengthSqr() <= REACHED_RADIUS * REACHED_RADIUS) {
+        if (toPoint.lengthSqr() <= radius * radius) {
             return true
         }
 
@@ -302,11 +382,31 @@ object ModuleSpearElytraTarget : ClientModule("SpearElytraTarget", ModuleCategor
 
     private fun extendBreakAway(target: LivingEntity) {
         val heading = flatten(SpearKinetics.motionOf(player)) ?: return
-        val grounded = isGrounded(target)
-        val extend = if (grounded) Recovery.groundExtend else Recovery.airExtend
-        val climb = if (grounded) Recovery.groundClimb else Recovery.airClimb
 
-        breakAwayPoint = player.position()
+        breakAwayPoint = breakAwayFrom(player.position(), heading, target)
+    }
+
+    /**
+     * Forward travel and climb of the break-away. In a clinch neither depends on where the target
+     * is: the pass ends the same way whether it was flown level or downhill, and the point of the
+     * mode is that the answer stays small either way.
+     */
+    private fun breakAwayFrom(from: Vec3, heading: Vec3, target: LivingEntity): Vec3 {
+        val grounded = isGrounded(target)
+
+        val extend = when {
+            mode == Mode.CLINCH -> Clinch.swingOut
+            grounded -> Recovery.groundExtend
+            else -> Recovery.airExtend
+        }
+
+        val climb = when {
+            mode == Mode.CLINCH -> Clinch.climb
+            grounded -> Recovery.groundClimb
+            else -> Recovery.airClimb
+        }
+
+        return from
             .add(heading.scale(extend.toDouble()))
             .add(0.0, climb.toDouble(), 0.0)
     }
@@ -321,6 +421,8 @@ object ModuleSpearElytraTarget : ClientModule("SpearElytraTarget", ModuleCategor
      * A target **in the air** is already at altitude, so there is nothing to climb back to — the
      * recovery is a long flat extension that opens the gap and gives room to turn. A steep climb
      * here would only bleed the speed the next strike needs.
+     *
+     * [Mode.CLINCH] answers both cases the same way and answers them small — see [Clinch].
      */
     private fun beginRecover(target: LivingEntity) {
         phase = Phase.RECOVER
@@ -335,21 +437,30 @@ object ModuleSpearElytraTarget : ClientModule("SpearElytraTarget", ModuleCategor
             ?: flatten(player.position().subtract(target.position()))
             ?: return
 
-        val grounded = isGrounded(target)
-        val extend = if (grounded) Recovery.groundExtend else Recovery.airExtend
-        val climb = if (grounded) Recovery.groundClimb else Recovery.airClimb
-
-        breakAwayPoint = player.position()
-            .add(heading.scale(extend.toDouble()))
-            .add(0.0, climb.toDouble(), 0.0)
+        breakAwayPoint = breakAwayFrom(player.position(), heading, target)
     }
 
     private fun isGrounded(target: LivingEntity) = !target.isFallFlying
 
     // ---------------------------------------------------------------- aiming
 
+    /**
+     * The aim for this tick. Two corrections live here, and both of them, left out, push the pass
+     * *over* the target rather than through it.
+     *
+     * The ray the server casts starts at the **eye**, so the rotation has to be built from the eye.
+     * Building it from the feet aims a whole eye-height high: at strike range that is more than
+     * twenty degrees of pitch, and because this same angle flies the wing, the error is not a near
+     * miss — it is a pass straight over their head.
+     *
+     * The second is that the aim decided here is not used here. It steers this tick's flight, and
+     * only afterwards does the server raycast, by which time both aircraft have moved. [aimLead]
+     * ticks of each side's own motion are added to both ends of the line, so the angle is the one
+     * that will be true when it is used rather than the one that was true when it was picked.
+     */
     private fun aim(target: LivingEntity) {
-        val from = player.position()
+        val lead = aimLead.toDouble() / SpearKinetics.TICKS_PER_SECOND
+        val from = player.eyePosition.add(SpearKinetics.motionOf(player).scale(lead))
 
         val point = when (phase) {
             // Lead the target so the two paths meet, instead of tail-chasing a glider that is as
@@ -359,7 +470,9 @@ object ModuleSpearElytraTarget : ClientModule("SpearElytraTarget", ModuleCategor
             // The server raycasts along the look direction, so on the pass the crosshair has to be
             // on the body itself. Aim at the middle of the hitbox, not the feet — the band is only
             // 2.5 blocks deep and the margin matters.
-            Phase.STRIKE -> target.position().add(0.0, target.bbHeight * 0.5, 0.0)
+            Phase.STRIKE -> target.position()
+                .add(0.0, target.bbHeight * 0.5, 0.0)
+                .add(SpearKinetics.motionOf(target).scale(lead))
 
             Phase.RECOVER -> breakAwayPoint ?: interceptPoint(target)
         }
@@ -406,10 +519,13 @@ object ModuleSpearElytraTarget : ClientModule("SpearElytraTarget", ModuleCategor
      * `(V·V - s²)·t² + 2(R·V)·t + R·R = 0`, with R the offset to the target, V its velocity and s
      * our speed. Falls back to aiming straight at it when there is no solution — we are too slow to
      * catch it on this heading, and pure pursuit at least keeps the pressure on.
+     *
+     * Everything in here is in **seconds**, not ticks, because [SpearKinetics.motionOf] is the
+     * server's own motion vector and that is scaled to blocks per second.
      */
     private fun interceptPoint(target: LivingEntity): Vec3 {
         val aimAt = target.position().add(0.0, target.bbHeight * 0.5, 0.0)
-        val relative = aimAt.subtract(player.position())
+        val relative = aimAt.subtract(player.eyePosition)
         val targetVelocity = SpearKinetics.motionOf(target)
         val ourSpeed = SpearKinetics.ownSpeed()
 
@@ -429,8 +545,8 @@ object ModuleSpearElytraTarget : ClientModule("SpearElytraTarget", ModuleCategor
         // neighbouring ticks and the wing weaves instead of closing. Cap the lead by how long pure
         // pursuit would take: no honest intercept is far longer than that, and a runaway solution
         // is exactly what this bound discards.
-        val pursuitTicks = relative.length() / ourSpeed
-        val cap = minOf(MAX_LEAD_TICKS, pursuitTicks * LEAD_CAP_FACTOR)
+        val pursuitSeconds = relative.length() / ourSpeed
+        val cap = minOf(MAX_LEAD_SECONDS, pursuitSeconds * LEAD_CAP_FACTOR)
 
         return aimAt.add(targetVelocity.scale(meetTime.coerceAtMost(cap)))
     }
@@ -439,6 +555,28 @@ object ModuleSpearElytraTarget : ClientModule("SpearElytraTarget", ModuleCategor
 
     private fun heldSpearSlot() = Slots.Hotbar.findSlot { SpearKinetics.isKinetic(it) }
         ?.takeIf { it.hotbarIndex == player.inventory.selectedSlot }
+
+    /**
+     * Whether the use key should be held this tick.
+     *
+     * In [Mode.HIT_AND_RUN] the charge is spent per pass: started a few ticks before the band and
+     * dropped on the break-away, which is also what leaves the hand free to light a rocket.
+     *
+     * In a clinch it is simply kept alive. A charge stays lethal for 250 ticks after its windup —
+     * over twelve seconds — while a re-entry comes every contact cooldown, so re-charging per pass
+     * would pay the spear's 13-tick windup on every turn and leave the tip cold for exactly the
+     * ticks it is covering the target. It is bounded by [Clinch.holdRange] rather than being
+     * unconditional because there is nothing to charge for out at rocket-closing distance.
+     *
+     * Rockets still fly during a clinch — a wing that stops flying stops fighting. An offhand one
+     * costs nothing; a hotbar one costs the charge, and [rearmCharge] is how that is paid.
+     */
+    private fun wantsCharge(target: LivingEntity): Boolean = when {
+        rechargeTicks > 0 -> false
+        phase == Phase.STRIKE -> true
+        mode != Mode.CLINCH || !Clinch.holdCharge -> false
+        else -> SpearKinetics.gapTo(target) <= Clinch.holdRange
+    }
 
     /**
      * A real hotbar swap, not a silent one. The charge is a *use*, and the client decides the use
@@ -464,6 +602,19 @@ object ModuleSpearElytraTarget : ClientModule("SpearElytraTarget", ModuleCategor
             }
             player.inventory.selectedSlot = wanted
         }
+    }
+
+    /**
+     * Drop the use for a couple of ticks so the next one starts a charge the *server* also believes
+     * in.
+     *
+     * Needed after anything that stops the use server-side without the client noticing, which a
+     * hotbar selection does. Without the release the client never sends another use packet: the
+     * spear looks charged on screen, is not charged on the wire, and every pass after it deals
+     * nothing — the worst kind of failure, because it is invisible.
+     */
+    private fun rearmCharge() {
+        rechargeTicks = RECHARGE_RELEASE_TICKS
     }
 
     private fun restoreHeldSlot() {
@@ -524,6 +675,7 @@ object ModuleSpearElytraTarget : ClientModule("SpearElytraTarget", ModuleCategor
         recoverTicks = 0
         breakAwayPoint = null
         wantsCharge = false
+        rechargeTicks = 0
         restoreHeldSlot()
     }
 
@@ -566,14 +718,31 @@ object ModuleSpearElytraTarget : ClientModule("SpearElytraTarget", ModuleCategor
     }
 
     private const val MAX_RECOVER_TICKS = 80
+
+    /** Blocks per second, below which leading a target is meaningless — we are not going anywhere. */
     private const val MIN_INTERCEPT_SPEED = 0.05
-    private const val MAX_LEAD_TICKS = 40.0
+
+    /** Hard ceiling on the intercept lead. Two seconds of a target's travel is already a long way. */
+    private const val MAX_LEAD_SECONDS = 2.0
 
     /** Ceiling on the intercept lead, as a multiple of the pure-pursuit time to the target. */
     private const val LEAD_CAP_FACTOR = 2.0
 
+    /**
+     * Ticks the use key is let go of to restart a charge. One would do — the client releases at the
+     * next tick head and presses again the one after — but the second tick absorbs vanilla's own
+     * use delay without leaving the module guessing.
+     */
+    private const val RECHARGE_RELEASE_TICKS = 2
+
     /** How close counts as having arrived at the break-away point. */
     private const val REACHED_RADIUS = 4.0
+
+    /**
+     * The same, for a clinch. Four blocks would count a five-block swing-out as reached before it
+     * was even flown, and the turn would begin on top of the target.
+     */
+    private const val CLINCH_REACHED_RADIUS = 1.5
 
     /** Heading-vs-target dot below which the point counts as flown past rather than approached. */
     private const val OVERSHOT_DOT = -0.3
@@ -605,6 +774,46 @@ object ModuleSpearElytraTarget : ClientModule("SpearElytraTarget", ModuleCategor
 
         /** Gap that must reopen before the next approach begins. */
         val returnDistance by float("ReturnDistance", 24f, 8f..64f, "blocks")
+    }
+
+    /**
+     * [Mode.CLINCH]: the tight cycle, where the recovery is a turn rather than a departure.
+     *
+     * The spear's own numbers are what make it possible. Damage asks for a *relative* speed of only
+     * 4.6 blocks per second along the aim — a fraction of gliding speed — and the same charge stays
+     * lethal for 250 ticks, so a pass does not have to be a full-speed ram and the spear does not
+     * have to be re-charged between passes. What a pass does have to do is cross the band: the
+     * shaft reaches from 2.0 to 4.5 blocks, so the turn only has to buy back the few blocks that
+     * puts the tip outside 4.5 again. [swingOut] is that, and nothing more.
+     *
+     * The trade is real and worth knowing. Damage is `base + floor(relativeSpeed * 0.82)`, so
+     * clinching converts one big ram into many small stabs — one every contact cooldown, ten ticks
+     * apart on a vanilla spear — and buys it with the pressure of never letting the target out of
+     * reach. Against someone who out-turns you, it is also the mode that keeps you inside *their*
+     * band; there is no free lunch in staying close.
+     */
+    private object Clinch : ValueGroup("Clinch") {
+
+        /**
+         * How far past the target to carry before turning back in. The band's far edge is 4.5, so
+         * anything under about five leaves the turn starting inside the dead zone.
+         */
+        val swingOut by float("SwingOut", 5.5f, 3f..16f, "blocks")
+
+        /** A little climb on the turn, so a low pass does not finish in the floor. */
+        val climb by float("Climb", 2f, 0f..12f, "blocks")
+
+        /**
+         * Give up on the turn after this long and approach again from wherever we ended up. A wing
+         * that cannot come round inside this is not going to be helped by more of the same circle.
+         */
+        val maxTurnTicks by int("MaxTurnTicks", 30, 5..120, "ticks")
+
+        /** Keep the charge alive between passes instead of paying the windup on every one. */
+        val holdCharge by boolean("HoldCharge", true)
+
+        /** Range inside which this counts as a clinch, and the charge is worth holding. */
+        val holdRange by float("HoldRange", 20f, 8f..64f, "blocks")
     }
 
     /**
@@ -643,10 +852,29 @@ object ModuleSpearElytraTarget : ClientModule("SpearElytraTarget", ModuleCategor
                 return false
             }
 
+            // Offhand first — [Slots.OffhandWithHotbar] is ordered that way — because which hand
+            // the rocket comes from decides whether the spear survives it.
             val slot = Slots.OffhandWithHotbar.findSlot(Items.FIREWORK_ROCKET) ?: return false
+
+            // Selecting a hotbar slot makes the server drop a live charge: `handleSetCarriedItem`
+            // calls `stopUsingItem`, and it does it silently — the client keeps animating a spear
+            // that is no longer charging anywhere that counts. A use packet does *not* do this, so
+            // an offhand rocket costs nothing at all.
+            //
+            // When only a hotbar rocket exists the thrust is still worth more than the charge, since
+            // a wing that stops flying stops fighting. Take it and re-arm the spear afterwards
+            // rather than leaving it quietly dead.
+            val breaksCharge = !slot.isOffHand &&
+                slot.hotbarIndex != player.inventory.selectedSlot &&
+                player.isUsingItem
 
             useHotbarSlotOrOffhand(slot, 0)
             cooldownTicks = cooldown
+
+            if (breaksCharge) {
+                rearmCharge()
+            }
+
             return true
         }
 

@@ -43,7 +43,10 @@ fun Entity.findEntityInCrosshair(
         cameraVec,
         vec3d3,
         box,
-        if (predicate != null) EntitySelector.CAN_BE_PICKED.or(predicate) else EntitySelector.CAN_BE_PICKED,
+        // AND, not OR. `or` made the caller's predicate meaningless — anything pickable satisfied
+        // the disjunction — so a filter meant to narrow the search widened it to everything. Callers
+        // asking "is the ray hitting THIS entity" were answered with whatever it hit first.
+        if (predicate != null) EntitySelector.CAN_BE_PICKED.and(predicate) else EntitySelector.CAN_BE_PICKED,
         range.sq()
     )
 
@@ -91,6 +94,13 @@ fun isLookingAtEntity(
     val entityHitResult = fromEntity.findEntityInCrosshair(range, rotation) { entity ->
         entity == toEntity
     } ?: return null
+
+    // Belt and braces: the predicate above now genuinely restricts the search, but this function's
+    // whole contract is "the ray reached THIS entity", and it is cheap to say so outright rather
+    // than to depend on the selector two calls away staying correct.
+    if (entityHitResult.entity != toEntity) {
+        return null
+    }
 
     val distance = cameraVec.distanceToSqr(entityHitResult.location)
 

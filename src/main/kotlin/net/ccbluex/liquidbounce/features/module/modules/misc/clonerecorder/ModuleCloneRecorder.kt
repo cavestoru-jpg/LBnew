@@ -25,7 +25,6 @@ import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema
 import net.ccbluex.liquidbounce.deeplearn.clone.data.AimSequence
 import net.ccbluex.liquidbounce.deeplearn.clone.data.AimTick
 import net.ccbluex.liquidbounce.event.events.GameTickEvent
-import net.ccbluex.liquidbounce.event.events.PacketEvent
 import net.ccbluex.liquidbounce.event.events.WorldChangeEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.ClientModule
@@ -48,9 +47,9 @@ import net.ccbluex.liquidbounce.utils.entity.lastRotation
 import net.ccbluex.liquidbounce.utils.entity.rotation
 import net.ccbluex.liquidbounce.utils.entity.ping
 import net.ccbluex.liquidbounce.utils.raytracing.findEntityInCrosshair
-import net.minecraft.network.protocol.game.ServerboundAttackPacket
 import net.minecraft.world.entity.LivingEntity
 import java.time.LocalDateTime
+import kotlin.concurrent.thread
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -116,9 +115,11 @@ object ModuleCloneRecorder : ClientModule("CloneRecorder", ModuleCategories.MISC
 
     /** State captured at the start of the previous tick, waiting for its action to be known. */
     private var pending: Pending? = null
-    private var attackedThisTick = false
     private var sequenceGcd = 0.0
     private var sessionTick = 0
+
+    /** Serializes background writes so two flushes cannot interleave in the profile folder. */
+    private val flushLock = Any()
 
     /** Ticks whose movement did not land on the sensitivity grid — see [checkGridPurity]. */
     private var offGridTicks = 0
@@ -173,24 +174,11 @@ object ModuleCloneRecorder : ClientModule("CloneRecorder", ModuleCategories.MISC
     }
 
     @Suppress("unused")
-    private val packetHandler = handler<PacketEvent> { event ->
-        // Only a real attack. The generic interact helper also matches right-clicking an entity
-        // and spectate requests, so saddling a pig or blocking with a shield was being recorded
-        // as a swing — and the attack head is trained to reproduce exactly this label.
-        if (event.packet is ServerboundAttackPacket) {
-            attackedThisTick = true
-        }
-    }
-
-    @Suppress("unused")
     private val tickHandler = handler<GameTickEvent> {
-        // Attack packets seen since the last tick event belong to the tick that just ended, which
-        // is the same tick whose movement is about to be committed.
-        val attackedDuringLastTick = attackedThisTick
-        attackedThisTick = false
-        // Knockback and damage come from the shared signal object, so the recorder and the live
-        // aim path read the same quantity rather than a packet on one side and a speed guess on
-        // the other.
+        // All three combat signals come from the shared object, so the recorder and the live aim
+        // path read the same quantities — the attack flag counts real ServerboundAttackPackets
+        // that survived cancellation, which is exactly what the label has to mean.
+        val attackedDuringLastTick = CloneCombatSignals.attackedLastTick
         val velocityDuringLastTick = CloneCombatSignals.receivedVelocity
         val damageDuringLastTick = CloneCombatSignals.tookDamage
         sessionTick++
@@ -426,39 +414,58 @@ object ModuleCloneRecorder : ClientModule("CloneRecorder", ModuleCategories.MISC
             return
         }
 
-        val recorded = sequences.sumOf { it.ticks.size }
-        val count = sequences.size
-        val withTarget = sequences.sumOf { sequence -> sequence.ticks.count { it.hasTarget } }
+        // Snapshot on the game thread, write on a background one: serializing minutes of ticks to
+        // JSON was a visible hitch, and a flush lands mid-fight by design. On failure the batch is
+        // handed back to the front of the queue so the next flush retries it instead of losing it.
+        val batch = sequences.toList()
+        sequences.clear()
+
+        val recorded = batch.sumOf { it.ticks.size }
+        val count = batch.size
+        val withTarget = batch.sumOf { sequence -> sequence.ticks.count { it.hasTarget } }
         val share = if (recorded == 0) 0f else withTarget.toFloat() / recorded * 100f
+        val folder = AimSequence.folderOf(profile)
 
-        runCatching {
-            val folder = AimSequence.folderOf(profile).apply { mkdirs() }
+        thread(name = "clone-recorder-flush", isDaemon = false) {
+            synchronized(flushLock) {
+                runCatching {
+                    folder.mkdirs()
 
-            val baseName = LocalDateTime.now().toUnderlinedString()
-            var file = folder.resolve("$baseName.json")
-            var index = 0
-            while (file.exists()) {
-                file = folder.resolve("${baseName}_${index++}.json")
+                    val baseName = LocalDateTime.now().toUnderlinedString()
+                    var file = folder.resolve("$baseName.json")
+                    var index = 0
+                    while (file.exists()) {
+                        file = folder.resolve("${baseName}_${index++}.json")
+                    }
+
+                    file.bufferedWriter().use { writer ->
+                        publicGson.toJson(batch, writer)
+                    }
+                    file
+                }.onFailure { error ->
+                    mc.execute {
+                        sequences.addAll(0, batch)
+                        chat(
+                            markAsError(
+                                "Failed to write recording (kept in memory): ${error.localizedMessage}"
+                            )
+                        )
+                    }
+                }.onSuccess { file ->
+                    mc.execute {
+                        chat(
+                            regular("Wrote "),
+                            variable("$recorded"),
+                            regular(" ticks in "),
+                            variable("$count"),
+                            regular(" sequences ("),
+                            variable("%.0f%%".format(share)),
+                            regular(" with a target) to "),
+                            clickablePath(file)
+                        )
+                    }
+                }
             }
-
-            file.bufferedWriter().use { writer ->
-                publicGson.toJson(sequences, writer)
-            }
-            file
-        }.onFailure { error ->
-            chat(markAsError("Failed to write recording: ${error.localizedMessage}"))
-        }.onSuccess { file ->
-            sequences.clear()
-            chat(
-                regular("Wrote "),
-                variable("$recorded"),
-                regular(" ticks in "),
-                variable("$count"),
-                regular(" sequences ("),
-                variable("%.0f%%".format(share)),
-                regular(" with a target) to "),
-                clickablePath(file)
-            )
         }
     }
 }

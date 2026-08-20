@@ -107,6 +107,15 @@ data class RenderBufferKey(
     val uniforms: Map<String, GpuBufferSlice> = emptyMap(),
 )
 
+/**
+ * One in-flight immediate draw: the batch key it will be submitted under, plus the pooled allocator
+ * backing its [BufferBuilder], which [WorldRenderEnvironment.finish] hands back.
+ */
+private class PendingImmediateDraw(
+    @JvmField val key: RenderBufferKey,
+    @JvmField val allocator: ByteBufferBuilder,
+)
+
 internal class BatchCollector {
 
     private val bufferAllocatorInUse = ObjectArrayList<ByteBufferBuilder>()
@@ -206,7 +215,7 @@ class WorldRenderEnvironment internal constructor(
     @PublishedApi
     internal var drawMode: DrawMode = DrawMode.IMMEDIATE
 
-    private var pendingImmediateDraws: IdentityHashMap<BufferBuilder, RenderBufferKey>? = null
+    private var pendingImmediateDraws: IdentityHashMap<BufferBuilder, PendingImmediateDraw>? = null
 
     /**
      * Converts a world-space position to the camera-relative coordinate system.
@@ -250,11 +259,18 @@ class WorldRenderEnvironment internal constructor(
             return batchCollector.start(key)
         }
 
-        val immediateBuilder = ClientTesselator.Shared.begin(pipeline)
+        // Every immediate draw gets its OWN allocator, returned in finish(). They used to share
+        // ClientTesselator.Shared, which cannot back two open builders at once: a nested draw
+        // (start A → start B → finish B → finish A) interleaved both vertex streams, and the quad
+        // sort inside finish() reserved from the very same allocator the outer builder was still
+        // writing to.
+        val allocator = ClientTesselator.borrowAllocator()
+        val immediateBuilder = allocator.begin(pipeline)
+
         val pending = pendingImmediateDraws ?: immediateDrawMapPool.borrow().also {
             pendingImmediateDraws = it
         }
-        pending[immediateBuilder] = key
+        pending[immediateBuilder] = PendingImmediateDraw(key, allocator)
         return immediateBuilder
     }
 
@@ -266,17 +282,22 @@ class WorldRenderEnvironment internal constructor(
     fun finish(consumer: VertexConsumer, submit: Boolean = true) {
         val builder = consumer as? BufferBuilder ?: return
         val pending = pendingImmediateDraws ?: return
-        val key = pending.remove(builder) ?: return
+        val draw = pending.remove(builder) ?: return
 
         if (pending.isEmpty()) {
             pendingImmediateDraws = null
             immediateDrawMapPool.recycle(pending)
         }
 
-        if (submit) {
-            builder.build()?.use { meshData ->
-                drawImmediate(key, meshData)
+        try {
+            if (submit) {
+                builder.build()?.use { meshData ->
+                    drawImmediate(draw.key, meshData)
+                }
             }
+        } finally {
+            // Only after build()'s Result has been closed — it points into this allocator.
+            ClientTesselator.recycle(draw.allocator)
         }
     }
 
@@ -336,7 +357,7 @@ class WorldRenderEnvironment internal constructor(
         private val globalBatchCollector = BatchCollector()
         private val immediateDrawMapPool = Pool(
             initializer = ::IdentityHashMap,
-            finalizer = IdentityHashMap<BufferBuilder, RenderBufferKey>::clear,
+            finalizer = IdentityHashMap<BufferBuilder, PendingImmediateDraw>::clear,
         )
 
         private var activeWorldFrame: ActiveWorldFrame? = null

@@ -83,7 +83,7 @@ public abstract class MixinConnection {
             return;
         }
 
-        final PacketEvent event = new PacketEvent(TransferOrigin.INCOMING, packet, true);
+        final PacketEvent event = new PacketEvent(TransferOrigin.INCOMING, packet, true, listener);
         EventManager.INSTANCE.callEvent(event);
         if (event.isCancelled()) {
             ci.cancel();

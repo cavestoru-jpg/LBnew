@@ -53,6 +53,12 @@ object BlurEffectRenderer : MinecraftShortcuts, EventListener {
     private var lastBlurRadius = Float.MIN_VALUE
     private var lastAlphaBlendRange = 0f..1f
 
+    /** Consecutive frames without a blur draw; see [blitBlurOverlay]. */
+    private var idleFrames = 0
+
+    /** ~5 s at 60 fps — long enough that toggling the HUD does not thrash the allocation. */
+    private const val IDLE_FRAMES_BEFORE_RELEASE = 300
+
     private fun hasNoFullScreen(): Boolean =
         mc.screen == null || mc.screen is ChatScreen || FeatureSilentScreen.shouldHide
 
@@ -61,8 +67,16 @@ object BlurEffectRenderer : MinecraftShortcuts, EventListener {
 
     fun blitBlurOverlay() {
         if (!isDrawingHudFramebuffer) {
+            // Nothing was drawn into the overlay this frame. Once that has held for a while, drop
+            // the window-sized target instead of keeping it resident for the rest of the session.
+            if (overlayRenderTargetHolder.raw != null && idleFrames++ > IDLE_FRAMES_BEFORE_RELEASE) {
+                overlayRenderTargetHolder.close()
+                idleFrames = 0
+            }
             return
         }
+
+        idleFrames = 0
         isDrawingHudFramebuffer = false
 
         // Write UBO

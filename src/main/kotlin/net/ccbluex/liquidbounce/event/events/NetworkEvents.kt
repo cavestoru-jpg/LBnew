@@ -25,13 +25,26 @@ import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.CancellableEvent
 import net.ccbluex.liquidbounce.event.Event
 import net.ccbluex.liquidbounce.features.blink.BlinkManager
+import net.minecraft.network.PacketListener
 import net.minecraft.network.protocol.Packet
 
 @Tag("pipeline")
 class PipelineEvent(val channelPipeline: ChannelPipeline, val local: Boolean) : Event()
 
 @Tag("packet")
-class PacketEvent(val origin: TransferOrigin, val packet: Packet<*>, val original: Boolean = true) : CancellableEvent()
+class PacketEvent @JvmOverloads constructor(
+    val origin: TransferOrigin,
+    val packet: Packet<*>,
+    val original: Boolean = true,
+    /**
+     * The listener this packet was dispatched to/from. For [TransferOrigin.INCOMING] packets, this is the
+     * listener currently active on the connection, which may be the configuration-phase listener rather than
+     * [net.minecraft.client.Minecraft.getConnection] (only set once the play phase has started). Handlers that
+     * need to send a response for a packet received before the play phase must use this listener instead of
+     * relying on the game connection, which is null at that point.
+     */
+    val listener: PacketListener? = null,
+) : CancellableEvent()
 
 @Tag("queuePacket")
 class BlinkPacketEvent(

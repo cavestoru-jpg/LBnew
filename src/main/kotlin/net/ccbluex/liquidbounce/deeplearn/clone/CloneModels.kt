@@ -72,12 +72,19 @@ object CloneModels : EventListener, ValueGroup("AI") {
             runCatching {
                 var model: CloneModel? = null
                 val time = measureTime { model = CloneModel.load(folder) }
-                model?.let { models[folder.name] = it }
-                time
+
+                val instance = model
+                if (instance != null) {
+                    models[folder.name] = instance
+                    logger.info("Loaded clone model '${folder.name}' in ${time.inWholeMilliseconds}ms.")
+                } else {
+                    // The metadata was readable when discover() listed the folder but not any
+                    // more, or it stopped being compatible in between — either way nothing loaded,
+                    // and saying "Loaded" here is how a missing model went unexplained.
+                    logger.warn("Skipped '${folder.name}' — no compatible metadata.")
+                }
             }.onFailure { error ->
                 logger.error("Failed to load clone model '${folder.name}'.", error)
-            }.onSuccess { time ->
-                logger.info("Loaded clone model '${folder.name}' in ${time.inWholeMilliseconds}ms.")
             }
         }
 

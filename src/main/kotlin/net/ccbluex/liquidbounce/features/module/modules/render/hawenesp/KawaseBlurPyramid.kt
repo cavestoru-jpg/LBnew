@@ -18,9 +18,12 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.render.hawenesp
 
+import com.mojang.blaze3d.buffers.GpuBufferSlice
 import com.mojang.blaze3d.pipeline.RenderTarget
 import com.mojang.blaze3d.pipeline.TextureTarget
+import net.ccbluex.liquidbounce.render.ClientUniformDefine
 import net.ccbluex.liquidbounce.utils.render.clearColor
+import net.ccbluex.liquidbounce.utils.render.writeStd140
 
 /**
  * Holds a stack of progressively-halved framebuffers for the Kawase dual-filter
@@ -28,16 +31,20 @@ import net.ccbluex.liquidbounce.utils.render.clearColor
  *
  * Recreates the underlying targets when the base size or required level count
  * changes; otherwise reuses them across frames.
+ *
+ * Each level also owns the UBO that describes it *as a draw destination* — see [levelUniform].
  */
 class KawaseBlurPyramid(
     private val baseName: String,
 ) : AutoCloseable {
 
     private val targets = ArrayList<RenderTarget>()
+    private val levelUniforms = ArrayList<GpuBufferSlice>()
     private var baseWidth = 0
     private var baseHeight = 0
+    private var uniformOffset = Float.NaN
 
-    fun configure(baseWidth: Int, baseHeight: Int, levels: Int): Int {
+    fun configure(baseWidth: Int, baseHeight: Int, levels: Int, offset: Float): Int {
         val want = levels.coerceAtLeast(1)
         val needRealloc = baseWidth != this.baseWidth ||
             baseHeight != this.baseHeight ||
@@ -50,15 +57,56 @@ class KawaseBlurPyramid(
             for (i in 0 until want) {
                 val w = (baseWidth shr (i + 1)).coerceAtLeast(1)
                 val h = (baseHeight shr (i + 1)).coerceAtLeast(1)
-                targets.add(TextureTarget("$baseName-L$i", w, h, false))
+                val target = TextureTarget("$baseName-L$i", w, h, false)
+                // A fresh TextureTarget has undefined contents; the first frame would otherwise
+                // upsample whatever the driver handed us.
+                target.colorTexture?.clearColor(0)
+                targets.add(target)
+                levelUniforms.add(
+                    ClientUniformDefine.HAWEN_KAWASE.createSingleBuffer { "$baseName-L$i UBO" }
+                )
             }
+            // NaN forces the uniform write below, whatever `offset` is.
+            this.uniformOffset = Float.NaN
         } else {
             for (t in targets) t.colorTexture?.clearColor(0)
         }
+
+        if (this.uniformOffset != offset) {
+            this.uniformOffset = offset
+            writeLevelUniforms(offset)
+        }
+
         return targets.size
     }
 
+    /**
+     * Writes every level's UBO once per configuration change.
+     *
+     * Deliberately *not* done per pass: the contents depend only on the level index (both the
+     * downsample into a level and the upsample into that same level need its texel size), and
+     * `CommandEncoder.mapBuffer` maps for writing with `GL_MAP_UNSYNCHRONIZED_BIT` — rewriting one
+     * shared UBO between `pass.draw` calls races with the draw that is still reading it, so levels
+     * could be blurred with a neighbour's texel size.
+     */
+    private fun writeLevelUniforms(offset: Float) {
+        for (i in targets.indices) {
+            val target = targets[i]
+            levelUniforms[i].writeStd140 {
+                putFloat(1f / target.width.toFloat())
+                putFloat(1f / target.height.toFloat())
+                putFloat(offset)
+                putFloat(0f) // padding (vec4 = 4 floats)
+            }
+        }
+    }
+
     fun level(i: Int): RenderTarget = targets[i]
+
+    /**
+     * The Kawase UBO to bind when drawing *into* level [i] (texel size of that level + offset).
+     */
+    fun levelUniform(i: Int): GpuBufferSlice = levelUniforms[i]
 
     val size: Int get() = targets.size
 
@@ -67,7 +115,14 @@ class KawaseBlurPyramid(
             t.destroyBuffers()
         }
         targets.clear()
+
+        for (u in levelUniforms) {
+            u.buffer.close()
+        }
+        levelUniforms.clear()
+
         baseWidth = 0
         baseHeight = 0
+        uniformOffset = Float.NaN
     }
 }

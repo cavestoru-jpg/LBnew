@@ -42,7 +42,20 @@ open class ItemCooldown : ValueGroup("ItemCooldown", aliases = listOf("Cooldown"
      * @see Player.getAttackStrengthScale
      */
     fun cooldownProgress(baseTime: Int = 0) =
-        (player.attackStrengthTicker + baseTime).toFloat() / player.currentItemAttackStrengthDelay
+        (player.attackStrengthTicker + baseTime + PARTIAL_TICK) / player.currentItemAttackStrengthDelay
+
+    private companion object {
+        /**
+         * The half tick vanilla credits an attack with.
+         *
+         * `Player.attack` computes the strength as `getAttackStrengthScale(0.5F)`, so the server
+         * already treats a swing as full-power half a tick before our counter says so. Waiting for
+         * the bare ratio costs a whole tick on every hit whose weapon delay is not a round number —
+         * for nothing, since the damage is identical either way. `CombatExtensions` in this same
+         * codebase already passes the 0.5; this only makes the gate agree with it.
+         */
+        const val PARTIAL_TICK = 0.5f
+    }
 
     /**
      * Generates a new cooldown based on the range that was set by the user.

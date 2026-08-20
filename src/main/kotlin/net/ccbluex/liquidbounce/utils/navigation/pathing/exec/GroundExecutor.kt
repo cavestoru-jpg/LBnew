@@ -22,7 +22,6 @@ package net.ccbluex.liquidbounce.utils.navigation.pathing.exec
 import net.ccbluex.liquidbounce.event.events.MovementInputEvent
 import net.ccbluex.liquidbounce.event.events.SprintEvent
 import net.ccbluex.liquidbounce.features.module.ClientModule
-import net.ccbluex.liquidbounce.features.module.modules.world.speedmine.ModuleSpeedMine
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
 import net.ccbluex.liquidbounce.utils.aiming.RotationsValueGroup
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
@@ -37,6 +36,7 @@ import net.ccbluex.liquidbounce.utils.block.targetfinding.BlockPlacementTargetFi
 import net.ccbluex.liquidbounce.utils.block.targetfinding.CenterTargetPositionFactory
 import net.ccbluex.liquidbounce.utils.block.targetfinding.FaceHandlingOptions
 import net.ccbluex.liquidbounce.utils.block.targetfinding.PlayerLocationOnPlacement
+import net.ccbluex.liquidbounce.utils.block.MiningClaim
 import net.ccbluex.liquidbounce.utils.block.targetfinding.findBestBlockPlacementTarget
 import net.ccbluex.liquidbounce.utils.client.SilentHotbar
 import net.ccbluex.liquidbounce.utils.client.player
@@ -110,6 +110,17 @@ class GroundExecutor(
     /** Set while mining or building, when standing still is the correct thing to be doing. */
     private var working = false
 
+    /** Ticks spent waiting for a placement aim to reach the server, since the wait began. */
+    private var aimWaitTicks = 0
+
+    /**
+     * True while this executor is breaking a block and vanilla must be kept from aborting it.
+     *
+     * The claim itself lives in [MiningClaim], which is also what keeps this dig from running
+     * alongside SpeedMine's or AutoMine's — see the reasoning there.
+     */
+    val isMining: Boolean get() = MiningClaim.isHeldBy(this)
+
     /**
      * Ticks spent on the move currently being executed.
      *
@@ -145,9 +156,9 @@ class GroundExecutor(
     /** True while surfacing for air, which suspends the route. */
     private var breathing = false
 
-    /** Ticks spent surfacing without the air supply improving, and the best it has reached. */
+    /** Ticks spent surfacing without rising, and the highest the body has got while doing it. */
     private var breathTicks = 0
-    private var bestAir = 0
+    private var bestDepth = 0.0
 
 
     /** How far along the route we are, 0..1, for the debug overlay. */
@@ -316,14 +327,39 @@ class GroundExecutor(
         return if (moveIndex >= path.moveCount) NavExecStatus.FINISHED else NavExecStatus.RUNNING
     }
 
-    /** Have we come to rest at the height this drop was aiming for? */
+    /**
+     * Have we come to rest at the height this drop was aiming for?
+     *
+     * Height and footing only. Where a drop lands horizontally is exactly what momentum is allowed
+     * to change — walking off a ledge at a sprint and falling six blocks carries the body three
+     * beyond the landing column — so a landing radius smaller than that carry meant a long fall
+     * never counted as finished and ran to its deadline instead. Overshooting onto a later waypoint
+     * is picked up by the skip on the next tick.
+     */
     private fun hasLandedAt(target: Vec3): Boolean {
         val position = player.position()
         if (position.y > target.y + DROP_LANDED_TOLERANCE) return false
-        if (!isOnGround()) return false
-        // Beyond this the drop went somewhere the route did not intend, and drift detection should
-        // ask for a new one rather than us pretending it worked.
-        return horizontalDistanceSq(position, target) < DROP_LANDING_RADIUS * DROP_LANDING_RADIUS
+        return isOnGround()
+    }
+
+    /** Is this a move whose whole point is to leave the block it started on? */
+    private fun isTravellingMove(kind: Int): Boolean =
+        kind == NavMove.PARKOUR || kind == NavMove.FALL || kind == NavMove.DESCEND
+
+    /** How far the body is from the straight line between this leg's two nodes, horizontally. */
+    private fun distanceFromLeg(position: Vec3): Double {
+        val from = path.centerAt(moveIndex)
+        val to = path.centerAt(moveIndex + 1)
+        val dx = to.x - from.x
+        val dz = to.z - from.z
+        val lengthSq = dx * dx + dz * dz
+        if (lengthSq < 1.0E-6) return sqrt(horizontalDistanceSq(position, to))
+
+        val along = (((position.x - from.x) * dx + (position.z - from.z) * dz) / lengthSq)
+            .coerceIn(0.0, 1.0)
+        val offX = position.x - (from.x + dx * along)
+        val offZ = position.z - (from.z + dz * along)
+        return sqrt(offX * offX + offZ * offZ)
     }
 
     /**
@@ -452,8 +488,18 @@ class GroundExecutor(
         val destination = path.blockAt(moveIndex + 1)
         // Clear the head block first: standing under an overhang and mining the floor block leaves
         // us unable to step in.
-        if (!clearBlock(destination.above())) return NavExecStatus.RUNNING
-        if (!clearBlock(destination)) return NavExecStatus.RUNNING
+        if (!clearBlock(destination.above())) {
+            // Every other manoeuvre that stands still to work drops the keys while it does. This one
+            // did not, so a player leaning on W ground the body into the wall being mined for the
+            // whole two hundred ticks the dig is allowed — with the stuck detector suppressed,
+            // because `working` says standing still is the plan.
+            releaseInput(event)
+            return NavExecStatus.RUNNING
+        }
+        if (!clearBlock(destination)) {
+            releaseInput(event)
+            return NavExecStatus.RUNNING
+        }
 
         return steerAndAdvance(event, target)
     }
@@ -533,6 +579,8 @@ class GroundExecutor(
         // one. Jumping from there carries it out of the column: it comes down beside the block it
         // just made, with a third of the hitbox on the neighbour, standing on nothing it planned.
         if (isOnGround() && !jumpWouldComeBackDownOver(support) && moveTicks < SETTLE_PATIENCE) {
+            // Still positioning, not yet waiting on the aim.
+            aimWaitTicks = 0
             NavDebug.say("pillar: onto $support, ${offsetFrom(support)} from centre")
             settleOver(event, Vec3(support.x + 0.5, player.y, support.z + 0.5))
             return NavExecStatus.RUNNING
@@ -640,7 +688,7 @@ class GroundExecutor(
         // itself — and it stays right whichever way the body happens to be facing.
         val towards = Vec3(support.x + 0.5, player.y, support.z + 0.5).subtract(player.position())
         val degrees = getDegreesRelativeToView(towards, player.yRot)
-        event.directionalInput = getDirectionalInputForDegrees(event.directionalInput, degrees, deadAngle = 0f)
+        event.directionalInput = getDirectionalInputForDegrees(DirectionalInput.NONE, degrees, deadAngle = 0f)
         return NavExecStatus.RUNNING
     }
 
@@ -755,12 +803,18 @@ class GroundExecutor(
      * back at a face, a pillar looking down at its own feet. The keys are still chosen by trying
      * them, because the reason to be walking somewhere precisely is exactly when guessing at the
      * keys is least affordable.
+     *
+     * Every key here is derived from nothing: `getDirectionalInputForDegrees` only ever *adds* to
+     * the input it is handed, so feeding it the player's own keys ORs the two together — a player
+     * leaning on W while the sneak-bridge backs out produces forwards *and* backwards, vanilla
+     * cancels them to a standstill, and the bridge runs out its deadline having never reached the
+     * overhang.
      */
     private fun walkTowards(event: MovementInputEvent, point: Vec3, sprinting: Boolean = false) {
         steeredInput = if (player.isPassenger) {
             val relative = point.subtract(player.position())
             val degrees = getDegreesRelativeToView(relative, player.yRot)
-            getDirectionalInputForDegrees(event.directionalInput, degrees, deadAngle = 0f)
+            getDirectionalInputForDegrees(DirectionalInput.NONE, degrees, deadAngle = 0f)
         } else {
             NavSteering.bestInput(player.position(), point, sprinting, steeredInput)
         }
@@ -908,8 +962,21 @@ class GroundExecutor(
      * route dead. After a few ticks we click anyway — a placement the server may argue with beats a
      * player standing still.
      */
-    private fun isReadyToPlace(target: BlockPlacementTarget): Boolean =
-        isAimedAtPlacement(target) || moveTicks >= AIM_WAIT_TICKS
+    /**
+     * May the click go now?
+     *
+     * Either the server already sees us looking at the face, or we have waited long enough to stop
+     * believing it ever will. The patience is counted from the tick the wait *began*, not from the
+     * start of the move: a pillar spends up to a second walking onto its own column first, so a
+     * deadline measured from the move's start was already expired by the time the aim was ever
+     * consulted — which is the very failure the wait exists to prevent, blocks appearing above the
+     * player's head because the placement was judged against the last rotation.
+     */
+    private fun isReadyToPlace(target: BlockPlacementTarget): Boolean {
+        if (isAimedAtPlacement(target)) return true
+        aimWaitTicks++
+        return aimWaitTicks >= AIM_WAIT_TICKS
+    }
 
     /**
      * Would a click land on the face we intend, as the server currently sees us?
@@ -937,10 +1004,13 @@ class GroundExecutor(
 
         working = true
 
-        // Only one dig may be active across the client at a time; starting a second one is the
-        // cross-module conflict SpeedMine's arbitration exists to prevent. Standing still until it
-        // finishes costs a moment, whereas two competing digs cost the block.
-        if (isSomeoneElseDigging(pos)) return false
+        // Only one dig may be active across the client at a time, and the claim serves twice over:
+        // it keeps this executor off a block SpeedMine or AutoMine is already breaking, and it is
+        // what tells vanilla's per-tick teardown of unattended breaking to leave ours alone.
+        // Standing still until the other dig finishes costs a moment; two competing digs cost the
+        // block and a flag.
+        if (!MiningClaim.claim(this, pos)) return false
+
         NavHotbar.bestDigTool(state)?.let { slot ->
             SilentHotbar.selectSlotSilently(owner, slot, SLOT_RESET_TICKS)
         }
@@ -950,20 +1020,16 @@ class GroundExecutor(
         requestRotation(Rotation.lookingAt(center, eye))
         doBreak(BlockHitResult(center, faceToward(center, eye), pos, false), swingMode = SwingMode.DO_NOT_HIDE)
 
-        return pos.state?.isAir == true
-    }
+        val after = pos.state ?: return false
+        if (!after.isAir) return false
 
-    /**
-     * Is another module already mining something other than [pos]?
-     *
-     * SpeedMine reacts to what the player clicks, so the realistic clash is it working on one block
-     * while the route wants another. Both digs would then be live at once, which is exactly the
-     * state its arbitration with AutoCrystal is built to avoid.
-     */
-    private fun isSomeoneElseDigging(pos: BlockPos): Boolean {
-        if (!ModuleSpeedMine.running) return false
-        val other = ModuleSpeedMine.activeDigPos ?: return false
-        return other != pos
+        // Tell the navigation cache what we just did. It is only ever written from the server's own
+        // block packets, so for a whole round trip the route's line-of-sight checks judge the new
+        // geometry against the old world — and refuse to walk through the hole they just made.
+        NavWorld.recordBlock(pos, after, cleared = true)
+        // Done with it — let whoever wants the next dig have it without waiting the claim out.
+        MiningClaim.release(this)
+        return true
     }
 
     /**
@@ -1073,7 +1139,7 @@ class GroundExecutor(
             // A rider's own physics are not what is moving, so simulating them predicts nothing.
             // A mount is steered the plain way: point the head, hold the key nearest the heading.
             player.isPassenger -> getDirectionalInputForDegrees(
-                event.directionalInput,
+                DirectionalInput.NONE,
                 getDegreesRelativeToView(relative, player.yRot),
                 deadAngle = STEER_DEAD_ANGLE,
             )
@@ -1274,6 +1340,18 @@ class GroundExecutor(
         val horizontal = sqrt(relative.x * relative.x + relative.z * relative.z)
         var pitch = (-Math.toDegrees(atan2(relative.y, horizontal))).toFloat().coerceIn(-90f, 90f)
 
+        // A move that only rises — the one edge the planner offers a submerged body, to get it back
+        // to the surface — has no heading at all. Steering it produces a key pointing at world yaw
+        // zero and, worse, the dip below would put the nose thirty degrees *down* on the one move
+        // whose entire purpose is up.
+        if (horizontal < VERTICAL_SWIM_EPSILON) {
+            requestRotation(Rotation(player.yRot, -90f))
+            event.directionalInput = DirectionalInput.NONE
+            event.jump = true
+            wantSprint = false
+            return
+        }
+
         // Only override the aim when the route is not itself asking us to go down.
         if (relative.y > -SWIM_DEPTH_EPSILON) {
             if (!player.isSwimming) {
@@ -1289,7 +1367,7 @@ class GroundExecutor(
         requestRotation(Rotation(yawToward(relative), pitch))
 
         val degrees = getDegreesRelativeToView(relative, player.yRot)
-        event.directionalInput = getDirectionalInputForDegrees(event.directionalInput, degrees, deadAngle = 20f)
+        event.directionalInput = getDirectionalInputForDegrees(DirectionalInput.NONE, degrees, deadAngle = 20f)
         // Sprinting underwater is what puts the player into the swimming pose, which is much faster.
         wantSprint = caps.canSprint
         if (relative.y > SWIM_RISE_THRESHOLD) event.jump = true
@@ -1417,9 +1495,17 @@ class GroundExecutor(
         val dx = target.x - position.x
         val dz = target.z - position.z
         if (dx * dx + dz * dz > ARRIVAL_DISTANCE * ARRIVAL_DISTANCE) return false
-        // Vertical tolerance keeps a mid-fall tick from counting as arrival at the block below.
-        return abs(target.y - position.y) < ARRIVAL_HEIGHT
+
+        // A move that only goes up or down has no horizontal distance to prove it happened, so the
+        // height is the whole test and the ordinary tolerance is wider than the move itself: a
+        // twelve-rung ladder was retired at one rung per tick while the body had climbed two.
+        val vertical = if (isVerticalMove(path.kindAt(moveIndex))) CLIMB_ARRIVAL_HEIGHT else ARRIVAL_HEIGHT
+        return abs(target.y - position.y) < vertical
     }
+
+    /** Does this move change height and nothing else? */
+    private fun isVerticalMove(kind: Int): Boolean =
+        kind == NavMove.CLIMB || kind == NavMove.PILLAR || kind == NavMove.DIG_UP
 
     /**
      * Drops waypoints that momentum already carried the player past.
@@ -1535,11 +1621,16 @@ class GroundExecutor(
         }
         lastPosition = position
 
-        // Drifting far off the route means the world moved under us, or a jump missed.
-        val target = path.centerAt(moveIndex + 1)
-        val dx = target.x - position.x
-        val dz = target.z - position.z
-        if (dx * dx + dz * dz > DRIFT_LIMIT * DRIFT_LIMIT) return NavExecStatus.NEEDS_REPLAN
+        // Drifting far off the route means the world moved under us, or a jump missed. Measured
+        // against the *leg* rather than against its far end, and not at all while airborne: a
+        // parkour move puts its landing four blocks away and a drop carries the body several more,
+        // so a distance-to-target test fired before the jump had even begun — and a replan mid-jump
+        // silences the executor for the whole search, which drops air control at the worst moment.
+        if (isOnGround() && !isTravellingMove(path.kindAt(moveIndex)) &&
+            distanceFromLeg(position) > DRIFT_LIMIT
+        ) {
+            return NavExecStatus.NEEDS_REPLAN
+        }
 
         return moveDeadline()
     }
@@ -1565,6 +1656,7 @@ class GroundExecutor(
     private fun resetStuck() {
         stuckTicks = 0
         moveTicks = 0
+        aimWaitTicks = 0
         lastPosition = player.position()
     }
 
@@ -1579,7 +1671,7 @@ class GroundExecutor(
             if (!underwater || player.airSupply > AIR_LOW_THRESHOLD) return false
             breathing = true
             breathTicks = 0
-            bestAir = player.airSupply
+            bestDepth = player.y
         }
         if (!underwater || player.airSupply >= player.maxAirSupply - 1) {
             breathing = false
@@ -1589,8 +1681,13 @@ class GroundExecutor(
         // Swimming up only works when there is somewhere up to go. Under a ceiling — an underwater
         // tunnel, a flooded cave — this presses jump into rock until the player drowns, so the one
         // thing it must not do is keep at it silently.
-        if (player.airSupply > bestAir) {
-            bestAir = player.airSupply
+        //
+        // Progress is measured as height gained, not as air gained. Air only comes back once the
+        // eyes are clear of the water, and this loop has already ended by then — so judging by air
+        // meant the deadline was a plain timer that fired on every ascent from deeper than about six
+        // blocks, replanning from underwater rather than surfacing.
+        if (player.y > bestDepth + BREATH_RISE_EPSILON) {
+            bestDepth = player.y
             breathTicks = 0
         } else {
             breathTicks++
@@ -1613,6 +1710,16 @@ class GroundExecutor(
 
         /** Vertical tolerance for arrival, so a fall in progress is not mistaken for landing. */
         const val ARRIVAL_HEIGHT = 1.2
+
+        /**
+         * Height tolerance for a move that is nothing but a change of height.
+         *
+         * Well under the one block such a move covers. The general tolerance is deliberately loose
+         * because a walking body bobs and falls, but applied to a ladder it declares each rung
+         * reached the moment the one below it is, and a whole ladder is consumed in a few ticks
+         * while the body is still at the bottom of it.
+         */
+        const val CLIMB_ARRIVAL_HEIGHT = 0.35
 
         /** Beyond this from the route, something went wrong enough to replan. */
         const val DRIFT_LIMIT = 2.5
@@ -1785,6 +1892,9 @@ class GroundExecutor(
         /** And how near in height, so landing on something else entirely does not count. */
         const val JUMP_LANDING_HEIGHT = 0.6
 
+        /** Below this a swim edge is purely vertical and has no heading worth steering at. */
+        const val VERTICAL_SWIM_EPSILON = 0.05
+
         /** Rise threshold before adding jump while swimming upward. */
         const val SWIM_RISE_THRESHOLD = 0.3
 
@@ -1832,6 +1942,9 @@ class GroundExecutor(
          * ceiling, and the answer to a ceiling is a different route rather than more jumping.
          */
         const val BREATH_DEADLINE_TICKS = 30
+
+        /** Height that counts as having risen, so a bobbing body is not mistaken for a rising one. */
+        const val BREATH_RISE_EPSILON = 0.05
 
         const val SLOT_RESET_TICKS = 4
     }

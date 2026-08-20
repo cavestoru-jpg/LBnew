@@ -84,6 +84,10 @@ object CommandGoto : Command.Factory {
                     rotations = ModuleNav.rotations,
                     priority = Priority.NORMAL,
                     heuristicWeight = ModuleNav.heuristicWeight(),
+                    // Re-read before every search: a long journey outlives the inventory it was
+                    // planned against, and a router still counting spent rockets plans a take-off
+                    // with nothing to light.
+                    capsProvider = { ModuleNav.buildCaps() },
                     onArrive = { chat("§b[Nav] §aArrived.") },
                     onFailed = { status -> chat(describeFailure(status, target)) },
                 )

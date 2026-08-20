@@ -240,7 +240,8 @@ inline fun StaticMeshStorage.buildMesh(
     clearStates()
     val resolvedOrigin = this.resolveBaseBlockPos(origin)
 
-    val bufferBuilder = this.byteBufferBuilder.begin(pipeline)
+    val allocator = this.byteBufferBuilder
+    val bufferBuilder = allocator.begin(pipeline)
     usePoseStack {
         bufferBuilder.block(this, resolvedOrigin)
     }
@@ -249,5 +250,5 @@ inline fun StaticMeshStorage.buildMesh(
         this.uploadAndSet(meshData, pipeline, rotate)
     }
 
-    this.byteBufferBuilder.clear()
+    allocator.clear()
 }

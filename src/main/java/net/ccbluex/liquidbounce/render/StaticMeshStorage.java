@@ -45,7 +45,21 @@ public final class StaticMeshStorage {
      */
     private static final int BASE_BLOCK_POS_MASK = ~0xFFF;
 
-    public final ByteBufferBuilder byteBufferBuilder = new ByteBufferBuilder(0xC0000);
+    /**
+     * Starting size of {@link #getByteBufferBuilder()}; it grows on demand.
+     */
+    private static final int INITIAL_SCRATCH_SIZE = 0x20000;
+
+    /**
+     * Scratch allocator for {@code buildMesh}, created on first use.
+     *
+     * Six of these live as fields of BlockESP/StorageESP mode objects, which are constructed at
+     * startup whether or not the modules are ever enabled — eagerly allocating here cost ~4.6 MB of
+     * native memory for nothing. {@link ByteBufferBuilder} resizes itself, so the initial size is
+     * only a hint.
+     */
+    private @Nullable ByteBufferBuilder byteBufferBuilder;
+
     private final GrowableMappableRingBuffer vboStorage;
     private final GrowableMappableRingBuffer iboStorage;
     private final GpuBufferSlice baseBlockPosUniform;
@@ -68,6 +82,18 @@ public final class StaticMeshStorage {
         );
         this.baseBlockPosUniform = ClientUniformDefine.MESH_BASE_BLOCK_POS.createSingleBuffer(() -> label + " BaseBlockPos UBO");
         this.label = label;
+    }
+
+    /**
+     * The scratch allocator {@code buildMesh} writes into, allocated on first use.
+     */
+    public ByteBufferBuilder getByteBufferBuilder() {
+        var current = this.byteBufferBuilder;
+        if (current == null) {
+            current = new ByteBufferBuilder(INITIAL_SCRATCH_SIZE);
+            this.byteBufferBuilder = current;
+        }
+        return current;
     }
 
     public boolean isReady() {
@@ -148,9 +174,18 @@ public final class StaticMeshStorage {
         this.meshDraw = null;
     }
 
+    /**
+     * Releases the GPU ring buffers (deferred until the GPU is done with them) and the scratch
+     * allocator. Called from module {@code disable()}.
+     */
     public void clearBuffers() {
         this.vboStorage.clear();
         this.iboStorage.clear();
+
+        if (this.byteBufferBuilder != null) {
+            this.byteBufferBuilder.close();
+            this.byteBufferBuilder = null;
+        }
     }
 
 }

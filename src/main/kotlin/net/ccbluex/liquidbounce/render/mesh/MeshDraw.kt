@@ -103,7 +103,7 @@ data class MeshDraw(
         ): MeshDraw {
             if (pipeline.vertexFormatMode === VertexFormat.Mode.QUADS) {
                 this.sortQuads(
-                    ClientTesselator.Shared,
+                    ClientTesselator.SortScratch,
                     RenderSystem.getProjectionType().vertexSorting(),
                 )
             }

@@ -23,6 +23,7 @@ import com.mojang.blaze3d.platform.NativeImage
 import com.mojang.blaze3d.systems.RenderSystem
 import com.mojang.blaze3d.textures.FilterMode
 import it.unimi.dsi.fastutil.floats.Float2IntFunction
+import it.unimi.dsi.fastutil.objects.ObjectArrayList
 import net.ccbluex.liquidbounce.utils.client.logger
 import net.ccbluex.liquidbounce.utils.render.uploadRect
 import net.minecraft.client.gui.render.TextureSetup
@@ -50,6 +51,12 @@ object GuiCircleLutAtlas {
     private var rows = INITIAL_ROWS
     private var nextRow = 0
     private var textureSetup = TextureSetup.singleTexture(texture.textureView, sampler)
+
+    /**
+     * Textures replaced by [growRows] this frame, released in [resetForNextDraw] once the GUI
+     * elements that still reference them have been drawn.
+     */
+    private val retiredTextures = ObjectArrayList<DynamicTexture>()
 
     /**
      * Result of one LUT allocation for a single circle draw.
@@ -84,10 +91,22 @@ object GuiCircleLutAtlas {
     }
 
     /**
-     * Resets row allocation cursor for the next GUI draw pass.
+     * Resets row allocation cursor for the next GUI draw pass, and only now releases the textures
+     * that [growRows] retired.
+     *
+     * This runs at the RETURN of `GuiRenderer.draw` (see
+     * `MixinGuiRenderer.afterRenderBlurOverlay`), i.e. after every recorded GUI element has been
+     * rasterized. Closing a retired texture inside [growRows] instead would destroy a
+     * `GpuTextureView` that circles recorded *earlier in the same frame* still reference through
+     * their captured [Allocation.textureSetup].
      */
     fun resetForNextDraw() {
         nextRow = 0
+
+        if (retiredTextures.isNotEmpty()) {
+            retiredTextures.forEach(DynamicTexture::close)
+            retiredTextures.clear()
+        }
     }
 
     private fun growRows(minRows: Int) {
@@ -99,15 +118,12 @@ object GuiCircleLutAtlas {
 
         logger.info("GUI circle LUT atlas grown from $oldRows to $newRows rows")
 
-        val oldTexture = texture
         val oldPixels = pixels
         val newPixels = NativeImage(LUT_WIDTH, newRows, false)
-        for (y in 0 until oldRows) {
-            for (x in 0 until LUT_WIDTH) {
-                newPixels.setPixel(x, y, oldPixels.getPixel(x, y))
-            }
-        }
+        // NativeImage.copyRect copies FROM the receiver INTO the argument.
+        oldPixels.copyRect(newPixels, 0, 0, 0, 0, LUT_WIDTH, oldRows, false, false)
 
+        retiredTextures += texture
         texture = DynamicTexture(
             { "GuiCircleLutAtlas ${LUT_WIDTH}x$newRows" },
             newPixels,
@@ -115,6 +131,5 @@ object GuiCircleLutAtlas {
         pixels = requireNotNull(texture.pixels)
         rows = newRows
         textureSetup = TextureSetup.singleTexture(texture.textureView, sampler)
-        oldTexture.close()
     }
 }

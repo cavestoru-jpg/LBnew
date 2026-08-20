@@ -50,7 +50,19 @@ class GrowableMappableRingBuffer @JvmOverloads constructor(
     val label: String,
     val usage: @GpuBuffer.Usage Int,
     val growPolicy: GrowPolicy = GrowPolicy.DEFAULT,
+    /**
+     * Byte alignment every allocation starts at.
+     *
+     * Vertex and index streams are happy with 1. Uniform slices are **not**: they must start at a
+     * multiple of `GpuDevice.getUniformOffsetAlignment()`, so pass that when using this as a UBO
+     * arena.
+     */
+    val alignment: Int = 1,
 ) {
+
+    init {
+        require(alignment >= 1) { "alignment must be at least 1" }
+    }
 
     private var ring: MappableRingBuffer? = null
 
@@ -69,7 +81,8 @@ class GrowableMappableRingBuffer @JvmOverloads constructor(
     private fun ensureCapacityFor(minSize: Int) {
         val current = ring
         if (current == null || current.size() < minSize) {
-            val newSize = growPolicy.getNewSize(minSize, current?.size() ?: 0)
+            // Never ask the backend for a zero-sized buffer.
+            val newSize = growPolicy.getNewSize(maxOf(minSize, 1), current?.size() ?: 0)
             current?.let {
                 // Defer closing the old ring buffer to avoid races with GPU usage.
                 BUFFERS_TO_CLOSE += it
@@ -97,40 +110,65 @@ class GrowableMappableRingBuffer @JvmOverloads constructor(
      * @return The uploaded [GpuBufferSlice]. Its lifetime is tied to the underlying ring buffer.
      */
     fun upload(data: ByteBuffer): GpuBufferSlice {
-        val byteCount = data.remaining()
-        require(byteCount >= 0) { "byteCount must be non-negative" }
-
-        // Step 0: make sure we at least can hold this upload once (case 3)
-        ensureCapacityFor(byteCount)
-
-        // ring is guaranteed non-null and large enough at this point
-        var ring = checkNotNull(this.ring) { "Ring buffer not initialized" }
-        var capacity = ring.size()
-
-        // Step 1 / 2: decide whether to append or rotate
-        if (currentOffset + byteCount > capacity) {
-            // Not enough remaining space in this backing buffer.
-            // Case 2: buffer is big enough, but remaining < byteCount → rotate and reset offset.
-            rotate()
-
-            // After rotate we might be on a different backing buffer,
-            // but size() is the same for all buffers in the ring.
-            ring = checkNotNull(this.ring)
-            capacity = ring.size()
-        }
-
-        // At this point we know byteCount <= capacity and currentOffset + byteCount <= capacity.
-        val buffer = ring.currentBuffer()
-        val sliceOffset = currentOffset.toLong()
-        val slice = buffer.slice(sliceOffset, byteCount.toLong())
+        val slice = allocate(data.remaining())
 
         // Map the buffer slice and copy data into it.
         slice.mapBuffer(read = false, write = true).use { mappedView ->
             MemoryUtil.memCopy(data, mappedView.data())
         }
 
-        currentOffset += byteCount
         return slice
+    }
+
+    /**
+     * Reserve [byteCount] bytes and return the (uninitialized) slice covering them, without writing
+     * anything. The caller fills it, e.g. through
+     * [net.ccbluex.liquidbounce.utils.render.writeStd140].
+     *
+     * Use this instead of a `MappableRingBuffer` + `awaitAndRotate()` per object when a frame emits
+     * many small uniform blocks: a raw ring holds exactly three buffers, so from the fourth object
+     * onwards `currentBuffer()` blocks on a fence — a full CPU↔GPU sync *inside* the frame. Here the
+     * reservations are packed into one buffer and the ring only turns (and only then waits) once the
+     * buffer is actually full.
+     *
+     * @return The reserved [GpuBufferSlice]. Its lifetime is tied to the underlying ring buffer.
+     */
+    fun allocate(byteCount: Int): GpuBufferSlice {
+        require(byteCount >= 0) { "byteCount must be non-negative" }
+
+        // Reserve a whole aligned block, so the NEXT allocation starts aligned as well.
+        val stride = alignUp(byteCount)
+
+        // Step 0: make sure we at least can hold this allocation once (case 3)
+        ensureCapacityFor(stride)
+
+        // ring is guaranteed non-null and large enough at this point
+        var ring = checkNotNull(this.ring) { "Ring buffer not initialized" }
+
+        // Step 1 / 2: decide whether to append or rotate
+        if (currentOffset + stride > ring.size()) {
+            // Not enough remaining space in this backing buffer.
+            // Case 2: buffer is big enough, but remaining < stride → rotate and reset offset.
+            rotate()
+
+            // After rotate we might be on a different backing buffer,
+            // but size() is the same for all buffers in the ring.
+            ring = checkNotNull(this.ring)
+        }
+
+        // At this point we know stride <= capacity and currentOffset + stride <= capacity.
+        val slice = ring.currentBuffer().slice(currentOffset.toLong(), byteCount.toLong())
+
+        currentOffset += stride
+        return slice
+    }
+
+    private fun alignUp(value: Int): Int {
+        if (alignment <= 1) {
+            return value
+        }
+
+        return (value + alignment - 1) / alignment * alignment
     }
 
     /**
@@ -145,9 +183,13 @@ class GrowableMappableRingBuffer @JvmOverloads constructor(
 
     /**
      * Clear the ring buffer and release all GPU resources.
+     *
+     * The release is deferred through [BUFFERS_TO_CLOSE] exactly like the grow path does: callers
+     * are module `disable()` handlers, which can run from a ClickGUI click in the middle of a frame
+     * whose draw commands still reference these buffers.
      */
     fun clear() {
-        ring?.close()
+        ring?.let { BUFFERS_TO_CLOSE += it }
         ring = null
         currentOffset = 0
     }
@@ -171,7 +213,12 @@ class GrowableMappableRingBuffer @JvmOverloads constructor(
 
             @JvmStatic
             fun of(paddingScale: Int, min: Int) = GrowPolicy { requested, current ->
-                val base = maxOf(min, requested, current)
+                // Grow geometrically. `maxOf(min, requested, current)` alone effectively returned
+                // `requested` — ensureCapacityFor only consults the policy when current < requested
+                // — so a mesh that gains a few vertices per frame reallocated the entire ring
+                // (three GPU buffers) almost every frame while it ramped up.
+                val grown = (current.toLong() * 3L / 2L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                val base = maxOf(min, requested, grown)
                 val padding = 1 shl paddingScale
                 (base + padding - 1) and (padding - 1).inv()
             }

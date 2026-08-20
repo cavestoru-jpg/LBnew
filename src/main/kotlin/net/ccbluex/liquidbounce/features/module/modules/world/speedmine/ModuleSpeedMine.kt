@@ -38,6 +38,7 @@ import net.ccbluex.liquidbounce.render.withPositionRelativeToCamera
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
 import net.ccbluex.liquidbounce.utils.aiming.RotationsValueGroup
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
+import net.ccbluex.liquidbounce.utils.block.MiningClaim
 import net.ccbluex.liquidbounce.utils.block.SwingMode
 import net.ccbluex.liquidbounce.utils.block.doPlacement
 import net.ccbluex.liquidbounce.utils.client.RestrictedSingleUseAction
@@ -211,6 +212,14 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
      */
     internal val activeDigPos: BlockPos?
         get() = actions.firstOrNull { it.digActive }?.pos
+
+    init {
+        // Reported rather than claimed. This module's active position is derived from the packets it
+        // has in flight, and copying that into a claim would be a second copy of a truth that is
+        // maintained carefully here and nowhere else. Everything that asks "is anyone digging" —
+        // the navigation executor, AutoMine — asks MiningClaim, and MiningClaim asks this.
+        MiningClaim.registerProbe(this) { activeDigPos?.takeIf { running } }
+    }
 
     /**
      * Grim PacketOrderI / MultiActionsF (experimental): true while AutoCrystal's last

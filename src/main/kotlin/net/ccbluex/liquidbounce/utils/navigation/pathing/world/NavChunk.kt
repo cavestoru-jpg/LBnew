@@ -73,7 +73,13 @@ class NavChunk(
         section.set(x, y, z, value)
     }
 
-    /** Replaces a whole section. Used while (re)building the chunk. */
+    /**
+     * Replaces a whole section. Used while (re)building the chunk.
+     *
+     * The section becomes this chunk's alone. A [NavSection] is mutable — the first block written
+     * into a uniform one promotes it to dense storage in place — so handing the same instance to
+     * two slots makes every later write to one of them appear in all of them.
+     */
     fun putSection(sectionIndex: Int, section: NavSection) {
         if (sectionIndex < 0 || sectionIndex >= sectionCount) return
         sections.set(sectionIndex, section)
@@ -95,7 +101,9 @@ class NavChunk(
 
     /** Recomputes one column's surface height by scanning it top-down. */
     fun recomputeSurface(x: Int, z: Int) {
-        surface[columnIndex(x, z)] = scanSurface(x, z)
+        synchronized(surface) {
+            surface[columnIndex(x, z)] = scanSurface(x, z)
+        }
     }
 
     /**
@@ -104,26 +112,42 @@ class NavChunk(
      * Only one of the four cases actually needs a top-down rescan — removing the very block the
      * surface sat on. Everything else is decided in a couple of comparisons, which matters because
      * a single section-blocks-update packet can carry hundreds of changes.
+     *
+     * Locked, unlike the block bytes themselves. A stale *read* of a height is harmless and the
+     * class doc says so, but this is a read-modify-write and two scanner workers do land in the
+     * same column: "a block was placed at 70" and "the block at 64 was cleared" both read the old
+     * height, and whichever stores last erases the other's answer for good. That is not staleness —
+     * the column never converges again until the server resends the chunk, and a height that is
+     * wrong by the height of a hill is what a glide's altitude profile is drawn from.
      */
     fun updateSurfaceAfterSet(x: Int, y: Int, z: Int, navClass: Int) {
-        val column = columnIndex(x, z)
-        val stored = surface[column]
-        val current = if (stored == NO_SURFACE) Int.MIN_VALUE else stored.toInt()
+        // A block the chunk never stored must not be allowed to set its surface: [set] silently
+        // drops writes outside the build range, and `toShort()` below would wrap a wild Y into a
+        // perfectly plausible one that no rescan can ever produce.
+        if (y < minY || y >= maxY) return
 
-        if (NavBlockClass.isStandable(navClass)) {
-            // Raised the surface, or filled in below it — either way no scan is needed.
-            if (y > current) surface[column] = y.toShort()
-            return
+        val column = columnIndex(x, z)
+        synchronized(surface) {
+            val stored = surface[column]
+            val current = if (stored == NO_SURFACE) Int.MIN_VALUE else stored.toInt()
+
+            if (NavBlockClass.isStandable(navClass)) {
+                // Raised the surface, or filled in below it — either way no scan is needed.
+                if (y > current) surface[column] = y.toShort()
+                return
+            }
+            // Cleared the block the surface rested on; the next one down has to be found.
+            if (y == current) surface[column] = scanSurface(x, z)
         }
-        // Cleared the block the surface rested on; the next one down has to be found.
-        if (y == current) surface[column] = scanSurface(x, z)
     }
 
     /** Recomputes every column. Called once after a full rebuild. */
     fun recomputeAllSurfaces() {
-        for (localX in 0 until NavSection.EDGE) {
-            for (localZ in 0 until NavSection.EDGE) {
-                surface[(localX shl 4) or localZ] = scanSurface(localX, localZ)
+        synchronized(surface) {
+            for (localX in 0 until NavSection.EDGE) {
+                for (localZ in 0 until NavSection.EDGE) {
+                    surface[(localX shl 4) or localZ] = scanSurface(localX, localZ)
+                }
             }
         }
     }
@@ -179,17 +203,21 @@ class NavChunk(
                 sectionCount = sectionCount,
             )
 
-            val airSection = NavSection.uniform(NavBlockClass.PACKED_AIR)
             val highestFilled = chunk.highestFilledSectionIndex
 
             for (sectionIndex in 0 until sectionCount) {
+                // A fresh instance per slot, never one shared between them. Sharing costs nothing
+                // until the first block is placed in an air section: that write promotes the shared
+                // object to dense storage, and from then on the block exists at the same local
+                // position in every section that held the same instance — a phantom floor every 16
+                // blocks up the column, which the surface map then reports as ground.
                 if (sectionIndex > highestFilled) {
-                    navChunk.putSection(sectionIndex, airSection)
+                    navChunk.putSection(sectionIndex, NavSection.uniform(NavBlockClass.PACKED_AIR))
                     continue
                 }
                 val section = chunk.getSection(sectionIndex)
                 if (section.hasOnlyAir()) {
-                    navChunk.putSection(sectionIndex, airSection)
+                    navChunk.putSection(sectionIndex, NavSection.uniform(NavBlockClass.PACKED_AIR))
                     continue
                 }
                 val dense = ByteArray(NavSection.BLOCKS)

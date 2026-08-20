@@ -94,9 +94,6 @@ object EspShaderMode : EspMode.BoxBased("Shader") {
     /** Kawase dual-filter blur pyramid built from the silhouette texture. */
     private val blurPyramid = KawaseBlurPyramid("LiquidBounce ShaderESP Kawase")
 
-    /** Persistent single-frame UBO for the Kawase pass parameters. */
-    private val kawaseUbo = ClientUniformDefine.HAWEN_KAWASE.createSingleBuffer()
-
     /** Persistent single-frame UBO for the composite pass parameters. */
     private val compositeUbo = ClientUniformDefine.HAWEN_COMPOSITE.createSingleBuffer()
 
@@ -154,26 +151,20 @@ object EspShaderMode : EspMode.BoxBased("Shader") {
         val levels = Bloom.Blur.levels
         val offset = Bloom.Blur.offset
 
-        blurPyramid.configure(width, height, levels)
+        // The pyramid owns one UBO per level and writes them here, once per configuration change.
+        // Sharing a single UBO across the passes below used to rewrite it between draws, which
+        // races with the GPU (mapBuffer writes are unsynchronized).
+        blurPyramid.configure(width, height, levels, offset)
 
         // Downsample pass: silhouette → pyramid[0], pyramid[0] → pyramid[1], …
         for (i in 0 until blurPyramid.size) {
             val src = if (i == 0) silhouetteRt else blurPyramid.level(i - 1)
             val dst = blurPyramid.level(i)
-            val dstW = dst.width.toFloat()
-            val dstH = dst.height.toFloat()
-
-            kawaseUbo.writeStd140 {
-                putFloat(1f / dstW)
-                putFloat(1f / dstH)
-                putFloat(offset)
-                putFloat(0f)   // padding (vec4 = 4 floats)
-            }
 
             dst.createRenderPass({ "ShaderESP KawaseDown L$i" }).use { pass ->
                 pass.setPipeline(ClientRenderPipelines.HawenKawaseDown)
                 pass.bindTexture("texture0", src.colorTextureView, linearSampler)
-                pass.setUniform(ClientUniformDefine.HAWEN_KAWASE.uboName, kawaseUbo)
+                pass.setUniform(ClientUniformDefine.HAWEN_KAWASE.uboName, blurPyramid.levelUniform(i))
                 pass.draw(0, 3)
             }
         }
@@ -182,20 +173,11 @@ object EspShaderMode : EspMode.BoxBased("Shader") {
         for (i in (blurPyramid.size - 1) downTo 1) {
             val src = blurPyramid.level(i)
             val dst = blurPyramid.level(i - 1)
-            val dstW = dst.width.toFloat()
-            val dstH = dst.height.toFloat()
-
-            kawaseUbo.writeStd140 {
-                putFloat(1f / dstW)
-                putFloat(1f / dstH)
-                putFloat(offset)
-                putFloat(0f)
-            }
 
             dst.createRenderPass({ "ShaderESP KawaseUp L${i - 1}" }).use { pass ->
                 pass.setPipeline(ClientRenderPipelines.HawenKawaseUp)
                 pass.bindTexture("texture0", src.colorTextureView, linearSampler)
-                pass.setUniform(ClientUniformDefine.HAWEN_KAWASE.uboName, kawaseUbo)
+                pass.setUniform(ClientUniformDefine.HAWEN_KAWASE.uboName, blurPyramid.levelUniform(i - 1))
                 pass.draw(0, 3)
             }
         }

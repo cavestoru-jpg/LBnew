@@ -18,6 +18,8 @@
  */
 package net.ccbluex.liquidbounce.deeplearn.clone
 
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
 import net.ccbluex.liquidbounce.config.gson.publicGson
 import net.ccbluex.liquidbounce.config.gson.util.readJson
 import java.io.File
@@ -101,6 +103,35 @@ data class ModelMetadata(
     val errorBucketEdges: FloatArray? = null,
     val errorBucketWeights: FloatArray? = null,
 
+    /**
+     * The disengagement filter training ran under: how a stretch of ticks was recognised as the
+     * player having stopped fighting, and what such a tick counted for.
+     *
+     * Null on a model that scored those stretches like any other. Boxed one by one rather than
+     * grouped, for the reason [attackBias] is: an absent field leaves a primitive at a zero that
+     * looks like a fitted answer, and a zero here would read as "count them not at all".
+     */
+    val disengageOpenDegrees: Float? = null,
+    val disengageMinTicks: Int? = null,
+    val disengageMaxMeanStep: Float? = null,
+    val disengageRescueStep: Float? = null,
+    val disengageWeight: Float? = null,
+
+    /**
+     * Which sequences the training split put where, as [net.ccbluex.liquidbounce.deeplearn.clone.data.AimSequence.identity]
+     * fingerprints. Evaluation and recalibration rebuild the hold-out from these rather than by
+     * re-running the seeded split: the seed only reproduces the split over the *exact same* file
+     * set, and a profile that has been recorded into since would silently shuffle trained
+     * sequences into the "hold-out" — a contaminated score that always looks excellent.
+     *
+     * [splitMode] says how to read them: with [SPLIT_WHOLE], [validationKeys] name whole held-out
+     * sequences; with [SPLIT_TAIL] they name sequences whose head was trained on and whose tail
+     * (the same deterministic cut) is the hold-out. Null on models trained before this was stored.
+     */
+    val splitMode: String? = null,
+    val trainKeys: LongArray? = null,
+    val validationKeys: LongArray? = null,
+
     val seed: Long,
     val createdAt: Long,
 
@@ -124,12 +155,22 @@ data class ModelMetadata(
     var attackBiasTarget: Float? = null
 ) {
 
+    /**
+     * Every array is null-checked despite the non-null types: this is plain Gson with no Kotlin
+     * module, so a field missing from a hand-edited or truncated file arrives as a JVM null and
+     * would otherwise surface as an NPE mid-fight rather than as "incompatible" at load.
+     */
     val isCompatible: Boolean
+        @Suppress("SENSELESS_COMPARISON", "ComplexCondition")
         get() = schemaVersion == FeatureSchema.VERSION &&
-            featureMean.size == FeatureSchema.FEATURES &&
-            featureStd.size == FeatureSchema.FEATURES &&
-            actionMean.size == 2 &&
-            actionStd.size == 2
+            profile != null &&
+            featureMean != null && featureMean.size == FeatureSchema.FEATURES &&
+            featureStd != null && featureStd.size == FeatureSchema.FEATURES &&
+            actionMean != null && actionMean.size == 2 &&
+            actionStd != null && actionStd.size == 2 &&
+            maxStep != null && maxStep.size == 2 &&
+            zeroFraction != null &&
+            approachSpeed != null
 
     fun normalization() = FeatureSchema.Normalization(featureMean, featureStd, actionMean, actionStd)
 
@@ -143,6 +184,32 @@ data class ModelMetadata(
         val weights = errorBucketWeights ?: return null
 
         return CloneTickWeights(edges, weights).takeIf { weights.size == edges.size + 1 }
+    }
+
+    /**
+     * The disengagement filter this model was trained against, or `null` when it carries none.
+     *
+     * Answered from the file rather than from the current constants for the same reason
+     * [tickWeights] is: which ticks count is half of what the loss means, and a second session that
+     * quietly aimed at a different objective than the first would leave nothing to compare.
+     */
+    fun disengagement(): CloneDisengagement? {
+        val open = disengageOpenDegrees
+        val ticks = disengageMinTicks
+        val step = disengageMaxMeanStep
+        val rescue = disengageRescueStep
+        val weight = disengageWeight
+        if (open == null || ticks == null || step == null || rescue == null || weight == null) {
+            return null
+        }
+
+        return CloneDisengagement(
+            openDegrees = open,
+            minTicks = ticks,
+            maxMeanStep = step,
+            rescueStep = rescue,
+            weight = weight
+        )
     }
 
     /** Degrees per tick the player typically covers when the target is [angle] degrees away. */
@@ -194,6 +261,12 @@ data class ModelMetadata(
     companion object {
         const val FILE_NAME = "metadata.json"
 
+        /** [splitMode] value: [validationKeys] name whole held-out sequences. */
+        const val SPLIT_WHOLE = "whole"
+
+        /** [splitMode] value: [validationKeys] name sequences whose tail is the hold-out. */
+        const val SPLIT_TAIL = "tail"
+
         /** Width of an [approachSpeed] bucket, in degrees. */
         const val APPROACH_BUCKET = 15f
 
@@ -201,6 +274,29 @@ data class ModelMetadata(
 
         private const val DEFAULT_APPROACH_SPEED = 12f
         private const val MIN_APPROACH_SPEED = 0.5f
+
+        /**
+         * Edits the metadata file in [folder] as a JSON tree and writes it back atomically.
+         *
+         * A tree edit rather than a round-trip through [ModelMetadata], so a file written by a
+         * build that knows more fields than this one keeps them. Every after-the-fact update —
+         * calibration, evaluation results — has to come through here for that reason; a full
+         * [save] is only for the trainer, which owns the whole file at that moment. The keys are
+         * the property names — there are no `@SerializedName` annotations on [ModelMetadata], so
+         * renaming a property means renaming the constant at the call site.
+         *
+         * Returns false when the file is missing or unreadable, in which case nothing is written.
+         */
+        fun patch(folder: File, mutate: (JsonObject) -> Unit): Boolean {
+            val file = folder.resolve(FILE_NAME)
+            val root = runCatching {
+                file.bufferedReader().use { JsonParser.parseReader(it) }
+            }.getOrNull() as? JsonObject ?: return false
+
+            mutate(root)
+            write(file, publicGson.toJson(root))
+            return true
+        }
 
         /**
          * Replaces [file] with [content] by writing beside it and moving over the top.

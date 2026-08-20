@@ -79,6 +79,7 @@ object EnclosedFlightPlanner {
         workspace: NavSearchWorkspace,
         maxIterations: Int = DEFAULT_MAX_ITERATIONS,
         timeoutNanos: Long = Long.MAX_VALUE,
+        cancelled: (() -> Boolean)? = null,
     ): ElytraRoute? {
         val lattice = FlightLattice(source)
 
@@ -106,6 +107,9 @@ object EnclosedFlightPlanner {
                 heuristicScale = HEURISTIC_SCALE,
                 timeoutNanos = timeoutNanos,
             ),
+            // The workspace is shared with every other search in the service, and a request that
+            // has been superseded must let go of it rather than run its budget out inside it.
+            cancelled = cancelled,
         )
         lastSearch = result
         if (result.isEmpty) return null

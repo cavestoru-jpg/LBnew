@@ -19,7 +19,6 @@
 
 package net.ccbluex.liquidbounce.features.module.modules.movement.nav
 
-import net.ccbluex.liquidbounce.event.events.ModuleToggleEvent
 import net.ccbluex.liquidbounce.event.events.ScheduleInventoryActionEvent
 import net.ccbluex.liquidbounce.event.events.WorldRenderEvent
 import net.ccbluex.liquidbounce.event.handler
@@ -52,7 +51,14 @@ object ModuleNav : ClientModule("Nav", ModuleCategories.MOVEMENT) {
 
     private val sprint by boolean("Sprint", true)
     private val allowParkour by boolean("Parkour", true)
-    private val maxParkourGap by int("MaxParkourGap", 3, 1..4, "blocks")
+    /**
+     * Blocks of gap a jump may cross — so the landing is one further than this.
+     *
+     * Three is the vanilla ceiling: a running sprint jump lands four blocks away. Offering four here
+     * planned five-block jumps no unbuffed player can make, which the executor's own simulation then
+     * refused for as long as the move was allowed to take.
+     */
+    private val maxParkourGap by int("MaxParkourGap", 3, 1..3, "blocks")
 
     private val allowBreak by boolean("AllowBreak", false)
     private val allowPlace by boolean("AllowPlace", false)
@@ -104,7 +110,7 @@ object ModuleNav : ClientModule("Nav", ModuleCategories.MOVEMENT) {
      * dragging the player's view around for the whole journey. Off falls back to exactly that.
      */
     private val silentMountSteering by boolean("SilentMountSteering", true).onChanged {
-        NavMountSteering.enabled = it && enabled
+        NavMountSteering.enabled = it && running
     }
 
     /**
@@ -213,29 +219,40 @@ object ModuleNav : ClientModule("Nav", ModuleCategories.MOVEMENT) {
     /** Whether this module is currently holding the navigation cache open. */
     private var holdingWorld = false
 
-    @Suppress("unused")
-    private val toggleHandler = handler<ModuleToggleEvent> { event ->
-        if (event.moduleName != name) return@handler
+    /**
+     * Driven from the module's own lifecycle rather than from [ModuleToggleEvent].
+     *
+     * The event is dispatched from inside the enabled value's change listener, *before* the new
+     * value is written — so while it is being handled `enabled` still reads false, `running` is
+     * therefore false, and the event system skips this module's own handlers. The disable half
+     * worked (there `enabled` is still true) and the enable half never ran once: the cache was
+     * never held warm, silent mount steering never engaged, and Trace never turned on.
+     */
+    override fun onEnabled() {
+        NavMountSteering.enabled = silentMountSteering
+        NavDebug.trace = trace
 
-        NavMountSteering.enabled = event.enabled && silentMountSteering
-        NavDebug.trace = event.enabled && trace
+        // Keep the block cache warm for as long as the module is on. It fills asynchronously after
+        // subscribing, and a route planned against a half-filled cache sees unloaded space
+        // everywhere and concludes the player is walled in.
+        if (!holdingWorld) {
+            NavWorld.acquire()
+            holdingWorld = true
+        }
+    }
 
-        if (event.enabled) {
-            // Keep the block cache warm for as long as the module is on. It fills asynchronously
-            // after subscribing, and a route planned against a half-filled cache sees unloaded
-            // space everywhere and concludes the player is walled in.
-            if (!holdingWorld) {
-                NavWorld.acquire()
-                holdingWorld = true
-            }
-        } else {
-            // Turning the module off has to abandon the route, or the player keeps walking with no
-            // way to stop it.
-            NavService.stop()
-            if (holdingWorld) {
-                NavWorld.release()
-                holdingWorld = false
-            }
+    override fun onDisabled() {
+        NavMountSteering.enabled = false
+        NavDebug.trace = false
+
+        // Turning the module off has to abandon the route, or the player keeps walking with no way
+        // to stop it — but only our own route. The engine is a shared service, and another module's
+        // journey is not this switch's to end.
+        if (NavService.currentOwner === this) NavService.stop()
+
+        if (holdingWorld) {
+            NavWorld.release()
+            holdingWorld = false
         }
     }
 

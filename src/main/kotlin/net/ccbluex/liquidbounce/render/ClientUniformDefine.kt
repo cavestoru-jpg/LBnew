@@ -76,8 +76,36 @@ enum class ClientUniformDefine(val uboName: String, val size: Int) {
         )
     }
 
+    /**
+     * A packed arena for many small blocks of this uniform within a single frame — one
+     * `arena.allocate(define.size)` per object drawn.
+     *
+     * Prefer this over [createRingBuffer] when the count is data-driven (one block per ESP orb, per
+     * kill wave, …). A `MappableRingBuffer` holds exactly three buffers, so rotating once per object
+     * makes `currentBuffer()` block on a fence from the fourth object onwards — a full CPU↔GPU sync
+     * in the middle of the frame. The arena packs allocations into one buffer at the device's
+     * uniform offset alignment and only turns the ring when that buffer is genuinely full.
+     *
+     * Prefer [createSingleBuffer] when there is exactly one block per frame.
+     */
+    @JvmOverloads
+    fun createArena(
+        label: String = this.label(),
+        minSize: Int = DEFAULT_ARENA_SIZE,
+    ): GrowableMappableRingBuffer = GrowableMappableRingBuffer(
+        label,
+        GpuBuffer.USAGE_UNIFORM,
+        GrowableMappableRingBuffer.GrowPolicy.of(paddingScale = 8, min = minSize),
+        alignment = gpuDevice.uniformOffsetAlignment,
+    )
+
     fun setTo(renderPass: RenderPass, slice: GpuBufferSlice) {
         renderPass.setUniform(this.uboName, slice)
+    }
+
+    private companion object {
+        /** 16 KiB: ~64 blocks per backing buffer at a 256-byte uniform alignment. */
+        const val DEFAULT_ARENA_SIZE = 1 shl 14
     }
 
 }

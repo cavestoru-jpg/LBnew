@@ -61,9 +61,6 @@ class FragParticles(private val capacity: Int) {
         const val OFFSET_LIFETIME = 9
         const val OFFSET_RANDOM = 10
 
-        /** Half-edge of the triangle standing in for a GL point, in blocks. */
-        const val POINT_HALF_SIZE = 0.012f
-
         /** Fade-in occupies the first third of the rise, matching the original's `min(x * 3, 1)`. */
         const val FADE_IN_SHARPNESS = 3f
     }
@@ -153,6 +150,7 @@ class FragParticles(private val capacity: Int) {
         darkColor: Color4b,
         brightColor: Color4b,
         web: Boolean,
+        pointHalfSize: Float,
     ) {
         if (size == 0 || globalAlpha <= 0f) {
             return
@@ -164,7 +162,7 @@ class FragParticles(private val capacity: Int) {
                     if (web) {
                         emitWeb(pose, now, globalAlpha, darkColor, brightColor)
                     } else {
-                        emitPoints(pose, now, globalAlpha, darkColor, brightColor, env)
+                        emitPoints(pose, now, globalAlpha, darkColor, brightColor, env, pointHalfSize)
                     }
                 }
             }
@@ -198,12 +196,13 @@ class FragParticles(private val capacity: Int) {
         darkColor: Color4b,
         brightColor: Color4b,
         env: WorldRenderEnvironment,
+        halfSize: Float,
     ) {
         val left = env.camera.leftVector()
         val up = env.camera.upVector()
 
         for (index in 0 until size) {
-            emitPoint(pose, index, now, globalAlpha, darkColor, brightColor, left, up)
+            emitPoint(pose, index, now, globalAlpha, darkColor, brightColor, left, up, halfSize)
         }
     }
 
@@ -245,6 +244,7 @@ class FragParticles(private val capacity: Int) {
         brightColor: Color4b,
         left: Vector3fc,
         up: Vector3fc,
+        halfSize: Float,
     ) {
         val base = index * STRIDE
         val progress = age(index, now)
@@ -257,7 +257,7 @@ class FragParticles(private val capacity: Int) {
         val y = data[base + OFFSET_SPAWN_Y] + data[base + OFFSET_RISE] * progress
         val z = data[base + OFFSET_SPAWN_Z] + cos(yaw) * distance
 
-        val s = POINT_HALF_SIZE
+        val s = halfSize
         addVertex(pose, x - left.x() * s - up.x() * s, y - left.y() * s - up.y() * s, z - left.z() * s - up.z() * s)
             .setColor(argb)
         addVertex(pose, x + left.x() * s - up.x() * s, y + left.y() * s - up.y() * s, z + left.z() * s - up.z() * s)
@@ -285,10 +285,20 @@ class FragParticles(private val capacity: Int) {
     ): Int {
         // 0 -> 1 -> 0 over the lifetime, with a sharper attack than release.
         val wave = (if (progress > 0.5f) 1f - progress else progress) * 2f
-        val alpha = (min(wave * FADE_IN_SHARPNESS, 1f) * (1f - progress)).coerceIn(0f, 1f) * globalAlpha
+        val fade = (min(wave * FADE_IN_SHARPNESS, 1f) * (1f - progress)).coerceIn(0f, 1f) * globalAlpha
 
-        val color = darkColor.interpolateTo(brightColor, data[base + OFFSET_RANDOM].toDouble())
-        return color.with(a = (color.a * alpha).toInt().coerceIn(0, 255)).argb
+        // Packed straight into an ARGB int rather than through Color4b.interpolateTo().with():
+        // Color4b is an ordinary data class, so that pair of calls allocated two objects per
+        // particle per frame, and one frag spawns thousands of particles.
+        val t = data[base + OFFSET_RANDOM]
+        val a = (lerpChannel(darkColor.a, brightColor.a, t) * fade).toInt().coerceIn(0, 255)
+        val r = lerpChannel(darkColor.r, brightColor.r, t).toInt().coerceIn(0, 255)
+        val g = lerpChannel(darkColor.g, brightColor.g, t).toInt().coerceIn(0, 255)
+        val b = lerpChannel(darkColor.b, brightColor.b, t).toInt().coerceIn(0, 255)
+
+        return (a shl 24) or (r shl 16) or (g shl 8) or b
     }
+
+    private fun lerpChannel(from: Int, to: Int, t: Float): Float = from + (to - from) * t
 
 }

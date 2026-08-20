@@ -39,6 +39,7 @@ import net.ccbluex.liquidbounce.render.drawRoundedRect
 import net.ccbluex.liquidbounce.render.drawTexQuad
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.utils.client.mc
+import net.ccbluex.liquidbounce.utils.kotlin.getOrPutNullable
 import net.ccbluex.liquidbounce.utils.render.asTexture
 import net.ccbluex.liquidbounce.utils.render.readNativeImage
 import net.fabricmc.loader.api.FabricLoader
@@ -102,6 +103,10 @@ internal class HellhitMultiplayerScreen : HellhitScreen("Multiplayer") {
 
     override fun init() {
         super.init()
+        // Drop only the negative entries, so a favicon that arrives with this ping round is picked
+        // up. Successful entries stay: their DynamicTexture is owned by this cache and nothing
+        // would close it if we dropped the reference.
+        icons.entries.removeIf { it.value == null }
         ActiveServerList.pingThemAll()
     }
 
@@ -111,7 +116,7 @@ internal class HellhitMultiplayerScreen : HellhitScreen("Multiplayer") {
 
     private fun iconOf(server: ServerData): TextureSetup? {
         val bytes = server.iconBytes ?: return null
-        return icons.getOrPut(server.ip) {
+        return icons.getOrPutNullable(server.ip) {
             runCatching {
                 val image = ByteArrayInputStream(bytes).readNativeImage()
                 val texture = image.asTexture { "HellhitServer-${server.ip}" }

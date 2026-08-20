@@ -23,6 +23,7 @@ import net.ccbluex.liquidbounce.test.MinecraftBootstrap
 import net.minecraft.world.level.block.Blocks
 import net.minecraft.world.level.block.state.BlockState
 import net.minecraft.world.level.block.state.properties.BlockStateProperties
+import net.minecraft.world.level.block.state.properties.Half
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -179,10 +180,21 @@ class NavBlockClassTest {
     }
 
     @Test
-    fun `an open trapdoor is passable and a closed one is not`() {
-        val trapdoor = Blocks.OAK_TRAPDOOR.defaultBlockState()
+    fun `a closed trapdoor is a floor, not a wall`() {
+        val trapdoor = Blocks.OAK_TRAPDOOR.defaultBlockState().setValue(BlockStateProperties.OPEN, false)
+        val bottom = trapdoor.setValue(BlockStateProperties.HALF, Half.BOTTOM)
+        val top = trapdoor.setValue(BlockStateProperties.HALF, Half.TOP)
 
-        assertFalse(NavBlockClass.isPassable(navClassOf(trapdoor.setValue(BlockStateProperties.OPEN, false))))
+        // The bottom half is three inches of platform lying on the floor: you walk over it exactly
+        // as you walk over a carpet. Calling it door-like made every trapdoor floor a hole the
+        // search could neither cross nor stand on.
+        assertEquals(NavBlockClass.CARPET_LIKE, navClassOf(bottom))
+        assertTrue(NavBlockClass.isPassable(navClassOf(bottom)))
+
+        // The top half is a lid hung at the ceiling of its own cell — walked on from above.
+        assertFalse(NavBlockClass.isPassable(navClassOf(top)))
+        assertTrue(NavBlockClass.isStandable(navClassOf(top)))
+
         assertTrue(NavBlockClass.isPassable(navClassOf(trapdoor.setValue(BlockStateProperties.OPEN, true))))
     }
 
@@ -192,6 +204,41 @@ class NavBlockClassTest {
         assertEquals(NavBlockClass.BLOCKING_TALL, navClassOf(Blocks.COBBLESTONE_WALL.defaultBlockState()))
         assertEquals(NavBlockClass.BLOCKING_TALL, navClassOf(Blocks.OAK_FENCE_GATE.defaultBlockState()))
         assertFalse(NavBlockClass.isPassable(NavBlockClass.BLOCKING_TALL))
+
+        // And nothing may be planned on top of one: the surface is a block and a half up, while a
+        // jump reaches a block and a quarter. A lattice node sits one block above its support, so
+        // "standable" here means proposing a step no body can make.
+        assertFalse(
+            NavBlockClass.isStandable(NavBlockClass.BLOCKING_TALL),
+            "a fence top is out of jumping reach and must not be a place to stand",
+        )
+    }
+
+    @Test
+    fun `an open fence gate is a doorway`() {
+        val gate = Blocks.OAK_FENCE_GATE.defaultBlockState()
+
+        assertEquals(NavBlockClass.BLOCKING_TALL, navClassOf(gate.setValue(BlockStateProperties.OPEN, false)))
+        assertTrue(
+            NavBlockClass.isPassable(navClassOf(gate.setValue(BlockStateProperties.OPEN, true))),
+            "an open gate has no collision at all; treating it as a wall seals every fenced field",
+        )
+    }
+
+    @Test
+    fun `waterlogged blocks keep the shape they have`() {
+        val slab = Blocks.STONE_SLAB.defaultBlockState().setValue(BlockStateProperties.WATERLOGGED, true)
+        val fence = Blocks.OAK_FENCE.defaultBlockState().setValue(BlockStateProperties.WATERLOGGED, true)
+
+        // A waterlogged state carries a full water fluid state while keeping every bit of its
+        // collision. Answering WATER for it made solid geometry passable and — worse — fall-breaking,
+        // so a waterlogged slab at the bottom of a shaft was planned as a free dive.
+        assertEquals(NavBlockClass.SOLID_TOP_HALF, navClassOf(slab))
+        assertFalse(NavBlockClass.breaksFall(navClassOf(slab)))
+        assertEquals(NavBlockClass.BLOCKING_TALL, navClassOf(fence))
+
+        // Water itself is of course still water.
+        assertEquals(NavBlockClass.WATER, navClassOf(Blocks.WATER.defaultBlockState()))
     }
 
     @Test

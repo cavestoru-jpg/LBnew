@@ -58,6 +58,15 @@ data class AimSequence(
     val targetFraction: Float
         get() = if (ticks.isEmpty()) 0f else ticks.count { it.hasTarget }.toFloat() / ticks.size
 
+    /**
+     * A stable fingerprint of this sequence as it sits on disk, stored in a trained model's
+     * metadata so the exact train/hold-out membership can be reproduced later. Timestamp alone is
+     * millisecond-unique in practice (sequences close at tick granularity); the length is folded
+     * in as cheap insurance. This only has to distinguish sequences *within one profile*.
+     */
+    val identity: Long
+        get() = timestamp * 31 + ticks.size
+
     companion object {
         /**
          * Bump whenever [AimTick] or the recording convention changes in a way that makes older
@@ -96,19 +105,28 @@ data class AimSequence(
             val sequences: List<AimSequence>,
             /** Recorded by a build whose schema differs — older *or* newer. */
             val wrongVersion: Int,
-            val tooShort: Int
+            val tooShort: Int,
+            /** Files that could not be parsed at all — a crash mid-write leaves one behind. */
+            val unreadableFiles: Int
         )
 
         fun parseDetailed(profile: String): ParseResult {
             val folder = folderOf(profile)
             if (!folder.isDirectory) {
-                return ParseResult(emptyList(), 0, 0)
+                return ParseResult(emptyList(), 0, 0, 0)
             }
 
+            var unreadable = 0
             val all = folder.listFiles { file -> file.isFile && file.extension == "json" }
                 ?.sortedBy { it.name }
                 ?.flatMap { file ->
-                    runCatching { file.readJson<List<AimSequence>>() }.getOrDefault(emptyList())
+                    // Counted rather than swallowed: a file corrupted by a crash mid-write would
+                    // otherwise vanish from every statistic without a trace.
+                    runCatching { file.readJson<List<AimSequence>>() }
+                        .getOrElse {
+                            unreadable++
+                            emptyList()
+                        }
                 }
                 ?: emptyList()
 
@@ -116,7 +134,8 @@ data class AimSequence(
             return ParseResult(
                 sequences = current.filter { it.ticks.size >= MIN_LENGTH },
                 wrongVersion = all.size - current.size,
-                tooShort = current.count { it.ticks.size < MIN_LENGTH }
+                tooShort = current.count { it.ticks.size < MIN_LENGTH },
+                unreadableFiles = unreadable
             )
         }
 

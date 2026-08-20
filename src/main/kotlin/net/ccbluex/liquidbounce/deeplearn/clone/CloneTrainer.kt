@@ -19,7 +19,10 @@
 package net.ccbluex.liquidbounce.deeplearn.clone
 
 import ai.djl.Model
+import ai.djl.engine.Engine
+import ai.djl.ndarray.NDArray
 import ai.djl.ndarray.NDManager
+import ai.djl.ndarray.index.NDIndex
 import ai.djl.ndarray.types.Shape
 import ai.djl.training.DefaultTrainingConfig
 import ai.djl.training.Trainer
@@ -83,13 +86,15 @@ object CloneTrainer {
     private const val IMPROVE_LEARNING_RATE = 1e-4f
 
     /**
-     * Standard deviation of the noise mixed into the previous-action features, as a fraction of
-     * their own spread, ramping to this over training.
+     * Standard deviation of the Gaussian noise mixed into the previous-action channels of every
+     * training batch, in standardized units — see [perturbPreviousActions].
      *
      * At inference the model is fed its own sampled history, which is never exactly what a human
      * would have done; trained purely on ground truth it would drift the first time its own step
      * differed slightly. Perturbing that channel during training is the cheap half of scheduled
-     * sampling — it buys the robustness without unrolling the graph tick by tick.
+     * sampling — it buys the robustness without unrolling the graph tick by tick. Fresh per batch:
+     * an earlier version wrote the noise into the dataset once, so every epoch saw the *same*
+     * offset on the same window — a fixed bias the network memorises rather than an augmentation.
      */
     private const val ACTION_NOISE = 0.15f
 
@@ -164,6 +169,16 @@ object CloneTrainer {
                     "schema — this client expects v${AimSequence.VERSION}."
             )
         }
+        if (parsed.unreadableFiles > 0) {
+            progress.onMessage(
+                "Could not read ${parsed.unreadableFiles} file(s) in the profile — likely a crash " +
+                    "mid-write. Whatever they held is not part of this training run."
+            )
+        }
+
+        // The engine RNG drives the weight initialisation (and the batch noise below); without
+        // this the recorded seed reproduced the data split but not the model.
+        Engine.getInstance().setRandomSeed(seed.toInt())
 
         val random = Random(seed)
         val split = split(sequences, seed)
@@ -188,9 +203,9 @@ object CloneTrainer {
 
         // Continuing a model keeps its buckets instead of refitting them: the weights *are* half the
         // objective, and a recording that has grown since would otherwise silently move the target
-        // the second run is aiming at.
-        val weighting = continueFrom?.let { ModelMetadata.load(it)?.tickWeights() }
-            ?: CloneTickWeights.fit(trainTensors)
+        // the second run is aiming at. The same holds for which ticks are scored at all.
+        val previous = continueFrom?.let { ModelMetadata.load(it) }
+        val weighting = previous?.tickWeights() ?: CloneTickWeights.fit(trainTensors)
         val heaviest = weighting.heaviest
         val disengaged = weighting.weights.lastIndex
         progress.onMessage(
@@ -202,6 +217,14 @@ object CloneTrainer {
                 weighting.describe(disengaged),
                 weighting.weights[disengaged]
             )
+        )
+
+        val disengagement = previous?.disengagement() ?: CloneDisengagement()
+        val trainMarks = disengagement.markAll(trainTensors)
+        progress.onMessage(
+            ("%.1f%% of the training ticks sit in a stretch where the player had stopped fighting " +
+                "— turned away, idle, walking off with a target still in range. Counting them %.2fx.")
+                .format(trainMarks.share * 100f, disengagement.weight)
         )
 
         val parameters = CloneNet.parameterCount(hidden, layers)
@@ -217,19 +240,21 @@ object CloneTrainer {
 
         val trainWindows = buildWindows(
             tensors = trainTensors,
+            marks = trainMarks,
             normalization = normalization,
             weighting = weighting,
             stride = stride,
-            random = random,
-            noise = true
+            random = random
         )
         val validationWindows = buildWindows(
             tensors = validationTensors,
+            // Held out under the same objective. A validation loss that scored the disengaged
+            // stretches training refused to learn would not be measuring the same thing.
+            marks = disengagement.markAll(validationTensors),
             normalization = normalization,
             weighting = weighting,
             stride = stride,
-            random = random,
-            noise = false
+            random = random
         )
 
         if (trainWindows.count == 0) {
@@ -256,78 +281,86 @@ object CloneTrainer {
         var bestEpoch = 0
         val checkpoint = Files.createTempDirectory("clone-checkpoint")
 
-        NDManager.newBaseManager().use { manager ->
-            val trainSet = trainWindows.toDataset(manager)
-            val validationSet = validationWindows.takeIf { it.count > 0 }?.toDataset(manager)
+        // The finally is what keeps an engine error mid-epoch from leaving checkpoint folders
+        // behind in the temp directory for every failed run.
+        try {
+            NDManager.newBaseManager().use { manager ->
+                val trainSet = trainWindows.toDataset(manager)
+                val validationSet = validationWindows.takeIf { it.count > 0 }?.toDataset(manager)
 
-            val steps = max(1, epochs * ((trainWindows.count + BATCH - 1) / BATCH))
-            val baseRate = if (continueFrom == null) BASE_LEARNING_RATE else IMPROVE_LEARNING_RATE
-            val config = DefaultTrainingConfig(CloneLoss(attackWeight))
-                .optInitializer(XavierInitializer(), "weight")
-                .optOptimizer(
-                    Adam.builder()
-                        .optLearningRateTracker(
-                            Tracker.cosine()
-                                .setBaseValue(baseRate)
-                                .optFinalValue(FINAL_LEARNING_RATE)
-                                .setMaxUpdates(steps)
-                                .build()
-                        )
-                        .build()
-                )
-
-            model.newTrainer(config).use { trainer ->
-                trainer.initialize(Shape(BATCH.toLong(), WINDOW.toLong(), FEATURES.toLong()))
-
-                // Overwrite one checkpoint rather than accumulating numbered ones: DJL derives the
-                // file's epoch from what is already in the folder unless this property pins it.
-                model.setProperty("Epoch", "0")
-
-                for (epoch in 1..epochs) {
-                    trainLoss = runEpoch(trainer, trainSet, epoch, epochs, progress)
-                    validationLoss = validationSet?.let { evaluate(trainer, it) } ?: Float.NaN
-
-                    // The last epoch is rarely the best one. Training loss keeps falling long past
-                    // the point where the model stops learning the behaviour and starts learning
-                    // the particular windows it was shown; only the held-out loss can tell those
-                    // apart, so the weights that scored best on it are the ones worth keeping.
-                    if (validationLoss.isFinite() && validationLoss < bestValidation) {
-                        bestValidation = validationLoss
-                        bestTrain = trainLoss
-                        bestEpoch = epoch
-                        model.save(checkpoint, CloneModel.PARAMETER_PREFIX)
-                    }
-
-                    progress.onMessage(
-                        "Epoch %d/%d — train %.4f, validation %s%s".format(
-                            epoch,
-                            epochs,
-                            trainLoss,
-                            if (validationLoss.isNaN()) "n/a" else "%.4f".format(validationLoss),
-                            if (bestEpoch == epoch) "  <- best" else ""
-                        )
+                val steps = max(1, epochs * ((trainWindows.count + BATCH - 1) / BATCH))
+                val baseRate = if (continueFrom == null) BASE_LEARNING_RATE else IMPROVE_LEARNING_RATE
+                val config = DefaultTrainingConfig(CloneLoss(attackWeight))
+                    .optInitializer(XavierInitializer(), "weight")
+                    .optOptimizer(
+                        Adam.builder()
+                            .optLearningRateTracker(
+                                Tracker.cosine()
+                                    .setBaseValue(baseRate)
+                                    .optFinalValue(FINAL_LEARNING_RATE)
+                                    .setMaxUpdates(steps)
+                                    .build()
+                            )
+                            .build()
                     )
+
+                model.newTrainer(config).use { trainer ->
+                    trainer.initialize(Shape(BATCH.toLong(), WINDOW.toLong(), FEATURES.toLong()))
+
+                    // Overwrite one checkpoint rather than accumulating numbered ones: DJL derives
+                    // the file's epoch from what is already in the folder unless this property
+                    // pins it.
+                    model.setProperty("Epoch", "0")
+
+                    for (epoch in 1..epochs) {
+                        trainLoss = runEpoch(trainer, trainSet, epoch, epochs, progress)
+                        validationLoss = validationSet?.let { evaluate(trainer, it) } ?: Float.NaN
+
+                        // The last epoch is rarely the best one. Training loss keeps falling long
+                        // past the point where the model stops learning the behaviour and starts
+                        // learning the particular windows it was shown; only the held-out loss can
+                        // tell those apart, so the weights that scored best on it are kept.
+                        if (validationLoss.isFinite() && validationLoss < bestValidation) {
+                            bestValidation = validationLoss
+                            bestTrain = trainLoss
+                            bestEpoch = epoch
+                            model.save(checkpoint, CloneModel.PARAMETER_PREFIX)
+                        }
+
+                        progress.onMessage(
+                            "Epoch %d/%d — train %.4f, validation %s%s".format(
+                                epoch,
+                                epochs,
+                                trainLoss,
+                                if (validationLoss.isNaN()) "n/a" else "%.4f".format(validationLoss),
+                                if (bestEpoch == epoch) "  <- best" else ""
+                            )
+                        )
+                    }
                 }
             }
-        }
 
-        // Roll back to the best epoch. Nothing to roll back to when there was no validation data —
-        // then the last epoch is all there is, and the user is told the choice was not made.
-        if (bestEpoch in 1 until epochs) {
-            runCatching { model.load(checkpoint, CloneModel.PARAMETER_PREFIX) }
-                .onSuccess {
-                    trainLoss = bestTrain
-                    validationLoss = bestValidation
-                    progress.onMessage(
-                        "Kept epoch %d (validation %.4f) — later epochs were fitting the recording"
-                            .format(bestEpoch, bestValidation)
-                    )
-                }
-                .onFailure {
-                    progress.onMessage("Could not restore the best epoch, keeping the last one")
-                }
-        } else if (bestEpoch == epochs) {
-            progress.onMessage("Validation was still improving at the last epoch — try more")
+            // Roll back to the best epoch. Nothing to roll back to when there was no validation
+            // data — then the last epoch is all there is, and the user is told the choice was not
+            // made.
+            if (bestEpoch in 1 until epochs) {
+                runCatching { model.load(checkpoint, CloneModel.PARAMETER_PREFIX) }
+                    .onSuccess {
+                        trainLoss = bestTrain
+                        validationLoss = bestValidation
+                        progress.onMessage(
+                            "Kept epoch %d (validation %.4f) — later epochs were fitting the recording"
+                                .format(bestEpoch, bestValidation)
+                        )
+                    }
+                    .onFailure {
+                        progress.onMessage("Could not restore the best epoch, keeping the last one")
+                    }
+            } else if (bestEpoch == epochs) {
+                progress.onMessage("Validation was still improving at the last epoch — try more")
+            }
+        } finally {
+            checkpoint.toFile().deleteRecursively()
         }
 
         if (!trainLoss.isFinite()) {
@@ -343,7 +376,6 @@ object CloneTrainer {
         folder.mkdirs()
         model.save(folder.toPath(), CloneModel.PARAMETER_PREFIX)
         model.close()
-        checkpoint.toFile().deleteRecursively()
 
         val metadata = ModelMetadata(
             schemaVersion = FeatureSchema.VERSION,
@@ -380,9 +412,17 @@ object CloneTrainer {
                     }
                 }
             },
-            approachSpeed = approachSpeed(trainTensors),
+            approachSpeed = approachSpeed(trainTensors, trainMarks),
             errorBucketEdges = weighting.edges,
             errorBucketWeights = weighting.weights,
+            disengageOpenDegrees = disengagement.openDegrees,
+            disengageMinTicks = disengagement.minTicks,
+            disengageMaxMeanStep = disengagement.maxMeanStep,
+            disengageRescueStep = disengagement.rescueStep,
+            disengageWeight = disengagement.weight,
+            splitMode = split.mode,
+            trainKeys = split.trainKeys,
+            validationKeys = split.validationKeys,
             seed = seed,
             createdAt = System.currentTimeMillis()
         )
@@ -412,6 +452,8 @@ object CloneTrainer {
         var batches = 0
 
         for (batch in trainer.iterateDataset(dataset)) {
+            perturbPreviousActions(batch.data[0])
+
             trainer.newGradientCollector().use { collector ->
                 val predictions = trainer.forward(batch.data, batch.labels)
                 val loss = trainer.loss.evaluate(batch.labels, predictions)
@@ -428,6 +470,29 @@ object CloneTrainer {
         }
 
         return if (batches == 0) Float.NaN else (total / batches).toFloat()
+    }
+
+    /**
+     * Adds fresh Gaussian noise to the previous-action channels of one training batch, in place.
+     *
+     * The batch is a gathered copy of the dataset rows, so this never touches the dataset itself —
+     * every epoch draws new noise on the same windows, which is what makes it an augmentation
+     * rather than a memorisable offset. The channels are standardized by this point, so
+     * [ACTION_NOISE] means the same fraction of the column's real spread on every profile — the
+     * failure of the old in-dataset version, where a column kept at its raw degree scale by
+     * `MIN_INFORMATIVE_STD` got noise sized for a standardized one. Validation batches go through
+     * [evaluate], which does not call this: the held-out loss measures the model, not its diet.
+     */
+    private fun perturbPreviousActions(features: NDArray) {
+        val shape = features.shape
+        val noise = features.manager.randomNormal(
+            0f,
+            ACTION_NOISE,
+            Shape(shape[0], shape[1], (F_PREV_DY - F_PREV_DX + 1).toLong()),
+            features.dataType
+        )
+        val index = NDIndex(":, :, $F_PREV_DX:${F_PREV_DY + 1}")
+        features.set(index, features.get(index).add(noise))
     }
 
     private fun evaluate(trainer: Trainer, dataset: ArrayDataset): Float {
@@ -470,9 +535,12 @@ object CloneTrainer {
     /**
      * Splits a profile into training and held-out data.
      *
-     * Deterministic in [seed] so evaluation can reproduce exactly the same held-out set from the
-     * seed recorded in the metadata — otherwise it would silently score the model on data it was
-     * trained on, which always looks excellent.
+     * Deterministic in [seed], but determinism only reproduces the split over the *exact same*
+     * file set — which is why the split's membership is also recorded as sequence fingerprints
+     * ([Split.trainKeys]/[Split.validationKeys]) and stored in the model's metadata. Evaluation
+     * rebuilds the hold-out from those through [holdoutFor]; re-running the seeded split over a
+     * profile that has been recorded into since silently shuffles trained sequences into the
+     * "hold-out", and a score on training data always looks excellent.
      *
      * With enough sequences the split is by whole sequence. With only a handful — one long
      * uninterrupted recording is the normal first case — holding a whole sequence out would cost
@@ -483,17 +551,27 @@ object CloneTrainer {
     fun split(sequences: List<AimSequence>, seed: Long): Split {
         val shuffled = sequences.shuffled(Random(seed))
         if (shuffled.isEmpty()) {
-            return Split(emptyList(), emptyList())
+            return Split(emptyList(), emptyList(), ModelMetadata.SPLIT_WHOLE, LongArray(0), LongArray(0))
         }
 
         if (shuffled.size >= MIN_SEQUENCES_TO_SPLIT_WHOLE) {
             val count = max(MIN_VALIDATION_SEQUENCES, (shuffled.size * VALIDATION_FRACTION).toInt())
                 .coerceAtMost(shuffled.size - 1)
-            return Split(shuffled.drop(count), shuffled.take(count))
+            val validation = shuffled.take(count)
+            val train = shuffled.drop(count)
+            return Split(
+                train = train,
+                validation = validation,
+                mode = ModelMetadata.SPLIT_WHOLE,
+                trainKeys = LongArray(train.size) { train[it].identity },
+                validationKeys = LongArray(validation.size) { validation[it].identity }
+            )
         }
 
         val train = mutableListOf<AimSequence>()
         val validation = mutableListOf<AimSequence>()
+        val trainKeys = mutableListOf<Long>()
+        val validationKeys = mutableListOf<Long>()
 
         for (sequence in shuffled) {
             val ticks = sequence.ticks
@@ -502,32 +580,111 @@ object CloneTrainer {
             // Both halves have to be able to hold at least one window, or the cut buys nothing.
             if (holdout < WINDOW || ticks.size - holdout < WINDOW) {
                 train.add(sequence)
+                trainKeys.add(sequence.identity)
                 continue
             }
 
             val cut = ticks.size - holdout
             train.add(sequence.copy(ticks = ticks.subList(0, cut).toList()))
             validation.add(sequence.copy(ticks = ticks.subList(cut, ticks.size).toList()))
+            // The *original* sequence's fingerprint: that is what sits on disk at eval time, and
+            // the tail can be re-carved from it deterministically — see [tailOf].
+            validationKeys.add(sequence.identity)
         }
 
-        return Split(train, validation)
+        return Split(
+            train = train,
+            validation = validation,
+            mode = ModelMetadata.SPLIT_TAIL,
+            trainKeys = trainKeys.toLongArray(),
+            validationKeys = validationKeys.toLongArray()
+        )
     }
 
-    class Split(val train: List<AimSequence>, val validation: List<AimSequence>)
+    class Split(
+        val train: List<AimSequence>,
+        val validation: List<AimSequence>,
+        /** [ModelMetadata.SPLIT_WHOLE] or [ModelMetadata.SPLIT_TAIL]. */
+        val mode: String,
+        val trainKeys: LongArray,
+        val validationKeys: LongArray
+    )
 
+    /** The deterministic tail [split] holds out of [sequence] in [ModelMetadata.SPLIT_TAIL] mode. */
+    private fun tailOf(sequence: AimSequence): AimSequence {
+        val holdout = (sequence.ticks.size * VALIDATION_FRACTION).toInt()
+        val cut = sequence.ticks.size - holdout
+        return sequence.copy(ticks = sequence.ticks.subList(cut, sequence.ticks.size).toList())
+    }
+
+    /**
+     * What the model described by [metadata] may honestly be scored or calibrated on, out of the
+     * profile as it exists *now*.
+     *
+     * Membership comes from the fingerprints stored at training time, so a profile that has grown
+     * since cannot leak trained sequences into the hold-out. Sequences recorded after training are
+     * included — the model has never seen them, which makes them the best held-out data there is —
+     * and counted separately so the caller can say so. Returns `null` for a model whose metadata
+     * predates the stored split, which the caller answers with the legacy seed-split plus a
+     * warning.
+     */
+    fun holdoutFor(sequences: List<AimSequence>, metadata: ModelMetadata): HoldoutSelection? {
+        val validationKeys = metadata.validationKeys ?: return null
+        val trainKeys = metadata.trainKeys ?: return null
+        val tail = metadata.splitMode == ModelMetadata.SPLIT_TAIL
+
+        val validation = validationKeys.toHashSet()
+        val train = trainKeys.toHashSet()
+
+        val holdout = mutableListOf<AimSequence>()
+        val present = HashSet<Long>(sequences.size)
+        var unseen = 0
+
+        for (sequence in sequences) {
+            val id = sequence.identity
+            present.add(id)
+            when {
+                id in validation -> holdout.add(if (tail) tailOf(sequence) else sequence)
+                id in train -> Unit
+                else -> {
+                    holdout.add(sequence)
+                    unseen++
+                }
+            }
+        }
+
+        return HoldoutSelection(
+            sequences = holdout,
+            unseen = unseen,
+            missing = validation.count { it !in present } + train.count { it !in present }
+        )
+    }
+
+    class HoldoutSelection(
+        val sequences: List<AimSequence>,
+        /** Sequences recorded after training — never seen by the model, fair and said so. */
+        val unseen: Int,
+        /** Training-time sequences whose files are no longer on disk. */
+        val missing: Int
+    )
+
+    /** One training window: the sequence it is cut from, where it starts, and that sequence's marks. */
+    private class Slice(val tensor: SequenceTensor, val disengaged: FloatArray, val start: Int)
+
+    @Suppress("LongParameterList")
     private fun buildWindows(
         tensors: List<SequenceTensor>,
+        marks: CloneDisengagement.Marks,
         normalization: FeatureSchema.Normalization,
         weighting: CloneTickWeights,
         stride: Int,
-        random: Random,
-        noise: Boolean
+        random: Random
     ): WindowSet {
-        val starts = mutableListOf<Pair<SequenceTensor, Int>>()
-        for (tensor in tensors) {
+        val starts = mutableListOf<Slice>()
+        for ((index, tensor) in tensors.withIndex()) {
             var start = 0
             while (start + WINDOW <= tensor.rowCount) {
-                starts.add(tensor to start)
+                starts.add(Slice(tensor, marks.perTick[index], start))
                 start += stride
             }
         }
@@ -540,8 +697,9 @@ object CloneTrainer {
         val labels = FloatArray(count * WINDOW * LABELS)
         val weight = FloatArray(count * WINDOW)
 
-        for ((window, entry) in selected.withIndex()) {
-            val (tensor, start) = entry
+        for ((window, slice) in selected.withIndex()) {
+            val tensor = slice.tensor
+            val start = slice.start
 
             for (t in 0 until WINDOW) {
                 val source = start + t
@@ -556,13 +714,10 @@ object CloneTrainer {
                 )
                 normalization.applyFeatures(features, featureOffset)
 
-                // No perturbation of the previous-action channel. It was written into the tensor
-                // once, before the first epoch, so every epoch saw the *same* offset on the same
-                // window — a fixed bias the network memorises rather than the stochastic
-                // augmentation it was meant to be. Worse, "15% of the spread" only holds when the
-                // column was divided by its spread, and a column under MIN_INFORMATIVE_STD keeps
-                // its raw degree scale, where the same constant can swamp the signal entirely.
-                // Proper scheduled sampling belongs in the training loop, not in the dataset.
+                // No perturbation of the previous-action channel here — the dataset holds clean
+                // rows, and the training loop draws fresh noise per batch instead, see
+                // [perturbPreviousActions]. Written into the tensor once it would be the same
+                // offset every epoch: a memorisable bias, not an augmentation.
 
                 labels[labelOffset + L_DX] =
                     normalization.normalizeAction(tensor.actionRows[source * 2], 0)
@@ -579,10 +734,16 @@ object CloneTrainer {
                 //
                 // Read off the tensor, in degrees: the copy in `features` has been standardized by
                 // now, and a bucket edge in standard deviations is not an angle.
+                //
+                // The angle says what a tick is worth in principle; the second factor says whether
+                // the player was still fighting when it happened. Only the two together can tell a
+                // 150° flick from a 150° back turned, and they are as good as the same tick to
+                // anything that looks at one tick at a time.
                 weight[window * WINDOW + t] = if (t < WARMUP) {
                     0f
                 } else {
-                    weighting.weightFor(abs(tensor.featureRows[source * FEATURES + F_DELTA_YAW]))
+                    weighting.weightFor(abs(tensor.featureRows[source * FEATURES + F_DELTA_YAW])) *
+                        slice.disengaged[source]
                 }
             }
         }
@@ -659,12 +820,25 @@ object CloneTrainer {
     /**
      * Median degrees of angle closed per tick, bucketed by how far the target was. Used to answer
      * "how many ticks until this rotation lands", which callers ask before committing to an attack.
+     *
+     * Disengaged stretches are excluded through [marks]: a player idling with their back turned
+     * closes a fraction of a degree per tick, and folding those ticks in dragged the high-angle
+     * medians far below what the same player's committed turns actually cover — so the estimate
+     * said "this flick takes thirty ticks" about a hand that does it in five.
      */
-    private fun approachSpeed(tensors: List<SequenceTensor>): FloatArray {
+    private fun approachSpeed(
+        tensors: List<SequenceTensor>,
+        marks: CloneDisengagement.Marks
+    ): FloatArray {
         val buckets = List(ModelMetadata.APPROACH_BUCKETS) { mutableListOf<Float>() }
 
-        for (tensor in tensors) {
+        for ((index, tensor) in tensors.withIndex()) {
+            val engaged = marks.perTick[index]
             for (i in 0 until tensor.rowCount - 1) {
+                if (engaged[i] < 1f || engaged[i + 1] < 1f) {
+                    continue
+                }
+
                 val angle = tensor.targetAngle[i]
                 val next = tensor.targetAngle[i + 1]
                 if (angle < 0f || next < 0f) {
@@ -694,12 +868,4 @@ object CloneTrainer {
     }
 
     const val DEFAULT_SEED = 0x1BADB002L
-
-    private fun Random.nextGaussianFloat(): Float {
-        // Box-Muller; kotlin.random has no Gaussian and pulling in java.util.Random here would
-        // mean a second, separately seeded stream.
-        val u1 = nextDouble().coerceAtLeast(1e-9)
-        val u2 = nextDouble()
-        return (Math.sqrt(-2.0 * Math.log(u1)) * Math.cos(2.0 * Math.PI * u2)).toFloat()
-    }
 }

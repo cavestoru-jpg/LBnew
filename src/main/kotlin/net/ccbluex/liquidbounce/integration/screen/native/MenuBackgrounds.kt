@@ -25,6 +25,7 @@ import net.ccbluex.liquidbounce.integration.screen.native.ui.HellhitPalette
 import net.ccbluex.liquidbounce.render.drawQuad
 import net.ccbluex.liquidbounce.render.drawTexQuad
 import net.ccbluex.liquidbounce.utils.client.logger
+import net.ccbluex.liquidbounce.utils.kotlin.getOrPutNullable
 import net.ccbluex.liquidbounce.utils.render.asTexture
 import net.ccbluex.liquidbounce.utils.render.readNativeImage
 import net.minecraft.client.gui.GuiGraphicsExtractor
@@ -39,7 +40,7 @@ internal object MenuBackgrounds {
 
     private val setups = HashMap<String, TextureSetup?>()
 
-    fun get(name: String): TextureSetup? = setups.getOrPut(name) {
+    fun get(name: String): TextureSetup? = setups.getOrPutNullable(name) {
         try {
             val image = LiquidBounce.resource("textures/hellhit/menu/$name.png").readNativeImage()
             val texture = image.asTexture { "HellhitMenu-$name" }

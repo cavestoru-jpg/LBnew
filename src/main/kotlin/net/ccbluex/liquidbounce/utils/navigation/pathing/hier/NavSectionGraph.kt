@@ -23,6 +23,7 @@ import it.unimi.dsi.fastutil.longs.Long2DoubleOpenHashMap
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet
 import net.ccbluex.liquidbounce.utils.navigation.pathing.cost.NavCaps
+import net.ccbluex.liquidbounce.utils.navigation.pathing.cost.NavTiming
 import net.ccbluex.liquidbounce.utils.navigation.pathing.hier.NavSectionComponents.Companion.EDGE
 import net.ccbluex.liquidbounce.utils.navigation.pathing.hier.NavSectionComponents.Companion.NONE
 import net.ccbluex.liquidbounce.utils.navigation.pathing.plan.NavBlockSource
@@ -82,6 +83,33 @@ object NavSectionGraph {
     /** Sections currently held, for the debug overlay. */
     val cachedSections: Int get() = sections.size
 
+    /**
+     * What the cached pockets were flooded for.
+     *
+     * A pocket is "everywhere a *this* body can stand", so the same section has different pockets
+     * for a player who may swim and one who may not, and different ones again for a horse that does
+     * not fit where a player does. Keyed by position alone, a cache filled under one profile was
+     * handed to the next: turning Swim on left every lake still marked impassable, and the corridor
+     * kept routing round water the search was perfectly happy to cross.
+     */
+    @Volatile
+    private var cachedFor: Int = 0
+
+    /** The parts of a capability snapshot that change which cells count as standing room. */
+    private fun fingerprintOf(caps: NavCaps): Int {
+        var hash = if (caps.allowSwim) 1 else 0
+        hash = 31 * hash + caps.bodyColumnRadius
+        hash = 31 * hash + caps.bodyHeightBlocks
+        return hash
+    }
+
+    private fun forgetIfBuiltForAnotherBody(caps: NavCaps) {
+        val fingerprint = fingerprintOf(caps)
+        if (fingerprint == cachedFor) return
+        cachedFor = fingerprint
+        sections.clear()
+    }
+
     private fun componentsAt(source: NavBlockSource, sx: Int, sy: Int, sz: Int, caps: NavCaps): NavSectionComponents? =
         sections.computeIfAbsent(sectionKey(sx, sy, sz)) {
             Entry(NavSectionComponents.of(source, sx, sy, sz, caps))
@@ -108,6 +136,8 @@ object NavSectionGraph {
         maxExpansions: Int = DEFAULT_MAX_EXPANSIONS,
         timeoutNanos: Long = DEFAULT_TIMEOUT_NANOS,
     ): NavCorridor? {
+        forgetIfBuiltForAnotherBody(caps)
+
         val deadline = System.nanoTime() + timeoutNanos
         val start = nodeAt(source, from, caps) ?: return null
         val goal = nodeAt(source, to, caps) ?: return null
@@ -290,7 +320,12 @@ object NavSectionGraph {
         }
         points.add(to)
 
-        return NavCorridor(points, caps.minCostPerBlock)
+        // Priced in walking ticks, deliberately, and not in the ticks of whatever is carrying the
+        // player. GuidedGoal compares this against the wrapped goal's own estimate, which is always
+        // in walking ticks, and NavSearch then scales the result once for the mount. Building the
+        // corridor in mount ticks meant that scale was applied to it twice, so the guidance faded
+        // out exactly where it is worth most — on the long routes a horse is ridden for.
+        return NavCorridor(points, NavTiming.MIN_COST_PER_BLOCK)
     }
 
     private fun distance(a: Long, b: Long): Double {

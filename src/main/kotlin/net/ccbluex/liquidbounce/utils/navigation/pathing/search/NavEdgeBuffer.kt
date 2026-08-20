@@ -31,23 +31,39 @@ package net.ccbluex.liquidbounce.utils.navigation.pathing.search
 class NavEdgeBuffer(capacity: Int = DEFAULT_CAPACITY) {
 
     /** Packed destination positions. */
-    val nodes = LongArray(capacity)
+    var nodes = LongArray(capacity)
+        private set
 
     /** Edge cost in ticks, parallel to [nodes]. */
-    val costs = DoubleArray(capacity)
+    var costs = DoubleArray(capacity)
+        private set
 
     /** Planner-defined move id, parallel to [nodes]. */
-    val moves = ByteArray(capacity)
+    var moves = ByteArray(capacity)
+        private set
 
     /** Number of edges written. */
     var size: Int = 0
         private set
 
-    /** True when [add] had to drop an edge because the buffer was full. */
+    /**
+     * True when [add] ran out of room and had to grow the buffer.
+     *
+     * Not a failure any more — it used to mean an edge was thrown away — but still worth watching:
+     * a planner that regularly outgrows its buffer is one whose worst case nobody has thought about
+     * lately, and the tests assert it stays false for ordinary terrain.
+     */
     var overflowed: Boolean = false
         private set
 
     val capacity: Int get() = nodes.size
+
+    private fun grow() {
+        val grown = if (nodes.isEmpty()) DEFAULT_CAPACITY else nodes.size * 2
+        nodes = nodes.copyOf(grown)
+        costs = costs.copyOf(grown)
+        moves = moves.copyOf(grown)
+    }
 
     fun clear() {
         size = 0
@@ -63,8 +79,13 @@ class NavEdgeBuffer(capacity: Int = DEFAULT_CAPACITY) {
     fun add(node: Long, cost: Double, move: Byte) {
         if (!cost.isFinite() || cost < 0.0) return
         if (size == nodes.size) {
+            // Grown rather than dropped. Nothing ever read the overflow flag, so a planner that
+            // produced more successors than would fit — a taller step-up, a longer jump, anything
+            // added later — silently lost the rest of them and the search reported the goal
+            // unreachable with no way to tell why. The buffer is one per planner and reused for
+            // every node, so this happens a handful of times at most and then never again.
             overflowed = true
-            return
+            grow()
         }
         nodes[size] = node
         costs[size] = cost

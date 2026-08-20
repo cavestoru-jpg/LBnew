@@ -55,6 +55,7 @@ import net.ccbluex.liquidbounce.render.getBoundsXYWH
 import net.ccbluex.liquidbounce.utils.client.logger
 import net.ccbluex.liquidbounce.utils.client.mc
 import net.ccbluex.liquidbounce.utils.input.InputBind
+import net.ccbluex.liquidbounce.utils.kotlin.getOrPutNullable
 import net.ccbluex.liquidbounce.utils.network.packetRegistry
 import net.ccbluex.liquidbounce.utils.render.asTexture
 import net.ccbluex.liquidbounce.utils.render.readNativeImage
@@ -180,6 +181,9 @@ class HellhitClickGuiScreen :
         const val FONT_CAP = 5.8f
         const val FONT_SET = 6.6f
         const val FONT_CTRL = 6.2f
+
+        /** Descending sizes the vector fields fall back through; see [vecFieldFont]. */
+        val VEC_FONT_STEPS = floatArrayOf(FONT_CTRL, 5.5f, 5f)
 
         const val OPEN_MS = 160f
         const val CLOSE_MS = 140f
@@ -368,7 +372,7 @@ class HellhitClickGuiScreen :
     private object Icons {
         private val setups = HashMap<String, TextureSetup?>()
 
-        fun get(name: String): TextureSetup? = setups.getOrPut(name) {
+        fun get(name: String): TextureSetup? = setups.getOrPutNullable(name) {
             try {
                 val image = LiquidBounce.resource("textures/clickgui/$name.png").readNativeImage()
                 val texture = image.asTexture { "HellhitClickGui-$name" }
@@ -2317,14 +2321,21 @@ class HellhitClickGuiScreen :
         }.getOrNull()
     }
 
+    /**
+     * Vector setting: the name on its own line, then the two or three axis fields spread across
+     * the full row width. A world coordinate is up to six digits plus a sign, which never fitted
+     * beside the name, so the fields take the whole row and the number steps down through the
+     * baked control sizes before anything is clipped.
+     */
     @Suppress("LongMethod", "CognitiveComplexMethod")
     private fun drawVecRow(
         ctx: GuiGraphicsExtractor?, value: Value<*>,
         x: Float, y: Float, w: Float,
     ): Float {
-        val h = SET_ROW_H
+        val labelH = 8f
+        val fieldH = 9f
+        val h = labelH + 1f + fieldH
         if (ctx != null && rowVisible(y, h)) {
-            val cy = y + h / 2f
             val comps: List<Float> = when (val raw = value.get()) {
                 is Vec3i -> listOf(raw.x.toFloat(), raw.y.toFloat(), raw.z.toFloat())
                 is Vec3 -> listOf(raw.x.toFloat(), raw.y.toFloat(), raw.z.toFloat())
@@ -2333,41 +2344,62 @@ class HellhitClickGuiScreen :
             }
             drawTextCentered(
                 ctx, WatermarkFont.TEXT,
-                clipText(WatermarkFont.TEXT, value.name, FONT_SET, w * 0.35f), x + 1f, cy, FONT_SET, Palette.desc,
+                clipText(WatermarkFont.TEXT, value.name, FONT_SET, w - 2f),
+                x + 1f, y + labelH / 2f, FONT_SET, Palette.desc,
             )
-            val fieldW = 17f
-            var fx = x + w - comps.size * (fieldW + 2f) + 2f - 1f
+
+            val gap = 2f
+            val count = comps.size.coerceAtLeast(1)
+            val fieldW = (w - 2f - gap * (count - 1)) / count
+            val textW = fieldW - 3f
+            val fieldTop = y + labelH + 1f
+            val cy = fieldTop + fieldH / 2f
+            val baseKey = "vec:${System.identityHashCode(value)}"
+            val displays = comps.mapIndexed { axis, comp ->
+                if (focusedFieldKey == "$baseKey:$axis") editBuffer + CARET else fmtFloat(comp)
+            }
+            // Sized off the widest component, so the three fields never disagree on font size.
+            val px = displays.minOfOrNull { vecFieldFont(it, textW) } ?: FONT_CTRL
+
+            var fx = x + 1f
             for ((axis, comp) in comps.withIndex()) {
-                val fieldKey = "vec:${System.identityHashCode(value)}:$axis"
+                val fieldKey = "$baseKey:$axis"
                 val editing = focusedFieldKey == fieldKey
-                val display = if (editing) editBuffer + CARET else fmtFloat(comp)
                 ctx.drawRoundedRect(
-                    fx, cy - 4.5f, fx + fieldW, cy + 4.5f, R_CTRL, Palette.well,
+                    fx, fieldTop, fx + fieldW, fieldTop + fieldH, R_CTRL, Palette.well,
                     if (editing) accent else Palette.hairline, 1f,
                 )
-                val text = clipText(WatermarkFont.TEXT, display, FONT_CTRL, fieldW - 3f)
-                val tw = textWidth(WatermarkFont.TEXT, text, FONT_CTRL)
+                val text = clipText(WatermarkFont.TEXT, displays[axis], px, textW)
+                val tw = textWidth(WatermarkFont.TEXT, text, px)
                 drawTextCentered(
-                    ctx, WatermarkFont.TEXT, text, fx + (fieldW - tw) / 2f, cy, FONT_CTRL,
+                    ctx, WatermarkFont.TEXT, text, fx + (fieldW - tw) / 2f, cy, px,
                     if (editing) Palette.white else Palette.textOff,
                 )
                 val axisNow = axis
                 val fxHit = fx
-                addHit(fxHit, y, fxHit + fieldW, y + h) { button ->
+                addHit(fxHit, fieldTop, fxHit + fieldW, fieldTop + fieldH) { button ->
                     if (button == 0) {
-                        beginKeyedEdit(fieldKey, fmtFloat(comp)) { text ->
-                            text.toFloatOrNull()?.let { applyVecComponent(value, axisNow, it) }
+                        beginKeyedEdit(fieldKey, fmtFloat(comp)) { input ->
+                            input.toFloatOrNull()?.let { applyVecComponent(value, axisNow, it) }
                         }
                         true
                     } else {
                         false
                     }
                 }
-                fx += fieldW + 2f
+                fx += fieldW + gap
             }
         }
         return y + h
     }
+
+    /**
+     * Largest of [VEC_FONT_STEPS] at which [text] still fits [maxW] whole. Clipping a coordinate
+     * to "-12.." destroys the value it is meant to show, so a smaller number is the lesser evil.
+     */
+    private fun vecFieldFont(text: String, maxW: Float): Float =
+        VEC_FONT_STEPS.firstOrNull { textWidth(WatermarkFont.TEXT, text, it) <= maxW }
+            ?: VEC_FONT_STEPS.last()
 
     @Suppress("UNCHECKED_CAST", "CognitiveComplexMethod")
     private fun applyVecComponent(value: Value<*>, axis: Int, v: Float) {

@@ -27,6 +27,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import net.ccbluex.liquidbounce.event.EventListener
+import net.ccbluex.liquidbounce.event.events.CancelBlockBreakingEvent
 import net.ccbluex.liquidbounce.event.events.MovementInputEvent
 import net.ccbluex.liquidbounce.event.events.SprintEvent
 import net.ccbluex.liquidbounce.event.events.WorldChangeEvent
@@ -44,6 +45,7 @@ import net.ccbluex.liquidbounce.utils.navigation.pathing.exec.ElytraExecutor
 import net.ccbluex.liquidbounce.utils.navigation.pathing.exec.GroundExecutor
 import net.ccbluex.liquidbounce.utils.navigation.pathing.exec.NavExecStatus
 import net.ccbluex.liquidbounce.utils.navigation.pathing.exec.NavExecutor
+import net.ccbluex.liquidbounce.utils.navigation.pathing.exec.NavFireworks
 import net.ccbluex.liquidbounce.utils.navigation.pathing.exec.NavPath
 import net.ccbluex.liquidbounce.utils.navigation.pathing.goal.NavGoal
 import net.ccbluex.liquidbounce.utils.navigation.pathing.hier.GuidedGoal
@@ -68,6 +70,7 @@ import net.minecraft.core.BlockPos
 import net.minecraft.world.phys.BlockHitResult
 import net.minecraft.world.phys.Vec3
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.hypot
 
 /** What the navigation service is currently doing. */
@@ -89,6 +92,9 @@ enum class NavStatus {
 
     /** No route to the goal exists from here. */
     UNREACHABLE,
+
+    /** Someone more important asked to go somewhere else, and this request is over. */
+    PREEMPTED,
 }
 
 /**
@@ -207,6 +213,15 @@ object NavService : EventListener {
     private var worldAcquired = false
 
     private var caps: NavCaps = NavCaps.TRAVEL
+
+    /**
+     * Where a fresh capability snapshot comes from, when the owner offered one.
+     *
+     * A snapshot taken at the start of a journey is a statement about an inventory that the journey
+     * itself changes: rockets get burned, blocks get placed, health gets lost. Re-reading before
+     * each search is what stops the router planning a second take-off with the fuel of an hour ago.
+     */
+    private var capsProvider: (() -> NavCaps)? = null
     private var rotations: RotationsValueGroup? = null
     private var onArrive: (() -> Unit)? = null
     private var onFailed: ((NavStatus) -> Unit)? = null
@@ -222,9 +237,34 @@ object NavService : EventListener {
     /** Ticks since the flight plan was last rebuilt against newly arrived chunks. */
     private var flightRefreshTicks = 0
 
+    /**
+     * One search at a time, whatever else is going on.
+     *
+     * The workspace — arena, heap and edge buffer — is a single instance shared by every search and
+     * is explicitly not thread-safe. Cancellation is cooperative and therefore late, so the only way
+     * to keep two searches out of it at once is to give them one thread between them. The cost is
+     * that an abandoned search delays its replacement by what is left of its 200 ms budget, and its
+     * own cancellation check cuts that short.
+     *
+     * Declared before [searchScope], which is built from it as this object initialises.
+     */
+    private val searchDispatcher = Dispatchers.Default.limitedParallelism(1)
+
     private var searchScope = newScope()
     private var searchJob: Job? = null
     private val searching = AtomicBoolean(false)
+
+    /**
+     * Which search is the current one.
+     *
+     * Bumped whenever a search is started or abandoned. A running search compares it against the
+     * value it captured and stops; a result that lands with a stale stamp is dropped rather than
+     * applied. Both halves are needed, and neither used to exist: a coroutine that never suspends
+     * ignores `cancel()` outright, so the "cancelled" search ran to completion, wrote through the
+     * one shared workspace the new search was already using, and then handed its route for the old
+     * goal to the executor for the new one.
+     */
+    private val searchGeneration = AtomicInteger(0)
 
     /** One workspace, reused by every search. This is what keeps replanning allocation-free. */
     private val workspace = NavSearchWorkspace()
@@ -264,6 +304,7 @@ object NavService : EventListener {
         rotations: RotationsValueGroup,
         priority: Priority = Priority.NORMAL,
         heuristicWeight: Double = DEFAULT_HEURISTIC_WEIGHT,
+        capsProvider: (() -> NavCaps)? = null,
         onArrive: (() -> Unit)? = null,
         onFailed: ((NavStatus) -> Unit)? = null,
     ): NavHandle {
@@ -272,9 +313,17 @@ object NavService : EventListener {
         val active = activeHandle
         if (active != null && active.priority.priority > priority.priority) return handle
 
+        // The outgoing owner is told, rather than left holding a handle that silently reports
+        // itself inactive for ever. Nothing here hands control back afterwards — a preempted
+        // journey is over, and its owner is the one who gets to decide whether to ask again.
+        if (active != null && active !== handle) {
+            this.onFailed?.invoke(NavStatus.PREEMPTED)
+        }
+
         acquireWorld()
         activeHandle = handle
         this.caps = caps
+        this.capsProvider = capsProvider
         this.rotations = rotations
         this.onArrive = onArrive
         this.onFailed = onFailed
@@ -285,6 +334,9 @@ object NavService : EventListener {
         startSearch(goal)
         return handle
     }
+
+    /** The module the active request belongs to, if there is one. */
+    val currentOwner: ClientModule? get() = activeHandle?.owner
 
     /** Retargets the active request. */
     fun retarget(goal: NavGoal) {
@@ -310,8 +362,13 @@ object NavService : EventListener {
         flightStart = null
         onArrive = null
         onFailed = null
+        capsProvider = null
         replanRequested = false
         waitingForChunks = false
+        // A rocket asked for and not yet fetched outlives the flight that wanted it, and the module's
+        // inventory handler is still listening: without this, `.nav stop` is followed seconds later
+        // by a swap and a firework going off in the player's hand.
+        NavFireworks.cancelSwap()
         status = NavStatus.IDLE
     }
 
@@ -407,43 +464,72 @@ object NavService : EventListener {
             status = NavStatus.CALCULATING
         }
 
-        // The block cache fills on background workers after we subscribe. Searching before the
-        // player's own surroundings are in it reads unloaded space in every direction and concludes
-        // we are walled in — which looks exactly like a perfectly ordinary destination being
-        // rejected as unreachable.
-        if (!isCacheReadyAroundPlayer()) {
-            cacheWaits++
-            if (cacheWaits > MAX_CACHE_WAITS) {
-                cacheWaits = 0
-                finishUnreachable()
-                return
-            }
-            replanRequested = true
-            replanCooldown = CACHE_WAIT_COOLDOWN
-            return
-        }
-        cacheWaits = 0
+        if (deferUntilCacheIsReady()) return
 
-        // Snapshot everything the search needs while we are still on the main thread.
+        // Snapshot everything the search needs while we are still on the main thread. Capabilities
+        // are re-read here rather than reused from the request: a journey outlives its inventory,
+        // and a router still seeing the sixteen rockets that have since been burned plans another
+        // take-off with nothing to light.
         val start = player.blockPosition().asLong()
-        val snapshotCaps = caps
+        val snapshotCaps = refreshCaps()
         val weight = heuristicWeight
         val flightTarget = flightTargetFor(goal)
         val airborne = player.isFallFlying && executor is ElytraExecutor
+        val generation = searchGeneration.get()
 
+        searching.set(true)
         searchJob = searchScope.launch {
-            searching.set(true)
             try {
-                val plan = runSearch(start, goal, snapshotCaps, weight, flightTarget, airborne)
-                mc.execute { onSearchFinished(plan) }
+                val plan = runSearch(start, goal, snapshotCaps, weight, flightTarget, airborne, generation)
+                // A superseded search must not be allowed to speak. mc.execute knows nothing about
+                // cancellation, so without this stamp the answer to a question nobody is asking any
+                // more arrives as the answer to the current one.
+                mc.execute { if (generation == searchGeneration.get()) onSearchFinished(plan) }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                mc.execute { onSearchFailed(e) }
+                mc.execute { if (generation == searchGeneration.get()) onSearchFailed(e) }
             } finally {
                 searching.set(false)
             }
         }
+    }
+
+    /**
+     * Puts the search off while the block cache is still filling. Returns true when it did.
+     *
+     * The cache fills on background workers after we subscribe, and searching before the player's
+     * own surroundings are in it reads unloaded space in every direction and concludes we are
+     * walled in — which looks exactly like a perfectly ordinary destination being rejected as
+     * unreachable. After long enough, that is what we call it.
+     */
+    private fun deferUntilCacheIsReady(): Boolean {
+        if (isCacheReadyAroundPlayer()) {
+            cacheWaits = 0
+            return false
+        }
+
+        cacheWaits++
+        if (cacheWaits > MAX_CACHE_WAITS) {
+            cacheWaits = 0
+            finishUnreachable()
+            return true
+        }
+        replanRequested = true
+        replanCooldown = CACHE_WAIT_COOLDOWN
+        return true
+    }
+
+    /**
+     * Re-reads the owner's capabilities, or keeps the snapshot when it cannot.
+     *
+     * Main thread only, like everything the provider touches — it counts real items and measures
+     * the real tool.
+     */
+    private fun refreshCaps(): NavCaps {
+        val provider = capsProvider ?: return caps
+        caps = provider()
+        return caps
     }
 
     /**
@@ -453,6 +539,7 @@ object NavService : EventListener {
      * planner refuses — which it does whenever the sky above the line is not genuinely open, since
      * flying blind through enclosed space is flying into rock.
      */
+    @Suppress("LongParameterList")
     private fun runSearch(
         start: Long,
         goal: NavGoal,
@@ -460,9 +547,12 @@ object NavService : EventListener {
         weight: Double,
         flightTarget: BlockPos?,
         airborne: Boolean,
+        generation: Int,
     ): NavPlan {
         if (flightTarget != null) {
-            planFlight(start, flightTarget, caps)?.takeIf { !it.isEmpty }?.let { return NavPlan.Flight(it) }
+            planFlight(start, flightTarget, caps, generation)
+                ?.takeIf { !it.isEmpty }
+                ?.let { return NavPlan.Flight(it) }
         }
 
         // Nothing a lattice of standable blocks has to say applies from up here, and finding that
@@ -470,8 +560,11 @@ object NavService : EventListener {
         // the far end, where there is ground.
         if (airborne) return NavPlan.Unchanged
 
-        return NavPlan.Ground(runGroundSearch(start, goal, caps, weight))
+        return NavPlan.Ground(runGroundSearch(start, goal, caps, weight, generation))
     }
+
+    /** Has this search been superseded? Consulted by the search loops every few hundred nodes. */
+    private fun isSuperseded(generation: Int): Boolean = generation != searchGeneration.get()
 
     /**
      * Routes a glide to the destination, or null when it cannot be flown.
@@ -484,7 +577,7 @@ object NavService : EventListener {
      * One reader serves every block read and every surface height, so the whole plan comes out of a
      * single chunk cursor rather than a hash lookup per sample.
      */
-    private fun planFlight(start: Long, target: BlockPos, caps: NavCaps): ElytraRoute? {
+    private fun planFlight(start: Long, target: BlockPos, caps: NavCaps, generation: Int): ElytraRoute? {
         val reader = NavWorld.reader()
         val source = reader.asBlockSource()
         val from = BlockPos(BlockPos.getX(start), BlockPos.getY(start), BlockPos.getZ(start))
@@ -515,6 +608,7 @@ object NavService : EventListener {
             to = landing,
             workspace = workspace,
             timeoutNanos = SEARCH_TIMEOUT_NANOS,
+            cancelled = { isSuperseded(generation) },
         )
     }
 
@@ -555,10 +649,16 @@ object NavService : EventListener {
         return GuidedGoal(goal, corridor)
     }
 
-    private fun runGroundSearch(start: Long, goal: NavGoal, caps: NavCaps, weight: Double): NavSearchResult {
+    private fun runGroundSearch(
+        start: Long,
+        goal: NavGoal,
+        caps: NavCaps,
+        weight: Double,
+        generation: Int,
+    ): NavSearchResult {
         val guided = guideFor(goal, start, caps)
 
-        val result = searchWith(start, guided, caps, weight)
+        val result = searchWith(start, guided, caps, weight, generation)
         if (!caps.allowPlace) return result
 
         // Capabilities only decide whether placing is allowed at all, not how much of it a whole
@@ -569,10 +669,16 @@ object NavService : EventListener {
         if (required <= caps.placeableBlocks) return result
 
         logger.debug("Nav: route needs $required blocks but only ${caps.placeableBlocks} are carried; replanning")
-        return searchWith(start, guided, caps.copy(allowPlace = false, placeableBlocks = 0), weight)
+        return searchWith(start, guided, caps.copy(allowPlace = false, placeableBlocks = 0), weight, generation)
     }
 
-    private fun searchWith(start: Long, goal: NavGoal, caps: NavCaps, weight: Double): NavSearchResult {
+    private fun searchWith(
+        start: Long,
+        goal: NavGoal,
+        caps: NavCaps,
+        weight: Double,
+        generation: Int,
+    ): NavSearchResult {
         val planner = GroundPlanner(NavWorld.reader().asBlockSource(), caps)
 
         return NavSearch.search(
@@ -589,6 +695,7 @@ object NavService : EventListener {
                 timeoutNanos = SEARCH_TIMEOUT_NANOS,
             ),
             isFrontier = ::isOnLoadedFrontier,
+            cancelled = { isSuperseded(generation) },
         )
     }
 
@@ -651,8 +758,11 @@ object NavService : EventListener {
         when (plan) {
             is NavPlan.Ground -> onGroundPlan(plan.result)
             is NavPlan.Flight -> onFlightPlan(plan.route)
-            // The flight we are on stands. Back to FOLLOWING, since asking put us in CALCULATING.
-            NavPlan.Unchanged -> status = NavStatus.FOLLOWING
+            // The flight we are on stands. Only meaningful while there is still a flight to stand:
+            // a glide that touched down while this search was in the air has already reported
+            // ARRIVED and dropped its executor, and setting FOLLOWING over the top of that leaves
+            // the service permanently claiming to be walking a route that does not exist.
+            NavPlan.Unchanged -> if (executor is ElytraExecutor) status = NavStatus.FOLLOWING
         }
     }
 
@@ -663,6 +773,16 @@ object NavService : EventListener {
         val flying = executor as? ElytraExecutor
         if (flying != null && flying.refresh(route)) {
             currentFlight = route
+            status = NavStatus.FOLLOWING
+            return
+        }
+
+        // The refresh was declined — an approach that has already committed to putting down will
+        // not have the ground swapped under it. That is a reason to keep flying what we have, never
+        // a reason to build a second executor around a player who is already gliding: a fresh one
+        // starts at waypoint one, at cruise altitude, with no rockets counted and no touchdown
+        // latched, so a flight on short finals climbs back to cruise and comes round again.
+        if (flying != null && player.isFallFlying) {
             status = NavStatus.FOLLOWING
             return
         }
@@ -756,6 +876,14 @@ object NavService : EventListener {
         return true
     }
 
+    /**
+     * A search threw. Ends the request the same way every other failure does.
+     *
+     * It used to end it only halfway: the status went to FAILED and the owner was told, but the
+     * chunk-cache reference was never given back and the handle stayed active — so the subscription
+     * was held for the rest of the session and every later request of lower priority was refused by
+     * a journey that had already failed. `.nav stop` was the only way out.
+     */
     private fun onSearchFailed(error: Throwable) {
         logger.error("Navigation search failed", error)
         currentPath = null
@@ -763,16 +891,32 @@ object NavService : EventListener {
         executor = null
         status = NavStatus.FAILED
         onFailed?.invoke(NavStatus.FAILED)
+        NavFireworks.cancelSwap()
+        releaseWorld()
+        activeHandle = null
+        capsProvider = null
     }
 
     private fun finishUnreachable() {
+        // A glide cannot be abandoned in the air: the ground planner has no floor to plan from up
+        // here, so dropping the executor leaves the player gliding with nothing flying them. Tell
+        // the flight to put down instead, and let the landing decide what happens next.
+        val flying = executor as? ElytraExecutor
+        if (flying != null && player.isFallFlying) {
+            flying.abort()
+            status = NavStatus.FOLLOWING
+            return
+        }
+
         currentPath = null
         currentFlight = null
         executor = null
         status = NavStatus.UNREACHABLE
         onFailed?.invoke(NavStatus.UNREACHABLE)
+        NavFireworks.cancelSwap()
         releaseWorld()
         activeHandle = null
+        capsProvider = null
     }
 
     /**
@@ -850,7 +994,16 @@ object NavService : EventListener {
         waitingForChunks = false
     }
 
+    /**
+     * Abandons whatever search is running.
+     *
+     * The generation bump is the part that does the work: a search body never suspends, so
+     * `Job.cancel()` alone does not stop it — it runs to completion, writing through the workspace
+     * the next search is already using. Bumping makes the loop's own cancellation check fire within
+     * a few hundred expansions and makes anything it still returns be discarded.
+     */
     private fun cancelSearch() {
+        searchGeneration.incrementAndGet()
         searchJob?.cancel()
         searchJob = null
         searching.set(false)
@@ -869,7 +1022,7 @@ object NavService : EventListener {
     }
 
     private fun newScope() =
-        CoroutineScope(Dispatchers.Default + SupervisorJob() + CoroutineName("NavService"))
+        CoroutineScope(searchDispatcher + SupervisorJob() + CoroutineName("NavService"))
 
     // -----------------------------------------------------------------------
     //  Event handlers
@@ -916,6 +1069,22 @@ object NavService : EventListener {
     private val sprintHandler = handler<SprintEvent>(priority = CRITICAL_MODIFICATION) { event ->
         if (status != NavStatus.FOLLOWING) return@handler
         executor?.onSprint(event)
+    }
+
+    /**
+     * Keeps vanilla from tearing down the dig the route is in the middle of.
+     *
+     * `Minecraft.handleKeybinds` ends any block-breaking the attack key is not holding up, once per
+     * tick and before the movement input we are driven from — so a dig driven from here is aborted
+     * between every two of its own swings and progress never accumulates. Anything that takes more
+     * than one swing simply never breaks, the route runs to its dig deadline, replans, and proposes
+     * the identical dig again. Every other module in this client that mines without the mouse
+     * cancels this event for the same reason.
+     */
+    @Suppress("unused")
+    private val cancelBreakingHandler = handler<CancelBlockBreakingEvent> { event ->
+        if (status != NavStatus.FOLLOWING) return@handler
+        if ((executor as? GroundExecutor)?.isMining == true) event.cancelEvent()
     }
 
     @Suppress("unused")

@@ -196,11 +196,15 @@ private class ItemTextureRenderer(
             .thenApply { image ->
                 logger.info("Loaded ${image.width} x ${image.height} item atlas")
 
-                this.close()
 //                ImageIO.write(image, "png", java.io.File("Debug_ItemAtlas.png"))
 
                 Atlas(itemMap, image, findBlockToItemAliases())
             }.whenComplete { _, throwable ->
+                // Release on EVERY outcome. Hanging close() off thenApply meant a failed readback —
+                // or a resource reload cancelled by the CancelPrevious handler — leaked the
+                // ~2500x2500 colour+depth attachments and the projection UBO for the whole session.
+                this.close()
+
                 if (throwable != null && throwable !is CancellationException) {
                     logger.error("Failed to load item atlas", throwable)
                 }

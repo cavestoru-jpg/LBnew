@@ -35,7 +35,7 @@ public abstract class MixinRenderSystem {
     @Inject(method = "flipFrame", at = @At("RETURN"))
     private static void onFlipFrame(TracyFrameCapture tracyFrameCapture, CallbackInfo ci) {
         RenderingDebug.flipFrame();
-        ClientTesselator.Shared.clear();
+        ClientTesselator.SortScratch.clear();
         GrowableMappableRingBuffer.cleanup();
     }
 

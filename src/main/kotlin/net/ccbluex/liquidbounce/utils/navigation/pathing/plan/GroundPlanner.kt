@@ -27,6 +27,7 @@ import net.ccbluex.liquidbounce.utils.navigation.pathing.search.NavEdgeBuffer
 import net.ccbluex.liquidbounce.utils.navigation.pathing.search.NavNeighborFunction
 import net.ccbluex.liquidbounce.utils.navigation.pathing.world.NavBlockClass
 import net.minecraft.core.BlockPos
+import kotlin.math.max
 
 /**
  * Generates every way a walking player can leave a block position.
@@ -79,6 +80,25 @@ class GroundPlanner(
         NavStandingSpot.bodyFits(source, x, y, z, caps)
 
     /**
+     * Is one level of the body's footprint clear, ignoring everything above and below it?
+     *
+     * For sweeps that pass a body through a level rather than parking it there — the column a fall
+     * drops down, the cells a jump crosses. A player is under a block wide and this is one read;
+     * anything wider overlaps its neighbours and has to be asked about all of them.
+     */
+    private fun levelIsClear(x: Int, y: Int, z: Int): Boolean {
+        val radius = caps.bodyColumnRadius
+        if (radius == 0) return NavBlockClass.isPassable(source.navClass(x, y, z))
+
+        for (dx in -radius..radius) {
+            for (dz in -radius..radius) {
+                if (!NavBlockClass.isPassable(source.navClass(x + dx, y, z + dz))) return false
+            }
+        }
+        return true
+    }
+
+    /**
      * Can the player hold this position, whether by standing, floating or hanging on?
      *
      * Shared with everything that resolves a user's target into a reachable goal, so the two can
@@ -86,6 +106,29 @@ class GroundPlanner(
      */
     private fun canOccupy(x: Int, y: Int, z: Int): Boolean =
         NavStandingSpot.canOccupy(source, x, y, z, caps)
+
+    /**
+     * Will a block placed into this cell actually end up in it?
+     *
+     * Air and fluids give way; a ladder, a cobweb, a carpet or a berry bush do not, however freely
+     * a body walks through them — the block lands against their face instead, one cell short of
+     * where the route wanted it.
+     */
+    private fun isReplaceable(navClass: Int): Boolean = when (navClass) {
+        NavBlockClass.AIR, NavBlockClass.WATER -> true
+        else -> false
+    }
+
+    /**
+     * Can a body standing in this cell jump at all?
+     *
+     * A cobweb, powder snow, a berry bush and water each hold the body in place or slow the launch
+     * to nothing, so a jump from one covers a fraction of its usual distance.
+     */
+    private fun canTakeOffFrom(feetClass: Int): Boolean = when (feetClass) {
+        NavBlockClass.COBWEB, NavBlockClass.HAZARD, NavBlockClass.WATER -> false
+        else -> true
+    }
 
     /** Cost of entering a position on foot, including terrain and hazards. */
     private fun enterCost(x: Int, y: Int, z: Int): Double = NavCostModel.stepCost(
@@ -123,8 +166,12 @@ class GroundPlanner(
     private fun addAscend(x: Int, y: Int, z: Int, nx: Int, nz: Int, direction: Int, out: NavEdgeBuffer) {
         for (rise in 1..caps.maxStepUp) {
             // Headroom over the departing column is what the jump actually needs; without it we
-            // clip our head and never leave the ground.
-            if (!NavBlockClass.isPassable(source.navClass(x, y + rise + 1, z))) return
+            // clip our head and never leave the ground. Measured from the top of the body rather
+            // than from a hardcoded second block: a camel is three cells tall and would otherwise
+            // have its head checked against a level it has already cleared.
+            if (!NavBlockClass.isPassable(source.navClass(x, y + rise + caps.bodyHeightBlocks - 1, z))) return
+            // Refuses a fence top by itself: BLOCKING_TALL is not standable, because its surface is
+            // a block and a half up and a jump reaches a block and a quarter.
             if (!canOccupy(nx, y + rise, nz)) continue
 
             val cost = enterCost(nx, y + rise, nz) + NavCostModel.ascendPenalty() * rise
@@ -139,9 +186,11 @@ class GroundPlanner(
      * clearance requirement and differ only in how far the player then falls.
      */
     private fun addDescendOrFall(x: Int, y: Int, z: Int, nx: Int, nz: Int, direction: Int, out: NavEdgeBuffer) {
-        // The body passes through the neighbouring column at the current height before dropping.
-        if (!NavBlockClass.isPassable(source.navClass(nx, y, nz))) return
-        if (!NavBlockClass.isPassable(source.navClass(nx, y + 1, nz))) return
+        // The whole body passes through the neighbouring column at the current height before
+        // dropping, so it needs the same room a step onto that column would need. Checking one
+        // column and two levels here — while WALK asks bodyFits — let a camel, which is three cells
+        // tall and overlaps its neighbours, step off a ledge into a gap it does not fit in.
+        if (!bodyFits(nx, y, nz)) return
 
         val horizontal = NavCostModel.stepCost(
             surfaceClass = source.navClass(x, y - 1, z),
@@ -157,7 +206,9 @@ class GroundPlanner(
             val destY = y - drop
             val supportClass = source.navClass(nx, destY - 1, nz)
 
-            if (!NavBlockClass.isPassable(source.navClass(nx, destY, nz))) break
+            // The falling body sweeps the whole column, one level at a time, and it is as wide on
+            // the way down as it is on the way in.
+            if (!levelIsClear(nx, destY, nz)) break
 
             if (NavBlockClass.isStandable(supportClass)) {
                 emitDrop(nx, destY, nz, drop, horizontal, direction, out)
@@ -181,7 +232,8 @@ class GroundPlanner(
         direction: Int,
         out: NavEdgeBuffer,
     ) {
-        if (!NavBlockClass.isPassable(source.navClass(nx, destY + 1, nz))) return
+        // Room for the body where it comes to rest, not merely for a player's head.
+        if (!bodyFits(nx, destY, nz)) return
 
         val landingClass = source.navClass(nx, destY, nz)
         val fall = NavCostModel.fallCost(drop, landingClass, caps)
@@ -190,7 +242,13 @@ class GroundPlanner(
         val kind = if (drop == 1) NavMove.DESCEND else NavMove.FALL
         val hazards = NavCostModel.hazardPenalty(landingClass, caps) +
             NavCostModel.surfaceHazardPenalty(source.navClass(nx, destY - 1, nz), caps)
-        out.add(pack(nx, destY, nz), horizontal + fall + hazards, NavMove.encode(kind, direction))
+        // The larger of the two, not their sum: a body walks off a ledge and keeps travelling while
+        // it falls, so the step and the drop happen at the same time rather than one after the
+        // other. Adding them charged a one-block step down at more than twice what it costs, which
+        // is exactly the margin by which mining the floor with a good shovel looked cheaper than
+        // stepping off it. On a long drop the fall dominates and nothing changes.
+        val travel = max(horizontal, fall)
+        out.add(pack(nx, destY, nz), travel + hazards, NavMove.encode(kind, direction))
     }
 
     private fun addDiagonalMoves(x: Int, y: Int, z: Int, out: NavEdgeBuffer) {
@@ -210,17 +268,30 @@ class GroundPlanner(
         }
     }
 
+    /**
+     * Up and down a ladder or a vine.
+     *
+     * Both directions have to end somewhere the body can actually hold itself, which for a climb
+     * means either more of the ladder or a place to stand. A rung above the last one is mid-air: the
+     * search would expand it as though it were ground and walk out of it sideways. A cell below the
+     * bottom rung is worse — it is a step off the ladder into a shaft, and because no fall edge was
+     * ever consulted it is priced at four ticks and ignores the drop limit entirely. Stepping out
+     * one level up at the top is already covered by [addAscend] from the ladder cell itself.
+     */
     private fun addClimbMoves(x: Int, y: Int, z: Int, feetClass: Int, out: NavEdgeBuffer) {
         if (feetClass != NavBlockClass.CLIMBABLE) return
 
-        if (bodyFits(x, y + 1, z)) {
+        val above = source.navClass(x, y + 1, z)
+        if (bodyFits(x, y + 1, z) && (above == NavBlockClass.CLIMBABLE || canOccupy(x, y + 1, z))) {
             out.add(
                 pack(x, y + 1, z),
                 NavTiming.CLIMB_UP_PER_BLOCK,
                 NavMove.encode(NavMove.CLIMB, NavMove.VERTICAL),
             )
         }
-        if (NavBlockClass.isPassable(source.navClass(x, y - 1, z))) {
+
+        val below = source.navClass(x, y - 1, z)
+        if (below == NavBlockClass.CLIMBABLE || canOccupy(x, y - 1, z)) {
             out.add(
                 pack(x, y - 1, z),
                 NavTiming.CLIMB_DOWN_PER_BLOCK,
@@ -299,7 +370,10 @@ class GroundPlanner(
             val nx = x + NavMove.OFFSET_X[direction]
             val nz = z + NavMove.OFFSET_Z[direction]
 
-            for (rise in 0..1) {
+            // Down as well as level and up. A puddle on a ledge — one block of water with a drop off
+            // its edge — offered no exit in that direction at all, though walking out of one is a
+            // single step down; and walking *in* is always allowed, so it was a one-way trap.
+            for (rise in WADE_STEPS) {
                 val ny = y + rise
                 if (source.navClass(nx, ny, nz) == NavBlockClass.WATER) continue
                 if (!canOccupy(nx, ny, nz)) continue
@@ -345,11 +419,16 @@ class GroundPlanner(
     private fun addParkourMoves(x: Int, y: Int, z: Int, out: NavEdgeBuffer) {
         if (!NavBlockClass.isStandable(source.navClass(x, y - 1, z))) return
         if (!NavBlockClass.isPassable(source.navClass(x, y + 2, z))) return
+        // You cannot sprint-jump out of a cobweb, out of powder snow, or from a cell that is holding
+        // the body up in water. The executor's own jump simulation refuses these, so an edge from
+        // one is a move that stalls to its deadline and replans into itself.
+        if (!canTakeOffFrom(source.navClass(x, y, z))) return
 
         for (direction in NavMove.CARDINALS) {
             val dx = NavMove.OFFSET_X[direction]
             val dz = NavMove.OFFSET_Z[direction]
 
+            // Distance is where the landing block is; the cap counts the gap, which is one less.
             for (distance in 2..caps.maxParkourGap + 1) {
                 val nx = x + dx * distance
                 val nz = z + dz * distance
@@ -364,6 +443,10 @@ class GroundPlanner(
 
                 if (!canOccupy(nx, y, nz)) continue
                 if (!NavBlockClass.isStandable(source.navClass(nx, y - 1, nz))) continue
+                // The landing column needs the same jump clearance as the take-off and the gap: the
+                // body is still near the top of its arc when it crosses into it, so a ceiling one
+                // block above head height there is a ceiling the jump hits.
+                if (!NavBlockClass.isPassable(source.navClass(nx, y + 2, nz))) continue
 
                 val cost = enterCost(nx, y, nz) * distance + NavTiming.JUMP_PENALTY
                 out.add(pack(nx, y, nz), cost, NavMove.encode(NavMove.PARKOUR, direction))
@@ -406,7 +489,11 @@ class GroundPlanner(
         // Never mine out from under ourselves into a drop we cannot survive, or into lava.
         val landingClass = source.navClass(x, y - 2, z)
         if (landingClass == NavBlockClass.LAVA) return
-        if (!NavBlockClass.isStandable(landingClass) && !NavBlockClass.breaksFall(landingClass)) return
+        // The destination of this move is the cell being dug out, and the body has to be able to
+        // hold it once it is empty. A soft landing two below stops a fall, but it does not hold a
+        // body up one block above itself: dig the floor out over open water and the player ends up
+        // in the water, a block below the waypoint the route insists they are standing on.
+        if (!NavBlockClass.isStandable(landingClass)) return
 
         out.add(pack(x, y - 1, z), digCost, NavMove.encode(NavMove.DIG_DOWN, NavMove.VERTICAL))
     }
@@ -433,8 +520,13 @@ class GroundPlanner(
             val nz = z + NavMove.OFFSET_Z[direction]
 
             if (!bodyFits(nx, y, nz)) continue
-            if (NavBlockClass.isStandable(source.navClass(nx, y - 1, nz))) continue
-            if (!NavBlockClass.isPassable(source.navClass(nx, y - 1, nz))) continue
+            val supportClass = source.navClass(nx, y - 1, nz)
+            if (NavBlockClass.isStandable(supportClass)) continue
+            // Passable is not the same as replaceable. A ladder, a vine, a cobweb and a carpet are
+            // all walked through, and a block right-clicked at one of them lands on its face
+            // instead of in its cell — so the support the route was promised never appears and the
+            // move runs to its deadline.
+            if (!isReplaceable(supportClass)) continue
 
             val cost = NavCostModel.placeCost(caps) + caps.groundTicksPerBlock
             if (!cost.isFinite()) continue
@@ -504,6 +596,14 @@ class GroundPlanner(
          * a bank without ever putting the head under.
          */
         val SURFACE_STEPS = intArrayOf(0, 1, -1)
+
+        /**
+         * Heights a wade-out edge will look for the bank at, in order of preference.
+         *
+         * Nearest first: stepping straight out beats hauling up onto a ledge, and both beat
+         * dropping off the edge of the water into whatever is below it.
+         */
+        val WADE_STEPS = intArrayOf(0, 1, -1)
 
         /** The six sides checked for fluid before a block is allowed to be broken. */
         val FLUID_PROBE = arrayOf(

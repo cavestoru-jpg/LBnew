@@ -129,7 +129,7 @@ inline fun GpuTexture.write(
     destX: Int = 0,
     destY: Int = 0,
     width: Int = getWidth(mipLevel),
-    height: Int = getWidth(mipLevel),
+    height: Int = getHeight(mipLevel),
     sourceX: Int = 0,
     sourceY: Int = 0,
 ) = gpuDevice.createCommandEncoder().writeToTexture(
@@ -209,12 +209,17 @@ fun GpuTexture.saveToFile(file: File): CompletableFuture<*> =
 private fun GpuBufferSlice.readNativeImageRGBA(
     width: Int,
     height: Int,
+    /**
+     * Stride of one texel in the source buffer. Must match the format the buffer was sized with —
+     * hardcoding [TextureFormat.RGBA8] here read at the wrong stride for any other texture format.
+     */
+    pixelSize: Int = TextureFormat.RGBA8.pixelSize(),
     destination: NativeImage = NativeImage(width, height, false),
 ): NativeImage {
     this.mapBuffer(read = true, write = false).use { mappedView ->
         for (y in 0..<height) {
             for (x in 0..<width) {
-                val abgr = mappedView.data().getInt((x + y * width) * TextureFormat.RGBA8.pixelSize())
+                val abgr = mappedView.data().getInt((x + y * width) * pixelSize)
                 destination.setPixelABGR(x, height - y - 1, abgr)
             }
         }
@@ -239,8 +244,18 @@ fun GpuTexture.toNativeImage(mipLevel: Int = 0): CompletableFuture<NativeImage> 
     val future = CompletableFuture<NativeImage>()
 
     this.copyTo(gpuBuffer, mipLevel = mipLevel) {
-        future.complete(gpuBuffer.slice().readNativeImageRGBA(width, height))
+        // Unmap and release before completing, so synchronous continuations never run against a
+        // still-mapped (or about-to-be-closed) staging buffer.
+        val image = try {
+            gpuBuffer.slice().readNativeImageRGBA(width, height, pixelSize)
+        } catch (t: Throwable) {
+            gpuBuffer.close()
+            future.completeExceptionally(t)
+            return@copyTo
+        }
+
         gpuBuffer.close()
+        future.complete(image)
     }
 
     return future
@@ -259,17 +274,29 @@ fun GpuTexture.toBufferedImage(mipLevel: Int = 0): CompletableFuture<BufferedIma
 
     val future = CompletableFuture<BufferedImage>()
     this.copyTo(gpuBuffer, mipLevel = mipLevel) {
-        gpuBuffer.mapBuffer(read = true, write = false).use { mappedView ->
-            val bufferedImage = BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB)
-            for (y in 0..<height) {
-                for (x in 0..<width) {
-                    val abgr = mappedView.data().getInt((x + y * width) * pixelSize)
-                    bufferedImage.setRGB(x, height - y - 1, ARGB.fromABGR(abgr))
+        // Read and unmap first, THEN complete: completing inside `use` runs every synchronous
+        // continuation (which may tear down GPU resources, see ItemImageAtlas) while the pixel
+        // buffer is still mapped.
+        val bufferedImage = try {
+            gpuBuffer.mapBuffer(read = true, write = false).use { mappedView ->
+                val image = BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB)
+                val row = IntArray(width)
+                for (y in 0..<height) {
+                    for (x in 0..<width) {
+                        row[x] = ARGB.fromABGR(mappedView.data().getInt((x + y * width) * pixelSize))
+                    }
+                    image.setRGB(0, height - y - 1, width, 1, row, 0, width)
                 }
+                image
             }
-            future.complete(bufferedImage)
+        } catch (t: Throwable) {
+            gpuBuffer.close()
+            future.completeExceptionally(t)
+            return@copyTo
         }
+
         gpuBuffer.close()
+        future.complete(bufferedImage)
     }
 
     return future
@@ -305,10 +332,16 @@ fun NativeImage.toBufferedImage(): BufferedImage {
 
 fun BufferedImage.toNativeImage(): NativeImage {
     val nativeImage = NativeImage(NativeImage.Format.RGBA, this.width, this.height, false)
+    val row = IntArray(this.width)
 
-    for (x in 0 until this.width) {
-        for (y in 0 until this.height) {
-            nativeImage.setPixel(x, y, this.getRGB(x, y))
+    // Row-major with a bulk read. The previous column-major `getRGB(x, y)` loop went through the
+    // ColorModel once per pixel against the raster's row-major layout — for the 2048x2048 glyph
+    // atlases that is 4M scattered calls on the startup path.
+    for (y in 0 until this.height) {
+        this.getRGB(0, y, this.width, 1, row, 0, this.width)
+
+        for (x in 0 until this.width) {
+            nativeImage.setPixel(x, y, row[x])
         }
     }
 

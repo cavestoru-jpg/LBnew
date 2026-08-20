@@ -39,6 +39,7 @@ import net.ccbluex.liquidbounce.utils.aiming.RotationManager
 import net.ccbluex.liquidbounce.utils.aiming.RotationsValueGroup
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.aiming.utils.raytraceBlockRotation
+import net.ccbluex.liquidbounce.utils.block.MiningClaim
 import net.ccbluex.liquidbounce.utils.block.SwingMode
 import net.ccbluex.liquidbounce.utils.block.getState
 import net.ccbluex.liquidbounce.utils.block.immutable
@@ -405,6 +406,13 @@ object ModulePacketMine : ClientModule("PacketMine", ModuleCategories.WORLD) {
         if (state.isAir && mode.activeMode.stopOnStateChange) {
             _target = null
         }
+    }
+
+    init {
+        // Reported, not claimed: this module's target is its own state machine's business, and a
+        // second copy of it would be a second thing to keep true. Everything that asks "is anyone
+        // digging" asks MiningClaim, and MiningClaim asks this.
+        MiningClaim.registerProbe(this) { _target?.targetPos?.takeIf { running } }
     }
 
     fun setTarget(blockPos: BlockPos) {

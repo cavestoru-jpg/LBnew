@@ -45,8 +45,14 @@ class LazyRenderTargetHolder(
 
     /**
      * Initializes the RenderTarget if needed, or resizes/clears it if it already exists, then returns it.
+     *
+     * @param clear pass `false` when the caller's very next pass writes every pixel of the target
+     *   (a fullscreen blit or post-process). The clear is a full-screen GPU write per frame that
+     *   such a pass immediately overwrites. Targets that are only *partially* drawn — the blur
+     *   overlay, an ESP silhouette — must keep it, or last frame's contents bleed through.
      */
-    fun initAndGet(): RenderTarget {
+    @JvmOverloads
+    fun initAndGet(clear: Boolean = true): RenderTarget {
         val width = mc.window.width
         val height = mc.window.height
 
@@ -59,10 +65,12 @@ class LazyRenderTargetHolder(
         } else {
             if (width != current.width || height != current.height) {
                 current.resize(width, height) // Resizing includes clearing the framebuffer
-            } else if (useDepth) {
-                current.clearColorAndDepth()
-            } else {
-                current.colorTexture!!.clearColor()
+            } else if (clear) {
+                if (useDepth) {
+                    current.clearColorAndDepth()
+                } else {
+                    current.colorTexture!!.clearColor()
+                }
             }
             return current
         }

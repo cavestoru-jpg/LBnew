@@ -53,7 +53,6 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.features
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.features.KillAuraRange
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.features.KillAuraRangeIndicator
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.features.KillAuraSprint
-import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.features.SprintMode
 import net.ccbluex.liquidbounce.features.module.modules.misc.debugrecorder.modes.GenericDebugRecorder
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug.debugGeometry
@@ -120,12 +119,6 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
     internal val criticalsSelectionMode by enumChoice("Criticals", CriticalsSelectionMode.SMART)
     private val keepSprint by boolean("KeepSprint", true)
 
-    /**
-     * How sprint is dropped so a hit can crit — see [KillAuraSprint]. Only takes effect while
-     * [criticalsSelectionMode] is not [CriticalsSelectionMode.IGNORE].
-     */
-    internal val sprintMode by enumChoice("Sprint", SprintMode.NORMAL)
-
     // Inventory Handling
     internal val ignoreOpenInventory by boolean("IgnoreOpenInventory", true)
     internal val simulateInventoryClosing by boolean("SimulateInventoryClosing", true)
@@ -163,6 +156,7 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
         tree(KillAuraFightBot)
         tree(KillAuraRangeIndicator)
         tree(KillAuraSpearReach)
+        tree(KillAuraSprint)
     }
 
     override fun onDisabled() {
@@ -258,14 +252,13 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
             targetTracker.target = crosshairTarget
         }
 
-        // The Legit sprint reset owns the ticks it spends with the key up: it withholds the attack
-        // until the release window is over. ElytraTarget flies the player itself, so a reset there
-        // would fight it for control — gated on isControlling, not running, because ElytraTarget
-        // counts as running the moment it is enabled, including on foot.
+        // ElytraTarget flies the player itself, so dropping sprint underneath it would fight it for
+        // control — gated on isControlling, not running, because ElytraTarget counts as running the
+        // moment it is enabled, including on foot.
         val canAttack = if (ModuleElytraTarget.isControlling) {
             true
         } else {
-            KillAuraSprint.onLegitSprint(canAttack = true)
+            KillAuraSprint.update(canAttack = true)
         }
 
         attackTarget(crosshairTarget, rotation, canAttack)
@@ -339,13 +332,16 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
      *
      * The aura only lets an attack packet through once its own raytrace says the crosshair is on
      * the hitbox, so it never misses — and a swing that always connects is not a subtle tell but a
-     * recorded field: Shard 2.0 collects `raytrace_hit` and `raytrace_miss_distance` per attack. A
-     * person swings at air regularly, and the learned model reproduces *when* they do, because it
-     * was trained on every attack they made including the ones that whiffed.
+     * recorded field: Shard 2.0 collects `raytrace_hit` and `raytrace_miss_distance` per attack.
      *
-     * What goes out is what a human miss puts on the wire: the swing animation with no attack
-     * packet behind it. Only the Clone smoother reaches this — every other mode keeps the old
-     * behaviour untouched.
+     * To be precise about what the model knows: its attack label was a real `ServerboundAttackPacket`,
+     * which vanilla only sends when the client raytrace hits an entity — so pure air-clicks were
+     * never labelled, and the head is not literally reproducing recorded whiffs. What it does
+     * reproduce is the *pairing* of clicking with crosshair position, and that pairing has real
+     * probability mass on "clicked while not quite on the box". When such a decision fires here,
+     * this puts on the wire what that click would have produced from a human hand: the swing
+     * animation with no attack packet behind it. Only the Clone smoother reaches this — every
+     * other mode keeps the old behaviour untouched.
      */
     private fun swingCloneMiss(target: Entity) {
         val clone = rotations.activeAngleSmooth as? CloneAngleSmooth ?: return
@@ -454,7 +450,6 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
 
                 KillAuraSpearReach.engage(reachSlot)
 
-                KillAuraSprint.preAttack()
                 attackEntity(target, SwingMode.DO_NOT_HIDE, keepSprint)
                 KillAuraSprint.postAttack()
 
@@ -486,9 +481,26 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
         val squaredMaxRange = maximumRange.sq()
         val squaredNormalRange = range.interactionRange.sq()
 
+        // The target we already have is tried FIRST, and kept for as long as it still qualifies.
+        //
+        // Without that the choice is recomputed from scratch every tick, so in a crowd the aura
+        // drifts between whoever happens to sort highest — and every switch throws away the aim
+        // progress and the cooldown build-up spent on the previous one. Sorting is only consulted
+        // when the current target has actually stopped being viable.
+        //
+        // Ordering rather than a special case, because `processTarget` is not a predicate: it
+        // installs the rotation for whoever it accepts. Putting the incumbent first means it is the
+        // one asked first, and nothing else changes.
+        val current = targetTracker.target
+
         val target = targetTracker.targets()
             .filter { entity -> entity.squaredBoxedDistanceTo(player) <= squaredMaxRange }
-            .sortedBy { entity -> if (entity.squaredBoxedDistanceTo(player) <= squaredNormalRange) 0 else 1 }
+            .sortedWith(
+                compareByDescending<LivingEntity> { entity -> entity === current }
+                    .thenBy { entity ->
+                        if (entity.squaredBoxedDistanceTo(player) <= squaredNormalRange) 0 else 1
+                    }
+            )
             .firstOrNull { entity -> processTarget(entity, maximumRange, range.interactionThroughWallsRange) }
 
         if (target != null) {
@@ -702,10 +714,8 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
             return false
         }
 
-        // The sprint reset drops sprint between this gate and the attack packet, so a crit mode
-        // that demands "not sprinting" must not judge on the sprint we are about to lose.
         val criticalHitAllowed = target == null || player.isFallFlying ||
-            criticalsSelectionMode.isCriticalHit(target, KillAuraSprint.willStopSprintBeforeAttack)
+            criticalsSelectionMode.isCriticalHit(target)
         if (!criticalHitAllowed) {
             return false
         }

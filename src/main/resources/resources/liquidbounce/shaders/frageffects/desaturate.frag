@@ -23,6 +23,8 @@ void main() {
     float luma = dot(color.rgb, vec3(0.299, 0.587, 0.114));
     vec3 drained = mix(color.rgb, vec3(luma), strength);
 
-    // A touch darker at full strength keeps the white flash on top of it readable.
-    fragColor = vec4(drained * (1.0 - strength * 0.15), 1.0);
+    // Crushing the midtones as well is what sells the drain; a pure luma mix alone reads as
+    // "slightly washed out" rather than as the colour being pulled out of the world.
+    drained = pow(drained, vec3(1.0 + strength * 0.45));
+    fragColor = vec4(drained * (1.0 - strength * 0.35), 1.0);
 }

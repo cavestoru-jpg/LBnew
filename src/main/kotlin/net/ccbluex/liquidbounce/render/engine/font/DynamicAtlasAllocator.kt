@@ -55,14 +55,29 @@ class DynamicAtlasAllocator(
     }
 
     fun allocate(dimension: Dimension): AtlasSliceHandle? {
-        val usedSlice = this.availableSlices
-            .filter { it.width >= dimension.width && it.height >= dimension.height }
-            .minByOrNull {
-                val dW = it.width - dimension.width
-                val dH = it.height - dimension.height
+        // Single pass: filter{}.minByOrNull{} built a throwaway list of every candidate slice on
+        // every allocation, and this runs once per glyph baked.
+        var usedSlice: AtlasSlice? = null
+        var bestScore = Int.MAX_VALUE
 
-                dW * dW + dH * dH
-            } ?: return null
+        for (slice in this.availableSlices) {
+            if (slice.width < dimension.width || slice.height < dimension.height) {
+                continue
+            }
+
+            val dW = slice.width - dimension.width
+            val dH = slice.height - dimension.height
+            val score = dW * dW + dH * dH
+
+            if (score < bestScore) {
+                bestScore = score
+                usedSlice = slice
+            }
+        }
+
+        if (usedSlice == null) {
+            return null
+        }
 
         assert(!usedSlice.isAllocated)
         assert(usedSlice.children.isEmpty())

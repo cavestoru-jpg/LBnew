@@ -61,7 +61,8 @@ object FragEffectsShader : MinecraftShortcuts {
 
         val main = mc.mainRenderTarget
         val mainView = main.colorTextureView ?: return
-        val scratchView = scratch.initAndGet().colorTextureView ?: return
+        // clear = false: the desaturate pass below is a fullscreen triangle that writes every pixel.
+        val scratchView = scratch.initAndGet(clear = false).colorTextureView ?: return
 
         if (strength != lastStrength) {
             uniform.writeStd140 {
@@ -86,6 +87,17 @@ object FragEffectsShader : MinecraftShortcuts {
             pass.bindTexture("InSampler", scratchView, sampler)
             pass.draw(0, 3)
         }
+    }
+
+    /**
+     * Releases the window-sized scratch target. Called when [ModuleFragEffects] is disabled — the
+     * holder is lazy but never dropped its target on its own, so a single frag kept a full-screen
+     * colour attachment resident for the rest of the session.
+     */
+    @JvmStatic
+    fun release() {
+        scratch.close()
+        lastStrength = Float.NaN
     }
 
 }

@@ -167,6 +167,7 @@ object CommandNav : Command.Factory {
                 rotations = ModuleNav.rotations,
                 priority = Priority.NORMAL,
                 heuristicWeight = ModuleNav.heuristicWeight(),
+                capsProvider = { ModuleNav.buildCaps() },
                 onArrive = { chat("§b[Nav] §aArrived.") },
                 onFailed = { status ->
                     if (status == NavStatus.UNREACHABLE) {

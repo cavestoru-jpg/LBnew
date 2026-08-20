@@ -99,6 +99,7 @@
     "minecraft.item.MixinItemInHandRenderer",
     "minecraft.item.MixinItemStack",
     "minecraft.network.MixinAddressCheck",
+    "minecraft.network.MixinClientboundEntityEventPacketAccessor",
     "minecraft.network.MixinClientboundRemoveEntitiesPacket",
     "minecraft.network.MixinClientHandshakePacketListenerImplMixin",
     "minecraft.network.MixinClientIntentionPacket",

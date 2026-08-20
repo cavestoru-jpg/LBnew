@@ -34,6 +34,7 @@ import net.minecraft.world.level.block.VineBlock
 import net.minecraft.world.level.block.WallBlock
 import net.minecraft.world.level.block.state.BlockState
 import net.minecraft.world.level.block.state.properties.BlockStateProperties
+import net.minecraft.world.level.block.state.properties.Half
 import net.minecraft.world.level.material.Fluids
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.ln
@@ -162,9 +163,18 @@ object NavBlockClass {
         else -> false
     }
 
-    /** Does this block support a player standing on top of it? */
+    /**
+     * Does this block support a player standing on top of it?
+     *
+     * [BLOCKING_TALL] deliberately does not, even though a fence is solid enough to hold weight.
+     * Its top is a block and a half up, and a player's jump reaches a block and a quarter — so the
+     * only way onto a fence is from something taller, and a lattice that treats every node as one
+     * block above its support cannot express that. Calling it standable made the planner lay routes
+     * along the tops of fences and walls, which the executor then ground against for the length of
+     * a stuck timer before replanning the identical route.
+     */
     fun isStandable(navClass: Int): Boolean = when (navClass) {
-        SOLID_FULL, SOLID_TOP_HALF, SLOW, FAST, HAZARD_SOLID, OTHER_SOLID, BLOCKING_TALL -> true
+        SOLID_FULL, SOLID_TOP_HALF, SLOW, FAST, HAZARD_SOLID, OTHER_SOLID -> true
         else -> false
     }
 
@@ -258,7 +268,13 @@ object NavBlockClass {
         if (state.isAir) return AIR
 
         val fluid = state.fluidState
-        if (!fluid.isEmpty) {
+        // Only a state that is *nothing but* fluid is water or lava to navigation. A waterlogged
+        // slab, stair, fence or pane carries a full water fluid state while keeping every bit of
+        // its collision, and answering WATER for it made solid geometry passable, unstandable and —
+        // worst of the three — fall-breaking: a waterlogged slab at the bottom of a shaft was
+        // planned as a free dive, since a landing that "breaks the fall" is exempt from the drop
+        // limit and costs no health at all.
+        if (!fluid.isEmpty && !hasCollision(state)) {
             // Compared against the fluid instances rather than FluidTags: identity needs no bound
             // tag data, which keeps classification correct before the server sends its tag set.
             return if (fluid.`is`(Fluids.LAVA) || fluid.`is`(Fluids.FLOWING_LAVA)) LAVA else WATER
@@ -273,12 +289,30 @@ object NavBlockClass {
         if (isPassableHazard(state)) return HAZARD
 
         val block = state.block
-        if (block is FenceBlock || block is WallBlock || block is FenceGateBlock) return BLOCKING_TALL
-        if (block is DoorBlock || block is TrapDoorBlock) {
+        if (block is FenceBlock || block is WallBlock) return BLOCKING_TALL
+        // A gate is a fence that opens, and an open one has no collision at all. Matching it with
+        // the fences left an open gate as a wall, which seals a fenced enclosure to the planner
+        // exactly as a closed door used to seal a building.
+        if (block is FenceGateBlock) {
+            return if (state.getValueOrElse(BlockStateProperties.OPEN, false)) AIR else BLOCKING_TALL
+        }
+        if (block is DoorBlock) {
             // An open door is a doorway, not a wall. Classifying every door as blocking regardless
             // of its state seals the player inside any building they happen to be standing in, and
             // the search can only report that by exhausting the entire interior first.
             return if (state.getValueOrElse(BlockStateProperties.OPEN, false)) AIR else DOOR_LIKE
+        }
+        if (block is TrapDoorBlock) {
+            if (state.getValueOrElse(BlockStateProperties.OPEN, false)) return AIR
+            // A closed trapdoor is not a closed door. Its bottom half is a three-inch platform laid
+            // on the floor, walked over exactly like a carpet; its top half is a lid, walked on from
+            // above. Calling both DOOR_LIKE — neither passable nor standable — turned every
+            // trapdoor floor into a hole the search could neither cross nor stand on.
+            return if (state.getValueOrElse(BlockStateProperties.HALF, Half.TOP) == Half.BOTTOM) {
+                CARPET_LIKE
+            } else {
+                OTHER_SOLID
+            }
         }
 
         if (isSlow(state)) return SLOW
@@ -324,6 +358,23 @@ object NavBlockClass {
 
     private fun isFast(state: BlockState): Boolean =
         state.`is`(Blocks.ICE) || state.`is`(Blocks.PACKED_ICE) || state.`is`(Blocks.BLUE_ICE)
+
+    /**
+     * Does this state collide with a body at all?
+     *
+     * Asked of waterlogged states, where the fluid says "swim through me" and the block says
+     * otherwise. Anything that cannot be measured is treated as solid, which is the safe direction:
+     * a phantom wall costs a detour, a phantom opening costs a route through rock.
+     */
+    @Suppress("SwallowedException")
+    private fun hasCollision(state: BlockState): Boolean {
+        val shape = try {
+            state.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO)
+        } catch (_: Exception) {
+            return true
+        }
+        return !shape.isEmpty
+    }
 
     /**
      * Derives a class from the collision box. Only reached for blocks whose shape is

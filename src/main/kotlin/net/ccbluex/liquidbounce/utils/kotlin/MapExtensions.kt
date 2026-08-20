@@ -30,6 +30,23 @@ inline fun <K : Any, V : Any> Map<K, V>.immutableCopy(): Map<K, V> =
     java.util.Map.copyOf(this)
 
 /**
+ * [getOrPut] for maps whose value type is nullable, where `null` is a legitimate *result* rather
+ * than "absent".
+ *
+ * The stdlib [getOrPut] treats a stored `null` as a miss and recomputes it on every call, so a
+ * cache of "load this asset, or null if it is missing/broken" silently degrades into "reload it
+ * every frame" for exactly the entries that failed — re-reading files and re-logging errors at
+ * frame rate. This negative-caches instead: the failure is computed once.
+ */
+inline fun <K, V> MutableMap<K, V?>.getOrPutNullable(key: K, defaultValue: () -> V?): V? {
+    if (containsKey(key)) {
+        return this[key]
+    }
+
+    return defaultValue().also { put(key, it) }
+}
+
+/**
  * Sums the values for matching keys from another map to this map.
  * Modifies the current collection.
  */

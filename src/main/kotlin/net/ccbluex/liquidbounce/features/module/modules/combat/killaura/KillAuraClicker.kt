@@ -83,6 +83,17 @@ object KillAuraClicker : Clicker<ModuleKillAura>(
             ?.attackDecisionThisTick
             ?.let { if (it) 1 else 0 }
 
+    /**
+     * While the clone decides the clicks, the hand-set recharge threshold steps aside: the model
+     * learned the player's own cooldown discipline (the recording contains their sub-cooldown
+     * clicks, and calibration reproduces their rate), so gating its decisions would censor the
+     * click-per-cooldown pattern back into a scheduler's shape. On any tick the clone has no
+     * decision, the scheduled plan runs under its usual gates.
+     */
+    override val respectsItemCooldown: Boolean
+        get() = (KillAuraRotationsValueGroup.activeAngleSmooth as? CloneAngleSmooth)
+            ?.attackDecisionThisTick == null
+
     private class KillAuraClickerItemCooldown : ItemCooldown() {
 
         private val ignoreOnShieldBreak by boolean("IgnoreOnShieldBreak", true)

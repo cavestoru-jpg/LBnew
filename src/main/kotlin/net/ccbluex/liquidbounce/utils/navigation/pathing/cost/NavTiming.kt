@@ -33,9 +33,12 @@ import kotlin.math.sqrt
  * A* only returns optimal paths while the heuristic never overestimates. Since heuristics here are
  * "distance times the cheapest conceivable per-block cost", that cheapest cost has to account for
  * *every* speed-up the cost model can apply — most importantly ice. [MIN_COST_PER_BLOCK] is that
- * floor, and no edge the cost model produces may ever fall below it per block of displacement.
- * `NavHeuristicTest` asserts exactly that; if you add a faster terrain multiplier, lower this value
- * with it or the search silently starts returning suboptimal paths.
+ * floor, and no edge the cost model produces may ever fall below it per *horizontal* block, nor
+ * below [MIN_COST_PER_ASCENT] per block gained. Descent is exempt and has to be: a fall is far
+ * cheaper per block than any step, which is why no heuristic here charges for going down.
+ * `GroundPlannerTest` asserts the floor exhaustively over random terrain and `NavGoalTest` asserts
+ * that no goal estimates a descent above what it costs. If you add a faster terrain multiplier,
+ * lower this value with it or the search silently starts returning suboptimal paths.
  */
 object NavTiming {
 

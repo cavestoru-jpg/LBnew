@@ -21,6 +21,9 @@ package net.ccbluex.liquidbounce.render.engine.font
 import net.ccbluex.liquidbounce.render.engine.type.BoundingBox2f
 import net.ccbluex.liquidbounce.render.engine.type.BoundingBox2s
 import net.ccbluex.liquidbounce.utils.client.gpuDevice
+import net.ccbluex.liquidbounce.utils.render.textureSetup
+import net.minecraft.client.gui.render.TextureSetup
+import net.minecraft.client.renderer.texture.AbstractTexture
 import net.minecraft.client.renderer.texture.DynamicTexture
 import java.awt.AlphaComposite
 import java.awt.Color
@@ -85,6 +88,21 @@ data class GlyphLayoutInfo(val useHorizontalBaseline: Boolean, val advanceX: Flo
 
 abstract class GlyphPage {
     abstract val texture: DynamicTexture
+
+    /**
+     * Cached bindings for [texture], built once per page.
+     *
+     * Text is the hottest draw path in the client, and both of these used to be rebuilt *per glyph
+     * per frame*: `AbstractTexture.textureSetup` is a computed property that allocates, and the 3D
+     * path went through `drawCustomMeshTextured`, which builds a fresh single-entry map (then
+     * copies it again inside the batch key). A page's texture never changes, so neither has to.
+     */
+    val textureSetup: TextureSetup by lazy(LazyThreadSafetyMode.NONE) { texture.textureSetup }
+
+    /** `Sampler0` binding for [net.ccbluex.liquidbounce.render.drawCustomMesh]. */
+    val samplerBinding: Map<String, AbstractTexture> by lazy(LazyThreadSafetyMode.NONE) {
+        java.util.Map.of("Sampler0", texture as AbstractTexture)
+    }
 
     companion object {
         /**

@@ -31,6 +31,7 @@ import net.ccbluex.liquidbounce.render.drawTexQuad
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.utils.client.logger
 import net.ccbluex.liquidbounce.utils.client.mc
+import net.ccbluex.liquidbounce.utils.kotlin.getOrPutNullable
 import net.ccbluex.liquidbounce.utils.render.asTexture
 import net.ccbluex.liquidbounce.utils.render.readNativeImage
 import net.ccbluex.liquidbounce.utils.text.asPlainText
@@ -641,7 +642,7 @@ private object RowIcons {
 
     private val setups = HashMap<String, TextureSetup?>()
 
-    fun get(name: String): TextureSetup? = setups.getOrPut(name) {
+    fun get(name: String): TextureSetup? = setups.getOrPutNullable(name) {
         try {
             val image = LiquidBounce.resource("textures/hellhit/icons/$name.png").readNativeImage()
             val texture = image.asTexture { "HellhitRowIcon-$name" }

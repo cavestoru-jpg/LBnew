@@ -41,7 +41,6 @@ class DynamicGlyphPage(val atlasSize: Dimension = DEFAULT_ATLAS_SIZE, fontHeight
     private val image = createBufferedImageWithDimensions(atlasSize)
     override val texture = image.toNativeImage().asTexture { "DynamicGlyphPage ${atlasSize.width}x${atlasSize.height}" }
     private val glyphMap = Long2ObjectOpenHashMap<Pair<GlyphRenderInfo, AtlasSliceHandle>>()
-    val dirty = ArrayList<GlyphRenderInfo>()
 
     private val allocator = DynamicAtlasAllocator(
         atlasSize,
@@ -90,7 +89,7 @@ class DynamicGlyphPage(val atlasSize: Dimension = DEFAULT_ATLAS_SIZE, fontHeight
 
             glyphMap.put(GlyphIdentifier.asLong(generationInfo.fontGlyph), glyph to slice)
 
-            updateNativeTexture(generationInfo, glyph)
+            updateNativeTexture(generationInfo)
         }
 
         return failed
@@ -104,20 +103,7 @@ class DynamicGlyphPage(val atlasSize: Dimension = DEFAULT_ATLAS_SIZE, fontHeight
         return renderInfo
     }
 
-    /**
-     * Clears the allocator and uses optimized characters with optimized allocation order to reduce the amount of
-     * fragmentation.
-     *
-     * @return Removed chars
-     */
-    fun optimizeAtlas(): List<Pair<GlyphIdentifier, GlyphRenderInfo>> {
-        // Free everything, create a new allocator and use max(largestFontGlyph.height, medianFontGlyphHeight) as
-        // minimal vertical slice height and the dimensions of the smallest character is minDimension.
-
-        TODO()
-    }
-
-    private fun updateNativeTexture(generationInfo: Companion.CharacterGenerationInfo, glyph: GlyphRenderInfo) {
+    private fun updateNativeTexture(generationInfo: Companion.CharacterGenerationInfo) {
         copyImageSection(
             fromImage = this.image,
             toImage = texture.pixels!!,
@@ -125,8 +111,6 @@ class DynamicGlyphPage(val atlasSize: Dimension = DEFAULT_ATLAS_SIZE, fontHeight
             toLocation = generationInfo.atlasLocation,
             patchSize = generationInfo.atlasDimension
         )
-
-        this.dirty.add(glyph)
     }
 
     private fun copyImageSection(
@@ -136,11 +120,15 @@ class DynamicGlyphPage(val atlasSize: Dimension = DEFAULT_ATLAS_SIZE, fontHeight
         toLocation: Point,
         patchSize: Dimension
     ) {
-        for (i in 0 until patchSize.width) {
-            for (j in 0 until patchSize.height) {
-                val color = fromImage.getRGB(fromLocation.x + i, fromLocation.y + j)
+        // Row-major with a bulk read; the source raster is row-major, and getRGB(x, y) per pixel
+        // goes through the ColorModel every call.
+        val row = IntArray(patchSize.width)
 
-                toImage.setPixel(toLocation.x + i, toLocation.y + j, color)
+        for (j in 0 until patchSize.height) {
+            fromImage.getRGB(fromLocation.x, fromLocation.y + j, patchSize.width, 1, row, 0, patchSize.width)
+
+            for (i in 0 until patchSize.width) {
+                toImage.setPixel(toLocation.x + i, toLocation.y + j, row[i])
             }
         }
     }

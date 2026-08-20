@@ -65,10 +65,17 @@ data class NavCaps(
     val allowFallDamage: Boolean = false,
 
     /**
-     * Longest drop, in blocks, the route may take.
+     * Longest drop, in blocks, the route may take. A hard limit, whatever else is allowed.
      *
-     * Three is the vanilla free-fall allowance. With [allowFallDamage] on, the cost model prices
-     * longer drops against the player's health rather than refusing them.
+     * Three is the vanilla free-fall allowance, and with [allowFallDamage] on anything past it is
+     * additionally priced against the player's health — but priced, not permitted: the limit still
+     * binds. It used to be consulted only on the damage-free branch, which meant it did nothing at
+     * all for any drop that hurt, and a profile with damage allowed would happily plan a
+     * thirteen-block fall because the arithmetic said it was survivable. A player setting a maximum
+     * drop means the maximum drop.
+     *
+     * A landing that cancels the fall — water, a cobweb — is exempt, since the height it was reached
+     * from costs nothing.
      */
     val maxFallBlocks: Int = 3,
 

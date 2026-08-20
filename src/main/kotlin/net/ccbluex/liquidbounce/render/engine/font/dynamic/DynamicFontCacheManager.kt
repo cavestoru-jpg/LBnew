@@ -24,7 +24,6 @@ import it.unimi.dsi.fastutil.objects.ObjectImmutableList
 import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet
 import kotlinx.atomicfu.locks.ReentrantLock
 import kotlinx.atomicfu.locks.withLock
-import net.ccbluex.fastutil.mapToArray
 import net.ccbluex.liquidbounce.render.FontFace
 import net.ccbluex.liquidbounce.render.engine.font.FontId
 import net.ccbluex.liquidbounce.render.engine.font.FontGlyph
@@ -56,6 +55,9 @@ class DynamicFontCacheManager(
     private val requests = ObjectOpenHashSet<GlyphIdentifier>()
     private val requestsLock = ReentrantLock()
     private val hasRequest = requestsLock.newCondition()
+
+    @Volatile
+    private var workerThread: Thread? = null
 
     fun requestGlyph(ch: Char, font: @FontStyle Int) {
         val glyphIdentifier = GlyphIdentifier(ch, font)
@@ -110,7 +112,9 @@ class DynamicFontCacheManager(
     }
 
     fun startThread() {
-        thread(name = "lb-dynamic-font-manager", isDaemon = true) {
+        check(this.workerThread == null) { "Dynamic font manager thread is already running" }
+
+        this.workerThread = thread(name = "lb-dynamic-font-manager", isDaemon = true) {
             while (!Thread.interrupted()) {
                 try {
                     threadMainLoop()
@@ -123,10 +127,26 @@ class DynamicFontCacheManager(
         }
     }
 
+    /**
+     * Stops the worker so a discarded manager does not keep writing into a closed atlas texture.
+     *
+     * @see net.ccbluex.liquidbounce.render.engine.font.FontGlyphPageManager.unload
+     */
+    fun stopThread() {
+        val thread = this.workerThread ?: return
+        this.workerThread = null
+        thread.interrupt()
+    }
+
     private fun threadMainLoop() {
         val requestedChars = this.requestsLock.withLock {
-            // Wait for stuff to happen
-            this.hasRequest.await()
+            // Wait for stuff to happen. The predicate loop matters: requestGlyph() signals under
+            // this lock, so a request that arrived while this thread was busy allocating found
+            // nobody waiting and its signal was dropped. Without the re-check we would block on
+            // an already-fired signal while `requests` is non-empty.
+            while (this.requests.isEmpty()) {
+                this.hasRequest.await()
+            }
 
             val retrievedRequests = ObjectImmutableList(this.requests)
 
@@ -136,6 +156,9 @@ class DynamicFontCacheManager(
         }
 
         val allocationList = createAllocationRequests(requestedChars)
+        if (allocationList.isEmpty()) {
+            return
+        }
 
         val unsuccessfulAllocations = this.glyphPageLock.withLock {
             tryAllocations(allocationList)
@@ -145,42 +168,65 @@ class DynamicFontCacheManager(
             return
         }
 
-        freeSpace()
+        // The atlas is full. Evict what has not been drawn recently and retry the failed glyphs
+        // ONCE. Only what still does not fit afterwards is blocked from being asked for again —
+        // blocking on the first failure would permanently hide characters that the eviction just
+        // made room for.
+        // TODO: Optimize (defragment) the atlas in this situation instead of only evicting.
+        val stillUnsuccessful = this.glyphPageLock.withLock {
+            freeSpace()
+            tryAllocations(unsuccessfulAllocations)
+        }
 
-        val stillUnsuccessfulAllocations =
-            createAllocationRequests(unsuccessfulAllocations.mapToArray(::GlyphIdentifier).asList())
-
-        // TODO: Optimize the atlas in this situation
-        // We weren't able to allocate those chars even after freeing some space. Don't ask us ever again about
-        // allocating them >:c
-        stillUnsuccessfulAllocations.forEach { dontRetryAllocationOf(GlyphIdentifier(it)) }
+        stillUnsuccessful.forEach { dontRetryAllocationOf(GlyphIdentifier(it)) }
     }
 
     private fun dontRetryAllocationOf(it: GlyphIdentifier) {
-        this.cacheData[it]!!.cacheState.set(BLOCKED)
+        // The entry may have been evicted by freeSpace() in between; re-create it so the BLOCKED
+        // state sticks and the glyph is not re-requested every frame.
+        this.cacheData.computeIfAbsent(it) { CharCacheData() }.cacheState.set(BLOCKED)
     }
 
+    /**
+     * Evicts glyphs that have not been requested for [MAX_CACHE_TIME_MS].
+     *
+     * Callers **must** hold [glyphPageLock]: this mutates [dynamicGlyphPage] and appends to
+     * [glyphPageChanges], which the render thread drains under the same lock in [update].
+     *
+     * Entries are removed from [cacheData] rather than reset to [UNCACHED] — keeping them made the
+     * map grow by one entry per distinct (codepoint, style) ever seen, and never shrink.
+     */
     private fun freeSpace() {
-        for ((glyphId, charCacheData) in this.cacheData) {
-            if (System.currentTimeMillis() - charCacheData.lastUsage.get() <= MAX_CACHE_TIME_MS) {
+        val now = System.currentTimeMillis()
+        val iterator = this.cacheData.entries.iterator()
+
+        while (iterator.hasNext()) {
+            val (glyphId, charCacheData) = iterator.next()
+            if (now - charCacheData.lastUsage.get() <= MAX_CACHE_TIME_MS) {
                 continue
             }
 
-            val renderInfo = this.dynamicGlyphPage.free(glyphId.codepoint, glyphId.style)
+            if (charCacheData.cacheState.get() == CACHED) {
+                val renderInfo = this.dynamicGlyphPage.free(glyphId.codepoint, glyphId.style)
 
-            if (renderInfo != null) {
-                this.glyphPageChanges.add(
-                    ChangeOnAtlas(
-                        GlyphDescriptor(this.dynamicGlyphPage, renderInfo),
-                        glyphId.style,
-                        removed = true
+                if (renderInfo != null) {
+                    // Removals have to raise the dirty flag too: update() returns early while it is
+                    // clear, so the change would sit in the list and FontGlyphPageManager would keep
+                    // serving a descriptor pointing at a slot that was already handed back.
+                    this.glyphPageDirtyFlag.set(true)
+                    this.glyphPageChanges.add(
+                        ChangeOnAtlas(
+                            GlyphDescriptor(this.dynamicGlyphPage, renderInfo),
+                            glyphId.style,
+                            removed = true
+                        )
                     )
-                )
-            } else {
-                logger.warn("Character '${glyphId.codepoint}' was freed twice.")
+                } else {
+                    logger.warn("Character '${glyphId.codepoint}' was freed twice.")
+                }
             }
 
-            charCacheData.cacheState.set(UNCACHED)
+            iterator.remove()
         }
     }
 
@@ -192,7 +238,11 @@ class DynamicFontCacheManager(
 
         requests.forEach {
             if (it !in unsuccessful) {
-                this.cacheData[GlyphIdentifier(it)]!!.cacheState.set(CACHED)
+                // computeIfAbsent, not !!: on the retry pass freeSpace() has just run and could in
+                // principle have evicted the bookkeeping entry. A NPE here would only surface as a
+                // log line on the worker thread and silently stop glyph caching for the session.
+                this.cacheData.computeIfAbsent(GlyphIdentifier(it)) { CharCacheData() }
+                    .cacheState.set(CACHED)
 
                 val addedGlyph = this.dynamicGlyphPage.getGlyph(it.codepoint, it.font.style)!!
 

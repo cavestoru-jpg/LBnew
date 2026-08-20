@@ -181,6 +181,20 @@ open class Clicker<T>(
     protected open val clickAmountOverride: Int?
         get() = null
 
+    /**
+     * When false, [click] and [canExecuteClickNow] skip the [itemCooldown] gate for this tick.
+     *
+     * Exists for the same reason as [clickAmountOverride]: a learned click policy carries its own
+     * cooldown discipline — the recording it was trained on includes the sub-cooldown clicks the
+     * player actually made, and its calibration reproduces their rate. Intersecting it with a
+     * hand-set recharge threshold censors exactly the clicks that make the pattern human, and
+     * makes the deployed click-per-cooldown histogram differ from the one the evaluation scored.
+     * The vanilla miss-time gate ([passesAttackCooldown]) stays either way — the recording could
+     * never violate it, so neither may the clone.
+     */
+    protected open val respectsItemCooldown: Boolean
+        get() = true
+
     fun click(block: () -> Boolean) {
         val clicks = clickAmountOverride ?: getClickAmount()
 
@@ -197,7 +211,7 @@ open class Clicker<T>(
                 return@repeat
             }
 
-            if (itemCooldown?.isCooldownPassed() != false && block()) {
+            if ((!respectsItemCooldown || itemCooldown?.isCooldownPassed() != false) && block()) {
                 clickAmount++
                 itemCooldown?.newCooldown()
                 lastClickTime = System.currentTimeMillis()
@@ -221,7 +235,7 @@ open class Clicker<T>(
             return false
         }
 
-        return itemCooldown?.isCooldownPassed() != false
+        return !respectsItemCooldown || itemCooldown?.isCooldownPassed() != false
     }
 
     @Suppress("unused")

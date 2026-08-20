@@ -28,6 +28,7 @@ import net.ccbluex.liquidbounce.render.drawRoundedRect
 import net.ccbluex.liquidbounce.render.drawTexQuad
 import net.ccbluex.liquidbounce.utils.client.logger
 import net.ccbluex.liquidbounce.utils.client.mc
+import net.ccbluex.liquidbounce.utils.kotlin.getOrPutNullable
 import net.ccbluex.liquidbounce.utils.render.asTexture
 import net.ccbluex.liquidbounce.utils.render.readNativeImage
 import net.minecraft.client.gui.GuiGraphicsExtractor
@@ -79,6 +80,10 @@ internal class HellhitSingleplayerScreen : HellhitScreen("Singleplayer") {
     private fun reload() {
         loading = true
         selected = -1
+        // Drop only the negative entries: a world that had no icon.png last time may have one now.
+        // Successful entries stay, because their DynamicTexture is owned by this cache and nothing
+        // would close it if we dropped the reference.
+        icons.entries.removeIf { it.value == null }
         runCatching {
             val candidates = mc.levelSource.findLevelCandidates()
             if (candidates.isEmpty) {
@@ -103,7 +108,7 @@ internal class HellhitSingleplayerScreen : HellhitScreen("Singleplayer") {
         }
     }
 
-    private fun iconOf(summary: LevelSummary): TextureSetup? = icons.getOrPut(summary.levelId) {
+    private fun iconOf(summary: LevelSummary): TextureSetup? = icons.getOrPutNullable(summary.levelId) {
         runCatching {
             val file = summary.icon.toFile()
             if (!file.exists()) return@runCatching null

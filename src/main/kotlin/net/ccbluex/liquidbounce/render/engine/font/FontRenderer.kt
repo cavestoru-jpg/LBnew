@@ -27,14 +27,12 @@ import net.ccbluex.liquidbounce.render.FontFace
 import net.ccbluex.liquidbounce.render.FontManager.DEFAULT_FONT_SIZE
 import net.ccbluex.liquidbounce.render.WorldRenderEnvironment
 import net.ccbluex.liquidbounce.render.drawCustomMesh
-import net.ccbluex.liquidbounce.render.drawCustomMeshTextured
 import net.ccbluex.liquidbounce.render.drawGlyphOnCurrentLayer
 import net.ccbluex.liquidbounce.render.drawHorizontalLine
 import net.ccbluex.liquidbounce.render.engine.font.processor.MinecraftTextProcessor
 import net.ccbluex.liquidbounce.render.engine.font.processor.ProcessedText
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.setColor
-import net.ccbluex.liquidbounce.utils.render.textureSetup
 import net.minecraft.client.gui.GuiGraphicsExtractor
 import net.minecraft.network.chat.Component
 import java.awt.Font
@@ -306,12 +304,17 @@ class FontRenderer(
 
             if (z.isNaN()) {
                 (ctx as GuiGraphicsExtractor).drawGlyphOnCurrentLayer(
-                    glyph.page.texture.textureSetup,
+                    // Cached on the page — building it here allocated once per glyph per frame.
+                    glyph.page.textureSetup,
                     x0 = x0, y0 = y0, x1 = x1, y1 = y1,
                     u1 = uv1.u, v1 = uv1.v, u2 = uv2.u, v2 = uv2.v, argb = argb,
                 )
             } else {
-                (ctx as WorldRenderEnvironment).drawCustomMeshTextured(glyph.page.texture) { matrix ->
+                (ctx as WorldRenderEnvironment).drawCustomMesh(
+                    pipeline = ClientRenderPipelines.TexQuads,
+                    // Ditto: drawCustomMeshTextured would build a fresh single-entry map per glyph.
+                    textures = glyph.page.samplerBinding,
+                ) { matrix ->
                     addVertex(matrix, x0, y0, z)
                         .setUv(uv1.u, uv1.v)
                         .setColor(argb)

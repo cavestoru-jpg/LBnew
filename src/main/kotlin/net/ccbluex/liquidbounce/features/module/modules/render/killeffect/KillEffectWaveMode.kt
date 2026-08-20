@@ -23,7 +23,6 @@ import com.mojang.blaze3d.vertex.PoseStack
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap
 import it.unimi.dsi.fastutil.objects.ObjectArrayList
 import net.ccbluex.fastutil.objectObjectMapOf
-import net.ccbluex.liquidbounce.additions.awaitAndRotate
 import net.ccbluex.liquidbounce.config.types.group.Mode
 import net.ccbluex.liquidbounce.config.types.group.ModeValueGroup
 import net.ccbluex.liquidbounce.event.events.GameTickEvent
@@ -79,8 +78,12 @@ object KillEffectWaveMode : Mode("Wave") {
 
     private val activeWaves = ObjectArrayList<ActiveWave>()
 
-    private val ubo by lazy(LazyThreadSafetyMode.NONE) {
-        ClientUniformDefine.KILL_WAVE.createRingBuffer()
+    /**
+     * Packed arena rather than a 3-buffer ring: up to [MAX_ACTIVE_WAVES] waves are drawn per frame,
+     * and rotating per wave would fence-block from the fourth one onwards.
+     */
+    private val uboArena by lazy(LazyThreadSafetyMode.NONE) {
+        ClientUniformDefine.KILL_WAVE.createArena("KillEffect Wave UBO arena")
     }
 
     fun onKill(entity: Entity) {
@@ -197,8 +200,7 @@ object KillEffectWaveMode : Mode("Wave") {
         val tintedAlpha = (baseColor.a.toFloat() * brightness).toInt().coerceIn(0, 255)
         val tintedColor = baseColor.with(a = tintedAlpha)
 
-        ubo.awaitAndRotate()
-        val slice = ubo.currentBuffer().slice()
+        val slice = uboArena.allocate(ClientUniformDefine.KILL_WAVE.size)
         slice.writeStd140 {
             putVec4(progress, time, fadeIn, 0f)
             putVec4(tintedColor)

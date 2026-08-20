@@ -80,6 +80,24 @@ object FeatureSchema {
     )
 
     /**
+     * Columns that hold a sentinel zero whenever there is no target. Their statistics are fitted
+     * over the ticks with a target only: folding the sentinels in dragged every mean towards zero
+     * and inflated every spread by however much of the recording was walking between fights, which
+     * squashed the z-scores of the combat ticks — the only ticks these columns say anything on.
+     * The sentinel itself still standardizes consistently on both sides; it just lands wherever
+     * `(0 - mean) / std` falls instead of dictating the scale.
+     */
+    private val TARGET_COLUMNS = intArrayOf(
+        F_DELTA_YAW,
+        F_DELTA_PITCH,
+        F_DISTANCE,
+        F_TARGET_VEL_YAW,
+        F_TARGET_VEL_PITCH,
+        F_RADIAL_VEL,
+        F_HURT_TIME
+    )
+
+    /**
      * Resolves a world-space horizontal velocity into the player's own frame: how fast they are
      * going forwards, and how fast sideways. Inverse of the rotation Minecraft applies to movement
      * input, so `forward`/`strafe` here mean the same thing as the keys the player pressed.
@@ -331,25 +349,38 @@ object FeatureSchema {
                 }
 
                 for (i in 0 until FEATURES) {
+                    val targetOnly = i in TARGET_COLUMNS
+
                     var sum = 0.0
+                    var counted = 0L
                     for (source in sources) {
                         val rows = source.featureRows
                         for (r in 0 until source.rowCount) {
+                            if (targetOnly && rows[r * FEATURES + F_HAS_TARGET] != 1f) {
+                                continue
+                            }
                             sum += rows[r * FEATURES + i]
+                            counted++
                         }
                     }
-                    val m = sum / total
+                    if (counted == 0L) {
+                        continue
+                    }
+                    val m = sum / counted
 
                     var variance = 0.0
                     for (source in sources) {
                         val rows = source.featureRows
                         for (r in 0 until source.rowCount) {
+                            if (targetOnly && rows[r * FEATURES + F_HAS_TARGET] != 1f) {
+                                continue
+                            }
                             val d = rows[r * FEATURES + i] - m
                             variance += d * d
                         }
                     }
 
-                    val deviation = Math.sqrt(variance / total).toFloat()
+                    val deviation = Math.sqrt(variance / counted).toFloat()
                     mean[i] = m.toFloat()
                     std[i] = if (deviation < MIN_INFORMATIVE_STD) 1f else deviation
                 }

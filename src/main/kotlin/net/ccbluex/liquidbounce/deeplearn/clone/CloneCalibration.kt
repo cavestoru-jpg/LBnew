@@ -18,9 +18,6 @@
  */
 package net.ccbluex.liquidbounce.deeplearn.clone
 
-import com.google.gson.JsonObject
-import com.google.gson.JsonParser
-import net.ccbluex.liquidbounce.config.gson.publicGson
 import net.ccbluex.liquidbounce.deeplearn.clone.data.AimSequence
 import java.io.File
 import kotlin.math.exp
@@ -165,30 +162,20 @@ object CloneCalibration {
         return (total / logits.size).toFloat()
     }
 
-    /**
-     * Writes the fit into the model's `metadata.json` as a tree rather than by serializing a
-     * [ModelMetadata], so a file written by a build that knows more fields than this one keeps
-     * them.
-     *
-     * The keys are the property names — there are no `@SerializedName` annotations on
-     * [ModelMetadata], so renaming a property there means renaming a constant here.
-     */
+    /** Writes the fit into the model's `metadata.json` through [ModelMetadata.patch]. */
     private fun store(folder: File, fit: Fit) {
-        val file = folder.resolve(ModelMetadata.FILE_NAME)
-        val root = file.bufferedReader().use { JsonParser.parseReader(it) } as? JsonObject ?: return
-
-        root.addProperty(FIELD_BIAS, fit.bias)
-        if (fit.isFitted) {
-            root.addProperty(FIELD_RATE, fit.rateBefore)
-            root.addProperty(FIELD_TARGET, fit.observedRate)
-        } else {
-            // Gson cannot write a NaN, and their absence is what tells a reader that the bias
-            // beside them is the closed form rather than something that was measured.
-            root.remove(FIELD_RATE)
-            root.remove(FIELD_TARGET)
+        ModelMetadata.patch(folder) { root ->
+            root.addProperty(FIELD_BIAS, fit.bias)
+            if (fit.isFitted) {
+                root.addProperty(FIELD_RATE, fit.rateBefore)
+                root.addProperty(FIELD_TARGET, fit.observedRate)
+            } else {
+                // Gson cannot write a NaN, and their absence is what tells a reader that the bias
+                // beside them is the closed form rather than something that was measured.
+                root.remove(FIELD_RATE)
+                root.remove(FIELD_TARGET)
+            }
         }
-
-        ModelMetadata.write(file, publicGson.toJson(root))
     }
 
     private const val FIELD_BIAS = "attackBias"

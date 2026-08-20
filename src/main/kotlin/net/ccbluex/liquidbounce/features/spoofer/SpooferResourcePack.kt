@@ -21,6 +21,7 @@ package net.ccbluex.liquidbounce.features.spoofer
 import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
 import net.ccbluex.liquidbounce.event.events.PacketEvent
 import net.ccbluex.liquidbounce.event.handler
+import net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl
 import net.minecraft.network.protocol.common.ClientboundResourcePackPushPacket
 import net.minecraft.network.protocol.common.ServerboundResourcePackPacket
 import net.minecraft.network.protocol.common.ServerboundResourcePackPacket.Action.ACCEPTED
@@ -38,9 +39,13 @@ object SpooferResourcePack : ToggleableValueGroup(name = "ResourceSpoofer", enab
     @Suppress("unused")
     private val packetHandler = handler<PacketEvent> { event ->
         val packet = event.packet
-        val network = mc.connection ?: return@handler
 
         if (packet is ClientboundResourcePackPushPacket) {
+            // Servers commonly push their resource pack during the configuration phase, before the play
+            // phase has started. At that point `mc.connection` (the play listener) is still null, so we must
+            // reply through the listener the packet actually arrived on instead.
+            val network = event.listener as? ClientCommonPacketListenerImpl ?: mc.connection ?: return@handler
+
             val id = packet.id
             network.send(ServerboundResourcePackPacket(id, ACCEPTED))
             network.send(ServerboundResourcePackPacket(id, SUCCESSFULLY_LOADED))

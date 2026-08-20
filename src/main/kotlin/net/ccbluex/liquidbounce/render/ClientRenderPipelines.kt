@@ -275,9 +275,16 @@ object ClientRenderPipelines {
         forWorldRender()
     }
 
+    /**
+     * The `useColor = false` counterpart of [LinesRelativeToCamera]: callers that let the
+     * ColorModulator carry the colour write POSITION only (see
+     * [net.ccbluex.liquidbounce.render.addShapeOutlines] with a `null` colour), so this must be a
+     * POSITION pipeline. Declaring POSITION_COLOR here made `BufferBuilder.endLastVertex` throw
+     * `Missing elements in vertex: Color` — mirror [QuadsRelativeToCameraNoColor].
+     */
     private val LinesRelativeToCameraNoColor = newPipeline("lines_relative_to_camera_no_color") {
         withSnippet(RenderPipelines.DEBUG_FILLED_SNIPPET)
-        relativePosColorSnippet(VertexFormat.Mode.DEBUG_LINES)
+        relativePosSnippet(VertexFormat.Mode.DEBUG_LINES)
         withUniformBuffer(ClientUniformDefine.MESH_BASE_BLOCK_POS)
         withUniformBuffer(ClientUniformDefine.DISTANCE_FADE)
         forWorldRender()

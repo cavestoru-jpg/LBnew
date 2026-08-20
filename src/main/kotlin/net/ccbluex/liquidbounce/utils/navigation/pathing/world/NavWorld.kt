@@ -20,6 +20,7 @@
 package net.ccbluex.liquidbounce.utils.navigation.pathing.world
 
 import net.ccbluex.liquidbounce.utils.block.ChunkScanner
+import net.ccbluex.liquidbounce.utils.client.mc
 import net.ccbluex.liquidbounce.utils.navigation.pathing.hier.NavSectionGraph
 import net.minecraft.core.BlockPos
 import net.minecraft.world.level.ChunkPos
@@ -140,20 +141,41 @@ object NavWorld : ChunkScanner.BlockChangeSubscriber {
     // -----------------------------------------------------------------------
 
     override fun chunkUpdate(chunk: LevelChunk) {
+        // Cancellation is cooperative, and a rebuild already under way when the player changes
+        // dimension has no suspension point to stop at — so it finishes and inserts an Overworld
+        // column into a cache that was cleared for the Nether, taking the build ceiling with it.
+        // A flight there is then planned at a cruising altitude the dimension does not have.
+        if (chunk.level !== mc.level) return
+
         val navChunk = NavChunk.fromLevelChunk(chunk)
         chunks[chunk.pos.pack()] = navChunk
         buildCeiling = navChunk.maxY
     }
 
     override fun recordBlock(pos: BlockPos, state: BlockState, cleared: Boolean) {
-        // A block update can arrive before the chunk itself; the following chunkUpdate covers it.
-        val chunk = chunkAt(pos.x, pos.z) ?: return
+        // The position may be a MutableBlockPos the scanner reuses, so read it out before anything
+        // else happens.
+        val x = pos.x
+        val y = pos.y
+        val z = pos.z
         val packed = NavBlockClass.classifyCached(state)
-        chunk.set(pos.x, pos.y, pos.z, packed)
-        chunk.updateSurfaceAfterSet(pos.x, pos.y, pos.z, NavBlockClass.navClassOf(packed))
+
+        // Written through the map rather than into a chunk looked up a moment ago. Both callbacks
+        // run on the scanner pool, and a rebuild replacing this column between the lookup and the
+        // write would take the update into an instance nothing will ever read again — and unlike a
+        // block update that arrives *before* its chunk, which the following chunkUpdate covers,
+        // nothing repairs that one: the block keeps its pre-update value until the server resends
+        // the chunk, which is a doorway that never opens or a wall that never appears.
+        val updated = chunks.computeIfPresent(ChunkPos.pack(x shr 4, z shr 4)) { _, chunk ->
+            chunk.set(x, y, z, packed)
+            chunk.updateSurfaceAfterSet(x, y, z, NavBlockClass.navClassOf(packed))
+            chunk
+        }
+        if (updated == null) return
+
         // One block can join or split a whole pocket of standing room, and a stale pocket sends the
         // coarse layer confidently down a corridor that no longer exists.
-        NavSectionGraph.invalidate(pos.x, pos.y, pos.z)
+        NavSectionGraph.invalidate(x, y, z)
     }
 
     override fun clearChunk(pos: ChunkPos) {
@@ -165,6 +187,11 @@ object NavWorld : ChunkScanner.BlockChangeSubscriber {
         chunks.clear()
         buildCeiling = Int.MAX_VALUE
         NavSectionGraph.clear()
+        // Classification reads block tags, and tags come from the server. Keeping the memo across a
+        // world change means a class decided against the last server's tag set — or against none at
+        // all, in the window before the first tag packet — is the answer for the rest of the
+        // session. This is the only moment that hook has ever had a caller.
+        NavBlockClass.invalidateClassificationCache()
     }
 }
 

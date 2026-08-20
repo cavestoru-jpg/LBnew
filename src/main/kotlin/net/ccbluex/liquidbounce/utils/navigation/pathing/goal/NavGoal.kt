@@ -89,6 +89,21 @@ internal fun travelHeuristic(dx: Int, dy: Int, dz: Int): Double {
     return max(horizontal, vertical)
 }
 
+/**
+ * Estimate for a goal satisfied anywhere within [slack] blocks of a point.
+ *
+ * Built on [travelHeuristic] rather than on the straight-line distance these goals used to measure,
+ * and the difference is not cosmetic: a straight line prices a descent at the walking floor, while
+ * falling is far cheaper than walking — thirty-two blocks down take about thirty-two ticks against
+ * an estimate of sixty-eight. An estimate above the truth does not merely slow a search down, it
+ * stops it returning the best route, and with a closed set that never reopens it can miss the cheap
+ * way down entirely.
+ */
+internal fun approachEstimate(dx: Int, dy: Int, dz: Int, slack: Double): Double {
+    val estimate = travelHeuristic(dx, dy, dz)
+    return max(0.0, estimate - slack * NavTiming.MIN_COST_PER_BLOCK)
+}
+
 /** Stand exactly on one block position. */
 class GoalBlock(private val x: Int, private val y: Int, private val z: Int) : NavGoal {
 
@@ -148,14 +163,12 @@ class GoalNear(
     }
 
     override fun heuristic(x: Int, y: Int, z: Int): Double {
-        // Subtract the radius in block units before pricing, so cells just outside the sphere are
-        // estimated at nearly zero rather than at the distance to the centre.
-        val dx = (this.x - x).toDouble()
-        val dy = (this.y - y).toDouble()
-        val dz = (this.z - z).toDouble()
-        val distance = sqrt(dx * dx + dy * dy + dz * dz) - radius
-        if (distance <= 0.0) return 0.0
-        return distance * NavTiming.MIN_COST_PER_BLOCK
+        // Zero wherever the goal is already satisfied, so the estimate and the test can never
+        // disagree about a cell that needs nothing more done to it.
+        if (isGoal(x, y, z)) return 0.0
+        // The radius is slack: cells just outside the sphere are estimated at nearly nothing rather
+        // than at the distance to its centre.
+        return approachEstimate(this.x - x, this.y - y, this.z - z, radius)
     }
 
     override fun targetPosition(): BlockPos = BlockPos(x, y, z)
@@ -190,12 +203,11 @@ class GoalAdjacentTo(
     }
 
     override fun heuristic(x: Int, y: Int, z: Int): Double {
-        val dx = (this.x - x).toDouble()
-        val dy = (this.y - y).toDouble()
-        val dz = (this.z - z).toDouble()
-        val distance = sqrt(dx * dx + dy * dy + dz * dz) - reach
-        if (distance <= 0.0) return 0.0
-        return distance * NavTiming.MIN_COST_PER_BLOCK
+        // Measured with the same geometry as [isGoal], so that no cell which already satisfies the
+        // goal carries a positive estimate — the two used to disagree by the height of a pair of
+        // eyes, which is enough to make the search prefer the costlier of two standing spots.
+        if (isGoal(x, y, z)) return 0.0
+        return approachEstimate(this.x - x, this.y - y, this.z - z, reach)
     }
 
     override fun targetPosition(): BlockPos = BlockPos(x, y, z)
@@ -222,19 +234,26 @@ class GoalRunAway(
 
     private val minDistanceSq = minDistance * minDistance
 
-    override fun isGoal(x: Int, y: Int, z: Int): Boolean = distanceSq(x, y, z) >= minDistanceSq
+    override fun isGoal(x: Int, y: Int, z: Int): Boolean = distanceSq(x, z) >= minDistanceSq
 
     override fun heuristic(x: Int, y: Int, z: Int): Double {
-        val missing = minDistance - sqrt(distanceSq(x, y, z))
+        val missing = minDistance - sqrt(distanceSq(x, z))
         if (missing <= 0.0) return 0.0
         return missing * NavTiming.MIN_COST_PER_BLOCK
     }
 
-    private fun distanceSq(x: Int, y: Int, z: Int): Double {
+    /**
+     * Measured across the ground only, in both the test and the estimate.
+     *
+     * Height is not distance from something you are running from — dropping into the ravine below a
+     * creeper does not get you away from it — and counting it would also make the estimate a lie:
+     * a fall covers blocks for a fraction of the walking floor this heuristic prices them at, so a
+     * route that gained its distance by falling would be estimated above what it really costs.
+     */
+    private fun distanceSq(x: Int, z: Int): Double {
         val dx = (this.x - x).toDouble()
-        val dy = (this.y - y).toDouble()
         val dz = (this.z - z).toDouble()
-        return dx * dx + dy * dy + dz * dz
+        return dx * dx + dz * dz
     }
 
     override fun describe(): String = "at least $minDistance from ($x, $y, $z)"

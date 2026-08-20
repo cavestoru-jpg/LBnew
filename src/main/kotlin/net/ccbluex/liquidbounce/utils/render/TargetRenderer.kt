@@ -24,7 +24,6 @@ import com.mojang.math.Axis
 import net.ccbluex.fastutil.objectObjectMapOf
 import net.ccbluex.fastutil.toEnumSet
 import net.ccbluex.liquidbounce.LiquidBounce
-import net.ccbluex.liquidbounce.additions.awaitAndRotate
 import net.ccbluex.liquidbounce.config.types.group.Mode
 import net.ccbluex.liquidbounce.config.types.group.ModeValueGroup
 import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
@@ -409,8 +408,12 @@ private sealed class TargetRenderAppearance<Ctx : Any>(name: String) : Mode(name
 
             private val verticalOffset by float("VerticalOffset", 0.9f, 0f..3f, "blocks")
 
-            private val ubo by lazy(LazyThreadSafetyMode.NONE) {
-                ClientUniformDefine.KILL_WAVE.createRingBuffer()
+            /**
+             * Packed arena rather than a 3-buffer ring: one uniform block is written per orb, and
+             * rotating per orb would fence-block (full CPU↔GPU sync) from the fourth orb onwards.
+             */
+            private val uboArena by lazy(LazyThreadSafetyMode.NONE) {
+                ClientUniformDefine.KILL_WAVE.createArena("TargetRenderer Orb UBO arena")
             }
 
             override fun WorldRenderEnvironment.render(entity: Entity, partialTicks: Float) {
@@ -467,8 +470,7 @@ private sealed class TargetRenderAppearance<Ctx : Any>(name: String) : Mode(name
                 orbColor: Color4b,
                 time: Float,
             ) {
-                ubo.awaitAndRotate()
-                val slice = ubo.currentBuffer().slice()
+                val slice = uboArena.allocate(ClientUniformDefine.KILL_WAVE.size)
                 slice.writeStd140 {
                     putVec4(0f, time, 1f, 0f)
                     putVec4(orbColor)

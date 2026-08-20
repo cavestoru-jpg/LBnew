@@ -20,6 +20,7 @@
 package net.ccbluex.liquidbounce.utils.navigation.pathing.plan
 
 import net.ccbluex.liquidbounce.utils.navigation.pathing.cost.NavCaps
+import net.ccbluex.liquidbounce.utils.navigation.pathing.cost.NavCostModel
 import net.ccbluex.liquidbounce.utils.navigation.pathing.cost.NavTiming
 import net.ccbluex.liquidbounce.utils.navigation.pathing.move.NavMove
 import net.ccbluex.liquidbounce.utils.navigation.pathing.search.NavEdgeBuffer
@@ -52,6 +53,184 @@ class GroundPlannerTest {
 
     private fun destinations(buffer: NavEdgeBuffer): Set<Long> =
         (0 until buffer.size).map { buffer.nodes[it] }.toSet()
+
+    /** Cheapest edge to a destination, or null when nothing leads there. */
+    private fun costOf(buffer: NavEdgeBuffer, node: Long): Double? =
+        (0 until buffer.size).filter { buffer.nodes[it] == node }.minOfOrNull { buffer.costs[it] }
+
+    // -----------------------------------------------------------------------
+    //  Preferring the obvious thing
+    // -----------------------------------------------------------------------
+
+    @Test
+    fun `stepping off a one-block ledge beats mining it away`() {
+        // The terrain is a floor with the ground one block lower to the east — the commonest shape
+        // there is, and the one a player crosses without thinking.
+        val terrain = flatTerrain()
+        for (z in 0 until 16) {
+            for (x in 9 until 16) {
+                terrain.set(x, floorY, z, NavBlockClass.AIR)
+                terrain.set(x, floorY - 1, z, NavBlockClass.SOLID_FULL)
+            }
+        }
+
+        // A miner, with a good tool and its own low aversion to digging — the profile that made this
+        // go wrong. Priced on the clock alone, a shovel goes through a block of dirt in less time
+        // than a footstep takes, so the cheapest way down a ledge was to mine the ledge.
+        val caps = NavCaps(allowBreak = true, breakTicksPerHardness = 2.0, digAversion = 12.0)
+        val buffer = expand(GroundPlanner(terrain, caps), 8, floorY + 1, 8)
+
+        val descend = costOf(buffer, BlockPos.asLong(9, floorY, 8))
+        val digDown = costOf(buffer, BlockPos.asLong(8, floorY, 8))
+
+        assertTrue(descend != null, "there has to be a step down off the ledge at all")
+        assertTrue(
+            digDown == null || descend!! < digDown,
+            "stepping down cost $descend, mining down cost $digDown — the step must win",
+        )
+    }
+
+    @Test
+    fun `a drop is not charged for the walking it does on the way`() {
+        // Walking off a ledge and falling happen at the same time — the body keeps its speed all the
+        // way down. Charging the step and the fall one after the other priced a one-block descent at
+        // more than twice what it costs, and that margin is what made digging look reasonable.
+        val terrain = flatTerrain(height = 40)
+        for (z in 0 until 16) {
+            for (x in 9 until 16) {
+                terrain.set(x, floorY, z, NavBlockClass.AIR)
+                terrain.set(x, floorY - 1, z, NavBlockClass.SOLID_FULL)
+            }
+        }
+
+        val buffer = expand(GroundPlanner(terrain, NavCaps()), 8, floorY + 1, 8)
+        val descend = costOf(buffer, BlockPos.asLong(9, floorY, 8))
+
+        assertTrue(descend != null, "the step down has to exist")
+        assertTrue(
+            descend!! <= NavTiming.SPRINT_PER_BLOCK + NavCostModel.fallTicks(1),
+            "a one-block descent cost $descend, more than the slower of its two halves",
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    //  Edges the body cannot actually perform
+    // -----------------------------------------------------------------------
+
+    @Test
+    fun `nothing is planned onto the top of a fence`() {
+        val terrain = flatTerrain()
+        terrain.set(9, floorY + 1, 8, NavBlockClass.BLOCKING_TALL)
+
+        val buffer = expand(GroundPlanner(terrain, NavCaps()), 8, floorY + 1, 8)
+
+        // A fence top is a block and a half up and a jump reaches a block and a quarter, so the
+        // step exists only in the lattice. The executor answers such an edge by pressing into the
+        // fence until its deadline and replanning into the identical route.
+        assertFalse(
+            BlockPos.asLong(9, floorY + 2, 8) in destinations(buffer),
+            "a fence top is out of reach and must never be a destination",
+        )
+    }
+
+    @Test
+    fun `a ladder is not climbed past its last rung`() {
+        val terrain = flatTerrain()
+        // Two rungs against a wall, and nothing above them.
+        terrain.set(8, floorY + 1, 8, NavBlockClass.CLIMBABLE)
+        terrain.set(8, floorY + 2, 8, NavBlockClass.CLIMBABLE)
+        terrain.set(7, floorY + 1, 8, NavBlockClass.SOLID_FULL)
+        terrain.set(7, floorY + 2, 8, NavBlockClass.SOLID_FULL)
+        terrain.set(7, floorY + 3, 8, NavBlockClass.SOLID_FULL)
+
+        val buffer = expand(GroundPlanner(terrain, NavCaps()), 8, floorY + 2, 8)
+
+        // The cell above the top rung is mid-air: a body cannot hold it, and expanding it as if it
+        // were ground produces a route that walks sideways out of thin air.
+        assertFalse(
+            BlockPos.asLong(8, floorY + 3, 8) in destinations(buffer),
+            "climbing above the last rung leaves the body with nothing to hold",
+        )
+    }
+
+    @Test
+    fun `stepping off the bottom of a ladder is a fall, not a climb`() {
+        val terrain = NavTestTerrain(16, 40, 16)
+        terrain.floor(4)
+        // A ladder that starts high up a wall, with a long drop underneath it.
+        for (y in 20..24) {
+            terrain.set(8, y, 8, NavBlockClass.CLIMBABLE)
+            terrain.set(7, y, 8, NavBlockClass.SOLID_FULL)
+        }
+
+        val buffer = expand(GroundPlanner(terrain, NavCaps()), 8, 20, 8)
+
+        // Priced as a four-tick climb, the step off the bottom rung bypassed the fall rules
+        // entirely — sixteen blocks of drop that neither maxFallBlocks nor the health check ever
+        // saw, because no fall edge was consulted.
+        assertFalse(
+            BlockPos.asLong(8, 19, 8) in destinations(buffer),
+            "there is nothing below the bottom rung to climb onto",
+        )
+    }
+
+    @Test
+    fun `a wide body is not dropped into a gap it does not fit`() {
+        val terrain = NavTestTerrain(16, 20, 16)
+        terrain.floor(floorY)
+        // One block lower to the east, and a wall one column further on.
+        for (z in 0 until 16) {
+            terrain.set(9, floorY, z, NavBlockClass.AIR)
+            terrain.set(9, floorY - 1, z, NavBlockClass.SOLID_FULL)
+            terrain.set(10, floorY + 1, z, NavBlockClass.SOLID_FULL)
+        }
+        // A camel is 1.7 wide and 2.375 tall: it overlaps three columns and needs three levels.
+        val caps = NavCaps(bodyWidth = 1.7, bodyHeight = 2.375, maxStepUp = 1, allowParkour = false)
+
+        val buffer = expand(GroundPlanner(terrain, caps), 8, floorY + 1, 8)
+
+        // The step down is into a column whose neighbour is solid, which WALK would have refused —
+        // the drop used to ask only about a player-sized body and one column.
+        assertFalse(
+            BlockPos.asLong(9, floorY, 8) in destinations(buffer),
+            "a drop must ask for the same room a step onto the same block would",
+        )
+    }
+
+    @Test
+    fun `a puddle on a ledge can be stepped out of`() {
+        val terrain = NavTestTerrain(16, 20, 16)
+        terrain.floor(floorY)
+        terrain.set(8, floorY + 1, 8, NavBlockClass.WATER)
+        // East of the puddle the ground falls away by one block.
+        terrain.set(9, floorY, 8, NavBlockClass.AIR)
+        terrain.set(9, floorY - 1, 8, NavBlockClass.SOLID_FULL)
+
+        val buffer = expand(GroundPlanner(terrain, NavCaps(allowSwim = true)), 8, floorY + 1, 8)
+
+        // Walking into water is always allowed, so an exit that only looks level and upward makes
+        // any one-block puddle beside a drop a place a route can enter and never leave.
+        assertTrue(
+            BlockPos.asLong(9, floorY, 8) in destinations(buffer),
+            "wading out has to include the step down off the water's edge",
+        )
+    }
+
+    @Test
+    fun `no jump is planned out of a cobweb`() {
+        val terrain = flatTerrain()
+        terrain.set(8, floorY + 1, 8, NavBlockClass.COBWEB)
+        // A two-block gap to the east with a landing beyond it.
+        terrain.set(9, floorY, 8, NavBlockClass.AIR)
+        terrain.set(10, floorY, 8, NavBlockClass.AIR)
+
+        val buffer = expand(GroundPlanner(terrain, NavCaps(allowParkour = true)), 8, floorY + 1, 8)
+
+        assertTrue(
+            edgesOfKind(buffer, NavMove.PARKOUR).isEmpty(),
+            "a body held by a cobweb cannot sprint-jump anywhere",
+        )
+    }
 
     // -----------------------------------------------------------------------
     //  The admissibility invariant
@@ -326,7 +505,7 @@ class GroundPlannerTest {
     }
 
     @Test
-    fun `the same drop is allowed once fall damage is permitted`() {
+    fun `the same drop is allowed once fall damage is permitted and the limit is raised`() {
         val terrain = NavTestTerrain(16, 40, 16)
         for (x in 0..8) {
             for (z in 0 until 16) {
@@ -338,13 +517,41 @@ class GroundPlannerTest {
                 terrain.set(x, 20, z, NavBlockClass.SOLID_FULL)
             }
         }
-        val planner = GroundPlanner(terrain, NavCaps(allowFallDamage = true, health = 20.0))
+        // Both are needed: damage has to be allowed *and* the drop has to be within the limit. The
+        // limit is a hard one — a profile that allows damage does not thereby allow any height the
+        // health bar happens to survive.
+        val planner = GroundPlanner(terrain, NavCaps(allowFallDamage = true, maxFallBlocks = 12, health = 20.0))
 
         val buffer = expand(planner, 8, 31, 8)
 
         assertTrue(
             BlockPos.asLong(9, 21, 8) in destinations(buffer),
             "a survivable drop should be available when damage is permitted",
+        )
+    }
+
+    @Test
+    fun `the drop limit binds even when fall damage is permitted`() {
+        val terrain = NavTestTerrain(16, 40, 16)
+        for (x in 0..8) {
+            for (z in 0 until 16) {
+                terrain.set(x, 30, z, NavBlockClass.SOLID_FULL)
+            }
+        }
+        for (x in 9 until 16) {
+            for (z in 0 until 16) {
+                terrain.set(x, 20, z, NavBlockClass.SOLID_FULL)
+            }
+        }
+        // Ten blocks is seven half-hearts, comfortably survivable — and still further than the
+        // route was told it may fall.
+        val planner = GroundPlanner(terrain, NavCaps(allowFallDamage = true, maxFallBlocks = 4, health = 20.0))
+
+        val buffer = expand(planner, 8, 31, 8)
+
+        assertFalse(
+            BlockPos.asLong(9, 21, 8) in destinations(buffer),
+            "a survivable drop past the limit must still be refused",
         )
     }
 

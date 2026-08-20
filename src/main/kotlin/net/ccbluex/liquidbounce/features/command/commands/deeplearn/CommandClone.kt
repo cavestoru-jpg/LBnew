@@ -465,7 +465,7 @@ object CommandClone : Command.Factory {
         metadata: ModelMetadata,
         temperature: Float
     ) {
-        val holdout = holdoutOf(metadata.profile, metadata.seed) ?: return
+        val holdout = holdoutOf(metadata.profile, metadata) ?: return
 
         val model = CloneModel.load(folder)
         if (model == null) {
@@ -487,7 +487,9 @@ object CommandClone : Command.Factory {
             val auc = report.discriminator?.auc
             if (auc != null && !auc.isNaN()) {
                 metadata.evalAuc = auc
-                metadata.save(folder)
+                // A tree patch rather than metadata.save(): a full serialize of the in-memory
+                // object would drop any field a newer build has written into the file.
+                ModelMetadata.patch(folder) { root -> root.addProperty(FIELD_EVAL_AUC, auc) }
             }
         }
     }
@@ -498,18 +500,51 @@ object CommandClone : Command.Factory {
     /**
      * The held-out sequences for a model, or `null` after saying in chat why there are none.
      *
-     * Split the way training split it — same seed, same fractions — so these are the sequences the
-     * model never saw. Scoring or calibrating on training data would report a clone that memorized
-     * the recording as a perfect one.
+     * Membership comes from the split fingerprints stored in the model's metadata, so it stays the
+     * training-time hold-out even after the profile has been recorded into — re-running the seeded
+     * split over a grown file set silently shuffles trained sequences into the "hold-out", and a
+     * score on training data always looks excellent. Sequences recorded after training are
+     * included and announced: the model has never seen them. Only a model that predates the stored
+     * split falls back to the seed, with a warning about what that means.
      */
-    private fun holdoutOf(profile: String, seed: Long): Holdout? {
+    private fun holdoutOf(profile: String, metadata: ModelMetadata): Holdout? {
         val sequences = AimSequence.parse(profile)
         if (sequences.isEmpty()) {
             chat(markAsError("Profile '$profile' has no usable recordings."))
             return null
         }
 
-        val holdout = CloneTrainer.split(sequences, seed).validation
+        val selection = CloneTrainer.holdoutFor(sequences, metadata)
+        val holdout: List<AimSequence>
+
+        if (selection == null) {
+            chat(
+                regular(
+                    "This model predates the stored train/hold-out split, so it is rebuilt from " +
+                        "the seed — only valid if nothing was recorded into '$profile' since " +
+                        "training. Retrain to pin the split."
+                )
+            )
+            holdout = CloneTrainer.split(sequences, metadata.seed).validation
+        } else {
+            if (selection.missing > 0) {
+                chat(
+                    regular(
+                        "${selection.missing} training-time sequence(s) are no longer on disk — " +
+                            "the hold-out is what remains of it."
+                    )
+                )
+            }
+            if (selection.unseen > 0) {
+                chat(
+                    regular("Including "),
+                    variable("${selection.unseen}"),
+                    regular(" sequence(s) recorded after training — fully unseen data.")
+                )
+            }
+            holdout = selection.sequences
+        }
+
         if (holdout.isEmpty()) {
             chat(markAsError("Profile '$profile' is too short to hold anything out."))
             chat(regular("Record at least a few minutes in one go, then train again."))
@@ -532,7 +567,7 @@ object CommandClone : Command.Factory {
         metadata: ModelMetadata,
         profile: String
     ) {
-        val holdout = holdoutOf(profile, metadata.seed) ?: return
+        val holdout = holdoutOf(profile, metadata) ?: return
 
         val fit = CloneCalibration.calibrate(folder, holdout.sequences)
         if (fit == null) {
@@ -674,6 +709,9 @@ object CommandClone : Command.Factory {
         ?: DEFAULT_TEMPERATURE
 
     private const val DEFAULT_TEMPERATURE = 1f
+
+    /** Property name in `metadata.json`; must match [ModelMetadata.evalAuc]. */
+    private const val FIELD_EVAL_AUC = "evalAuc"
 
     private val TEMPERATURE_VALIDATOR: Parameter.Verificator<Float> = Parameter.Verificator { text ->
         val value = text.toFloatOrNull()
