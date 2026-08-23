@@ -28,7 +28,6 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.crystal.ModuleAut
 import net.ccbluex.liquidbounce.features.module.modules.world.packetmine.ModulePacketMine
 import net.ccbluex.liquidbounce.features.module.modules.world.speedmine.ModuleSpeedMine
 import net.ccbluex.liquidbounce.utils.combat.findEnemy
-import net.ccbluex.liquidbounce.utils.block.isBlastResistant
 import net.ccbluex.liquidbounce.utils.block.isBreakable
 import net.ccbluex.liquidbounce.utils.block.state
 import net.ccbluex.liquidbounce.utils.client.Chronometer
@@ -224,7 +223,7 @@ object ModuleAutoCity : ClientModule("AutoCity", ModuleCategories.COMBAT) {
         val candidates = ArrayList<Candidate>(TARGETER_COUNT)
 
         if (selfUntrap) selfUntrapTarget()?.let(candidates::add)
-        if (burrow) burrowTarget(feet)?.let(candidates::add)
+        if (burrow) burrowTarget(feet, enemy)?.let(candidates::add)
         if (surround) surroundTarget(feet)?.let(candidates::add)
         if (head) headTarget(feet)?.let(candidates::add)
         if (underFeet) underFeetTarget(feet)?.let(candidates::add)
@@ -251,11 +250,22 @@ object ModuleAutoCity : ClientModule("AutoCity", ModuleCategories.COMBAT) {
     }
 
     /** The enemy's own feet cell, when a solid block fills it — they are burrowed inside it. */
-    private fun burrowTarget(feet: BlockPos): Candidate? {
+    private fun burrowTarget(feet: BlockPos, enemy: Player): Candidate? {
         val state = feet.state ?: return null
-        // A collision shape in the cell the enemy occupies is what "burrowed" means. A player merely
-        // standing in tall grass or water is not, and those have no collision, so they are excluded.
-        if (state.isAir || state.getCollisionShape(world, feet).isEmpty) {
+        if (state.isAir) {
+            return null
+        }
+
+        val shape = state.getCollisionShape(world, feet)
+        if (shape.isEmpty) {
+            return null
+        }
+
+        // Burrowed = a solid block whose collision actually OVERLAPS the enemy's body, not a partial
+        // block (a slab, soul sand, farmland) they are merely standing on top of. Tall grass / water
+        // have no collision and are already excluded above.
+        val box = shape.bounds().move(feet.x.toDouble(), feet.y.toDouble(), feet.z.toDouble())
+        if (!box.intersects(enemy.boundingBox)) {
             return null
         }
 
@@ -296,7 +306,9 @@ object ModuleAutoCity : ClientModule("AutoCity", ModuleCategories.COMBAT) {
             for (y in -ECHEST_RADIUS..ECHEST_RADIUS) {
                 for (z in -ECHEST_RADIUS..ECHEST_RADIUS) {
                     val pos = origin.offset(x, y, z)
-                    if (pos.state?.`is`(Blocks.ENDER_CHEST) != true) {
+                    // Acceptability filtered here, not after the nearest is chosen — so standing on one
+                    // ender chest (own-surround, refused) cannot hide a second, valid one further out.
+                    if (pos.state?.`is`(Blocks.ENDER_CHEST) != true || !acceptable(pos)) {
                         continue
                     }
                     val distance = eye.distanceToSqr(Vec3.atCenterOf(pos))
@@ -313,10 +325,12 @@ object ModuleAutoCity : ClientModule("AutoCity", ModuleCategories.COMBAT) {
 
     // ------------------------------------------------------------------ helpers
 
-    /** A surround block: blast-resistant (obsidian/bedrock and friends) and breakable. */
+    /** A surround block: blast-resistant (obsidian and friends) and breakable. */
     private fun isSurroundBlock(pos: BlockPos): Boolean {
         val state = pos.state ?: return false
-        return pos.isBlastResistant() && state.isBreakable(pos)
+        // Read the resistance off the state we already fetched rather than a second world lookup —
+        // the block could be gone by the time a re-read (`isBlastResistant`'s `getBlock()!!`) runs.
+        return state.block.explosionResistance >= BLAST_RESISTANT_THRESHOLD && state.isBreakable(pos)
     }
 
     private fun isSolidBreakable(pos: BlockPos): Boolean {
@@ -414,6 +428,9 @@ object ModuleAutoCity : ClientModule("AutoCity", ModuleCategories.COMBAT) {
 
     /** How far out to look for an ender chest — point-blank, as a farm stands on them. */
     private const val ECHEST_RADIUS = 3
+
+    /** Explosion resistance at/above which a block counts as a real surround (obsidian is 1200). */
+    private const val BLAST_RESISTANT_THRESHOLD = 600f
 
     /** Targets a little past reach still matter — the enemy is walking into it. */
     private const val ENEMY_MARGIN = 6.0f
