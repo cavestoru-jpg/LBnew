@@ -67,9 +67,6 @@ object CrystalDamage : MinecraftShortcuts {
      */
     private const val BLAST_DIAMETER = 12.0
 
-    /** Protection points assumed per armour piece when the real enchantments are not to be trusted. */
-    private const val ASSUMED_PROTECTION_PER_PIECE = 8.0f
-
     /**
      * Blast resistance at or above which a block is never destroyed by the explosion, so it can be
      * trusted to keep blocking line of sight.
@@ -218,13 +215,17 @@ object CrystalDamage : MinecraftShortcuts {
 
     /**
      * The fraction of rays from [explosionPos] to [box] that arrive unobstructed — vanilla's
-     * `getSeenPercent`, with [ghost] and [solid] folded into the ray test.
+     * `ServerExplosion.getSeenPercent`, with [ghost] and [solid] folded into the ray test.
      *
-     * The eight corners are tested first as their own pass. All eight clear means the target is
-     * fully exposed and the grid would only confirm it; none clear means fully covered. Both cases
-     * are common enough — open ground and a target behind a wall — that the shortcut is worth more
-     * than it costs, and when it does not fire the corner results are carried into the grid rather
-     * than recomputed.
+     * This is the PLAIN vanilla grid, on purpose. An earlier version tested the eight box corners
+     * first and short-circuited on all-clear / all-blocked. That was faster but WRONG: vanilla's grid
+     * (`a`,`b`,`c` stepping `0..1` inclusive) never reaches delta 1.0 on any axis, so it never samples
+     * the box's +X/+Y/+Z faces — the corner pass sampled seven points vanilla does not and used a
+     * denominator of 52 instead of 45, so every PARTIAL-cover result was off by up to ~2 HP (and the
+     * all-clear/all-blocked short-circuits could be wrong outright, since the corners say nothing about
+     * the interior). A wrong self-damage number is a wrong safety decision, so the grid matches vanilla
+     * exactly rather than beating it. Callers that need this cheaper should run it off-thread
+     * (`AsyncCalc`), which is what vanilla-exactness costs.
      */
     private fun seenPercent(
         explosionPos: Vec3,
@@ -250,48 +251,21 @@ object CrystalDamage : MinecraftShortcuts {
         var clear = 0
         var total = 0
 
-        // Corner pass.
-        for (x in 0..1) {
-            for (y in 0..1) {
-                for (z in 0..1) {
-                    val point = Vec3(
-                        Mth.lerp(x.toDouble(), box.minX, box.maxX) + offsetX,
-                        Mth.lerp(y.toDouble(), box.minY, box.maxY),
-                        Mth.lerp(z.toDouble(), box.minZ, box.maxZ) + offsetZ
-                    )
-                    if (isClear(explosionPos, point, ghost, solid, terrainIgnore)) {
-                        clear++
-                    }
-                    total++
-                }
-            }
-        }
-
-        if (clear == total) {
-            return 1.0f
-        }
-        if (clear == 0) {
-            return 0.0f
-        }
-
-        // Full grid, skipping the corners already counted above.
         var a = 0.0
         while (a <= 1.0) {
             var b = 0.0
             while (b <= 1.0) {
                 var c = 0.0
                 while (c <= 1.0) {
-                    if (!isCorner(a, b, c)) {
-                        val point = Vec3(
-                            Mth.lerp(a, box.minX, box.maxX) + offsetX,
-                            Mth.lerp(b, box.minY, box.maxY),
-                            Mth.lerp(c, box.minZ, box.maxZ) + offsetZ
-                        )
-                        if (isClear(explosionPos, point, ghost, solid, terrainIgnore)) {
-                            clear++
-                        }
-                        total++
+                    val point = Vec3(
+                        Mth.lerp(a, box.minX, box.maxX) + offsetX,
+                        Mth.lerp(b, box.minY, box.maxY),
+                        Mth.lerp(c, box.minZ, box.maxZ) + offsetZ
+                    )
+                    if (isClear(explosionPos, point, ghost, solid, terrainIgnore)) {
+                        clear++
                     }
+                    total++
                     c += stepZ
                 }
                 b += stepY
@@ -301,10 +275,6 @@ object CrystalDamage : MinecraftShortcuts {
 
         return clear.toFloat() / total
     }
-
-    /** Whether a sample sits exactly on one of the eight corners, and was therefore already counted. */
-    private fun isCorner(a: Double, b: Double, c: Double): Boolean =
-        (a == 0.0 || a == 1.0) && (b == 0.0 || b == 1.0) && (c == 0.0 || c == 1.0)
 
     /**
      * Whether the ray from [from] to [to] reaches without hitting anything.
