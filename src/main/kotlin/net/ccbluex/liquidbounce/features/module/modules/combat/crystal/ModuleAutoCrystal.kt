@@ -56,6 +56,7 @@ import net.ccbluex.liquidbounce.event.TickLoopTaskExecutor
 import net.ccbluex.liquidbounce.utils.entity.squaredBoxedDistanceTo
 import net.ccbluex.liquidbounce.utils.inventory.Slots
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
+import net.ccbluex.liquidbounce.utils.raytracing.isLookingAtEntity
 import net.minecraft.core.BlockPos
 import net.minecraft.core.registries.Registries
 import net.minecraft.util.Mth
@@ -457,14 +458,22 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
         val crystal = pickBreakTarget(config)
         val placement = pickPlacement(config)
 
-        // The placement owns the aim when there is one. An attack is validated against the
-        // crystal's whole hitbox and tolerates being a few degrees off; a placement is validated
-        // against the exact face and point, and does not.
+        val placeAim = placement?.rotation
+        val breakAim = crystal?.let { c ->
+            crystalAimPoint(c, config)?.let { Rotation.lookingAt(it, player.eyePosition) }
+        }
+
+        // One rotation per tick, and the choice is what stopped the Hitboxes flag. In steady state the
+        // place aim serves the break too — the base's top face lies on the crystal's bottom, so a
+        // single rotation hits both. When the crystal to break is NOT under the place aim (a defensive
+        // crystal off to the side), pairing would send an attack whose ray misses that crystal, which
+        // is Grim's `Hitboxes`/`Reach` — non-experimental, on every profile. So the break takes the aim
+        // that tick and the placement waits one; the alternative is an attack the server discards.
+        val breakTakesAim = crystal != null && Main.rotate &&
+            (placeAim == null || !rotationHitsCrystal(placeAim, crystal))
+
         val rotation = if (Main.rotate) {
-            placement?.rotation
-                ?: crystal?.let { target ->
-                    crystalAimPoint(target, config)?.let { Rotation.lookingAt(it, player.eyePosition) }
-                }
+            if (breakTakesAim) breakAim ?: placeAim else placeAim ?: breakAim
         } else {
             null
         }
@@ -492,21 +501,18 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
         // vanilla client produces — so the rotation the server checks it against is the previous
         // one, and that is the one that has to be right. Holding the aim is what makes this
         // reachable: the point stays put across ticks, so the rotation does arrive at it.
-        val aimed = rotation == null || RotationManager.serverRotation.angleTo(rotation) <= AIM_TOLERANCE
-
-        // The spawn fast path drains at the head of the tick, before this handler, and may already
-        // have spent the tick's one action. Under strict that is the whole budget — a break on top of
-        // it is a second entity interaction (`MultiInteractA`), a place on top of it is an attack and a
-        // place in one window (`PacketOrderI`/`J`/`MultiActionsF`). Off strict this is always false.
+        //
+        // Each action is gated SEPARATELY, against what its OWN check validates: the break against the
+        // wire ray actually intersecting the crystal box (Grim `Hitboxes`), the place against the wire
+        // rotation matching its exact face (Grim `RotationPlace`). A single shared `aimed` test — which
+        // only checked the chosen rotation — let a break fire under the placement's aim and miss the
+        // crystal. With `Rotate` off we do not steer the aim, so both gates fall through to the
+        // player's own look, as a no-anti-cheat server wants.
         val spentThisTick = CrystalTickGuard.actedThisTick
 
-        // Sent HERE, before the movement packet. The source sends its own break and place closures
-        // from a PostSync handler instead — after the packet that carries their rotation, which is
-        // strictly better and needs no `aimed` test at all. That ordering is not available on this
-        // server: since 1.21.11 the client emits CLIENT_TICK_END right behind the movement packet,
-        // and Grim's `PacketOrderO` flags anything landing in between. The source predates the check
-        // and contains no reference to tick-end, so it never had to choose.
-        val broke = !spentThisTick && aimed && crystal != null && doBreak(crystal)
+        val broke = !spentThisTick && crystal != null &&
+            (!Main.rotate || rotationHitsCrystal(RotationManager.serverRotation, crystal)) &&
+            doBreak(crystal)
 
         // Under strict the tick is over after one action: break OR place, never both. Off strict the
         // aura may pair them (`OneTickAction`) — without pairing it can only act every other tick, so
@@ -515,7 +521,10 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
             return@handler
         }
 
-        if (placement != null && aimed) {
+        val placeAimed = !Main.rotate || placeAim == null ||
+            RotationManager.serverRotation.angleTo(placeAim) <= AIM_TOLERANCE
+
+        if (placement != null && placeAimed) {
             doPlace(placement)
             failures = 0
         } else if (!broke && !spentThisTick && placement == null && crystal == null) {
@@ -1036,6 +1045,21 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
                 config.grimBreakRange || CrystalCalc.isReachableForBreak(it, config.predictedSelfPos, config)
             }
     }
+
+    /**
+     * Whether an attack sent under [rotation] would actually raytrace [crystal]'s hitbox.
+     *
+     * Grim's `Hitboxes`/`Reach` validate an entity attack against the rotation on the wire: if that ray
+     * does not intersect the attacked entity's box, the attack is a miss and is cancelled (setback), on
+     * every profile. So the break must not fire unless the wire ray hits the crystal. Line of sight is
+     * NOT required — a crystal is detonated through blocks and through other crystals, which vanilla
+     * allows and Grim does not check for entity attacks, so the through-walls range equals the range.
+     *
+     * The crystal is already known to be within reach ([crystalAimPoint] gated it), so the ray length
+     * only has to be enough to arrive at the box.
+     */
+    private fun rotationHitsCrystal(rotation: Rotation, crystal: EndCrystal): Boolean =
+        isLookingAtEntity(player, crystal, rotation, HITBOX_RAY_RANGE, HITBOX_RAY_RANGE) != null
 
     private fun doBreak(crystal: EndCrystal): Boolean {
         // The attack-rate cap (NCP). Refused here the break is simply deferred — the crystal is still
@@ -1757,6 +1781,12 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
 
     /** Random spread added to the attack interval on legacy NCP, to break a constant `ClickPattern`. */
     private const val ATTACK_JITTER_MS = 40L
+
+    /**
+     * Ray length for the break's hitbox test. Generous on purpose: reach is already validated
+     * elsewhere, so the ray only has to be long enough to arrive at a crystal that is in range.
+     */
+    private const val HITBOX_RAY_RANGE = 6.0
 
     /** How far past our own reach a friend can still be caught by a blast. */
     private const val BLAST_MARGIN = 12.0
