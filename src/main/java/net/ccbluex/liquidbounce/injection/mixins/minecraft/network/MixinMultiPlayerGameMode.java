@@ -53,6 +53,29 @@ public abstract class MixinMultiPlayerGameMode {
     }
 
     /**
+     * Hook right-click entity interaction (both {@code interact} and {@code interactAt}) so a module can
+     * cancel it before the client sends the interaction packet. Returning PASS both skips the packet and
+     * lets vanilla's hand loop move on, so cancelling both hands emits nothing.
+     */
+    @Inject(method = "interact", at = @At("HEAD"), cancellable = true)
+    private void hookInteractEntity(Player player, Entity target, InteractionHand hand,
+                                    CallbackInfoReturnable<InteractionResult> cir) {
+        var event = EventManager.INSTANCE.callEvent(new PlayerInteractEntityEvent(player, target, hand));
+        if (event.isCancelled()) {
+            cir.setReturnValue(InteractionResult.PASS);
+        }
+    }
+
+    @Inject(method = "interactAt", at = @At("HEAD"), cancellable = true)
+    private void hookInteractAtEntity(Player player, Entity target, net.minecraft.world.phys.EntityHitResult ray,
+                                      InteractionHand hand, CallbackInfoReturnable<InteractionResult> cir) {
+        var event = EventManager.INSTANCE.callEvent(new PlayerInteractEntityEvent(player, target, hand));
+        if (event.isCancelled()) {
+            cir.setReturnValue(InteractionResult.PASS);
+        }
+    }
+
+    /**
      * Hook into updateBlockBreakingProgress method at HEAD and call BlockBreakingProgress event.
      */
     @Inject(method = "continueDestroyBlock", at = @At(value = "HEAD"))

@@ -39,6 +39,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoAnchor2
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoCart
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoWeb
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoClicker
+import net.ccbluex.liquidbounce.features.module.modules.combat.autocity.ModuleAutoCity
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystal.ModuleAutoBasePlace
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystal.ModuleAutoCrystal
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoLeave
@@ -74,6 +75,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.tpaura.ModuleTpAu
 import net.ccbluex.liquidbounce.features.module.modules.combat.velocity.ModuleVelocity
 import net.ccbluex.liquidbounce.features.module.modules.exploit.ModuleAbortBreaking
 import net.ccbluex.liquidbounce.features.module.modules.exploit.ModuleAntiHunger
+import net.ccbluex.liquidbounce.features.module.modules.exploit.ModuleGrimProbe
 import net.ccbluex.liquidbounce.features.module.modules.exploit.ModuleAntiReducedDebugInfo
 import net.ccbluex.liquidbounce.features.module.modules.exploit.ModuleBedrockClip
 import net.ccbluex.liquidbounce.features.module.modules.exploit.ModuleBedrockTp
@@ -81,7 +83,7 @@ import net.ccbluex.liquidbounce.features.module.modules.exploit.ModuleClickTp
 import net.ccbluex.liquidbounce.features.module.modules.exploit.ModuleClip
 import net.ccbluex.liquidbounce.features.module.modules.exploit.ModuleDamage
 import net.ccbluex.liquidbounce.features.module.modules.exploit.ModuleExtendedFirework
-import net.ccbluex.liquidbounce.features.module.modules.exploit.ModuleFiguraSnooper
+import net.ccbluex.liquidbounce.features.module.modules.exploit.figura.ModuleFiguraSnooper
 import net.ccbluex.liquidbounce.features.module.modules.exploit.ModuleGhostHand
 import net.ccbluex.liquidbounce.features.module.modules.exploit.ModuleKick
 import net.ccbluex.liquidbounce.features.module.modules.exploit.ModuleMoreCarry
@@ -258,6 +260,7 @@ import net.ccbluex.liquidbounce.features.module.modules.render.ModuleRotations
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleSilentHotbar
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleSkinChanger
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleSmoothCamera
+import net.ccbluex.liquidbounce.features.module.modules.render.ModuleSpeedometer
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleStorageESP
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleTNTTimer
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleTotemPopESP
@@ -508,6 +511,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleAutoClicker,
             ModuleAutoCrystal,
             ModuleAutoBasePlace,
+            ModuleAutoCity,
             AutoMobHeal,
             ModuleAutoLeave,
             ModuleAutoBuff,
@@ -541,6 +545,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleAbortBreaking,
             ModuleAntiReducedDebugInfo,
             ModuleAntiHunger,
+            ModuleGrimProbe,
             ModuleBedrockClip,
             ModuleBedrockTp,
             ModuleClip,
@@ -736,6 +741,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             ModuleRadar,
             ModuleRotations,
             ModuleSilentHotbar,
+            ModuleSpeedometer,
             ModuleStorageESP,
             ModuleTNTTimer,
             ModuleTotemPopESP,

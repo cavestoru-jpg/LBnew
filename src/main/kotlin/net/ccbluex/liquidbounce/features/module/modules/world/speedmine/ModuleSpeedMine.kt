@@ -213,6 +213,15 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
     internal val activeDigPos: BlockPos?
         get() = actions.firstOrNull { it.digActive }?.pos
 
+    /**
+     * Whether the module is in the packet-mining mode that actually breaks blocks.
+     *
+     * `Damage` mode only nudges the vanilla break progress and never sends dig packets, so a consumer
+     * that feeds this module targets (AutoCity) has nothing to feed while it is in `Damage`.
+     */
+    val isPacketMode: Boolean
+        get() = mode == Mode.PACKET
+
     init {
         // Reported rather than claimed. This module's active position is derived from the packets it
         // has in flight, and copying that into a claim would be a second copy of a truth that is

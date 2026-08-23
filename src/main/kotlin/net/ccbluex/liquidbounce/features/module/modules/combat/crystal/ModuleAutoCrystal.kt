@@ -126,6 +126,31 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
     private object Main : ValueGroup("Main") {
         val timing by enumChoice("Timing", Timing.VANILLA)
         val oneTickAction by boolean("OneTickAction", true)
+
+        /**
+         * Which anti-cheat to obey — the baseline of hardening the rest of the module applies.
+         *
+         * The catlean defaults this port inherits assume the loosest case, so this is how the aura is
+         * pointed at a specific server without the user having to know which individual knob each check
+         * wants. Each mode is a set of three switches (see [AntiCheatMode]); the individual settings —
+         * `OneTickAction`, `GrimBreakRange`, `PlaceSwitch` — still apply on top, so a mode is a baseline
+         * rather than a lock.
+         *
+         * - **[AntiCheatMode.GRIM_EXPERIMENTAL]** — new Grim with experimental checks on. The strictest:
+         *   one interaction per tick (the ordering checks `PacketOrderI`/`J`/`MultiActionsF` are
+         *   experimental), Grim's own reach model, place reach clamped to the block range, and no
+         *   held-item change after a use packet (`PacketOrderE`). Twenty actions a second, flag-free.
+         * - **[AntiCheatMode.GRIM]** — stable Grim. Its reach, face and break-speed checks are enforced
+         *   (they are stable), but the ordering checks are off, so a place and an attack may share a tick
+         *   — the faster catlean rhythm, still within reach.
+         * - **[AntiCheatMode.NCP]** — NoCheatPlus. No packet-order rules and a looser reach, so the raw
+         *   settings drive it; nothing is clamped.
+         * - **[AntiCheatMode.NONE]** — no hardening at all, pure catlean-fast. Fastest, least safe.
+         *
+         * [AntiCheatMode.GRIM_EXPERIMENTAL] is also the mode [ModuleSpeedMine] reads to keep its dig
+         * packets out of this module's action tick-windows. Default: this is a fork for exactly that.
+         */
+        val antiCheat by enumChoice("AntiCheat", AntiCheatMode.GRIM_EXPERIMENTAL)
         val onCrystalSpawn by enumChoice("OnCrystalSpawn", OnCrystalSpawn.ACTION_X)
         val spawnTiming by enumChoice("SpawnTiming", SpawnTiming.ADD_TO_WORLD)
         val rotate by boolean("Rotate", true)
@@ -312,35 +337,15 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
     private val placeClock = Chronometer()
     private val breakClock = Chronometer()
     private val switchClock = Chronometer()
-    private val notifyClock = Chronometer()
     private val syncClock = Chronometer()
+
+    /** Gates the attack RATE for NCP, whose `net.attackfrequency` cancels above ~15 hits a second. */
+    private val attackRateClock = Chronometer()
     private val debugClock = Chronometer()
     private var failures = 0
 
-    /**
-     * What has already gone out this tick.
-     *
-     * Grim's `MultiActionsF` and `PacketOrderJ` both look for a block interaction and an entity
-     * interaction inside one tick window, and the crystal loop produces that pair naturally — a
-     * placement and the attack on the crystal it makes. The main loop can be sequenced to avoid it,
-     * but the reaction to a crystal SPAWNING arrives on the network thread and does not go through
-     * the loop at all, so it needs to see the same state.
-     */
-    /**
-     * Counted rather than flagged, because a boolean cannot say WHICH tick it belongs to.
-     *
-     * The spawn reaction is deferred through the tick-loop executor, which drains BEFORE the tick
-     * handler — so a flag cleared at the top of the handler was already read, and cleared, in the
-     * wrong order. Comparing tick numbers is order-independent and says what was actually meant.
-     */
     /** Ticks since the module started, used only to vary the randomised crystal age. */
     private var tickCounter = 0L
-
-    private val placedThisTick: Boolean
-        get() = CrystalTickGuard.placedThisTick
-
-    private val attackedThisTick: Boolean
-        get() = CrystalTickGuard.attackedThisTick
 
     /**
      * The rotation being aimed at, and how long since it was last set.
@@ -373,9 +378,25 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
 
     internal var diggingPos: BlockPos? = null
     internal var lastMineStopMs = 0L
-    internal val experimentalChecksActive: Boolean get() = false
+
+    /**
+     * Whether the strict, experimental-check Grim discipline is on. Read by [ModuleSpeedMine] to keep
+     * its dig packets out of this module's action tick-windows. True only for
+     * [AntiCheatMode.GRIM_EXPERIMENTAL], the one profile whose ordering checks are experimental.
+     */
+    internal val experimentalChecksActive: Boolean get() = Main.antiCheat == AntiCheatMode.GRIM_EXPERIMENTAL
     internal var lastActionMs = 0L
         private set
+
+    /**
+     * A slot the anti-weakness swap owes back, applied at the HEAD of the next tick.
+     *
+     * When [AntiCheatMode.noSilentRestore] is set the restore cannot be sent in the same tick as the
+     * attack — a held-item change after the attack packet is `PacketOrderE`. Deferring it to the head
+     * makes it the first packet of that window, which is clean, and the weapon stays in hand only for
+     * the one tick the attack needed it. Null when nothing is owed.
+     */
+    private var pendingWeaponRestore: Int? = null
 
     val isRotating: Boolean
         get() = running && Main.rotate && currentTarget != null
@@ -386,7 +407,22 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
     private val updateHandler = handler<RotationUpdateEvent> {
         scannedThisTick = false
         tickCounter++
-        CrystalTickGuard.strict = !Main.oneTickAction
+
+        // Any weapon the anti-weakness swap owed back goes home HERE, at the head of the tick, before
+        // anything else can put a conflicting packet on the wire — so the restore leads its window and
+        // does not read as a held-item change after an action. See [pendingWeaponRestore].
+        pendingWeaponRestore?.let { slot ->
+            pendingWeaponRestore = null
+            if (slot in 0..8 && player.inventory.selectedSlot != slot) {
+                player.inventory.selectedSlot = slot
+                interaction.ensureHasSentCarriedItem()
+            }
+        }
+
+        // When the profile forbids pairing (new Grim's experimental ordering checks), a place and an
+        // attack may never share a tick, so the tick is strict regardless of `OneTickAction`. On any
+        // looser profile `OneTickAction` alone decides.
+        CrystalTickGuard.strict = !Main.oneTickAction || Main.antiCheat.strictOneAction
 
         val paused = isPaused()
         val target = if (paused) null else selectTarget()
@@ -458,25 +494,35 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
         // reachable: the point stays put across ticks, so the rotation does arrive at it.
         val aimed = rotation == null || RotationManager.serverRotation.angleTo(rotation) <= AIM_TOLERANCE
 
+        // The spawn fast path drains at the head of the tick, before this handler, and may already
+        // have spent the tick's one action. Under strict that is the whole budget — a break on top of
+        // it is a second entity interaction (`MultiInteractA`), a place on top of it is an attack and a
+        // place in one window (`PacketOrderI`/`J`/`MultiActionsF`). Off strict this is always false.
+        val spentThisTick = CrystalTickGuard.actedThisTick
+
         // Sent HERE, before the movement packet. The source sends its own break and place closures
         // from a PostSync handler instead — after the packet that carries their rotation, which is
         // strictly better and needs no `aimed` test at all. That ordering is not available on this
         // server: since 1.21.11 the client emits CLIENT_TICK_END right behind the movement packet,
         // and Grim's `PacketOrderO` flags anything landing in between. The source predates the check
         // and contains no reference to tick-end, so it never had to choose.
-        val broke = aimed && crystal != null && doBreak(crystal)
+        val broke = !spentThisTick && aimed && crystal != null && doBreak(crystal)
 
-        // `OneTickAction` decides whether the tick is over now. Without it the aura alternates
-        // break, place, break, place and can only ever act every other tick; with it the cell a
-        // crystal just vacated is refilled immediately, which is most of the rate.
-        if (broke && !Main.oneTickAction) {
+        // Under strict the tick is over after one action: break OR place, never both. Off strict the
+        // aura may pair them (`OneTickAction`) — without pairing it can only act every other tick, so
+        // the cell a crystal just vacated would not be refilled until the tick after.
+        if (broke && CrystalTickGuard.strict) {
             return@handler
         }
 
         if (placement != null && aimed) {
             doPlace(placement)
             failures = 0
-        } else if (!broke && placement == null) {
+        } else if (!broke && !spentThisTick && placement == null && crystal == null) {
+            // A failure only when there was genuinely nothing to do — no crystal to break and no
+            // position to place. Not when the tick's action was already spent by the spawn path, and
+            // not when a break was merely deferred by the attack-rate cap (there was a crystal). Either
+            // of those would make `FailNotify` cry wolf.
             noteFailure()
         }
     }
@@ -536,14 +582,22 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
             return
         }
 
-        // The placement that caused this crystal went out in this same tick. Hitting it now is the
-        // block-then-entity pair the checks are looking for; one tick later it is an ordinary hit.
-        if (placedThisTick) {
+        // One interaction per tick under strict, spanning the tick path too: a placement earlier this
+        // tick makes this hit a block-then-entity pair (`PacketOrderI`/`J`/`MultiActionsF`), and an
+        // attack earlier this tick makes it a second entity interaction (`MultiInteractA`). Off strict
+        // this is always false and the fast path reacts as early as ever.
+        if (CrystalTickGuard.actedThisTick) {
             return
         }
 
-        val range = Break.breakRange.toDouble()
-        if (player.eyePosition.distanceToSqr(position) > range * range) {
+        if (!instantBreakReachable(position)) {
+            return
+        }
+
+        // The attack-rate cap (NCP) governs the fast path too — an instant break the moment a crystal
+        // spawns is exactly what pushes the hit count over `net.attackfrequency`. Deferred, the tick
+        // path takes the crystal a moment later.
+        if (!attackRateAllows()) {
             return
         }
 
@@ -555,6 +609,7 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
             network.send(ServerboundSwingPacket(InteractionHand.MAIN_HAND))
         }
 
+        markAttackSent()
         CrystalTracker.markAttacked(id)
         CrystalTickGuard.markAttacked()
         lastActionMs = System.currentTimeMillis()
@@ -676,7 +731,7 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
         target = freeze(target, predictTicks()),
         self = freeze(player, selfPredictTicks()),
         difficulty = world.difficulty,
-        placeRange = Place.placeRange,
+        placeRange = effectivePlaceRange(),
         explodeRange = Break.breakRange,
         minDamage = Damages.minDamage,
         maxSelfDamage = Damages.maxSelfDamage,
@@ -695,7 +750,10 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
         removeLava = Place.removeLava,
         terrainIgnore = Damages.terrainIgnore,
         calcShields = Damages.calcShields,
-        grimBreakRange = Break.grimBreakRange,
+        // A Grim profile forces Grim's own break-reach model: the 2×2×2 box from the eye at the entity
+        // interaction range, ignoring `BreakRange`. Anything looser is a `Reach` setback (a stable
+        // check, so both Grim modes want it). NCP/None leave it to the `GrimBreakRange` setting.
+        grimBreakRange = Break.grimBreakRange || Main.antiCheat.clampReach,
         explodeEChestFarm = Damages.explodeEChestFarm,
         droppedObsidian = Damages.explodeEChestFarm && hasDroppedObsidian(),
         freshArrowNearTarget = Damages.antiQuiver && hasFreshArrowNear(target),
@@ -776,7 +834,7 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
         Predict.AUTO -> {
             val latency = (player.playerInfo?.latency ?: 0).toDouble()
             floor(latency * PREDICT_LATENCY_FACTOR / MS_PER_TICK).toInt()
-                .coerceIn(0, CrystalPrediction.HORIZON)
+                .coerceIn(0, MAX_PREDICT_TICKS)
         }
     }
 
@@ -792,7 +850,7 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
         Predict.CUSTOM -> Main.predictTicks
         Predict.AUTO -> {
             val latency = (player.playerInfo?.latency ?: 0).toDouble()
-            floor(latency / MS_PER_TICK).toInt().coerceIn(0, CrystalPrediction.HORIZON)
+            floor(latency / MS_PER_TICK).toInt().coerceIn(0, MAX_PREDICT_TICKS)
         }
     }
 
@@ -947,6 +1005,19 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
     private fun crystalAimPoint(crystal: EndCrystal, config: ConfigState): Vec3? {
         val eye = player.eyePosition
         val base = crystal.position()
+
+        // Grim measures reach against the crystal's OWN 2×2×2 box, so the reach test is against that
+        // box built around the crystal, ONCE — not against each lattice point. A lattice point sits on
+        // the box but is displaced up to a block toward the eye, and testing the box around it lets a
+        // crystal a block past the real reach look reachable, which is exactly the `Reach` setback the
+        // grim model is meant to avoid. Off the grim model the lattice point IS the reach reference
+        // (centre-distance), so there the per-point test stays.
+        if (config.grimBreakRange &&
+            !CrystalCalc.isReachableForBreak(base, config.predictedSelfPos, config)
+        ) {
+            return null
+        }
+
         val candidates = ArrayList<Vec3>(LATTICE_STEPS * LATTICE_STEPS * LATTICE_STEPS)
 
         for (x in 0 until LATTICE_STEPS) {
@@ -957,12 +1028,22 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
             }
         }
 
+        // With the grim model the box is already known reachable, so the nearest lattice point wins
+        // (the `||` short-circuits the per-point test). Off it, the nearest point that itself passes.
         return candidates
             .sortedBy { eye.distanceToSqr(it) }
-            .firstOrNull { CrystalCalc.isReachableForBreak(it, config.predictedSelfPos, config) }
+            .firstOrNull {
+                config.grimBreakRange || CrystalCalc.isReachableForBreak(it, config.predictedSelfPos, config)
+            }
     }
 
     private fun doBreak(crystal: EndCrystal): Boolean {
+        // The attack-rate cap (NCP). Refused here the break is simply deferred — the crystal is still
+        // there next tick — and off strict the tick can still place, so nothing is wasted.
+        if (!attackRateAllows()) {
+            return false
+        }
+
         // The weapon swap BRACKETS the attack — it goes in before and the original slot comes back
         // after. Swapping without restoring leaves the player holding a sword out of a crystal
         // exchange, which is both surprising and, on the next tick, a missing crystal.
@@ -970,10 +1051,19 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
 
         network.send(ServerboundAttackPacket(crystal.id))
         network.send(ServerboundSwingPacket(InteractionHand.MAIN_HAND))
+        markAttackSent()
 
         restoreTo?.let {
-            player.inventory.selectedSlot = it
-            interaction.ensureHasSentCarriedItem()
+            // The restore is a held-item change. After an attack, in the same tick, that is
+            // `PacketOrderE` (an experimental check) — so when the profile forbids a post-action slot
+            // change it is owed to the next tick's head, where it leads the window cleanly. On looser
+            // profiles, restore inline.
+            if (Main.antiCheat.noSilentRestore) {
+                pendingWeaponRestore = it
+            } else {
+                player.inventory.selectedSlot = it
+                interaction.ensureHasSentCarriedItem()
+            }
         }
 
         CrystalTracker.markAttacked(crystal.id)
@@ -1070,19 +1160,16 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
             hit = hit,
             slot = slot,
             mode = Interaction.placeMode,
-            switchMode = Interaction.placeSwitch
+            switchMode = effectivePlaceSwitch()
         )
     }
 
     private fun doPlace(placement: CatleanBlockPlacer.Placement): Boolean {
-        // An attack has already gone out this tick, so this placement would share its tick window —
-        // the pair `MultiActionsF` and `PacketOrderJ` look for. `OneTickAction` is the setting that
-        // accepts that risk in exchange for the rate, so it is the setting that decides here.
-        //
-        // Refusing unconditionally, as this did, meant that any tick with a crystal in range lost
-        // its placement: against another crystal user there is always one, so the module stopped
-        // placing for the whole exchange and `OneTickAction` could never do anything.
-        if (attackedThisTick && !Main.oneTickAction) {
+        // One interaction per tick under strict, and this checks ALL of them — a place after an attack
+        // is `PacketOrderI`/`J`/`MultiActionsF`, a place after another place is `MultiPlace`. The guard
+        // is `actedThisTick`, which is already gated by strict, so off experimental (`OneTickAction`)
+        // it never blocks and the aura may pair a break with a place as before.
+        if (CrystalTickGuard.actedThisTick) {
             return false
         }
 
@@ -1344,6 +1431,83 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
         stack.isSword || stack.isAxe || stack.`is`(ItemTags.PICKAXES) || stack.`is`(ItemTags.SHOVELS)
 
     /**
+     * The place range the calculation is allowed to use.
+     *
+     * On a Grim profile it is clamped to the block interaction range: a click point past that is
+     * `FarPlace`, a stable Grim check with a setback. On NCP/None it is the setting untouched.
+     */
+    private fun effectivePlaceRange(): Float =
+        if (Main.antiCheat.clampReach) {
+            minOf(Place.placeRange, player.blockInteractionRange().toFloat())
+        } else {
+            Place.placeRange
+        }
+
+    /**
+     * The switch behaviour the placement is allowed to use.
+     *
+     * `Silent` hands the previous slot back after the use packet, which is the held-item change
+     * `PacketOrderE` (an experimental check) looks for. When the profile forbids a post-action slot
+     * change the switch is forced to `Normal` — claim the crystal slot and stay on it, which a crystal
+     * fight does anyway — so no restore is sent. On looser profiles it is the setting.
+     */
+    private fun effectivePlaceSwitch(): PlaceSwitchMode =
+        if (Main.antiCheat.noSilentRestore) PlaceSwitchMode.NORMAL else Interaction.placeSwitch
+
+    /**
+     * Whether an attack may be sent now under the profile's attack-rate cap.
+     *
+     * Grim has no per-second attack limit — its ordering rules already hold the aura to one action a
+     * tick — so this is always true there. NCP cancels above `net.attackfrequency` (~15/s) and, on the
+     * legacy fork, above `fight.speed` and against a constant `ClickPattern` cadence; the interval keeps
+     * the aura under the first two and the jitter breaks the cadence for the third. A refused attack is
+     * deferred, not lost — the crystal is still there next tick, and off strict the aura can place
+     * meanwhile.
+     */
+    internal fun attackRateAllows(): Boolean {
+        val base = Main.antiCheat.minAttackIntervalMs
+        if (base <= 0L) {
+            return true
+        }
+
+        val interval = if (Main.antiCheat.jitterAttacks) base + Random.nextLong(ATTACK_JITTER_MS) else base
+        return attackRateClock.hasElapsed(interval)
+    }
+
+    /**
+     * Record that an attack packet just went out, for the shared rate cap.
+     *
+     * Every crystal module that sends an entity attack — the aura's own break paths and the base
+     * placers clearing a crystal out of their way — resets the SAME clock through here, so the profile's
+     * `net.attackfrequency` budget is spent once across all of them rather than per module.
+     */
+    internal fun markAttackSent() {
+        attackRateClock.reset()
+    }
+
+    /**
+     * Whether a crystal that just spawned is close enough to attack from the fast path.
+     *
+     * On a Grim profile (or with `GrimBreakRange`) reach is judged the way Grim judges it: the
+     * crystal's 2×2×2 box against the eye at the entity interaction range. The spawn packet carries the
+     * entity's own position, which is the point Grim builds that box around. Otherwise it is a plain
+     * `BreakRange` centre-distance test, as before.
+     */
+    private fun instantBreakReachable(position: Vec3): Boolean {
+        if (!Main.antiCheat.clampReach && !Break.grimBreakRange) {
+            val range = Break.breakRange.toDouble()
+            return player.eyePosition.distanceToSqr(position) <= range * range
+        }
+
+        val box = AABB(
+            position.x - 1.0, position.y, position.z - 1.0,
+            position.x + 1.0, position.y + 2.0, position.z + 1.0
+        )
+        val reach = player.entityInteractionRange()
+        return box.distanceToSqr(player.eyePosition) <= reach * reach
+    }
+
+    /**
      * Guess the crystal's entity id and hit it before we are told it exists.
      *
      * Both extra conditions narrow it to where the guess is likely to be right: a small world border
@@ -1352,6 +1516,15 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
      */
     private fun fireIdPredict() {
         if (!IdPredict.idPredict) {
+            return
+        }
+
+        // A burst of speculative attacks on guessed entity ids is the opposite of one interaction per
+        // tick, it attacks ids Grim has not seen (`BadPacketsW`, `MultiInteractA`, `PacketOrderJ`), and
+        // the burst itself blows past NCP's `net.attackfrequency`. Any hardened profile owns that
+        // contradiction rather than leaving the switch to do it — the point of picking a profile is not
+        // having to know this feature is unusable under it.
+        if (Main.antiCheat.strictOneAction || Main.antiCheat.minAttackIntervalMs > 0L) {
             return
         }
 
@@ -1417,7 +1590,12 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
         aimRotation = null
         renderedPos = null
         hiddenCrystals.clear()
+        pendingWeaponRestore = null
         bilateralLock.set(false)
+        // Set every tick while running, but never cleared on its own — so without this the last value
+        // sticks after the module is off, and a default of `true` would leak one-action-per-tick
+        // throttling into the other placers that share the guard (AutoWeb runs without the aura).
+        CrystalTickGuard.strict = false
         super.onDisabled()
     }
 
@@ -1574,29 +1752,62 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
 
     private const val DEBUG_INTERVAL_MS = 1_000L
 
-    /** World border below which the fight counts as a duel for `PredictOnlyInDuels`. */
-
-    /** Divided by the server's tick rate to get the `DamageSync` interval. */
-
-    /** How long the anti-weakness weapon stays claimed before the slot goes back. */
-    private const val ANTI_WEAKNESS_TICKS = 2
-
-    /** Consecutive idle ticks before `FailNotify` says anything, and how often it may repeat. */
-    private const val FAILURES_BEFORE_NOTIFY = 40
-    private const val NOTIFY_INTERVAL_MS = 5_000L
-
-    /** How far to look for dropped obsidian around us. */
-
-    /** How far around the target an arrow counts, and how young it has to be. */
-
     /** Ceiling on automatic prediction: past this the extrapolation is guesswork. */
     private const val MAX_PREDICT_TICKS = 10
+
+    /** Random spread added to the attack interval on legacy NCP, to break a constant `ClickPattern`. */
+    private const val ATTACK_JITTER_MS = 40L
 
     /** How far past our own reach a friend can still be caught by a blast. */
     private const val BLAST_MARGIN = 12.0
 
     /** Targets a little past our own reach still matter: they are about to be inside it. */
     private const val TARGET_MARGIN = 12.0f
+
+    /**
+     * A named anti-cheat baseline: which of the three hardening switches this module applies.
+     *
+     * Kept a small set of booleans rather than open-coded per mode so another profile is one line, and
+     * so what each mode changes is legible in one place:
+     *
+     * - [strictOneAction] — one interaction per tick (Grim's experimental `PacketOrder`/`MultiActions`).
+     *   Only new Grim's experimental checks enforce ordering; nothing else does.
+     * - [clampReach] — judge break reach as the 2×2×2 box against the entity range, and clamp place
+     *   reach to the block range. This is "stay within VANILLA reach", which every anti-cheat allows by
+     *   definition (they are calibrated not to flag legitimate play), so every real profile wants it and
+     *   only [NONE] — for a server with no anti-cheat, where extended reach is the point — turns it off.
+     * - [noSilentRestore] — never send a held-item change after a use/attack packet (Grim's experimental
+     *   `PacketOrderE`), so `Silent` switch is forced to `Normal` and the anti-weakness restore defers.
+     *
+     * The two [NCP] rows are the two live NoCheatPlus lineages — the maintained Updated-NCP and the
+     * legacy CaptainObvious 3.x — and they DO differ. NCP has no packet-ordering checks, so pairing is
+     * free, and its reach is looser than vanilla, so [clampReach] covers it; a crystal is placed by an
+     * item-use that spawns an entity, so no block-place rate check applies either. What binds instead is
+     * the ATTACK rate: `net.attackfrequency` cancels above ~15 hits/s on both, and legacy adds
+     * `fight.speed` (≤5 per 350 ms) and `ClickPattern` (constant cadence is flagged). Grim has no such
+     * per-second cap — one action per tick, twenty a second, is fine there. So the NCP rows carry an
+     * [minAttackIntervalMs] the Grim rows do not, and legacy also [jitterAttacks] to break the cadence.
+     */
+    @Suppress("LongParameterList")
+    enum class AntiCheatMode(
+        override val tag: String,
+        val strictOneAction: Boolean,
+        val clampReach: Boolean,
+        val noSilentRestore: Boolean,
+        /** Minimum gap between attacks in ms — NCP's `net.attackfrequency`/`fight.speed`. 0 = uncapped. */
+        val minAttackIntervalMs: Long = 0L,
+        /** Vary the attack gap so it is not a constant cadence — legacy NCP's `ClickPattern`. */
+        val jitterAttacks: Boolean = false
+    ) : Tagged {
+        GRIM_EXPERIMENTAL("GrimExperimental", strictOneAction = true, clampReach = true, noSilentRestore = true),
+        GRIM("Grim", strictOneAction = false, clampReach = true, noSilentRestore = false),
+        NCP("NCP", strictOneAction = false, clampReach = true, noSilentRestore = false, minAttackIntervalMs = 80L),
+        NCP_OLD(
+            "NCPOld", strictOneAction = false, clampReach = true, noSilentRestore = false,
+            minAttackIntervalMs = 90L, jitterAttacks = true
+        ),
+        NONE("None", strictOneAction = false, clampReach = false, noSilentRestore = false)
+    }
 
     enum class Timing(override val tag: String) : Tagged {
         VANILLA("Vanilla"), SEQUENTIAL("Sequential")

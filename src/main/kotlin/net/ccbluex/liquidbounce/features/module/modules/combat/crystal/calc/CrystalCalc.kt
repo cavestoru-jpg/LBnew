@@ -309,8 +309,11 @@ object CrystalCalc : MinecraftShortcuts {
 
         // A crystal we can place but not reach to break is worse than none: it stands there as cover
         // for the target and as a hazard for us. The reach is measured from where we WILL be, since
-        // the break happens on a later tick than the placement.
-        if (hit != null && !isReachableForBreak(hit.location, config.predictedSelfPos, config)) {
+        // the break happens on a later tick than the placement — and against where the CRYSTAL will
+        // stand (the cell above the support), not the click point, so the grim box model built here
+        // matches the one the break itself uses.
+        val futureCrystalPos = Vec3(pos.x + 0.5, pos.y + 1.0, pos.z + 0.5)
+        if (hit != null && !isReachableForBreak(futureCrystalPos, config.predictedSelfPos, config)) {
             Rejections.unreachable++
             return null
         }
@@ -680,23 +683,28 @@ object CrystalCalc : MinecraftShortcuts {
     }
 
     /**
-     * Whether a crystal at [pos] can be reached to break it.
+     * Whether a crystal can be reached to break it.
      *
      * Measured from where the player WILL be, not where they are: the break happens on a later tick
      * than the calculation, and over one tick of sprinting that difference is a third of a block.
+     *
+     * Under the grim model [reference] is the crystal's OWN position (its feet), because Grim builds
+     * the 2×2×2 hitbox around the entity and reach is judged against that box — so this must be called
+     * with the crystal, never with a displaced aim point, or a crystal a block past the real reach
+     * reads as reachable. Under the centre-distance model [reference] is the point being reached at.
      */
-    fun isReachableForBreak(hitLocation: Vec3, predictedPlayerPos: Vec3, config: ConfigState): Boolean {
+    fun isReachableForBreak(reference: Vec3, predictedPlayerPos: Vec3, config: ConfigState): Boolean {
         val eye = predictedPlayerPos.add(0.0, player.getEyeHeight(player.pose).toDouble(), 0.0)
 
         if (!config.grimBreakRange) {
-            return eye.distanceTo(hitLocation) <= config.explodeRange
+            return eye.distanceTo(reference) <= config.explodeRange
         }
 
         // Grim measures an entity interaction against the whole hitbox from the eye, not against a
-        // point — and a crystal's hitbox is two blocks wide and two tall, standing on its support.
+        // point — and a crystal's hitbox is two blocks wide and two tall, centred on its feet.
         // Judging it by centre distance refuses crystals whose near edge is comfortably in reach.
-        val box = AABB(hitLocation.x - 1.0, hitLocation.y, hitLocation.z - 1.0,
-            hitLocation.x + 1.0, hitLocation.y + 2.0, hitLocation.z + 1.0)
+        val box = AABB(reference.x - 1.0, reference.y, reference.z - 1.0,
+            reference.x + 1.0, reference.y + 2.0, reference.z + 1.0)
 
         val reach = player.entityInteractionRange()
         return box.distanceToSqr(eye) <= reach * reach

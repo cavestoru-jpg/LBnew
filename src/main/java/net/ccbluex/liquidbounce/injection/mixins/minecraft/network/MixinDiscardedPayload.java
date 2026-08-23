@@ -19,7 +19,6 @@
 package net.ccbluex.liquidbounce.injection.mixins.minecraft.network;
 
 import io.netty.handler.codec.DecoderException;
-import net.ccbluex.liquidbounce.LiquidBounce;
 import net.ccbluex.liquidbounce.interfaces.DiscardedPayloadAddition;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.codec.StreamCodec;
@@ -31,6 +30,7 @@ import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
 
 @Mixin(DiscardedPayload.class)
 public abstract class MixinDiscardedPayload implements DiscardedPayloadAddition {
@@ -49,26 +49,29 @@ public abstract class MixinDiscardedPayload implements DiscardedPayloadAddition 
     }
 
     /**
-     * For any plugin channel in the {@code figura} namespace, replace the default "skip bytes" codec
-     * with one that copies the payload bytes onto the {@link DiscardedPayloadAddition} so that
-     * client-side listeners (e.g. {@code ModuleFiguraSnooper}) can decode them.
-     *
-     * Encoding is symmetric: when a caller stages bytes via {@code liquid_bounce$setCapturedData} and
-     * sends a {@code DiscardedPayload} of a {@code figura:*} channel, the codec writes those bytes
-     * out, enabling C2S Figura plugin packets to be emitted without registering a typed payload.
+     * For a handful of modded plugin channels, replace the default "skip bytes" codec with one that
+     * copies the payload bytes onto the {@link DiscardedPayloadAddition} so client-side listeners
+     * can decode them.
+     * <p>
+     * {@code fsb} is FiguraServerBackend, read by {@code ModuleFiguraSnooper}: that plugin
+     * broadcasts every avatar ping to every online player over {@code fsb:ping}. {@code figura} is
+     * kept because forks of the plugin have shipped under that namespace - the official Figura
+     * client itself does not use plugin channels at all, it talks to its own backend.
+     * <p>
+     * Encoding is symmetric: bytes staged through {@code liquid_bounce$setCapturedData} are written
+     * back out, so a {@code DiscardedPayload} on one of these channels can also be sent without
+     * registering a typed payload.
      */
     @Inject(method = "codec", at = @At("HEAD"), cancellable = true)
-    private static void liquid_bounce$wrapForFigura(Identifier id, int maxLength,
-                                                    CallbackInfoReturnable<StreamCodec<FriendlyByteBuf, DiscardedPayload>> cir) {
-        if (!"figura".equals(id.getNamespace())) return;
-        LiquidBounce.INSTANCE.getLogger().info(
-            "[FiguraSnoop][mixin] codec() installed for channel {} maxLength={}", id, maxLength);
-        cir.setReturnValue(new StreamCodec<FriendlyByteBuf, DiscardedPayload>() {
+    private static void liquid_bounce$captureUnknownPayload(Identifier id, int maxLength,
+                                                            CallbackInfoReturnable<StreamCodec<FriendlyByteBuf, DiscardedPayload>> cir) {
+        String namespace = id.getNamespace();
+        if (!"fsb".equals(namespace) && !"figura".equals(namespace)) return;
+
+        cir.setReturnValue(new StreamCodec<>() {
             @Override
             public DiscardedPayload decode(FriendlyByteBuf buf) {
                 int n = buf.readableBytes();
-                LiquidBounce.INSTANCE.getLogger().info(
-                    "[FiguraSnoop][mixin] decode {} readableBytes={} maxLength={}", id, n, maxLength);
                 if (n < 0 || n > maxLength) {
                     throw new DecoderException("Payload may not be larger than " + maxLength + " bytes");
                 }
@@ -82,9 +85,6 @@ public abstract class MixinDiscardedPayload implements DiscardedPayloadAddition 
             @Override
             public void encode(FriendlyByteBuf buf, DiscardedPayload payload) {
                 byte[] data = ((DiscardedPayloadAddition) (Object) payload).liquid_bounce$getCapturedData();
-                int written = (data != null) ? data.length : 0;
-                LiquidBounce.INSTANCE.getLogger().info(
-                    "[FiguraSnoop][mixin] encode {} writingBytes={}", id, written);
                 if (data != null) {
                     buf.writeBytes(data);
                 }

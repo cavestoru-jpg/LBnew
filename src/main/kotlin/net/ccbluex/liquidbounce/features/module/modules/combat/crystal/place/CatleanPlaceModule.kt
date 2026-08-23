@@ -256,7 +256,11 @@ abstract class CatleanPlaceModule(
      * itself.
      */
     private fun send(placement: CatleanBlockPlacer.Placement): Boolean {
-        if (CrystalTickGuard.attackedThisTick) {
+        // One interaction per tick under strict, across every module sharing the guard. AutoCrystal
+        // attacking OR placing this tick blocks this placement — a place beside an attack is
+        // `MultiActionsF`/`PacketOrderJ`, and two places (this base plus the aura's crystal) are
+        // `MultiPlace`. Off strict `actedThisTick` is always false and nothing here changes.
+        if (CrystalTickGuard.actedThisTick) {
             return false
         }
 
@@ -284,7 +288,10 @@ abstract class CatleanPlaceModule(
             .firstOrNull { BlockPos.containing(it.position()) == pos }
             ?: return true
 
-        if (CrystalTickGuard.placedThisTick) {
+        // The unified one-per-tick guard, not just `placedThisTick`: this is an ENTITY attack, so if
+        // anything already acted this tick — the aura's own attack included — a second one here is
+        // `MultiInteractA` (and, paired with a place, `MultiActionsF`). Off strict it is always false.
+        if (CrystalTickGuard.actedThisTick) {
             return false
         }
 

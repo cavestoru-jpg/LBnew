@@ -92,6 +92,17 @@ object CrystalTickGuard : EventListener {
     val placedThisTick: Boolean
         get() = strict && placedAt == tick
 
+    /**
+     * Whether any interaction — a place or an attack — has already gone out this tick, while [strict].
+     *
+     * This is the whole budget under [strict]: exactly one interaction per tick, across every module
+     * that shares this guard. A second place is `MultiPlace`, a second attack is `MultiInteractA`, and
+     * one of each is `PacketOrderI`/`PacketOrderJ`/`MultiActionsF` — so once anything has acted, nothing
+     * else may until the next tick. Off [strict] it is always false and pairing is unrestricted.
+     */
+    val actedThisTick: Boolean
+        get() = attackedThisTick || placedThisTick
+
     fun markAttacked() {
         attackedAt = tick
     }

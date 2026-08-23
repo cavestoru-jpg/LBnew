@@ -27,6 +27,7 @@ import net.ccbluex.liquidbounce.integration.interop.protocol.event.WebSocketEven
 import net.minecraft.tags.TagKey
 import net.minecraft.world.InteractionHand
 import net.minecraft.world.InteractionResult
+import net.minecraft.world.entity.Entity
 import net.minecraft.world.entity.MoverType
 import net.minecraft.world.entity.player.Player
 import net.minecraft.world.level.material.Fluid
@@ -87,6 +88,21 @@ class PlayerInteractedItemEvent(
     val hand: InteractionHand,
     val actionResult: InteractionResult,
 ) : Event()
+
+/**
+ * Fires before the client sends a right-click ENTITY interaction (`interact`/`interactAt`), cancellable.
+ *
+ * Distinct from [PlayerInteractItemEvent], which only covers item-in-air use. A module can cancel this
+ * to stop the vanilla held-right-click from emitting an offhand entity interaction it does not want —
+ * e.g. a crystal spammer whose own attacks are separate, where the stray offhand interact on a crystal
+ * entity is what trips Grim's `PacketOrderD`.
+ */
+@Tag("playerInteractEntity")
+class PlayerInteractEntityEvent(
+    val player: Player,
+    val entity: Entity,
+    val hand: InteractionHand,
+) : CancellableEvent()
 
 @Tag("playerStrafe")
 class PlayerVelocityStrafe(val movementInput: Vec3, val speed: Float, val yaw: Float, var velocity: Vec3) : Event()

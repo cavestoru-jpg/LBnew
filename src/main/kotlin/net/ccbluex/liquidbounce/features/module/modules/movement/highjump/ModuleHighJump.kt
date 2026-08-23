@@ -36,7 +36,7 @@ object ModuleHighJump : ClientModule("HighJump", ModuleCategories.MOVEMENT) {
 
     private val modes = choices(
         "Mode", Vanilla, arrayOf(
-            Vanilla, Vulcan
+            Vanilla, Vulcan, Grim
         )
     ).apply { tagBy(this) }
     private val motion by float("Motion", 0.8f, 0.2f..10f)
@@ -90,6 +90,36 @@ object ModuleHighJump : ClientModule("HighJump", ModuleCategories.MOVEMENT) {
             waitTicks(100)
             player.deltaMovement.y = 0.0
             shouldGlide = true
+        }
+    }
+
+    /**
+     * For a Grim server whose immediate-setback-threshold is disabled - the only vertical limit is
+     * then the accumulated max-advantage, so a single big jump tick goes through.
+     *
+     * A jump is one upward impulse; Grim predicts ~0.42 for a jump, so the offset it scores is
+     * `Power - 0.42`. Keeping [power] under about 2.2 stays below a ~2-block budget. This is the same
+     * mechanism [net.ccbluex.liquidbounce.features.module.modules.exploit.ModuleGrimProbe]'s HIGHJUMP
+     * test measures: on the user's HvH server (2026-08-22) a single 1.35-offset tick did not set
+     * back, and the flag only came once the running advantage crossed ~2 blocks.
+     *
+     * Do not spam it - each jump adds its offset to the same budget, which only decays ~0.1 %/tick,
+     * so several highjumps in a row will cross the ceiling. One jump, then let it recover.
+     *
+     * @anticheat Grim
+     * @note Only works where immediate-setback-threshold is off or high. Probe the server with
+     *       GrimProbe (HIGHJUMP) before trusting a value.
+     */
+    private object Grim : Mode("Grim") {
+
+        override val parent: ModeValueGroup<Mode>
+            get() = modes
+
+        private val power by float("Power", 1.8f, 0.42f..2.4f)
+
+        @Suppress("unused")
+        val jumpEvent = sequenceHandler<PlayerJumpEvent> {
+            it.motion = power
         }
     }
 }

@@ -25,7 +25,7 @@ import org.jspecify.annotations.Nullable;
  *
  * Vanilla's {@code DiscardedPayload} only stores the channel id and {@code skipBytes()}s the payload contents,
  * leaving downstream listeners with no way to read packets on channels Minecraft doesn't know about
- * (Figura's {@code figura:*} channels, in particular). {@code MixinDiscardedPayload} replaces the
+ * (unknown modded channels such as FiguraServerBackend's {@code fsb:*}). {@code MixinDiscardedPayload} replaces the
  * fallback codec for those channels with one that copies the payload bytes onto this side-channel.
  */
 public interface DiscardedPayloadAddition {

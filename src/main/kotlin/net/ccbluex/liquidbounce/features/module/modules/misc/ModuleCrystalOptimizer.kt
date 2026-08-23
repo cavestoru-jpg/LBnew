@@ -20,6 +20,7 @@ package net.ccbluex.liquidbounce.features.module.modules.misc
 
 import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.events.GameTickEvent
+import net.ccbluex.liquidbounce.event.events.PlayerInteractEntityEvent
 import net.ccbluex.liquidbounce.event.events.WorldRenderEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.ClientModule
@@ -183,6 +184,22 @@ object ModuleCrystalOptimizer : ClientModule("CrystalOptimizer", ModuleCategorie
             }
         } else {
             placeTimer++
+        }
+    }
+
+    /**
+     * Kills the stray offhand entity interaction that trips Grim's `PacketOrderD`.
+     *
+     * While the use key is held the module detonates crystals itself (an ATTACK, which the check
+     * exempts), but VANILLA's own held right-click still fires `interactAt` then `interact` on any
+     * crystal ENTITY under the crosshair. On 1.26.1+ Grim clears its "saw a main-hand interact" flag
+     * after the offhand `INTERACT_AT` and then flags the offhand `INTERACT` that follows. A crystal is
+     * not interactable, so cancelling that interaction loses nothing and removes the packet entirely.
+     */
+    @Suppress("unused")
+    private val interactHandler = handler<PlayerInteractEntityEvent> { event ->
+        if (event.entity is EndCrystal) {
+            event.cancelEvent()
         }
     }
 
