@@ -152,6 +152,17 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
          * packets out of this module's action tick-windows. Default: this is a fork for exactly that.
          */
         val antiCheat by enumChoice("AntiCheat", AntiCheatMode.GRIM_EXPERIMENTAL)
+
+        /**
+         * Whether the profile's attack-rate cap is applied at all.
+         *
+         * The NCP profiles otherwise hold attacks to ~12/s so they stay under `net.attackfrequency` and
+         * `fight.speed`. Turn this OFF to take that cap out of the picture entirely — then the break
+         * rate is governed by `BreakDelay` alone (and the spawn fast path fires as soon as it may),
+         * exactly as on the Grim profiles, at the cost of the NCP speed flag. On any profile with no cap
+         * (`GrimExperimental`, `Grim`, `None`) it changes nothing.
+         */
+        val limitAttackSpeed by boolean("LimitAttackSpeed", true)
         val onCrystalSpawn by enumChoice("OnCrystalSpawn", OnCrystalSpawn.ACTION_X)
         val spawnTiming by enumChoice("SpawnTiming", SpawnTiming.ADD_TO_WORLD)
         val rotate by boolean("Rotate", true)
@@ -1489,6 +1500,10 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
      * meanwhile.
      */
     internal fun attackRateAllows(): Boolean {
+        if (!Main.limitAttackSpeed) {
+            return true
+        }
+
         val base = Main.antiCheat.minAttackIntervalMs
         if (base <= 0L) {
             return true
@@ -1548,7 +1563,9 @@ object ModuleAutoCrystal : ClientModule("AutoCrystal", ModuleCategories.COMBAT) 
         // the burst itself blows past NCP's `net.attackfrequency`. Any hardened profile owns that
         // contradiction rather than leaving the switch to do it — the point of picking a profile is not
         // having to know this feature is unusable under it.
-        if (Main.antiCheat.strictOneAction || Main.antiCheat.minAttackIntervalMs > 0L) {
+        if (Main.antiCheat.strictOneAction ||
+            (Main.limitAttackSpeed && Main.antiCheat.minAttackIntervalMs > 0L)
+        ) {
             return
         }
 
