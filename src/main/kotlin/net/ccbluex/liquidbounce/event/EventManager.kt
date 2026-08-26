@@ -95,6 +95,7 @@ import net.ccbluex.liquidbounce.event.events.PerspectiveEvent
 import net.ccbluex.liquidbounce.event.events.PipelineEvent
 import net.ccbluex.liquidbounce.event.events.PlayerAfterJumpEvent
 import net.ccbluex.liquidbounce.event.events.PlayerFluidCollisionCheckEvent
+import net.ccbluex.liquidbounce.event.events.PlayerInteractEntityEvent
 import net.ccbluex.liquidbounce.event.events.PlayerInteractItemEvent
 import net.ccbluex.liquidbounce.event.events.PlayerInteractedItemEvent
 import net.ccbluex.liquidbounce.event.events.PlayerJumpEvent
@@ -200,6 +201,7 @@ internal val ALL_EVENT_CLASSES: Array<Class<out Event>> = arrayOf(
     PlayerUseMultiplier::class.java,
     PlayerInteractItemEvent::class.java,
     PlayerInteractedItemEvent::class.java,
+    PlayerInteractEntityEvent::class.java,
     ClientPlayerInventoryEvent::class.java,
     PlayerVelocityStrafe::class.java,
     PlayerStrideEvent::class.java,

@@ -32,6 +32,7 @@ import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.GameType;
+import net.minecraft.world.phys.EntityHitResult;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -53,22 +54,16 @@ public abstract class MixinMultiPlayerGameMode {
     }
 
     /**
-     * Hook right-click entity interaction (both {@code interact} and {@code interactAt}) so a module can
-     * cancel it before the client sends the interaction packet. Returning PASS both skips the packet and
-     * lets vanilla's hand loop move on, so cancelling both hands emits nothing.
+     * Hook right-click entity interaction so a module can cancel it before the client sends the
+     * interaction packet. Returning PASS both skips the packet and lets vanilla's hand loop move on,
+     * so cancelling both hands emits nothing.
+     *
+     * <p>One hook covers it: the separate {@code interactAt} that used to carry the hit vector was
+     * folded into {@code interact} itself, which now takes the {@link EntityHitResult}.
      */
     @Inject(method = "interact", at = @At("HEAD"), cancellable = true)
-    private void hookInteractEntity(Player player, Entity target, InteractionHand hand,
+    private void hookInteractEntity(Player player, Entity target, EntityHitResult ray, InteractionHand hand,
                                     CallbackInfoReturnable<InteractionResult> cir) {
-        var event = EventManager.INSTANCE.callEvent(new PlayerInteractEntityEvent(player, target, hand));
-        if (event.isCancelled()) {
-            cir.setReturnValue(InteractionResult.PASS);
-        }
-    }
-
-    @Inject(method = "interactAt", at = @At("HEAD"), cancellable = true)
-    private void hookInteractAtEntity(Player player, Entity target, net.minecraft.world.phys.EntityHitResult ray,
-                                      InteractionHand hand, CallbackInfoReturnable<InteractionResult> cir) {
         var event = EventManager.INSTANCE.callEvent(new PlayerInteractEntityEvent(player, target, hand));
         if (event.isCancelled()) {
             cir.setReturnValue(InteractionResult.PASS);
