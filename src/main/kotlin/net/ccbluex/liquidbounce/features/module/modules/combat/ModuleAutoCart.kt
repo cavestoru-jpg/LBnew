@@ -47,6 +47,7 @@ import net.minecraft.network.protocol.game.ClientboundAddEntityPacket
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket
 import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket
 import net.minecraft.world.InteractionHand
+import net.minecraft.world.InteractionResult
 import net.minecraft.world.entity.EntityType
 import net.minecraft.world.item.Item
 import net.minecraft.world.item.ItemStack
@@ -54,6 +55,7 @@ import net.minecraft.world.item.Items
 import net.minecraft.world.item.enchantment.Enchantments
 import net.minecraft.world.level.ClipContext
 import net.minecraft.world.level.block.BaseRailBlock
+import net.minecraft.world.phys.AABB
 import net.minecraft.world.phys.BlockHitResult
 import net.minecraft.world.phys.HitResult
 import net.minecraft.world.phys.Vec3
@@ -186,33 +188,39 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
     /** Ticks left to wait for our own arrow's spawn packet; 0 = not expecting one. */
     private var awaitingArrowTicks = 0
 
+    /** Where our arrow will be born (eye minus 0.1), captured at the release. Read on the netty thread. */
+    @Volatile
+    private var expectedArrowSpawn: Vec3? = null
+
+    /** Spawn + velocity of the matched arrow, published by the netty thread, drained by the tick handler. */
+    @Volatile
+    private var pendingArrowFlight: Pair<Vec3, Vec3>? = null
+
     /**
      * The arrow the server just made for us, matched by its spawn point.
      *
-     * Arrows spawn at the shooter's eye minus 0.1, so anything appearing within a metre of ours
-     * right after our release is the shot we are waiting for. Matching on identity would be nicer,
-     * but the spawn packet's owner field is not populated for arrows, and this window is short
-     * enough that another player's arrow cannot plausibly be born inside our own head.
+     * Arrows spawn at the shooter's eye minus 0.1, so anything appearing within a metre of where
+     * OUR eye was at the release is the shot we are waiting for. Matching on identity would be
+     * nicer, but the spawn packet's owner field is not populated for arrows, and this window is
+     * short enough that another player's arrow cannot plausibly be born inside our own head.
+     *
+     * Incoming [PacketEvent]s fire on the NETTY thread (AGENTS.md), so this handler only reads the
+     * packet and publishes what it saw — the ballistics, the world queries and the state machine
+     * all run from the tick handler on the main thread.
      */
-    private fun isOurArrow(spawn: Vec3): Boolean =
-        spawn.distanceTo(player.eyePosition.subtract(0.0, ARROW_SPAWN_EYE_OFFSET, 0.0)) <= ARROW_MATCH_RADIUS
-
     @Suppress("unused")
     private val arrowSpawnHandler = handler<PacketEvent> { event ->
-        if (mode != CartMode.SKY_SHOT || awaitingArrowTicks <= 0) return@handler
+        val expected = expectedArrowSpawn ?: return@handler
+        if (event.origin != TransferOrigin.INCOMING) return@handler
 
         val packet = event.packet as? ClientboundAddEntityPacket ?: return@handler
         if (packet.type != EntityType.ARROW && packet.type != EntityType.SPECTRAL_ARROW) return@handler
 
         val spawn = Vec3(packet.x, packet.y, packet.z)
-        if (!isOurArrow(spawn)) return@handler
-
-        awaitingArrowTicks = 0
+        if (spawn.distanceTo(expected) > ARROW_MATCH_RADIUS) return@handler
 
         // The velocity in the packet is post-roll: this is the arrow that will actually fly.
-        val hit = simulateArrowFrom(spawn, Vec3(packet.movement.x, packet.movement.y, packet.movement.z))
-            ?: return@handler
-        beginPlacement(hit)
+        pendingArrowFlight = spawn to Vec3(packet.movement.x, packet.movement.y, packet.movement.z)
     }
 
     private fun beginPlacement(hit: BlockHitResult) {
@@ -222,8 +230,27 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
             return
         }
 
+        val cell = hit.blockPos.relative(hit.direction)
+
+        // The rail must be able to exist there: a free cell over a sturdy top face (that is what
+        // BaseRailBlock's survival check wants), or a rail left from a previous run. An arrow that
+        // clipped a wall face or an overhang otherwise starts a sequence that can only time out
+        // with the hotbar stolen.
+        val cellState = world.getBlockState(cell)
+        val support = cell.below()
+        val canHostRail = cellState.block is BaseRailBlock ||
+            (cellState.canBeReplaced() && world.getBlockState(support).isFaceSturdy(world, support, Direction.UP))
+        if (!canHostRail) {
+            return
+        }
+
+        // Both items confirmed before the silent aim starts — finding out mid-sequence wastes it.
+        if (findHotbarSlot { isRail(it) } == null || findHotbarSlot { it.`is`(Items.TNT_MINECART) } == null) {
+            return
+        }
+
         landing = hit
-        railCell = hit.blockPos.relative(hit.direction)
+        railCell = cell
         originalSlot = player.inventory.selectedSlot
         phase = Phase.PLACE_RAIL
         phaseTicks = 0
@@ -274,7 +301,9 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
         if (player.ticksUsingItem > maxDraw || charge < MIN_FIRE_CHARGE) return@handler
 
         if (exactTrajectory) {
-            // Wait for the arrow the server actually created — see [exactTrajectory].
+            // Wait for the arrow the server actually created — see [exactTrajectory]. The spawn
+            // point is captured NOW: by the time the packet arrives we may have moved.
+            expectedArrowSpawn = player.eyePosition.subtract(0.0, ARROW_SPAWN_EYE_OFFSET, 0.0)
             awaitingArrowTicks = ARROW_SPAWN_WAIT_TICKS
             return@handler
         }
@@ -300,11 +329,34 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
 
     @Suppress("unused")
     private val sequenceHandler = tickHandler {
-        if (awaitingArrowTicks > 0) {
-            awaitingArrowTicks--
+        if (awaitingArrowTicks > 0 && --awaitingArrowTicks == 0) {
+            expectedArrowSpawn = null
         }
 
-        if (mode == CartMode.XBOW || phase == Phase.IDLE) {
+        // Drain what the netty thread published — everything from here on is main-thread.
+        pendingArrowFlight?.let { (spawn, velocity) ->
+            pendingArrowFlight = null
+            expectedArrowSpawn = null
+            awaitingArrowTicks = 0
+            if (mode == CartMode.SKY_SHOT && phase == Phase.IDLE) {
+                simulateArrowFrom(spawn, velocity)?.let(::beginPlacement)
+            }
+        }
+
+        // A mid-sequence mode flip would otherwise freeze the other machine with the hotbar
+        // stolen: this handler skips the SkyShot phases in Xbow mode, and xbowTick does not run
+        // outside it — so whichever machine the flip abandoned is wound down here.
+        if (mode == CartMode.XBOW) {
+            if (phase != Phase.IDLE) {
+                reset()
+            }
+            return@tickHandler
+        }
+        if (xbowActive) {
+            xbowReset()
+        }
+
+        if (phase == Phase.IDLE) {
             return@tickHandler
         }
 
@@ -342,12 +394,16 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
             return
         }
 
+        // Re-checked at the click, not only at the trigger: the aim settle takes ticks, and the
+        // player may have drifted out of range in them (Grim FarPlace).
+        if (!withinReach(hit.blockPos)) {
+            return reset()
+        }
+
         val slot = findHotbarSlot { isRail(it) } ?: return reset()
 
         swapAndAnnounce(slot)
-        interaction.useItemOn(player, InteractionHand.MAIN_HAND, hit)
-        // Vanilla swings after the interact packet; HIDE_CLIENT keeps the visible arm still.
-        SwingMode.HIDE_CLIENT.swing(InteractionHand.MAIN_HAND)
+        placeWithVanillaSwing(hit)
 
         phase = Phase.PLACE_CART
         phaseTicks = 0
@@ -355,7 +411,6 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
 
     private fun tickPlaceCart() {
         val cell = railCell ?: return reset()
-        val clickPoint = Vec3.atBottomCenterOf(cell.above())
 
         // The cart click only works against a rail block. If the rail place failed (unsupported
         // cell, occupied block), waiting will not fix it — let the timeout hand the slot back.
@@ -364,22 +419,39 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
             return
         }
 
-        if (!aimSettledAt(clickPoint)) {
+        val click = railClickHit(cell)
+        if (!aimSettledAt(click.location)) {
             return
+        }
+        if (!withinReach(cell)) {
+            return reset()
         }
 
         val slot = findHotbarSlot { it.`is`(Items.TNT_MINECART) } ?: return reset()
 
         swapAndAnnounce(slot)
-        interaction.useItemOn(
-            player,
-            InteractionHand.MAIN_HAND,
-            BlockHitResult(clickPoint, hitFaceTowardPlayer(), cell, false)
-        )
-        SwingMode.HIDE_CLIENT.swing(InteractionHand.MAIN_HAND)
+        placeWithVanillaSwing(click)
 
         phase = Phase.RESTORE
         phaseTicks = 0
+    }
+
+    /** Grim FarPlace: never click a box outside block-interaction range. */
+    private fun withinReach(pos: BlockPos): Boolean {
+        val reach = player.blockInteractionRange() - REACH_MARGIN
+        return AABB(pos).distanceToSqr(player.eyePosition) <= reach * reach
+    }
+
+    /**
+     * Vanilla decides whether a use swings — and therefore whether a swing packet exists at all —
+     * by the interaction result. Mirroring that keeps the packet stream exactly what a real click
+     * makes; HIDE_CLIENT then sends the same swing packet while keeping the visible arm still.
+     */
+    private fun placeWithVanillaSwing(hit: BlockHitResult) {
+        val result = interaction.useItemOn(player, InteractionHand.MAIN_HAND, hit)
+        if (result is InteractionResult.Success && result.swingSource == InteractionResult.SwingSource.CLIENT) {
+            SwingMode.HIDE_CLIENT.swing(InteractionHand.MAIN_HAND)
+        }
     }
 
     // ---------------------------------------------------------------- aiming
@@ -413,13 +485,25 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
     }
 
     /**
-     * Face of the rail cell pointing back at the player, so the cart click looks like it came from
-     * where the player stands rather than always from straight above.
+     * A click on the rail as a real crosshair would produce it: the face points back at the player
+     * (so the click looks like it came from where they stand), and the hit point lies ON the
+     * rail's flat 2px box — top face at +0.125 — not at the top of the cell. A hit location
+     * floating 0.875 above the clicked shape is the kind of thing a geometry check reads as
+     * fabricated. Only the block position matters to `MinecartItem` itself.
      */
-    private fun hitFaceTowardPlayer() =
-        Direction.getApproximateNearest(
-            player.eyePosition.subtract(Vec3.atCenterOf(railCell ?: BlockPos.ZERO))
-        )
+    private fun railClickHit(cell: BlockPos): BlockHitResult {
+        val face = Direction.getApproximateNearest(player.eyePosition.subtract(Vec3.atCenterOf(cell)))
+        val location = when (face) {
+            Direction.UP -> Vec3(cell.x + 0.5, cell.y + RAIL_SURFACE, cell.z + 0.5)
+            Direction.DOWN -> Vec3(cell.x + 0.5, cell.y.toDouble(), cell.z + 0.5)
+            else -> Vec3(
+                cell.x + 0.5 + face.stepX * 0.5,
+                cell.y + RAIL_SURFACE / 2.0,
+                cell.z + 0.5 + face.stepZ * 0.5
+            )
+        }
+        return BlockHitResult(location, face, cell, false)
+    }
 
     // ---------------------------------------------------------------- ballistics
 
@@ -516,6 +600,9 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
         railCell = null
         phaseTicks = 0
         sequenceTicks = 0
+        awaitingArrowTicks = 0
+        expectedArrowSpawn = null
+        pendingArrowFlight = null
         cooldown.reset()
     }
 
@@ -555,6 +642,8 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
         railCell = null
         originalSlot = -1
         awaitingArrowTicks = 0
+        expectedArrowSpawn = null
+        pendingArrowFlight = null
         xbowReset()
     }
 
@@ -562,6 +651,9 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
         if (phase != Phase.IDLE) {
             reset()
         }
+        awaitingArrowTicks = 0
+        expectedArrowSpawn = null
+        pendingArrowFlight = null
         xbowReset()
     }
 
@@ -578,6 +670,10 @@ object ModuleAutoCart : ClientModule("AutoCart", ModuleCategories.COMBAT) {
     private const val ARROW_DRAG = 0.99
     private const val ARROW_GRAVITY = 0.05
     private const val MAX_SIMULATION_TICKS = 120
+
+    /** Top of the flat rail shape (`Block.box(0, 0, 0, 16, 2, 16)`). */
+    private const val RAIL_SURFACE = 0.125
+    private const val REACH_MARGIN = 0.05
     private const val AIM_TIMEOUT_TICKS = 5
     private const val SEQUENCE_TIMEOUT_TICKS = 30
     private const val HELD_USE_LOCK_TICKS = 4

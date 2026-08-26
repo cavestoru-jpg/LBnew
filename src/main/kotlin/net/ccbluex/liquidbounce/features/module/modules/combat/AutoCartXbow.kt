@@ -225,7 +225,14 @@ private fun ModuleAutoCart.stepCart() {
     val hit = wireHitOn(rail) ?: return retryAim(Vec3(rail.x + 0.5, rail.y + RAIL_TOP, rail.z + 0.5))
     if (!inReach(rail)) return xbowFinish()
 
-    if (!swapTo(findHotbarItem(Items.TNT_MINECART))) return
+    val slot = findHotbarItem(Items.TNT_MINECART)
+    if (slot == -1) {
+        // Waiting cannot bring the item back — better to hand the hotbar over now than to stall
+        // the whole 40-tick timeout with movement and mouse locked.
+        debug("no TNT minecart in the hotbar any more")
+        return xbowFinish()
+    }
+    if (!swapTo(slot)) return
     useOn(hit)
     debug("cart §f+${elapsed()}t")
     enterSlabStep()
@@ -235,7 +242,7 @@ private const val RAIL_TOP = 0.0625
 
 private fun ModuleAutoCart.stepSlab() {
     val slab = slabPos ?: return xbowFinish()
-    if (isSlab(slab)) {
+    if (isBottomSlab(slab)) {
         enterLavaStep()
         return
     }
@@ -271,24 +278,37 @@ private fun ModuleAutoCart.stepLava() {
         enterShootStep(pipelineAim = true)
         return
     }
-    if (!isSlab(slab)) return retryAim(slabTopAim())
+    if (!isBottomSlab(slab)) return retryAim(slabTopAim())
 
     val hit = wireHitOn(slab)
     if (hit == null || hit.direction != Direction.UP) return retryAim(slabTopAim())
     if (!inReach(slab)) return xbowFinish()
 
-    if (!swapTo(findHotbarItem(Items.LAVA_BUCKET))) return
+    val slot = findHotbarItem(Items.LAVA_BUCKET)
+    if (slot == -1) {
+        debug("no lava bucket in the hotbar any more")
+        return xbowFinish()
+    }
+    if (!swapTo(slot)) return
     useInAir()
     debug("lava §f+${elapsed()}t")
     enterShootStep(pipelineAim = false)
 }
 
 private fun ModuleAutoCart.stepShoot() {
+    val rail = railPos ?: return xbowFinish()
     val slab = slabPos ?: return xbowFinish()
     if (!hasLava(slab)) {
         // No fire, no detonation — rebuild that step rather than waste the bolt.
         phase = XbowPhase.LAVA
         return
+    }
+
+    // Fire only once the server's cart entity is in the world: until its spawn packet lands the
+    // box is an estimate, and a bolt sent at an estimate can miss the real cart — the charged
+    // crossbow is the one item this sequence cannot bring back.
+    if (findCart(rail) == null) {
+        return retryAim(shootTarget() ?: return xbowFinish())
     }
 
     // The functional gate: not "is the angle close to a point" but "does the bolt, fired along the
@@ -298,7 +318,12 @@ private fun ModuleAutoCart.stepShoot() {
         return retryAim(target)
     }
 
-    if (!swapTo(findChargedCrossbow())) return
+    val slot = findChargedCrossbow()
+    if (slot == -1) {
+        debug("no charged crossbow in the hotbar any more")
+        return xbowFinish()
+    }
+    if (!swapTo(slot)) return
     useInAir()
     debug("§ashot §f+${elapsed()}t §7— total from rail to bolt (+1-2t flight to the blast)")
     phase = XbowPhase.RESTORE
@@ -388,7 +413,7 @@ private fun ModuleAutoCart.xbowStart(rail: BlockPos) {
     )
     if (!isLookingAt(rail)) return debug("not looking at the rail")
     // Checked before the cart goes down: finding this out at the slab step wastes a minecart.
-    if (!isSlab(slab) && findSlabSlot(mergingSlabBlock(slab.below())) == -1) {
+    if (!isBottomSlab(slab) && findSlabSlot(mergingSlabBlock(slab.below())) == -1) {
         return debug("only slab in the hotbar would merge with the one below ${slab.toShortString()}")
     }
     if (!canPlaceLavaAt(slab)) return debug("cannot place lava above ${slab.toShortString()}")
@@ -437,7 +462,7 @@ private fun ModuleAutoCart.findSlabCell(rail: BlockPos): BlockPos? {
 
     val cell = rail.relative(toward)
     if (cell == rail || isRail(cell)) return null
-    if (!isSlab(cell) && !canPlaceAt(cell)) return null
+    if (!isBottomSlab(cell) && !canPlaceAt(cell)) return null
 
     val playerPos = player.position()
     if (playerPos.distanceToSqr(Vec3.atCenterOf(cell)) >= playerPos.distanceToSqr(railCenter) - 1.0E-3) {
@@ -477,11 +502,25 @@ private fun shotLineValid(): Boolean {
 
     if (crossesBox(origin, through, slabSolidBox())) return false
     if (!crossesBox(origin, through, lavaBox())) return false
-    return crossesBox(origin, through, cartBox(rail))
+    val entry = boxEntry(origin, through, cartBox(rail)) ?: return false
+    return reachesUnobstructed(origin, entry)
 }
 
+/** A TNT minecart is 0.98 wide and 0.7 tall and rides a hair above the rail cell's floor. */
+private const val CART_HALF_WIDTH = 0.55
+private const val CART_BOX_HEIGHT = 0.85
+
+/**
+ * Where the cart WILL be before its spawn packet arrives: the real entity footprint centred on the
+ * rail, not a whole inflated cell — an oversized box validates lines that miss the actual cart.
+ */
+private fun estimatedCartBox(rail: BlockPos): AABB = AABB(
+    rail.x + 0.5 - CART_HALF_WIDTH, rail.y.toDouble(), rail.z + 0.5 - CART_HALF_WIDTH,
+    rail.x + 0.5 + CART_HALF_WIDTH, rail.y + CART_BOX_HEIGHT, rail.z + 0.5 + CART_HALF_WIDTH
+)
+
 private fun cartBox(rail: BlockPos): AABB =
-    findCart(rail)?.boundingBox?.inflate(0.12) ?: AABB(rail).inflate(0.2, 0.4, 0.2)
+    findCart(rail)?.boundingBox?.inflate(0.12) ?: estimatedCartBox(rail)
 
 /**
  * Walks candidate heights down the cart looking for a line that clears the slab's solid half,
@@ -502,7 +541,8 @@ private fun shootTarget(): Vec3? {
     var f = AIM_SCAN_TOP
     while (f >= AIM_SCAN_BOTTOM) {
         val aim = Vec3(cx, baseY + height * f, cz)
-        if (!crossesBox(origin, aim, slabSolidBox()) && crossesBox(origin, aim, box)) {
+        val entry = boxEntry(origin, aim, box)
+        if (entry != null && !crossesBox(origin, aim, slabSolidBox()) && reachesUnobstructed(origin, entry)) {
             if (crossesBox(origin, aim, lavaBox())) return aim
             if (best == null) best = aim
         }
@@ -531,10 +571,26 @@ private fun lavaBox(): AABB {
     return AABB(slab.x + 0.02, slab.y + 0.5, slab.z + 0.02, slab.x + 0.98, slab.y + 1.0, slab.z + 0.98)
 }
 
-private fun crossesBox(from: Vec3, through: Vec3, box: AABB): Boolean {
+private fun crossesBox(from: Vec3, through: Vec3, box: AABB): Boolean =
+    boxEntry(from, through, box) != null
+
+/** First intersection of the (extended) `from → through` ray with [box], or null when it misses. */
+private fun boxEntry(from: Vec3, through: Vec3, box: AABB): Vec3? {
     val dir = through.subtract(from)
-    if (dir.lengthSqr() < 1.0E-8) return false
-    return box.clip(from, from.add(dir.normalize().scale(RAY_LENGTH))).isPresent
+    if (dir.lengthSqr() < 1.0E-8) return null
+    return box.clip(from, from.add(dir.normalize().scale(RAY_LENGTH))).orElse(null)
+}
+
+/**
+ * The boxes only say where the trap's parts are; this says nothing ELSE eats the bolt first. A
+ * trench lip or a wall between the slab and the rail is invisible to the box tests, and a bolt
+ * they let through but the world stops is a charged crossbow wasted — the one item that ends the
+ * combo. Same clip an arrow flies by: COLLIDER (the rail has no collision shape) with fluids
+ * ignored (the bolt crosses the lava, it does not stop in it).
+ */
+private fun reachesUnobstructed(origin: Vec3, entry: Vec3): Boolean {
+    val hit = world.clip(ClipContext(origin, entry, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player))
+    return hit.type != HitResult.Type.BLOCK
 }
 
 private const val RAY_LENGTH = 10.0
@@ -542,7 +598,9 @@ private const val RAY_LENGTH = 10.0
 /** Pre-flight: is there any usable line at all, before we start spending items? */
 private fun hasShootingLine(rail: BlockPos, slab: BlockPos): Boolean {
     val origin = boltOrigin()
-    val cartBox = AABB(rail).inflate(0.25, 0.45, 0.25)
+    // The estimate the cart will actually occupy — an inflated whole cell here would arm traps
+    // whose only "line" misses the real cart, and the failure would surface four items later.
+    val cartBox = estimatedCartBox(rail)
     val slabSolid = AABB(
         slab.x.toDouble(), slab.y.toDouble(), slab.z.toDouble(), slab.x + 1.0, slab.y + 0.5, slab.z + 1.0
     )
@@ -686,7 +744,15 @@ private fun isRailStack(stack: ItemStack): Boolean = !stack.isEmpty && stack.`is
 
 private fun isRail(pos: BlockPos): Boolean = world.getBlockState(pos).`is`(BlockTags.RAILS)
 
-private fun isSlab(pos: BlockPos): Boolean = world.getBlockState(pos).`is`(BlockTags.SLABS)
+/**
+ * The trap's geometry needs specifically a BOTTOM slab: its solid lower half is what the bolt has
+ * to clear while the lava sits above it. A bare `BlockTags.SLABS` test also matches TOP and DOUBLE
+ * states — a solid upper half exactly where the bolt's corridor is supposed to be.
+ */
+private fun isBottomSlab(pos: BlockPos): Boolean {
+    val state = world.getBlockState(pos)
+    return state.hasProperty(SlabBlock.TYPE) && state.getValue(SlabBlock.TYPE) == SlabType.BOTTOM
+}
 
 private fun hasLava(pos: BlockPos): Boolean =
     world.getFluidState(pos).`is`(Fluids.LAVA) || world.getFluidState(pos.above()).`is`(Fluids.LAVA)
@@ -695,7 +761,9 @@ private fun canPlaceAt(pos: BlockPos): Boolean {
     val state = world.getBlockState(pos)
     if (!state.isAir && !state.canBeReplaced()) return false
     val below = pos.below()
-    return world.getBlockState(below).isFaceSturdy(world, below, Direction.UP)
+    // A sturdy full top face — or a BOTTOM slab, whose UP face (surface at +0.5) also places into
+    // this cell; that support is exactly the case [mergingSlabBlock] steers the slab choice around.
+    return world.getBlockState(below).isFaceSturdy(world, below, Direction.UP) || isBottomSlab(below)
 }
 
 private fun findCart(pos: BlockPos): MinecartTNT? =
