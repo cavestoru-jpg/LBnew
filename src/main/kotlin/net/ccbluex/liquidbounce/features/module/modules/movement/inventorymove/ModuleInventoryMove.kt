@@ -70,6 +70,9 @@ object ModuleInventoryMove : ClientModule("InventoryMove", ModuleCategories.MOVE
         STOP_ON_ACTION("StopOnAction"), // stop input on inventory action
         BYPASS("Bypass"), // delay container packets while moving, flush them during a short stop
         LEGIT("Legit"), // like Bypass, but with slower flush timings for ACs that check them
+        // SystemDLC InvMove port: immediate stop + drip-fed click flush, shulker-click delay,
+        // movement only in inventory/client GUI - see [InventoryMoveSystemBypass]
+        SYSTEM("System"),
     }
 
     private val passthroughSneak by boolean("PassthroughSneak", false)
@@ -98,6 +101,9 @@ object ModuleInventoryMove : ClientModule("InventoryMove", ModuleCategories.MOVE
         tree(InventoryMoveSneakControlFeature)
         tree(InventoryMoveTimerFeature)
         tree(InventoryMoveBlinkFeature)
+        // Settings + packet engine of Behaviour.SYSTEM (SystemDLC InvMove port); tree()
+        // also forces class initialization so its event handlers register.
+        tree(InventoryMoveSystemBypass)
 
         // Not a value group - just force class initialization so its event handlers register
         // (same idiom as the utility listeners referenced in LiquidBounce.kt).
@@ -115,6 +121,12 @@ object ModuleInventoryMove : ClientModule("InventoryMove", ModuleCategories.MOVE
             return false
         }
 
+        if (behavior === Behaviour.SYSTEM) {
+            // SystemDLC InvMove screen policy: survival inventory / client GUI only
+            // (each behind its own toggle), no movement in any other screen.
+            return InventoryMoveSystemBypass.allowsMovementOn(screen)
+        }
+
         // If we are in a handled screen, we should handle the inputs only if the undetectable option is not enabled
         return behavior === Behaviour.NORMAL || screen !is AbstractContainerScreen<*>
             || behavior === Behaviour.SAFE && screen is InventoryScreen
@@ -130,6 +142,9 @@ object ModuleInventoryMove : ClientModule("InventoryMove", ModuleCategories.MOVE
     override fun onDisabled() {
         delayedContainerPackets.clear()
         InventoryMoveGuiBypass.cleanup()
+        // SystemDLC InvMove onDisable -> update16: flush the pending clicks/close, then reset
+        // (no-op when SYSTEM never queued anything; internally connection-guarded).
+        InventoryMoveSystemBypass.reset(flushPending = true)
         super.onDisabled()
     }
 

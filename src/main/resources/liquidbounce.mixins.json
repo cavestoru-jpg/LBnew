@@ -68,6 +68,7 @@
     "minecraft.entity.projectile.MixinProjectileUtil",
     "minecraft.fluid.MixinFlowingFluid",
     "minecraft.gui.MixinAbstractContainerScreen",
+    "minecraft.gui.MixinAbstractContainerScreenContainerHelper",
     "minecraft.gui.MixinBossHealthOverlay",
     "minecraft.gui.MixinChatComponent",
     "minecraft.gui.MixinChatComponentAccessor",

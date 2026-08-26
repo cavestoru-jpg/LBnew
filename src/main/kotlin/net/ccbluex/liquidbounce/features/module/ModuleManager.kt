@@ -47,6 +47,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoLeave
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoRod
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoShoot
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoSwap
+import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoTotem
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoWeapon
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleBowPop
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleFakeLag
@@ -112,6 +113,7 @@ import net.ccbluex.liquidbounce.features.module.modules.`fun`.ModuleVomit
 import net.ccbluex.liquidbounce.features.module.modules.`fun`.notebot.ModuleNotebot
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleAntiCheatDetect
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleAntiStaff
+import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleAutoAccept
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleAutoAccount
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleAutoChatGame
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleAutoConfig
@@ -155,6 +157,7 @@ import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleElytraRec
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleBowBoost
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleEntityControl
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleAirStuck
+import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleLagRange
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleNoClip
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleNoJumpDelay
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleNoPose
@@ -193,8 +196,10 @@ import net.ccbluex.liquidbounce.features.module.modules.player.ModuleAutoWalk
 import net.ccbluex.liquidbounce.features.module.modules.player.ModuleAutoWindCharge
 import net.ccbluex.liquidbounce.features.module.modules.player.ModuleBlink
 import net.ccbluex.liquidbounce.features.module.modules.player.ModuleChestCleaner
+import net.ccbluex.liquidbounce.features.module.modules.player.ModuleContainerHelper
 import net.ccbluex.liquidbounce.features.module.modules.player.ModuleEagle
 import net.ccbluex.liquidbounce.features.module.modules.player.ModuleFastExp
+import net.ccbluex.liquidbounce.features.module.modules.player.ModuleFastSearch
 import net.ccbluex.liquidbounce.features.module.modules.player.ModuleFastUse
 import net.ccbluex.liquidbounce.features.module.modules.player.ModuleNoBlockInteract
 import net.ccbluex.liquidbounce.features.module.modules.player.ModuleNoEntityInteract
@@ -548,6 +553,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             { ModuleAutoCrystal },
             { ModuleAutoBasePlace },
             { ModuleAutoCity },
+            { ModuleAutoTotem },
             { AutoMobHeal },
             { ModuleAutoLeave },
             { ModuleAutoBuff },
@@ -638,6 +644,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             { ModulePerfLog },
             { ModulePvpHelper },
             { ModuleSpammer },
+            { ModuleAutoAccept },
             { ModuleAutoAccount },
             { ModuleTeams },
             { ModuleElytraSwap },
@@ -672,6 +679,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             { ModuleFly },
             { ModuleHighJump },
             { ModuleInventoryMove },
+            { ModuleLagRange },
             { ModuleLiquidWalk },
             { ModuleLongJump },
             { ModuleBowBoost },
@@ -712,8 +720,10 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             { ModuleBlink },
             { ModuleChestCleaner },
             { ModuleChestStealer },
+            { ModuleContainerHelper },
             { ModuleEagle },
             { ModuleFastExp },
+            { ModuleFastSearch },
             { ModuleFastUse },
             { ModuleInventoryCleaner },
             { ModuleNoBlockInteract },
