@@ -20,11 +20,132 @@ build/deploy workflow changes.
   section; audit workflow: "Adding a new module" section.
 - Language: the user chats in Russian; code, comments, docs and commit
   messages stay in English.
+- Honesty: every claim cited `file:line`, "done" = compiled + invariants
+  re-checked, mandatory final-report format — see "Truthfulness & reporting
+  protocol" below. Subagent reports are claims to re-verify — see "Agent
+  usage protocol". Both apply to every model and every subagent.
+
+## Truthfulness & reporting protocol (all models, all agents)
+
+A wrong claim costs the user a live playtest. These rules override speed;
+when they conflict with being fast or agreeable, be slow and correct.
+
+### Claims
+1. **Cite or don't claim.** Any statement about this codebase, Minecraft,
+   Grim or NCP must be backed by something you read THIS session — cite
+   `file:line`. Can't cite it → label it "not verified".
+2. **Symbols are looked up, never recalled.** Before using any method /
+   field / event / setting name, grep for it and copy the signature you
+   found. If grep finds nothing, the symbol does not exist — say so
+   instead of inventing a plausible one.
+3. **Three truth states, never silently upgraded:** VERIFIED (ran /
+   compiled / read it this session), INFERRED (deduced — name the
+   premises), GUESS (labeled as such). "Should", "probably", "likely"
+   are GUESS markers — and a GUESS about a mechanic is not a basis for
+   writing code.
+4. **Mechanic before code.** Anything that depends on game or anticheat
+   behavior starts by reading the actual source (Grim clone:
+   `C:\Users\caves\Music\lb+b\Grim`; MC via the mappings in this repo).
+   Implementing a guessed mechanic is the most expensive failure mode
+   in this repo.
+5. **A checkable claim must be checked.** If one grep / read / compile
+   settles it, run it before asserting it. "I don't know, checking" is
+   always acceptable; a confident guess is not.
+6. **Wrong premises get reported, not built on.** If evidence contradicts
+   the task's assumption, stop and say so before writing code.
+
+### Definition of done
+7. "Done" = code written AND `.\gradlew.bat compileKotlin --console=plain`
+   passed AND the invariants of every module you touched (Porting
+   section) re-checked. Anything less is reported as its actual state:
+   "written, NOT compiled".
+8. **Never report an outcome you did not observe.** A failed command is
+   quoted verbatim BEFORE any commentary and never softened into
+   "partially works". In-game behavior is verifiable only by the user's
+   playtest — never claim "works in game" or "won't flag"; claim what
+   you verified and what the cited sources support.
+
+### Final report — mandatory format, nothing after it
+- **Changed:** each file + one line of what/why.
+- **Verified:** the exact commands run and their real results.
+  Nothing run → write "Nothing verified."
+- **Not done / not verified:** every requirement of the task not fully
+  covered, and every claim you could not check. An empty section here is
+  itself a strong claim — make sure it is true.
+- **Assumptions & risks:** what you assumed without proof; what can
+  break in game.
+
+Style: plain factual sentences. No celebration, no "should work", no
+selling your own diff. A report that hides a failure or inflates
+completeness is a worse defect than the failure itself.
+
+## Agent usage protocol (orchestrating subagents)
+
+An agent is a worker, not a witness: it runs the same models with the
+same failure modes, minus your conversation context. Its report is a
+CLAIM to be verified, not a result.
+
+### Prompting
+1. **Context is injected, never assumed.** An agent has not read this
+   conversation and may not have read this file. Every prompt names the
+   exact files to read, the AGENTS.md sections/invariants that bind the
+   task (quote them or name the section), and the definition of done.
+   A vague prompt returns plausible garbage.
+2. **One concern per agent.** Small, verifiable deliverables: one module,
+   one check family, one file. Architecture decisions stay in the main
+   session — agents execute, they don't decide.
+3. **Impose the Truthfulness protocol in the prompt**: require `file:line`
+   citations, raw evidence (quoted source, command output) instead of
+   conclusions, and the Changed / Verified / Not done report format.
+4. **Read-only by default.** Research and audit agents get the read-only
+   (Explore) type. Writing agents only for an actual edit task with the
+   file list spelled out; parallel writers only on disjoint files (see
+   "Splitting large modules") or in worktree isolation. Independent
+   agents launch in parallel; dependent work runs sequentially.
+
+### Trusting results
+5. **No agent claim is VERIFIED until re-checked in the main session.**
+   Code: run `compileKotlin` yourself — never accept "it compiles".
+   Ports: diff review + spot-check disputed lines against the original
+   (Porting checklist, item 4). Audit findings: open the cited source at
+   the cited line for at least the load-bearing claims.
+6. **"Found nothing" is the least trustworthy report.** Absence claims
+   (no such check, no other callers, nothing else flags) get a direct
+   grep or a second, differently-phrased agent before being believed.
+7. **Verification of your own work goes to a fresh agent with zero
+   context** — the screenshot-forensics rule generalizes: the verifier
+   must not have seen your implementation or your hypothesis, and is
+   asked to REFUTE the claim, not to confirm it.
+
+### Known-good patterns in this repo
+- Grim audit: swarm of read-only agents, one per check family, each
+  quoting the check source from the Grim clone ("Adding a new module").
+- Parallel edits: split the module first ("Splitting large modules"),
+  one agent per file.
+- UI from screenshots: forensic-spec agent whose prompt contains ONLY
+  the image path ("Reproducing UI" section).
 
 ## Custom module map ("ours", not upstream)
 
-- `combat/autocrystal/` — AutoCrystal (OpenMio port; split package, hub =
-  `ModuleAutoCrystal.kt`). Grim invariants: Porting section.
+- `combat/crystal/` — CURRENT AutoCrystal (catlean port, `su.catlean.js`;
+  replaced the old OpenMio-based `combat/autocrystal/` wholesale). Hub =
+  `ModuleAutoCrystal.kt` with the AntiCheat profile system (`AntiCheatMode`:
+  GrimExperimental default / Grim / NCP / None — a per-server hardening
+  baseline that SpeedMine also reads for tick-window arbitration);
+  `calc/` = position scoring + vanilla-exact explosion model, `place/` =
+  catlean placer, plus `CrystalTracker` / `CrystalIdPredictor` /
+  `CrystalTickGuard` and `ModuleAutoBasePlace` (separate module that rides
+  on the aura's own calc). The in-package KDocs carry the Grim reasoning —
+  read them before touching anything here.
+- `combat/autocity/ModuleAutoCity.kt` — mio's "AutoMine"/Combatmine: picks
+  WHICH block near the enemy to break (un-trap > burrow > surround > head >
+  feet > ender chest) and feeds a packet-mining engine (SpeedMine default,
+  PacketMine option). Never sends dig packets itself — all packet-level
+  Grim rules stay in the engine.
+- `world/automine/` — legit ore AutoMine (NOT AutoCity — different module,
+  see the AutoCity KDoc for the distinction).
+- `render/ModuleCrystalView.kt` — crystal model tweaks (size / yTranslate /
+  spin / bounce; author ccetl), added with the crystal rework.
 - `world/speedmine/ModuleSpeedMine.kt` — HellHit SpeedMine port; cross-module
   arbitration with AutoCrystal (invariants: Porting section).
 - `misc/ModuleCrystalOptimizer.kt` — use-key crystal spammer (wyvern port),
@@ -110,11 +231,31 @@ build/deploy workflow changes.
   on hitbox-hit only because its clamp could not overshoot, so it parked on the
   target — which is exactly the tell being removed, and it showed up
   independently in all three statistics.
+- `deeplearn/clone/` + `misc/clonerecorder/ModuleCloneRecorder.kt` +
+  `anglesmooth/impl/CloneAngleSmooth.kt` — recurrent per-player aim clone (schema/data v5).
+  **v5 is intentionally incompatible with earlier recordings and models.** Recorder invariants:
+  only target-present runs; every saved segment is within 40 ticks of a real, uncancelled vanilla
+  attack against the same tracked entity; off-GCD rows are hard boundaries; sustained slow
+  turn-aways are removed and split, while fast emergency turns are retained. Model invariants:
+  target id changes zero angular velocity and set `TargetChanged`; current GCD and target box size
+  are inputs; movement is one four-state joint hurdle plus a correlated bivariate mixture; attack
+  is conditioned on and delayed with the same sampled movement; quantization and finite checks live
+  inside `CloneModel.Session`. Every consumer owns a separate session — never move GRU state back
+  onto shared `CloneModel`. Targetless runtime ticks reset immediately, matching training sequence
+  boundaries. KillAura forces effective `RotationTiming.NORMAL` while Clone is selected, and the
+  smoother must respect the caller's visible/raytraced target point. `improve` keeps both the old
+  normalization and pinned split, assigns new sequences to training, stages output before publish,
+  and must never save non-finite or partially calibrated weights. Eval must reproduce the one-tick
+  pending action/click pair, seed both Kotlin and DJL RNGs, and keep discriminator windows
+  non-overlapping.
 
 ## Project
 
 - Fabric mod fork of **LiquidBounce** (Minecraft `26.1.2`, Fabric, Kotlin).
 - Sources: `src/main/kotlin` (most code) and `src/main/java`.
+- `src-theme/` — web (Svelte) HUD/ClickGUI theme sources.
+- Navigation engine: `utils/navigation/pathing/` (`NavService`; the old
+  `pathfinder` package is gone). It has its own suite under `src/test`.
 - Client shaders (GLSL) live under
   `src/main/resources/resources/liquidbounce/shaders/**` (note the doubled
   `resources/resources` segment — that is correct, not a typo).
@@ -128,6 +269,9 @@ build/deploy workflow changes.
 Use the Gradle wrapper (`.\gradlew.bat`, Windows PowerShell). Shell does NOT
 support `&&`; chain with `;` or `if ($?) { ... }`.
 
+- **Toolchain: JDK 25** (`gradle/libs.versions.toml` → `jdk = "25"`,
+  toolchain pinned). If Gradle picks up a wrong PATH java, point
+  `JAVA_HOME` at a JDK 25 explicitly.
 - **Fast compile check (no resources, no jar):**
   `.\gradlew.bat compileKotlin --console=plain`
 - **Produce the deployable jar:**
@@ -150,6 +294,14 @@ support `&&`; chain with `;` or `if ($?) { ... }`.
   `.\gradlew.bat detekt --console=plain 2>&1 | Select-String 'YourFile'`.
   Known-inherited in files you are likely to edit: `CloneAngleSmooth.process`
   length, `CloneEval`/`CommandClone` function counts.
+- `-x test` skips a REAL suite (`src/test/**`: pathing, clone pipeline,
+  aiming/math utils, ...). When you touch code that has a matching test
+  class, run it targeted:
+  `.\gradlew.bat test --tests "net.ccbluex.liquidbounce.<pkg>.*" --console=plain`.
+  (Full-suite baseline health has not been verified — run targeted.)
+- CometRenderer (`com.ferra13671:crm`) is commented out in
+  `build.gradle.kts` (~line 122, artifact not available). Do not
+  un-comment it as a side effect of an unrelated build fix.
 
 ## Deploy
 
@@ -237,7 +389,15 @@ than assumed.
 
 Modules growing past ~1000 lines should be split into a per-module package
 so multiple agents can edit different concerns in parallel without file
-conflicts. Reference pattern — `modules/combat/autocrystal/`:
+conflicts. Two live patterns:
+
+**Class-based split** — see `modules/combat/crystal/`: hub object plus
+collaborating classes in subpackages (`calc/`, `place/`). Prefer it when
+the concerns carry real state of their own.
+
+**Extension-function split** (the original example, `combat/autocrystal/`,
+was since replaced by `combat/crystal/` — the recipe below still applies
+when all state must stay on one object):
 
 - One hub file (`ModuleAutoCrystal.kt`): the `object` declaration, ALL
   settings/value groups, public hooks, ALL state fields (single source of
@@ -302,6 +462,10 @@ conflicts. Reference pattern — `modules/combat/autocrystal/`:
   per-tick mutexes and <40 ms timestamp gates in AutoCrystal/SpeedMine
   protect. Relative handler order BETWEEN modules is undefined — use
   timestamps, not per-tick flags, for cross-module window checks.
+- Sources are UTF-8 without BOM. Never round-trip ANY source file through
+  PowerShell `Get-Content`/`Set-Content` (PS 5.1 re-encodes to ANSI and/or
+  adds a BOM) — the ClickGUI warning generalizes to the whole tree. Use
+  the Read/Edit/Write file tools.
 
 ## Verifying jar contents (sanity check)
 
@@ -322,7 +486,13 @@ $z.Dispose()
   are provided inline by the user (Yarn mappings). Newest: `C:\Users\caves\Music\OpenMio-main`
   (obfuscated Java, `field_XXXX`; setting defaults are encrypted in `libs/mio-loader.jar`
   and unrecoverable — choose your own).
-- `ModuleAutoCrystal.kt` is a port of OpenMio's `AutoCrystalModule` (visuals kept from the
+- **SUPERSEDED (2026-08):** the next two bullets describe the OLD OpenMio-based
+  `combat/autocrystal/` module, since replaced wholesale by the catlean-based
+  `combat/crystal/` (see the module map). The Grim reasoning below still names
+  the right checks, but the CURRENT invariants live in the new module's KDocs
+  (AntiCheat profiles, `experimentalChecksActive`, SpeedMine arbitration) —
+  treat those as authoritative.
+- (old) `ModuleAutoCrystal.kt` was a port of OpenMio's `AutoCrystalModule` (visuals kept from the
   previous wyvern-based implementation). It was hardened against Grim by a dedicated audit —
   do NOT regress these invariants: settled-rotation gates before every action (rotation
   reaches the wire one move packet after `setRotationTarget`), `silentSwap` only via
@@ -331,7 +501,7 @@ $z.Dispose()
   END of the tick handler (PacketOrderI), insta-break blocks get START only, never STOP
   (AirLiquidBreak), swap-back deferred to next tick head (PacketOrderE), >=300 ms between
   a dig STOP and the next START (FastBreak measures FINISH->START, both modes).
-- `ModuleAutoCrystal` also has an `ExperimentalChecks` mode (for Grim servers with
+- (old) `ModuleAutoCrystal` also had an `ExperimentalChecks` mode (for Grim servers with
   `experimental-checks: true`; Grim reference clone: `C:\Users\caves\Music\lb+b\Grim`).
   Its invariants, do NOT regress: `actedThisTick` one-action-per-tick mutex
   (PacketOrderJ/MultiActionsF/MultiPlace/MultiInteractA), HitFactor force-off + no raw
@@ -386,7 +556,9 @@ $z.Dispose()
   through `shouldHandleInputs` (MixinKeyboardInput) - never press KeyMappings
   manually (that broke the module once).
 
-## Shader ESP (ported from `C:\Users\caves\Music\hawen-output`)ESP module: `features/module/modules/render/esp/ModuleESP.kt`; modes in
+## Shader ESP (ported from `C:\Users\caves\Music\hawen-output`)
+
+ESP module: `features/module/modules/render/esp/ModuleESP.kt`; modes in
 `.../esp/modes/`. Modes registered in `ModuleESP.modes` choices list.
 
 Screen-space shader ESP pipeline (all box-silhouette based — silhouettes are
