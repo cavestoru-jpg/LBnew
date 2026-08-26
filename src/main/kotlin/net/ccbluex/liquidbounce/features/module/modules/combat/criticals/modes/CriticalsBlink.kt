@@ -57,7 +57,7 @@ object CriticalsBlink : Mode("Blink") {
     @Suppress("unused")
     private val fakeLagHandler = handler<BlinkPacketEvent> { event ->
         if (event.origin == TransferOrigin.OUTGOING && !wouldDoCriticalHit(ignoreSprint = true) && enemyInRange) {
-            if (BlinkManager.isAboveTime(nextDelay.toLong())) {
+            if (BlinkManager.isAboveTime(nextDelay.toLong(), TransferOrigin.OUTGOING)) {
                 nextDelay = delay.random()
                 return@handler
             }

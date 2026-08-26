@@ -136,6 +136,18 @@ object BlinkManager : EventListener, ValueGroup("BlinkManager") {
 
         // If we shouldn't lag, don't do anything
         val lagResult = fireEvent(packet, origin)
+
+        // Teleport, reconnect and disconnect invalidate every held packet in both directions,
+        // no matter what the event handlers decided - releasing only one side would keep stale
+        // movement queued across a teleport or respawn and send it afterwards.
+        if (packet is ClientboundPlayerPositionPacket || packet is ClientboundDisconnectPacket ||
+            packet is ClientboundRespawnPacket || packet is ClientboundLoginPacket
+        ) {
+            flush(TransferOrigin.OUTGOING)
+            flush(TransferOrigin.INCOMING)
+            return@handler
+        }
+
         if (lagResult == Action.FLUSH) {
             flush(origin)
             return@handler
@@ -156,15 +168,6 @@ object BlinkManager : EventListener, ValueGroup("BlinkManager") {
             is ClientboundSystemChatPacket,
             is ClientboundDisguisedChatPacket,
             is ServerboundChatCommandPacket -> {
-                return@handler
-            }
-
-            // Flush on teleport, reconnect, or disconnect
-            is ClientboundPlayerPositionPacket,
-            is ClientboundDisconnectPacket,
-            is ClientboundRespawnPacket,
-            is ClientboundLoginPacket -> {
-                flush(origin)
                 return@handler
             }
 
@@ -276,8 +279,16 @@ object BlinkManager : EventListener, ValueGroup("BlinkManager") {
         packetQueue.clear()
     }
 
-    fun isAboveTime(delay: Long): Boolean {
-        val entryPacketTime = (packetQueue.firstOrNull()?.timestamp ?: return false)
+    /**
+     * The queue is shared between origins (e.g. Backtrack and PingSpoof hold incoming packets
+     * here) - callers timing their own hold must pass their [origin] so a foreign packet at the
+     * head of the queue does not distort the measurement.
+     */
+    @JvmOverloads
+    fun isAboveTime(delay: Long, origin: TransferOrigin? = null): Boolean {
+        val entryPacketTime = packetQueue.firstOrNull { snapshot ->
+            origin == null || snapshot.origin == origin
+        }?.timestamp ?: return false
         return System.currentTimeMillis() - entryPacketTime >= delay
     }
 

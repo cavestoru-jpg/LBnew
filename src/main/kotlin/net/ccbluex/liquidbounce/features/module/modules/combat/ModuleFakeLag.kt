@@ -18,6 +18,7 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.combat
 
+import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
 import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.events.BlinkPacketEvent
 import net.ccbluex.liquidbounce.event.events.GameTickEvent
@@ -43,6 +44,7 @@ import net.minecraft.network.protocol.game.ClientboundExplodePacket
 import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket
 import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket
 import net.minecraft.network.protocol.game.ClientboundSetHealthPacket
+import net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket
 import net.minecraft.network.protocol.game.ServerboundAttackPacket
 import net.minecraft.network.protocol.game.ServerboundInteractPacket
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket
@@ -50,9 +52,12 @@ import net.minecraft.network.protocol.game.ServerboundSignUpdatePacket
 import net.minecraft.network.protocol.game.ServerboundSpectateEntityPacket
 import net.minecraft.network.protocol.game.ServerboundSwingPacket
 import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket
+import net.minecraft.util.Mth
 import net.minecraft.world.phys.Vec3
 import java.util.function.Predicate
 import kotlin.jvm.optionals.getOrNull
+import kotlin.math.acos
+import kotlin.math.sqrt
 
 /**
  * FakeLag module
@@ -67,6 +72,23 @@ object ModuleFakeLag : ClientModule("FakeLag", ModuleCategories.COMBAT) {
     private val mode by enumChoice("Mode", Mode.DYNAMIC).apply { tagBy(this) }
 
     private val flushOn by multiEnumChoice("FlushOn", FlushOn.entries)
+
+    /**
+     * Stops holding packets while an enemy's crosshair closes in on our server-side hitbox.
+     *
+     * The held (server) position is what enemies see and what the server checks their attacks
+     * against - keeping the queue while a crosshair settles on it hands them a free hit.
+     * Flushing snaps the server position back to the client position, so the aimed hit
+     * arrives at a hitbox that is no longer there.
+     */
+    private object AntiHit : ToggleableValueGroup(this, "AntiHit", enabled = true) {
+        val fov by float("Fov", 15f, 1f..90f, "°")
+        val range by float("Range", 8f, 1f..15f)
+    }
+
+    init {
+        tree(AntiHit)
+    }
 
     private enum class FlushOn(
         override val tag: String,
@@ -94,10 +116,12 @@ object ModuleFakeLag : ClientModule("FakeLag", ModuleCategories.COMBAT) {
     private val chronometer = Chronometer()
 
     private var isEnemyNearby = false
+    private var underAim = false
 
     @Suppress("unused")
     private val gameTickHandler = handler<GameTickEvent> {
         isEnemyNearby = world.findEnemy(range) != null
+        underAim = AntiHit.enabled && isCrosshairNearServerBox()
 
         if (ModuleAutoDodge.enabled) {
             val position = positions.firstOrNull() ?: return@handler
@@ -126,11 +150,26 @@ object ModuleFakeLag : ClientModule("FakeLag", ModuleCategories.COMBAT) {
         }
     }
 
-    @Suppress("unused", "ComplexCondition")
+    @Suppress("unused")
     private val fakeLagHandler = handler<BlinkPacketEvent> { event ->
-        if (event.origin != TransferOrigin.OUTGOING || player.isDeadOrDying || player.isInWater
-            || mc.screen != null
-        ) {
+        if (event.origin == TransferOrigin.INCOMING) {
+            // Knockback, explosion knockback, damage and server teleports invalidate the held
+            // positions - release them and pause for the recoil time.
+            if (shouldFlushOnIncoming(event.packet)) {
+                chronometer.reset()
+                BlinkManager.flush(TransferOrigin.OUTGOING)
+            }
+            return@handler
+        }
+
+        if (player.isDeadOrDying || player.isInWater || mc.screen != null) {
+            return@handler
+        }
+
+        // AntiHit: while a crosshair is near the held hitbox, keep the queue empty so the
+        // server position tracks the client position and the aimed hit lands on empty space.
+        if (underAim) {
+            chronometer.reset()
             return@handler
         }
 
@@ -138,8 +177,11 @@ object ModuleFakeLag : ClientModule("FakeLag", ModuleCategories.COMBAT) {
             return@handler
         }
 
-        if (BlinkManager.isAboveTime(nextDelay.toLong())) {
+        if (BlinkManager.isAboveTime(nextDelay.toLong(), TransferOrigin.OUTGOING)) {
             nextDelay = delay.random()
+            // Let normal traffic flow for the recoil time between hold cycles instead of
+            // chaining hold->burst->hold back-to-back.
+            chronometer.reset()
             return@handler
         }
 
@@ -148,50 +190,17 @@ object ModuleFakeLag : ClientModule("FakeLag", ModuleCategories.COMBAT) {
             return@handler
         }
 
-        when (val packet = event.packet) {
-
-            is ClientboundPlayerPositionPacket,
-            is ServerboundResourcePackPacket -> {
-                chronometer.reset()
-                return@handler
-            }
-
-            is ServerboundInteractPacket,
-            is ServerboundAttackPacket,
-            is ServerboundSpectateEntityPacket,
-            is ServerboundSwingPacket -> {
-                if (FlushOn.ENTITY_INTERACT in flushOn) {
-                    chronometer.reset()
-                    return@handler
-                }
-            }
-
-            // Flush on knockback
-            is ClientboundSetEntityMotionPacket -> {
-                if (packet.id == player.id && packet.movement != Vec3.ZERO) {
-                    chronometer.reset()
-                    return@handler
-                }
-            }
-
-            // Flush on explosion
-            is ClientboundExplodePacket -> {
-                packet.playerKnockback.getOrNull()?.let { knockback ->
-                    if (knockback != Vec3.ZERO) {
-                        chronometer.reset()
-                        return@handler
-                    }
-                }
-            }
-
-            // Flush on damage
-            is ClientboundSetHealthPacket -> {
-                chronometer.reset()
-                return@handler
-            }
+        // The teleport confirm must never queue behind held movement; resource pack
+        // responses are time-sensitive as well.
+        if (event.packet is ServerboundAcceptTeleportationPacket ||
+            event.packet is ServerboundResourcePackPacket
+        ) {
+            chronometer.reset()
+            return@handler
         }
 
-        // We don't want to lag when we are using an item that is not a food, milk bucket or potion.
+        // Flush while consuming food, milk or a potion - holding packets during item
+        // use reads like NoSlow to the server.
         if (player.isUsingItem && player.useItem.isConsumable) {
             return@handler
         }
@@ -215,8 +224,6 @@ object ModuleFakeLag : ClientModule("FakeLag", ModuleCategories.COMBAT) {
                     return@handler
                 }
                 val playerBox = player.dimensions.makeBoundingBox(position)
-
-                // todo: implement if enemy is facing old player position
 
                 val entities = world.getEntitiesBoxInRange(position, range.endInclusive.toDouble()) {
                     it != player && it.shouldBeAttacked()
@@ -248,8 +255,55 @@ object ModuleFakeLag : ClientModule("FakeLag", ModuleCategories.COMBAT) {
         }
     }
 
+    /**
+     * Incoming packets that must release the outgoing hold. All of them mean the held positions
+     * are stale: a server teleport (the confirm must not queue behind pre-teleport movement),
+     * self-knockback, explosion knockback towards us, or a health drop.
+     */
+    private fun shouldFlushOnIncoming(packet: Packet<*>?): Boolean = when (packet) {
+        is ClientboundPlayerPositionPacket -> true
+        is ClientboundSetEntityMotionPacket -> packet.id == player.id && packet.movement != Vec3.ZERO
+        is ClientboundExplodePacket ->
+            packet.playerKnockback.getOrNull()?.let { knockback -> knockback != Vec3.ZERO } == true
+        is ClientboundSetHealthPacket -> packet.health < player.health
+        else -> false
+    }
+
+    /**
+     * True while any attackable entity within [AntiHit.range] aims within [AntiHit.fov] degrees
+     * of the nearest point of our server-side hitbox - the position at the head of the outgoing
+     * queue, which is what enemies see and attack.
+     */
+    private fun isCrosshairNearServerBox(): Boolean {
+        val serverPos = positions.firstOrNull() ?: player.position()
+        val serverBox = player.dimensions.makeBoundingBox(serverPos)
+
+        val entities = world.getEntitiesBoxInRange(serverPos, AntiHit.range.toDouble()) {
+            it != player && it.shouldBeAttacked()
+        }
+
+        return entities.any { enemy ->
+            val eye = enemy.eyePosition
+            val toBox = Vec3(
+                Mth.clamp(eye.x, serverBox.minX, serverBox.maxX),
+                Mth.clamp(eye.y, serverBox.minY, serverBox.maxY),
+                Mth.clamp(eye.z, serverBox.minZ, serverBox.maxZ),
+            ).subtract(eye)
+
+            val distanceSq = toBox.lengthSqr()
+            if (distanceSq < 1.0E-4) {
+                // Their eyes are inside the held hitbox.
+                return@any true
+            }
+
+            val cos = enemy.lookAngle.normalize().dot(toBox) / sqrt(distanceSq)
+            Math.toDegrees(acos(cos.coerceIn(-1.0, 1.0))) <= AntiHit.fov
+        }
+    }
+
     override fun onDisabled() {
         isEnemyNearby = false
+        underAim = false
         super.onDisabled()
     }
 
