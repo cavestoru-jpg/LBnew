@@ -30,6 +30,7 @@ import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.Ang
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.AccelerationAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.CloneAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.InterpolationAngleSmooth
+import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.IntpolAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.GrimSnapAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.LinearAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.MultipointAngleSmooth
@@ -57,6 +58,10 @@ open class RotationsValueGroup(
             SigmoidAngleSmooth(it),
             interpolationAngleSmooth,
             AccelerationAngleSmooth(it),
+            // Guide-style easing interpolation ("Intpol"): its entity-aware parts (floating aim
+            // point, jitter, speed coupling) switch off without a target and it falls back to a
+            // monotone convergent hand-back, so it is safe outside combat too.
+            IntpolAngleSmooth(it),
             NaturalAngleSmooth(it),
             MultipointAngleSmooth(it),
             // Available to every module, not just combat: the profile is about how the turn is

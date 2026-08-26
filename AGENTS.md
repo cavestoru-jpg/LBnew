@@ -187,6 +187,27 @@ CLAIM to be verified, not a result.
   movement in GUI only via `shouldHandleInputs` (MixinKeyboardInput).
 - Echo-module ports in `combat/` — see commit "faithfully re-port the seven
   echo modules" for the list.
+- `utils/aiming/features/processors/anglesmooth/impl/IntpolAngleSmooth.kt` — "Intpol",
+  the guide-style easing-interpolation rotation (2026-08-26, built to the user's
+  pattern/easing guide): 30 easings.net curves as a nested `Curve` enum (springy
+  In-variants off by default via `multiEnumChoice`), a fresh curve+duration per
+  swing (never the same curve twice in a row), step = span × ΔE with the span
+  re-estimated from the live error (over-unity curves Back/Elastic/Bounce Out
+  genuinely overshoot), speed coupled to distance band (close slow / mid fast /
+  far slow), own horizontal speed, fall distance and attack recharge; error-stop
+  hold below `ErrorStop`, guide's 60/24 delta clamp, keep-old-angle under
+  `KeepSameAngle`, rare twitches + per-swing-re-rolled sine tremor, and a
+  smoothly wandering aim point scaled to the target's angular size
+  (`prefersFannedAimPoint = false` — the float replaces the fan). Carries the
+  same first-guide fixes as Multipoint (same session): visuomotor delay line +
+  interception lead (`Reaction`/`Lead`/`LeadWindow`) and a refractory-guarded
+  turn-reaction freeze on ≥`TurnThreshold` aim-point jumps — both OFF on the
+  converging path. HONEST SCOPE
+  (in the KDoc): heuristic-anticheat mode, off the GCD grid, statistics not
+  fitted to a recording — for Grim/Shard-class targets Shard/Multipoint/Clone
+  remain the answer. Invariant: on `entity == null` every feature is off and the
+  hand-back converges monotonically with a minimum step (release depends on it).
+  Registered in `RotationsValueGroup` after Acceleration.
 - `utils/aiming/features/processors/anglesmooth/impl/MultipointAngleSmooth.kt` —
   rotation mode driven by the MEASURED statistics of one real player's aim
   (11 470 recorded combat ticks at sensitivity 0.5, one mouse count = 0.15°), not
