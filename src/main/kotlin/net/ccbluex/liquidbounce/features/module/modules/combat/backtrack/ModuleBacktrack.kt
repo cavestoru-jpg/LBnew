@@ -278,7 +278,7 @@ object ModuleBacktrack : ClientModule("Backtrack", ModuleCategories.COMBAT) {
         if (handlePackets && !clearOnly) {
             BlinkManager.flush(TransferOrigin.INCOMING)
         } else if (clearOnly) {
-            BlinkManager.packetQueue.removeIf { snapshot -> snapshot.origin == TransferOrigin.INCOMING }
+            BlinkManager.drop(TransferOrigin.INCOMING)
         }
 
         if (target != null && resetChronometer) {

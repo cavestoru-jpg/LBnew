@@ -227,13 +227,24 @@ object BlinkManager : EventListener, ValueGroup("BlinkManager") {
         }
     }
 
+    /**
+     * Guards every queue drain. Flushes run on the game thread, during the render task stage
+     * and on the netty thread (incoming packet events); an unguarded concurrent removeIf lets
+     * two threads pass the predicate for the same snapshot and run [flushSnapshot] twice.
+     * A held ClientboundPingPacket handled twice answers with two pongs of the same id -
+     * servers with strict transaction validation kick that as an unexpected pong response.
+     */
+    private val flushLock = Any()
+
     fun flush(flushWhen: (PacketSnapshot) -> Boolean) {
-        packetQueue.removeIf { snapshot ->
-            if (flushWhen(snapshot)) {
-                flushSnapshot(snapshot)
-                true
-            } else {
-                false
+        synchronized(flushLock) {
+            packetQueue.removeIf { snapshot ->
+                if (flushWhen(snapshot)) {
+                    flushSnapshot(snapshot)
+                    true
+                } else {
+                    false
+                }
             }
         }
     }
@@ -244,39 +255,54 @@ object BlinkManager : EventListener, ValueGroup("BlinkManager") {
 
     fun flush(count: Int) {
         // Take all packets until the counter of move packets reaches count and send them
-        var counter = 0
+        synchronized(flushLock) {
+            var counter = 0
 
-        with(packetQueue.iterator()) {
-            while (hasNext()) {
-                val snapshot = next()
-                val packet = snapshot.packet
+            with(packetQueue.iterator()) {
+                while (hasNext()) {
+                    val snapshot = next()
+                    val packet = snapshot.packet
 
-                if (packet is ServerboundMovePlayerPacket && packet.hasPos) {
-                    counter += 1
-                }
+                    if (packet is ServerboundMovePlayerPacket && packet.hasPos) {
+                        counter += 1
+                    }
 
-                flushSnapshot(snapshot)
-                remove()
+                    flushSnapshot(snapshot)
+                    remove()
 
-                if (counter >= count) {
-                    break
+                    if (counter >= count) {
+                        break
+                    }
                 }
             }
         }
     }
 
     fun cancel() {
-        positions.firstOrNull()?.let { pos ->
-            player.setPos(pos)
-        }
-
-        for (snapshot in packetQueue) {
-            when (snapshot.packet) {
-                is ServerboundMovePlayerPacket -> continue
-                else -> flushSnapshot(snapshot)
+        synchronized(flushLock) {
+            positions.firstOrNull()?.let { pos ->
+                player.setPos(pos)
             }
+
+            for (snapshot in packetQueue) {
+                when (snapshot.packet) {
+                    is ServerboundMovePlayerPacket -> continue
+                    else -> flushSnapshot(snapshot)
+                }
+            }
+            packetQueue.clear()
         }
-        packetQueue.clear()
+    }
+
+    /**
+     * Drops queued packets of [origin] without handling them. Only valid once the connection
+     * is gone - dropping a held ping on a live connection leaves its pong unanswered and
+     * desyncs the server's transaction stream.
+     */
+    fun drop(origin: TransferOrigin) {
+        synchronized(flushLock) {
+            packetQueue.removeIf { snapshot -> snapshot.origin == origin }
+        }
     }
 
     /**
