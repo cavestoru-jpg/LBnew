@@ -222,6 +222,16 @@ CLAIM to be verified, not a result.
   count — so the residual strictly decreases whatever the velocity state was when
   the fight ended; without that `RotationManager` never reaches zero and the
   silent rotation is never released.
+  2026-08-26 additions (behavioural audit vs the same recording): visuomotor
+  delay line + interception lead (`Reaction`/`Lead`/`LeadWindow` — the player
+  lags the target by ~3 ticks and never leads; defaults INFERRED from
+  ShardAngleSmooth's measured delay+lead sweep, not re-simulated), `Deadzone`
+  (stop short of the exact anchor instead of parking on it to within a count),
+  turn-reaction freeze on ≥`TurnThreshold` aim-point jumps (with a refractory,
+  never on first acquisition), and a smooth soft-cap on the intent tail
+  (`SOFT_KNEE`/`SOFT_RANGE` — a hard clamp would spike the delta histogram at
+  the cap). ALL FOUR are OFF on the converging path — keep it that way, they
+  must never delay or stall the hand-back.
   Do NOT "improve" the tracking tightness: it looks loose because the player is
   loose. Measured, the player's crosshair is within 3° of box centre on 2.1 % of
   ticks, the view ray is inside the hitbox on 44.5 % of melee ticks, and the aim

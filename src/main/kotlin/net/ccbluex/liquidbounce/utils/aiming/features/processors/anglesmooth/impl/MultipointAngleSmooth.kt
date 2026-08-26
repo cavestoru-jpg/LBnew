@@ -24,11 +24,13 @@ import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.AngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.utils.RotationUtil
 import net.ccbluex.liquidbounce.utils.entity.box
+import net.ccbluex.liquidbounce.utils.kotlin.random
 import net.minecraft.world.entity.Entity
 import java.util.concurrent.ThreadLocalRandom
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.exp
+import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
@@ -77,7 +79,34 @@ import kotlin.math.sign
  * Output is quantized to a whole number of [RotationUtil.gcd] and returned already normalized: a
  * real mouse cannot deliver a fraction of a count, so the sub-quantum dither that [Rotation.normalize]
  * adds to keep the other modes off an exact GCD grid would here be a signature of its own.
+ *
+ * Three mechanisms were added after a behavioural audit against the same recording (2026-08-26);
+ * all three are OFF on the converging path, so the hand-back invariants above hold unchanged:
+ *
+ *  - **Visuomotor delay + interception** ([reaction] / [lead] / [leadWindow]). The recorded player
+ *    lags the target by ~3 ticks (cross-correlation minimum at k = −3) and never leads it.
+ *    Undelayed, this class answered target motion in the very tick it happened — only the velocity
+ *    filter's ~1 tick of group delay separated it from instant tracking, a phase no hand produces.
+ *    The observation is now read [reaction] ticks late and thrown forward along the target's
+ *    recent angular velocity, which is what buys the hitrate back — [ShardAngleSmooth] measured
+ *    the delay+lead pair at 72.3 % on target against 64.4 % for the delay alone at the same
+ *    k = −3 phase. The defaults here are INFERRED from that sweep, not re-simulated for this
+ *    class's dynamics — measure before trusting them.
+ *  - **[deadzone]**. The hand stops when the observed error is close enough instead of parking
+ *    exactly on the aim point: the commit gain used to land the crosshair on the anchor to within
+ *    one count on every approach, while the recorded player is within 1° of the point on 0.3 % of
+ *    ticks. The parked ticks already emitted zero counts, so the marginal stillness barely moves —
+ *    what changes is the residual during stillness, from a spike at exactly zero to a spread.
+ *  - **Turn reaction + soft intent compressor** ([turnThreshold] / [turnReactTicks], [softCap]).
+ *    A wide jump of the requested aim point (a switch, an enemy blinking behind) gets a 1-2 tick
+ *    freeze before the flick starts — an instant answer is the snap signature — and the
+ *    multiplicative swing × spread tail, which on a 180° remainder could ask for a >100° single
+ *    tick, saturates smoothly at a human flick scale. A hard clamp would pile a spike onto the
+ *    delta histogram at the cap value (the classic clamp tell); a monotone compressor leaves no
+ *    edge to fingerprint, and the tracking regime the statistics were tuned in lives well under
+ *    its knee.
  */
+@Suppress("TooManyFunctions")
 class MultipointAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Multipoint", parent) {
 
     override val prefersFannedAimPoint: Boolean get() = true
@@ -192,6 +221,41 @@ class MultipointAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Multipoint
      */
     private val cooldownGain by float("CooldownGain", 0.47f, 0f..1.5f)
 
+    // --- Visuomotor delay & interception --------------------------------------------------------
+    //
+    // The recorded player LAGS the target by ~3 ticks and never leads it. The delay puts the
+    // observation where a human's is; the lead is the prediction a hand runs on top of it (a
+    // person who could not extrapolate could never hit anything moving), and it pays the delay
+    // back in hitrate. Defaults INFERRED from ShardAngleSmooth's measured sweep — see class doc.
+
+    /** Ticks of delay on the observed target position. */
+    private val reaction by int("Reaction", 1, 0..MAX_REACTION, "ticks")
+
+    /** Ticks of the target's angular velocity extrapolated past the delayed observation. */
+    private val lead by float("Lead", 1.0f, 0f..4f, "ticks")
+
+    /** Ticks the target's angular velocity is averaged over (short = fresh, long = stale). */
+    private val leadWindow by int("LeadWindow", 2, 1..MAX_REACTION, "ticks")
+
+    // --- Deadzone -------------------------------------------------------------------------------
+
+    /**
+     * Close enough to stop: below this observed error the hand rests and the error grows back on
+     * its own instead of the commit gain parking the crosshair exactly on the aim point. Divided
+     * by the attention factor, so a distant target or a weapon on cooldown widens it and the aim
+     * visibly stops bothering. One degree is deep inside a melee hitbox (~15°+ angular at three
+     * blocks), so it costs no hits.
+     */
+    private val deadzone by float("Deadzone", 1.0f, 0f..8f, "°")
+
+    // --- Turn reaction --------------------------------------------------------------------------
+
+    /** A jump of the requested aim point at least this wide gets a reaction freeze first. */
+    private val turnThreshold by float("TurnThreshold", 45f, 15f..180f, "°")
+
+    /** Length of that freeze. Rare (switches, wide jumps) — the hitrate cost is a tick or two. */
+    private val turnReactTicks by intRange("TurnReactTicks", 1..2, 0..5, "ticks")
+
     /** Whether the hand is currently in a movement run, and how long the current run still has. */
     private var moving = false
     private var stateTicks = 0
@@ -212,6 +276,19 @@ class MultipointAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Multipoint
     private val pitchAxis = Axis()
     private var lastTick = -1
 
+    // Delay line for the observed target (visuomotor delay + velocity estimate for the lead).
+    private val delayedYaw = FloatArray(MAX_REACTION + 1)
+    private val delayedPitch = FloatArray(MAX_REACTION + 1)
+    private var delayHead = 0
+    private var delayFill = 0
+
+    // Turn-reaction state: freeze ticks left, refractory, and the previous requested aim point.
+    private var reactionLeft = 0
+    private var reactionRefractory = 0
+    private var engaged = false
+    private var prevTargetYaw = 0f
+    private var prevTargetPitch = 0f
+
     override fun process(
         rotationTarget: RotationTarget,
         currentRotation: Rotation,
@@ -228,13 +305,34 @@ class MultipointAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Multipoint
         val rng = ThreadLocalRandom.current()
 
         forgetStaleVelocity()
+        pushTarget(targetRotation)
+        updateTurnReaction(targetRotation, converging)
 
-        val remainingYaw = RotationUtil.angleDifference(targetRotation.yaw, currentRotation.yaw)
-        val remainingPitch = RotationUtil.angleDifference(targetRotation.pitch, currentRotation.pitch)
+        // The hand aims at the target as it was [reaction] ticks ago, thrown forward along the
+        // target's recent angular velocity. The deadzone gate below runs on the OBSERVED (delayed,
+        // un-led) error, mirroring ShardAngleSmooth: prediction moves only the amplitude, never
+        // the rest structure the stillness statistics were tuned on.
+        val observed = if (converging) targetRotation else delayedTarget(targetRotation)
+        val aimAt = if (converging) observed else leadTarget(observed)
 
         val gcd = RotationUtil.gcd
-        val hasMoved = advanceState(converging, rng)
         val focus = if (entity == null) 1f else focusOn(entity)
+
+        val observedError = hypot(
+            RotationUtil.angleDifference(observed.yaw, currentRotation.yaw),
+            RotationUtil.angleDifference(observed.pitch, currentRotation.pitch)
+        )
+        val resting = !converging && (
+            reactionLeft > 0 || observedError <= deadzone / focus.coerceAtLeast(MIN_FOCUS)
+        )
+        if (reactionLeft > 0) {
+            reactionLeft--
+        }
+
+        val remainingYaw = RotationUtil.angleDifference(aimAt.yaw, currentRotation.yaw)
+        val remainingPitch = RotationUtil.angleDifference(aimAt.pitch, currentRotation.pitch)
+
+        val hasMoved = advanceState(converging, rng) && !resting
 
         val yawCounts = axisCounts(
             axis = yawAxis,
@@ -273,8 +371,113 @@ class MultipointAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Multipoint
         if (tick < lastTick || tick - lastTick > 1) {
             yawAxis.carried = 0f
             pitchAxis.carried = 0f
+            delayFill = 0
+            reactionLeft = 0
+            engaged = false
         }
         lastTick = tick
+    }
+
+    /** The requested aim as it arrives at the eye: pushed every tick, read back [reaction] ticks late. */
+    private fun pushTarget(targetRotation: Rotation) {
+        delayHead = (delayHead + 1) % delayedYaw.size
+        delayedYaw[delayHead] = targetRotation.yaw
+        delayedPitch[delayHead] = targetRotation.pitch
+        if (delayFill < delayedYaw.size) {
+            delayFill++
+        }
+    }
+
+    /**
+     * The target as it was [reaction] ticks ago. On a target switch this keeps aiming at the old
+     * point for a moment — that is the reaction time a person spends on the switch, not a bug.
+     */
+    private fun delayedTarget(live: Rotation): Rotation {
+        val back = min(reaction, delayFill - 1)
+        if (back <= 0) {
+            return live
+        }
+
+        val index = (delayHead - back + delayedYaw.size) % delayedYaw.size
+        return Rotation(delayedYaw[index], delayedPitch[index])
+    }
+
+    /**
+     * Interception: the observed point extrapolated [lead] ticks along the target's mean angular
+     * velocity over the last [leadWindow] ticks. This is what pays the [reaction] delay back in
+     * hitrate. Capped so a velocity spike cannot fling the aim.
+     */
+    private fun leadTarget(aim: Rotation): Rotation {
+        if (lead <= 0f) {
+            return aim
+        }
+        val span = min(leadWindow, delayFill - 1)
+        if (span <= 0) {
+            return aim
+        }
+
+        val oldest = (delayHead - span + delayedYaw.size) % delayedYaw.size
+        val velocityYaw = RotationUtil.angleDifference(delayedYaw[delayHead], delayedYaw[oldest]) / span
+        val velocityPitch = RotationUtil.angleDifference(delayedPitch[delayHead], delayedPitch[oldest]) / span
+        return Rotation(
+            aim.yaw + (velocityYaw * lead).coerceIn(-LEAD_CAP, LEAD_CAP),
+            aim.pitch + (velocityPitch * lead).coerceIn(-LEAD_CAP, LEAD_CAP)
+        )
+    }
+
+    /**
+     * A jump in the requested aim point wider than [turnThreshold] — a target switch, an enemy
+     * blinking behind — is answered with a short freeze first: a person spends a reaction time
+     * noticing before the flick starts, and an instant answer is the snap signature. Never
+     * triggers while converging or on first acquisition (KillAura's schedule must not be
+     * surprised on the opening hit), and the refractory keeps a point-blank orbit from
+     * chain-freezing the hand.
+     */
+    private fun updateTurnReaction(target: Rotation, converging: Boolean) {
+        val previousYaw = prevTargetYaw
+        val previousPitch = prevTargetPitch
+        prevTargetYaw = target.yaw
+        prevTargetPitch = target.pitch
+
+        if (reactionRefractory > 0) {
+            reactionRefractory--
+        }
+
+        if (converging) {
+            reactionLeft = 0
+            engaged = false
+            return
+        }
+        if (!engaged) {
+            engaged = true
+            return
+        }
+
+        val jump = hypot(
+            RotationUtil.angleDifference(target.yaw, previousYaw),
+            RotationUtil.angleDifference(target.pitch, previousPitch)
+        )
+        if (jump >= turnThreshold && reactionLeft == 0 && reactionRefractory == 0) {
+            reactionLeft = turnReactTicks.random()
+            reactionRefractory = REACTION_REFRACTORY
+        }
+    }
+
+    /**
+     * Soft compressor on the drawn intent: linear to [SOFT_KNEE], then exponential saturation with
+     * ceiling [SOFT_KNEE] + [SOFT_RANGE]. The tracking regime the statistics were tuned in lives
+     * well under the knee and is untouched; what it removes is the superhuman tail — swing and
+     * spread are multiplicative, so on a 180° remainder they could ask for a >100° single tick.
+     * A hard clamp would pile a spike onto the delta histogram at the cap value; a smooth monotone
+     * curve leaves no edge to fingerprint.
+     */
+    private fun softCap(value: Float): Float {
+        val magnitude = abs(value)
+        if (magnitude <= SOFT_KNEE) {
+            return value
+        }
+
+        return sign(value) * (SOFT_KNEE + SOFT_RANGE * (1f - exp(-(magnitude - SOFT_KNEE) / SOFT_RANGE)))
     }
 
     /**
@@ -411,7 +614,8 @@ class MultipointAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Multipoint
 
         val approach = medianStep(abs(remaining)) * sign(remaining)
         val spread = exp(stepSpread * rng.nextGaussian().toFloat().coerceIn(-SPREAD_CLAMP, SPREAD_CLAMP))
-        return approach * axis.swing * gain * spread
+        val intent = approach * axis.swing * gain * spread
+        return if (converging) intent else softCap(intent)
     }
 
     /**
@@ -428,15 +632,17 @@ class MultipointAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Multipoint
 
     override fun calculateTicks(currentRotation: Rotation, targetRotation: Rotation): Int {
         // Walk the same gain curve down from the current angle, then pay for the ticks the hand
-        // will spend paused rather than closing distance.
+        // will spend paused rather than closing distance. The delay and a possible turn-reaction
+        // freeze are wall ticks on top (over-estimating keeps KillAura from being late).
         var remaining = currentRotation.angleTo(targetRotation)
+        val budget = reaction + if (remaining >= turnThreshold) turnReactTicks.last else 0
         var ticks = 0
         while (remaining > ARRIVED_ANGLE && ticks < MAX_TICKS) {
             remaining -= medianStep(remaining)
             ticks++
         }
 
-        return ceil(ticks / movingFraction).toInt().coerceIn(1, MAX_TICKS)
+        return (ceil(ticks / movingFraction).toInt() + budget).coerceIn(1, MAX_TICKS)
     }
 
     /** Share of ticks spent moving, from the mean dwell time of the two states. */
@@ -505,5 +711,23 @@ class MultipointAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Multipoint
         const val MIN_MOMENTUM_HEADROOM = 0.05f
         const val MIN_TRACK_FADE = 0.1f
         const val HARMONIC_EPS = 1.0E-3f
+
+        /** Longest observation delay the ring buffer can serve; upper bound of Reaction/LeadWindow. */
+        const val MAX_REACTION = 4
+
+        /** Ceiling on the lead offset, so a noisy velocity estimate cannot fling the aim. */
+        const val LEAD_CAP = 30f
+
+        /** Floor for the attention divisor under the deadzone. */
+        const val MIN_FOCUS = 0.05f
+
+        /** Intent magnitude where the soft compressor starts; the tracking regime lives below it. */
+        const val SOFT_KNEE = 30f
+
+        /** Compressor range: intents saturate below SOFT_KNEE + SOFT_RANGE. */
+        const val SOFT_RANGE = 25f
+
+        /** Ticks after a turn reaction before another may trigger (a point-blank orbit anti-chain). */
+        const val REACTION_REFRACTORY = 10
     }
 }
