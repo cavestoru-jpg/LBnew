@@ -28,6 +28,7 @@ import net.ccbluex.liquidbounce.event.EventListener
 import net.ccbluex.liquidbounce.event.events.DisconnectEvent
 import net.ccbluex.liquidbounce.event.events.KeyboardKeyEvent
 import net.ccbluex.liquidbounce.event.events.MouseButtonEvent
+import net.ccbluex.liquidbounce.event.events.NotificationEvent
 import net.ccbluex.liquidbounce.event.events.WorldChangeEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.event.sequenceHandler
@@ -153,7 +154,7 @@ import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleGrimGlide
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleElytraRecast
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleBowBoost
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleEntityControl
-import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleFreeze
+import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleAirStuck
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleNoClip
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleNoJumpDelay
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleNoPose
@@ -231,6 +232,7 @@ import net.ccbluex.liquidbounce.features.module.modules.render.ModuleCrystalView
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleCustomAmbience
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDamageParticles
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug
+import net.ccbluex.liquidbounce.features.module.modules.render.ModuleEntityFinder
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleFreeCam
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleFreeLook
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleFullBright
@@ -263,12 +265,14 @@ import net.ccbluex.liquidbounce.features.module.modules.render.ModuleSmoothCamer
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleSpeedometer
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleStorageESP
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleTNTTimer
+import net.ccbluex.liquidbounce.features.module.modules.render.ModuleTotemGhost
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleTotemPopESP
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleTracers
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleTriangular
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleTrueSight
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleHellhitHud
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud2
+import net.ccbluex.liquidbounce.features.module.modules.render.hudtest.ModuleHudTest
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleVoidESP
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleXRay
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleZoom
@@ -308,10 +312,13 @@ import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.ModuleSca
 import net.ccbluex.liquidbounce.features.module.modules.world.speedmine.ModuleSpeedMine
 import net.ccbluex.liquidbounce.features.module.modules.world.traps.ModuleAutoTrap
 import net.ccbluex.liquidbounce.script.ScriptApiRequired
+import net.ccbluex.liquidbounce.utils.client.chat
 import net.ccbluex.liquidbounce.utils.client.clientStartDurationMs
 import net.ccbluex.liquidbounce.utils.client.inGame
 import net.ccbluex.liquidbounce.utils.client.logger
+import net.ccbluex.liquidbounce.utils.client.markAsError
 import net.ccbluex.liquidbounce.utils.client.mc
+import net.ccbluex.liquidbounce.utils.client.notification
 import net.ccbluex.liquidbounce.utils.input.InputBind
 import org.lwjgl.glfw.GLFW
 
@@ -333,6 +340,12 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
 
     private val smartKeyboardStates = Reference2ObjectArrayMap<ClientModule, SmartBindKeyboardState>()
     private val smartMouseStates = Reference2ObjectArrayMap<ClientModule, SmartBindMouseState>()
+
+    /**
+     * Modules that threw while loading. Registration runs long before there is a chat to write to,
+     * so the report waits for the player to reach a world.
+     */
+    private val brokenModules = ArrayList<String>()
 
     /**
      * Handles keystrokes for module binds.
@@ -472,10 +485,28 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
                     }
                 }
             }
+
+            reportBrokenModules()
         }
 
         // Store modules configuration after world change, happens on disconnect as well
         ConfigSystem.store(modulesConfig)
+    }
+
+    /**
+     * Tells the player about modules that did not survive startup, once, on the first world they
+     * reach. Without this the only trace is the log, and a module missing from the ClickGUI looks
+     * like it was removed rather than broken.
+     */
+    private fun reportBrokenModules() {
+        if (brokenModules.isEmpty()) {
+            return
+        }
+
+        val listing = brokenModules.joinToString()
+        chat(markAsError("${brokenModules.size} module(s) failed to load: $listing"))
+        notification("Module Manager", "Failed to load: $listing", NotificationEvent.Severity.ERROR)
+        brokenModules.clear()
     }
 
     /**
@@ -496,306 +527,333 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
 
     /**
      * Register inbuilt client modules
+     *
+     * Every module is listed as a supplier rather than as the object itself: mentioning a Kotlin
+     * `object` runs its initializer right there, so in a plain array literal a single throwing
+     * initializer aborts the whole expression and the client comes up without any modules at all.
+     * Going through suppliers keeps each initializer inside its own guarded step.
      */
     @Suppress("LongMethod")
     fun registerInbuilt() {
-        val builtin = arrayOf(
+        val builtin = arrayOf<() -> ClientModule>(
             // Combat
-            ModuleAimbot,
-            ModuleAnchorOptimizer,
-            ModuleAutoAnchor,
-            ModuleAutoAnchor2,
-            ModuleAutoArmor,
-            ModuleAutoBow,
-            ModuleAutoCart,
-            ModuleAutoClicker,
-            ModuleAutoCrystal,
-            ModuleAutoBasePlace,
-            ModuleAutoCity,
-            AutoMobHeal,
-            ModuleAutoLeave,
-            ModuleAutoBuff,
-            ModuleAutoRod,
-            ModuleAutoSwap,
-            ModuleAutoWeb,
-            ModuleAutoWeapon,
-            ModuleFakeLag,
-            ModuleCriticals,
-            ModuleHitbox,
-            ModuleKillAura,
-            ModuleKnockbackDelay,
-            ModuleKnockbackDisplace,
-            ModuleTpAura,
-            ModuleSuperKnockback,
-            ModuleSpearReach,
-            ModuleSpearLunge,
-            ModuleTimerRange,
-            ModuleTickBase,
-            ModuleTotemHit,
-            ModuleVelocity,
-            ModuleBacktrack,
-            ModuleSwordBlock,
-            ModuleAutoShoot,
-            ModuleKeepSprint,
-            ModuleMaceKill,
-            ModuleNoMissCooldown,
-            ModuleBowPop,
+            { ModuleAimbot },
+            { ModuleAnchorOptimizer },
+            { ModuleAutoAnchor },
+            { ModuleAutoAnchor2 },
+            { ModuleAutoArmor },
+            { ModuleAutoBow },
+            { ModuleAutoCart },
+            { ModuleAutoClicker },
+            { ModuleAutoCrystal },
+            { ModuleAutoBasePlace },
+            { ModuleAutoCity },
+            { AutoMobHeal },
+            { ModuleAutoLeave },
+            { ModuleAutoBuff },
+            { ModuleAutoRod },
+            { ModuleAutoSwap },
+            { ModuleAutoWeb },
+            { ModuleAutoWeapon },
+            { ModuleFakeLag },
+            { ModuleCriticals },
+            { ModuleHitbox },
+            { ModuleKillAura },
+            { ModuleKnockbackDelay },
+            { ModuleKnockbackDisplace },
+            { ModuleTpAura },
+            { ModuleSuperKnockback },
+            { ModuleSpearReach },
+            { ModuleSpearLunge },
+            { ModuleTimerRange },
+            { ModuleTickBase },
+            { ModuleTotemHit },
+            { ModuleVelocity },
+            { ModuleBacktrack },
+            { ModuleSwordBlock },
+            { ModuleAutoShoot },
+            { ModuleKeepSprint },
+            { ModuleMaceKill },
+            { ModuleNoMissCooldown },
+            { ModuleBowPop },
 
             // Exploit
-            ModuleAbortBreaking,
-            ModuleAntiReducedDebugInfo,
-            ModuleAntiHunger,
-            ModuleGrimProbe,
-            ModuleBedrockClip,
-            ModuleBedrockTp,
-            ModuleClip,
-            ModuleExtendedFirework,
-            ModuleResetVL,
-            ModuleDamage,
-            ModuleDisabler,
-            ModuleFiguraSnooper,
-            ModuleGhostHand,
-            ModuleKick,
-            ModuleMoreCarry,
-            ModuleMultiActions,
-            ModuleNewChunks,
-            ModuleNameCollector,
-            ModuleNoPitchLimit,
-            ModulePingSpoof,
-            ModulePlugins,
-            ModulePortalMenu,
-            ModuleSleepWalker,
-            ModuleVehicleOneHit,
-            ModuleServerCrasher,
-            ModuleDupe,
-            ModuleClickTp,
-            ModuleTimeShift,
-            ModuleTeleport,
-            ModulePhase,
-            ModuleYggdrasilSignatureFix,
+            { ModuleAbortBreaking },
+            { ModuleAntiReducedDebugInfo },
+            { ModuleAntiHunger },
+            { ModuleGrimProbe },
+            { ModuleBedrockClip },
+            { ModuleBedrockTp },
+            { ModuleClip },
+            { ModuleExtendedFirework },
+            { ModuleResetVL },
+            { ModuleDamage },
+            { ModuleDisabler },
+            { ModuleFiguraSnooper },
+            { ModuleGhostHand },
+            { ModuleKick },
+            { ModuleMoreCarry },
+            { ModuleMultiActions },
+            { ModuleNewChunks },
+            { ModuleNameCollector },
+            { ModuleNoPitchLimit },
+            { ModulePingSpoof },
+            { ModulePlugins },
+            { ModulePortalMenu },
+            { ModuleSleepWalker },
+            { ModuleVehicleOneHit },
+            { ModuleServerCrasher },
+            { ModuleDupe },
+            { ModuleClickTp },
+            { ModuleTimeShift },
+            { ModuleTeleport },
+            { ModulePhase },
+            { ModuleYggdrasilSignatureFix },
 
             // Fun
-            ModuleDankBobbing,
-            ModuleDerp,
-            ModuleNotebot,
-            ModuleSkinDerp,
-            ModuleHandDerp,
-            ModuleTwerk,
-            ModuleVomit,
+            { ModuleDankBobbing },
+            { ModuleDerp },
+            { ModuleNotebot },
+            { ModuleSkinDerp },
+            { ModuleHandDerp },
+            { ModuleTwerk },
+            { ModuleVomit },
 
             // Misc
-            ModuleAutoConfig,
-            ModuleGUICloser,
-            ModuleBookBot,
-            ModuleAntiBot,
-            ModuleBetterTab,
-            ModuleItemScroller,
-            ModuleBetterChat,
-            ModuleElytraTarget,
-            ModuleSpearElytraTarget,
-            ModuleMacros,
-            ModuleMiddleClickAction,
-            ModuleInventoryTracker,
-            ModuleNameProtect,
-            ModuleTextFieldProtect,
-            ModuleNotifier,
-            ModulePerfLog,
-            ModulePvpHelper,
-            ModuleSpammer,
-            ModuleAutoAccount,
-            ModuleTeams,
-            ModuleElytraSwap,
-            ModuleAutoChatGame,
-            ModuleReportHelper,
-            ModuleTargetLock,
-            ModuleAutoPearl,
-            ModuleAntiStaff,
-            ModuleFlagCheck,
-            ModulePacketLogger,
-            ModuleDebugRecorder,
-            ModuleCloneRecorder,
-            ModuleAntiCheatDetect,
-            ModuleEasyPearl,
-            ModuleCrystalOptimizer,
-            ModuleBotManager,
+            { ModuleAutoConfig },
+            { ModuleGUICloser },
+            { ModuleBookBot },
+            { ModuleAntiBot },
+            { ModuleBetterTab },
+            { ModuleItemScroller },
+            { ModuleBetterChat },
+            { ModuleElytraTarget },
+            { ModuleSpearElytraTarget },
+            { ModuleMacros },
+            { ModuleMiddleClickAction },
+            { ModuleInventoryTracker },
+            { ModuleNameProtect },
+            { ModuleTextFieldProtect },
+            { ModuleNotifier },
+            { ModulePerfLog },
+            { ModulePvpHelper },
+            { ModuleSpammer },
+            { ModuleAutoAccount },
+            { ModuleTeams },
+            { ModuleElytraSwap },
+            { ModuleAutoChatGame },
+            { ModuleReportHelper },
+            { ModuleTargetLock },
+            { ModuleAutoPearl },
+            { ModuleAntiStaff },
+            { ModuleFlagCheck },
+            { ModulePacketLogger },
+            { ModuleDebugRecorder },
+            { ModuleCloneRecorder },
+            { ModuleAntiCheatDetect },
+            { ModuleEasyPearl },
+            { ModuleCrystalOptimizer },
+            { ModuleBotManager },
 
             // Movement
-            ModuleAirJump,
-            ModuleAntiBounce,
-            ModuleAntiLevitation,
-            ModuleAutoDodge,
-            ModuleAvoidHazards,
-            ModuleBlockBounce,
-            ModuleBlockWalk,
-            ModuleElytraRecast,
-            ModuleElytraMotion,
-            ModuleElytraGridScanner,
-            ModuleGrimGlide,
-            ModuleElytraFly,
-            ModuleFly,
-            ModuleFreeze,
-            ModuleHighJump,
-            ModuleInventoryMove,
-            ModuleLiquidWalk,
-            ModuleLongJump,
-            ModuleBowBoost,
-            ModuleNoClip,
-            ModuleNoJumpDelay,
-            ModuleNoPose,
-            ModuleNoPush,
-            ModuleNoSlow,
-            ModuleNoWeb,
-            ModuleParkour,
-            ModuleEntityControl,
-            ModuleSafeWalk,
-            ModuleSneak,
-            ModuleSpeed,
-            ModuleSprint,
-            ModuleStep,
-            ModuleReverseStep,
-            ModuleStrafe,
-            ModuleTerrainSpeed,
-            ModuleVehicleBoost,
-            ModuleVehicleControl,
-            ModuleSpider,
-            ModuleTargetStrafe,
-            ModuleAnchor,
-            ModuleNav,
+            { ModuleAirJump },
+            { ModuleAirStuck },
+            { ModuleAntiBounce },
+            { ModuleAntiLevitation },
+            { ModuleAutoDodge },
+            { ModuleAvoidHazards },
+            { ModuleBlockBounce },
+            { ModuleBlockWalk },
+            { ModuleElytraRecast },
+            { ModuleElytraMotion },
+            { ModuleElytraGridScanner },
+            { ModuleGrimGlide },
+            { ModuleElytraFly },
+            { ModuleFly },
+            { ModuleHighJump },
+            { ModuleInventoryMove },
+            { ModuleLiquidWalk },
+            { ModuleLongJump },
+            { ModuleBowBoost },
+            { ModuleNoClip },
+            { ModuleNoJumpDelay },
+            { ModuleNoPose },
+            { ModuleNoPush },
+            { ModuleNoSlow },
+            { ModuleNoWeb },
+            { ModuleParkour },
+            { ModuleEntityControl },
+            { ModuleSafeWalk },
+            { ModuleSneak },
+            { ModuleSpeed },
+            { ModuleSprint },
+            { ModuleStep },
+            { ModuleReverseStep },
+            { ModuleStrafe },
+            { ModuleTerrainSpeed },
+            { ModuleVehicleBoost },
+            { ModuleVehicleControl },
+            { ModuleSpider },
+            { ModuleTargetStrafe },
+            { ModuleAnchor },
+            { ModuleNav },
 
             // Player
-            ModuleAntiVoid,
-            ModuleAntiAFK,
-            ModuleAntiExploit,
-            ModuleAutoBreak,
-            ModuleAutoFish,
-            ModuleAutoRespawn,
-            ModuleAutoWindCharge,
-            ModuleOffhand,
-            ModuleAutoShop,
-            ModuleAutoWalk,
-            ModuleBlink,
-            ModuleChestCleaner,
-            ModuleChestStealer,
-            ModuleEagle,
-            ModuleFastExp,
-            ModuleFastUse,
-            ModuleInventoryCleaner,
-            ModuleNoBlockInteract,
-            ModuleNoEntityInteract,
-            ModuleNoFall,
-            ModuleNoRotateSet,
-            ModuleNoSlotSet,
-            ModuleReach,
-            ModuleAutoQueue,
-            ModuleDiveBomb,
-            ModuleSmartEat,
-            ModuleAutoGap,
-            ModuleItemBind,
-            ModuleReplenish,
-            ModulePotionSpoof,
+            { ModuleAntiVoid },
+            { ModuleAntiAFK },
+            { ModuleAntiExploit },
+            { ModuleAutoBreak },
+            { ModuleAutoFish },
+            { ModuleAutoRespawn },
+            { ModuleAutoWindCharge },
+            { ModuleOffhand },
+            { ModuleAutoShop },
+            { ModuleAutoWalk },
+            { ModuleBlink },
+            { ModuleChestCleaner },
+            { ModuleChestStealer },
+            { ModuleEagle },
+            { ModuleFastExp },
+            { ModuleFastUse },
+            { ModuleInventoryCleaner },
+            { ModuleNoBlockInteract },
+            { ModuleNoEntityInteract },
+            { ModuleNoFall },
+            { ModuleNoRotateSet },
+            { ModuleNoSlotSet },
+            { ModuleReach },
+            { ModuleAutoQueue },
+            { ModuleDiveBomb },
+            { ModuleSmartEat },
+            { ModuleAutoGap },
+            { ModuleItemBind },
+            { ModuleReplenish },
+            { ModulePotionSpoof },
 
             // Render
-            ModuleAnimations,
-            ModuleAntiBlind,
-            ModuleBetterInventory,
-            ModuleBlockESP,
-            ModuleBlockOutline,
-            ModuleBreadcrumbs,
-            ModuleBurningHands,
-            ModuleCameraClip,
-            ModuleClickGui,
-            ModuleDamageParticles,
-            ModuleParticles,
-            ModuleESP,
-            ModuleLogoffSpot,
-            ModuleFreeCam,
-            ModuleSmoothCamera,
-            ModuleFreeLook,
-            ModuleFullBright,
-            ModuleHoleESP,
-            ModuleHud,
-            ModuleHudTheme,
-            ModuleHats,
-            ModuleItemESP,
-            ModuleItemTags,
-            ModuleDashTrail,
-            ModuleFragEffects,
-            ModuleJumpEffect,
-            ModuleKillEffect,
-            ModuleMobOwners,
-            ModuleMurderMystery,
-            ModuleHitFX,
-            ModuleNametags,
-            ModuleCombineMobs,
-            ModuleAspect,
-            ModuleAutoF5,
-            ModuleChams,
-            ModuleBedPlates,
-            ModuleNoBob,
-            ModuleNoFov,
-            ModuleNoHurtCam,
-            ModuleNoSwing,
-            ModuleCustomAmbience,
-            ModuleProphuntESP,
-            ModuleQuickPerspectiveSwap,
-            ModuleRadar,
-            ModuleRotations,
-            ModuleSilentHotbar,
-            ModuleSpeedometer,
-            ModuleStorageESP,
-            ModuleTNTTimer,
-            ModuleTotemPopESP,
-            ModuleTracers,
-            ModuleTrajectories,
-            ModuleTriangular,
-            ModuleTrueSight,
-            ModuleVoidESP,
-            ModuleHud2,
-            ModuleHellhitHud,
-            ModuleXRay,
-            ModuleDebug,
-            ModuleZoom,
-            ModuleItemChams,
-            ModuleCrystalView,
-            ModuleSkinChanger,
-            ModuleProtectionZones,
-            ModuleCrosshair,
+            { ModuleAnimations },
+            { ModuleAntiBlind },
+            { ModuleBetterInventory },
+            { ModuleBlockESP },
+            { ModuleBlockOutline },
+            { ModuleBreadcrumbs },
+            { ModuleBurningHands },
+            { ModuleCameraClip },
+            { ModuleClickGui },
+            { ModuleDamageParticles },
+            { ModuleParticles },
+            { ModuleESP },
+            { ModuleEntityFinder },
+            { ModuleLogoffSpot },
+            { ModuleFreeCam },
+            { ModuleSmoothCamera },
+            { ModuleFreeLook },
+            { ModuleFullBright },
+            { ModuleHoleESP },
+            { ModuleHud },
+            { ModuleHudTheme },
+            { ModuleHats },
+            { ModuleItemESP },
+            { ModuleItemTags },
+            { ModuleDashTrail },
+            { ModuleFragEffects },
+            { ModuleJumpEffect },
+            { ModuleKillEffect },
+            { ModuleMobOwners },
+            { ModuleMurderMystery },
+            { ModuleHitFX },
+            { ModuleNametags },
+            { ModuleCombineMobs },
+            { ModuleAspect },
+            { ModuleAutoF5 },
+            { ModuleChams },
+            { ModuleBedPlates },
+            { ModuleNoBob },
+            { ModuleNoFov },
+            { ModuleNoHurtCam },
+            { ModuleNoSwing },
+            { ModuleCustomAmbience },
+            { ModuleProphuntESP },
+            { ModuleQuickPerspectiveSwap },
+            { ModuleRadar },
+            { ModuleRotations },
+            { ModuleSilentHotbar },
+            { ModuleSpeedometer },
+            { ModuleStorageESP },
+            { ModuleTNTTimer },
+            { ModuleTotemPopESP },
+            { ModuleTotemGhost },
+            { ModuleTracers },
+            { ModuleTrajectories },
+            { ModuleTriangular },
+            { ModuleTrueSight },
+            { ModuleVoidESP },
+            { ModuleHud2 },
+            { ModuleHellhitHud },
+            { ModuleHudTest },
+            { ModuleXRay },
+            { ModuleDebug },
+            { ModuleZoom },
+            { ModuleItemChams },
+            { ModuleCrystalView },
+            { ModuleSkinChanger },
+            { ModuleProtectionZones },
+            { ModuleCrosshair },
 
             // World
-            ModuleAirPlace,
-            ModuleAutoBuild,
-            ModuleAutoDisable,
-            ModuleAutoMine,
-            ModuleAutoFarm,
-            ModuleAutoAppleFarm,
-            ModuleAutoTool,
-            ModuleCrystalAura,
-            ModuleFastBreak,
-            ModuleFastPlace,
-            ModuleFucker,
-            ModuleAutoTrap,
-            ModuleBlockTrap,
-            ModuleNoSlowBreak,
-            ModuleLiquidPlace,
-            ModuleProjectilePuncher,
-            ModuleScaffold,
-            ModuleTimer,
-            ModuleNuker,
-            ModuleExtinguish,
-            ModuleBedDefender,
-            ModuleBlockIn,
-            ModuleSurround,
-            ModulePacketMine,
-            ModuleSpeedMine,
-            ModuleHoleFiller,
-            ModuleStrongholdFinder,
-            ModuleNoInterpolation,
+            { ModuleAirPlace },
+            { ModuleAutoBuild },
+            { ModuleAutoDisable },
+            { ModuleAutoMine },
+            { ModuleAutoFarm },
+            { ModuleAutoAppleFarm },
+            { ModuleAutoTool },
+            { ModuleCrystalAura },
+            { ModuleFastBreak },
+            { ModuleFastPlace },
+            { ModuleFucker },
+            { ModuleAutoTrap },
+            { ModuleBlockTrap },
+            { ModuleNoSlowBreak },
+            { ModuleLiquidPlace },
+            { ModuleProjectilePuncher },
+            { ModuleScaffold },
+            { ModuleTimer },
+            { ModuleNuker },
+            { ModuleExtinguish },
+            { ModuleBedDefender },
+            { ModuleBlockIn },
+            { ModuleSurround },
+            { ModulePacketMine },
+            { ModuleSpeedMine },
+            { ModuleHoleFiller },
+            { ModuleStrongholdFinder },
+            { ModuleNoInterpolation },
         )
 
-        builtin.forEach { module ->
+        builtin.mapNotNullTo(brokenModules, ::registerBuiltin)
+    }
+
+    /**
+     * Loads and registers a single inbuilt module, returning its identity when it did not make it.
+     *
+     * Anything a module does on the way in - class initialization, value tree setup, its own
+     * [ClientModule.onRegistration] - concerns only that module, so a failure costs the client that
+     * one module instead of every module after it in the list.
+     */
+    private fun registerBuiltin(supplier: () -> ClientModule): String? {
+        var module: ClientModule? = null
+
+        return try {
+            module = supplier()
             addModule(module)
             module.walkKeyPath()
             module.verifyFallbackDescription()
+            null
+        } catch (throwable: Throwable) {
+            val identity = module?.name ?: throwable.initializedClass() ?: "<unknown>"
+            logger.error("Module $identity failed to register", throwable)
+            identity
         }
     }
 
@@ -839,3 +897,17 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
     operator fun get(moduleName: String) = modules.find { it.name.equals(moduleName, true) }
 
 }
+
+/**
+ * Name of the class whose initializer this failure came out of, if any.
+ *
+ * The [ExceptionInInitializerError] the JVM hands to the caller is stamped at the touch site and
+ * carries no hint of what it tried to initialize; only the wrapped cause was built inside `<clinit>`
+ * and therefore still has that frame. The outermost such frame is the class that was asked for,
+ * which is the one the client ends up missing.
+ */
+private fun Throwable.initializedClass(): String? = generateSequence(this, Throwable::cause)
+    .mapNotNull { error -> error.stackTrace.lastOrNull { it.methodName == "<clinit>" } }
+    .firstOrNull()
+    ?.className
+    ?.substringAfterLast('.')
