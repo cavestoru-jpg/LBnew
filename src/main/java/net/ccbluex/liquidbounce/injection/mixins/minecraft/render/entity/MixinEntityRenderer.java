@@ -26,6 +26,7 @@ import com.mojang.blaze3d.vertex.PoseStack;
 import net.ccbluex.liquidbounce.features.module.modules.render.*;
 import net.ccbluex.liquidbounce.features.module.modules.render.esp.ModuleESP;
 import net.ccbluex.liquidbounce.features.module.modules.render.esp.modes.EspGlowMode;
+import net.ccbluex.liquidbounce.features.module.modules.render.esp.modes.EspHaloMode;
 import net.ccbluex.liquidbounce.features.module.modules.render.nametags.ModuleNametags;
 import net.ccbluex.liquidbounce.interfaces.EntityRenderStateAddition;
 import net.ccbluex.liquidbounce.render.engine.type.Color4b;
@@ -155,6 +156,10 @@ public abstract class MixinEntityRenderer<T extends Entity, S extends EntityRend
             return true;
         } else if (EspGlowMode.INSTANCE.getRunning() && CombatExtensionsKt.shouldBeShown(entity) && EspGlowMode.INSTANCE.shouldRender(entity)) {
             return true;
+        } else if (EspHaloMode.usesVanillaSilhouette() && CombatExtensionsKt.shouldBeShown(entity) && EspHaloMode.INSTANCE.shouldRender(entity)) {
+            // Halo's model source reads vanilla's entity-outline target as its silhouette mask, so
+            // its targets have to go through the same glow batch the Glow mode uses.
+            return true;
         } else if (ModuleTNTTimer.INSTANCE.getRunning() && ModuleTNTTimer.INSTANCE.getEsp() && entity instanceof PrimedTnt) {
             return true;
         } else if (ModuleStorageESP.GlowMode.INSTANCE.getRunning()) {
@@ -173,6 +178,8 @@ public abstract class MixinEntityRenderer<T extends Entity, S extends EntityRend
     @WrapOperation(method = "extractRenderState", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/Entity;getTeamColor()I"))
     private int injectTeamColor(Entity entity, Operation<Integer> operation) {
         if (entity instanceof LivingEntity livingEntity && EspGlowMode.INSTANCE.getRunning() && EspGlowMode.INSTANCE.shouldRender(livingEntity)) {
+            return ModuleESP.INSTANCE.getColor(livingEntity).argb();
+        } else if (entity instanceof LivingEntity livingEntity && EspHaloMode.usesVanillaSilhouette() && EspHaloMode.INSTANCE.shouldRender(livingEntity)) {
             return ModuleESP.INSTANCE.getColor(livingEntity).argb();
         } else if (ModuleItemESP.GlowMode.INSTANCE.getRunning() && ModuleItemESP.INSTANCE.shouldRender(entity)) {
             return ModuleItemESP.INSTANCE.getColor().argb();

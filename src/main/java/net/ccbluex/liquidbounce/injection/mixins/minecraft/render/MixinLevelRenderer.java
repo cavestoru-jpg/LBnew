@@ -30,7 +30,9 @@ import net.ccbluex.liquidbounce.common.OutlineFlag;
 import net.ccbluex.liquidbounce.event.EventManager;
 import net.ccbluex.liquidbounce.event.events.DrawOutlinesEvent;
 import net.ccbluex.liquidbounce.features.module.modules.render.*;
+import net.ccbluex.liquidbounce.features.module.modules.render.esp.modes.EspHaloMode;
 import net.ccbluex.liquidbounce.features.module.modules.render.frageffects.FragEffectsShader;
+import net.ccbluex.liquidbounce.features.module.modules.render.killeffect.KillEffectScanMode;
 import net.ccbluex.liquidbounce.render.engine.OutlineShaderRenderer;
 import net.ccbluex.liquidbounce.utils.collection.Pools;
 import net.minecraft.client.DeltaTracker;
@@ -109,6 +111,9 @@ public abstract class MixinLevelRenderer {
      */
     @Inject(method = "lambda$addMainPass$0", at = @At("TAIL"))
     private void onFragEffectsPostProcess(CallbackInfo ci) {
+        // Both of these are full-screen passes over the finished scene: the world is in the main
+        // target and the depth buffer is complete, while the HUD has not been drawn yet.
+        KillEffectScanMode.render();
         FragEffectsShader.apply();
     }
 
@@ -139,6 +144,13 @@ public abstract class MixinLevelRenderer {
         opcode = Opcodes.GETFIELD
     ))
     private boolean modifyDrawOutline(LevelRenderState instance, Operation<Boolean> original) {
+        // Halo draws its own composite from the silhouettes and replaces the vanilla outline pass;
+        // the silhouettes themselves are flushed in the main pass, which this does not gate.
+        // Another module that asked for the outline pass still gets it.
+        if (EspHaloMode.usesVanillaSilhouette() && !OutlineFlag.drawOutline) {
+            return false;
+        }
+
         var flag = OutlineFlag.drawOutline;
         if (flag) {
             OutlineFlag.drawOutline = false;

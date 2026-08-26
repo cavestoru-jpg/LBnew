@@ -37,11 +37,25 @@ enum class ClientUniformDefine(val uboName: String, val size: Int) {
     BLEND("BlendData", std140Size { vec4 }),
     THEME_BACKGROUND("ThemeBackgroundData", std140Size { float + vec2 + vec2 }),
     KILL_WAVE("u_KillWave", std140Size { vec4 + vec4 }),
+    /**
+     * Scan-wave kill effect (NightShift port): the inverted proj × modelView, the camera, the
+     * scan centre plus its current radius, the four band colours, screen/band/time and the fade.
+     * Keep the order in sync with `shaders/kill_effect/scan.fsh`.
+     */
+    SCAN_WAVE(
+        "ScanWaveData",
+        std140Size { mat4f + vec4 + vec4 + vec4 + vec4 + vec4 + vec4 + vec4 + vec4 },
+    ),
     /** FragEffects desaturation: x = strength (0..1), rest unused. */
     FRAG_DESATURATE("FragDesaturateData", std140Size { vec4 }),
     HAWEN_COMPOSITE("HawenCompositeData", std140Size { vec4 + vec4 + vec4 }),
     HAWEN_KAWASE("KawaseBlurData", std140Size { vec4 }),
     HAWEN_OUTLINE("HawenOutlineData", std140Size { vec4 + vec4 }),
+    /**
+     * Halo ESP (NightShift port): mainColor, tintMode, then five packed parameter vectors —
+     * see `shaders/esphalo/halo.fsh` for what each lane means. Keep the order in sync with it.
+     */
+    ESP_HALO("EspHaloData", std140Size { vec4 + vec4 + vec4 + vec4 + vec4 + vec4 + vec4 }),
     /**
      * BurningHands (exploit-client port): Screen(w, h, time, fillMode),
      * GlowParams(radius, strength, speed, colorMix),

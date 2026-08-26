@@ -26,6 +26,7 @@ import net.ccbluex.liquidbounce.features.module.modules.render.esp.modes.Esp2DMo
 import net.ccbluex.liquidbounce.features.module.modules.render.esp.modes.EspBloomMode
 import net.ccbluex.liquidbounce.features.module.modules.render.esp.modes.EspBoxMode
 import net.ccbluex.liquidbounce.features.module.modules.render.esp.modes.EspGlowMode
+import net.ccbluex.liquidbounce.features.module.modules.render.esp.modes.EspHaloMode
 import net.ccbluex.liquidbounce.features.module.modules.render.esp.modes.EspLegacy2DMode
 import net.ccbluex.liquidbounce.features.module.modules.render.esp.modes.EspShaderMode
 import net.ccbluex.liquidbounce.features.module.modules.render.esp.modes.EspShaderOutlineMode
@@ -55,6 +56,7 @@ object ModuleESP : ClientModule("ESP", ModuleCategories.RENDER) {
         EspBloomMode,
         EspShaderMode,
         EspShaderOutlineMode,
+        EspHaloMode,
         Esp2DMode,
         EspLegacy2DMode,
         EspGlowMode

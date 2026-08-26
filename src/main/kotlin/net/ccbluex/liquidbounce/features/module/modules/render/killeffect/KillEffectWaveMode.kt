@@ -49,7 +49,7 @@ import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.sin
 
-object KillEffectWaveMode : Mode("Wave") {
+object KillEffectWaveMode : Mode("Wave"), KillEffectMode {
 
     override val parent: ModeValueGroup<*>
         get() = ModuleKillEffect.modes
@@ -86,7 +86,7 @@ object KillEffectWaveMode : Mode("Wave") {
         ClientUniformDefine.KILL_WAVE.createArena("KillEffect Wave UBO arena")
     }
 
-    fun onKill(entity: Entity) {
+    override fun onKill(entity: Entity) {
         val tick = mc.player?.tickCount ?: return
         if (activeWaves.size >= MAX_ACTIVE_WAVES) {
             activeWaves.removeAt(0)
@@ -103,7 +103,7 @@ object KillEffectWaveMode : Mode("Wave") {
         )
     }
 
-    fun reset() {
+    override fun reset() {
         activeWaves.clear()
     }
 

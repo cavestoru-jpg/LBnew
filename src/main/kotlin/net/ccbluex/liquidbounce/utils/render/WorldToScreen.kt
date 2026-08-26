@@ -42,6 +42,14 @@ object WorldToScreen {
     private val projModelViewMatrix = Matrix4f()
     private var cachedCameraPos: Vec3 = Vec3.ZERO
 
+    /** This frame's projection × modelView; the scan-wave composite inverts it to unproject depth. */
+    val projModelView: Matrix4fc
+        get() = projModelViewMatrix
+
+    /** Camera position the matrices above are relative to. */
+    val cameraPosition: Vec3
+        get() = cachedCameraPos
+
     private val cacheMat4f = Matrix4f()
     private val cacheVec3f = Vector3f()
 

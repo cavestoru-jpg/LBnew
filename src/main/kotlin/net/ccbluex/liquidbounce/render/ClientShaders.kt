@@ -128,6 +128,9 @@ sealed class ClientShaders(val type: ShaderType) : ShaderSource {
         val KillWave = "kill_wave"("shaders/kill_effect/wave.fsh")
 
         @JvmField
+        val KillEffectScan = "kill_effect_scan"("shaders/kill_effect/scan.fsh")
+
+        @JvmField
         val FragDesaturate = "frag_desaturate"("shaders/frageffects/desaturate.frag")
 
         @JvmField
@@ -141,6 +144,9 @@ sealed class ClientShaders(val type: ShaderType) : ShaderSource {
 
         @JvmField
         val HawenOutline = "hawen_outline"("shaders/hawenesp/outline.fsh")
+
+        @JvmField
+        val EspHalo = "esp_halo"("shaders/esphalo/halo.fsh")
 
         @JvmField
         val BurnGlow = "burn_glow"("shaders/burninghands/burn_glow.fsh")

@@ -554,6 +554,36 @@ object ClientRenderPipelines {
         withDepthStencilState(optional())
     }
 
+    /**
+     * Scan-wave kill effect (NightShift port): a full-screen pass over the finished scene that
+     * rebuilds world positions from the depth buffer. Purely additive, so it only brightens.
+     */
+    @JvmField
+    val KillEffectScan = newPipeline("kill_effect_scan") {
+        screenQuadSnippet()
+        withFragmentShader(ClientShaders.Fragment.KillEffectScan)
+        withSampler("DepthSampler")
+        withUniformBuffer(ClientUniformDefine.SCAN_WAVE)
+        withColorTargetState(ColorTargetState(BlendFunction.ADDITIVE))
+        withDepthStencilState(optional())
+    }
+
+    /**
+     * Halo ESP composite (NightShift port). Additive: the shader writes its contribution straight
+     * into rgb with alpha 1, so LIGHTNING (SRC_ALPHA, ONE) adds it on top of the scene and the
+     * channels that overshoot give the white core on the rim.
+     */
+    @JvmField
+    val EspHalo = newPipeline("esp_halo") {
+        screenQuadSnippet()
+        withFragmentShader(ClientShaders.Fragment.EspHalo)
+        withSampler("texture0")
+        withSampler("texture1")
+        withUniformBuffer(ClientUniformDefine.ESP_HALO)
+        withColorTargetState(ColorTargetState(BlendFunction.LIGHTNING))
+        withDepthStencilState(optional())
+    }
+
     @JvmField
     val HawenOutline = newPipeline("hawen_outline") {
         screenQuadSnippet()
