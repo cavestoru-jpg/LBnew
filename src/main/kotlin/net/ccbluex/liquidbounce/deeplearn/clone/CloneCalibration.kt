@@ -101,7 +101,7 @@ object CloneCalibration {
 
         for (sequence in holdout) {
             val tensor = SequenceTensor(sequence)
-            blocks.add(model.attackLogits(tensor.featureRows, tensor.rowCount))
+            blocks.add(model.attackLogits(tensor.featureRows, tensor.actionRows, tensor.rowCount))
 
             for (i in 0 until tensor.rowCount) {
                 attacks += tensor.attackRows[i].toInt()

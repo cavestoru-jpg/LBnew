@@ -18,6 +18,7 @@
  */
 package net.ccbluex.liquidbounce.deeplearn.clone.eval
 
+import net.ccbluex.liquidbounce.deeplearn.clone.CloneDriftRescue
 import net.ccbluex.liquidbounce.deeplearn.clone.CloneModel
 import net.ccbluex.liquidbounce.deeplearn.clone.CloneTrainer
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema
@@ -28,6 +29,7 @@ import net.ccbluex.liquidbounce.utils.aiming.utils.RotationUtil.angleDifference
 import net.minecraft.util.Mth
 import java.util.random.RandomGenerator
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -143,6 +145,51 @@ object CloneEval {
         val samples: Int
     )
 
+    /**
+     * Whether the aim actually arrives and stays, measured longitudinally rather than per tick.
+     *
+     * This exists because the distribution checks can all pass while the clone is useless: a
+     * stream that wanders off the target has plausible step sizes, pauses and momentum — what it
+     * lacks is *progress*, and progress only shows in how the residual evolves over an
+     * engagement. These are the numbers behind "the clone drifts off and stares at nothing":
+     * a generator that does that stalls longer than the player and loses approaches the player
+     * always lands.
+     */
+    class Convergence(
+        /** Residual to the box centre over tracked ticks: the middle and the bad tail. */
+        val medianResidual: Float,
+        val p90Residual: Float,
+
+        /**
+         * Runs of ticks past [CloneDriftRescue.STALL_MIN_ANGLE] with no closing progress — the
+         * 95th percentile and the single worst, in ticks. The live drift rescue triggers at
+         * [CloneDriftRescue.STALL_TICKS]; a clone whose p95 sits near that number is being
+         * rescued through fights rather than aiming through them.
+         */
+        val stallP95: Int,
+        val stallMax: Int,
+
+        /**
+         * Approaches — the residual crossing [APPROACH_START_ANGLE] until it either lands at
+         * [ON_TARGET_ANGLE] or fails to within [APPROACH_TIMEOUT_TICKS]. The lost share is the
+         * direct rate of "started turning to the target and never got there".
+         */
+        val approaches: Int,
+        val medianTicksToLand: Float,
+        val lostShare: Float,
+
+        /**
+         * Pursuit lag in ticks: the offset `k` at which own yaw best matches the target's yaw
+         * `k` ticks in the past — the same cross-correlation that measured the player's own
+         * visuomotor latency at ~3 ticks (150 ms). This is *effective* lag: a tracker whose steps
+         * are too noisy to compound also matches the target's older past best, so the number
+         * absorbs both reaction time and gain deficit — which is exactly how far behind the
+         * crosshair runs in a fight, the quantity a lagging clone is felt by. NaN when there was
+         * nothing to correlate.
+         */
+        val lagTicks: Float
+    )
+
     class Report(
         val ticks: Int,
         val sequences: Int,
@@ -157,6 +204,13 @@ object CloneEval {
          * neither.
          */
         val temperature: Float?,
+
+        /**
+         * Height on the hitbox the generator was pointed at, `0.5` being the centre the recorder
+         * labelled against. Reported because a run at any other value is answering a different
+         * question — see [CENTRE_AIM_POINT].
+         */
+        val aimPoint: Float,
 
         /**
          * Whether the generated stream's swings were the source's own decision. When false the
@@ -186,6 +240,9 @@ object CloneEval {
          */
         val realPathEfficiency: Float,
         val clonePathEfficiency: Float,
+
+        val realConvergence: Convergence,
+        val cloneConvergence: Convergence,
 
         val realAimPoint: AimPointStats,
         val cloneAimPoint: AimPointStats,
@@ -222,11 +279,29 @@ object CloneEval {
         model: CloneModel,
         sequences: List<AimSequence>,
         temperature: Float = 1f,
-        seed: Long = CloneTrainer.DEFAULT_SEED
+        seed: Long = CloneTrainer.DEFAULT_SEED,
+        aimPoint: Float = CENTRE_AIM_POINT
     ): Report? {
         val random: RandomGenerator = Random(seed).asJavaRandom()
-        return evaluate(ModelAimSource(model, temperature, random), sequences, seed, temperature)
+        return ModelAimSource(model, temperature, random).use { source ->
+            evaluate(source, sequences, seed, temperature, aimPoint)
+        }
     }
+
+    /**
+     * Where on the target the anchor sits, as a fraction of the hitbox height from its bottom.
+     *
+     * `0.5` is the box centre, which is the only anchor the recorder ever labelled against and
+     * therefore the only one the model was trained to close a residual on. In play the aura hands
+     * it whatever PointTracker picked, which can be a third of a hitbox away — so this exists to
+     * answer, on the same recording, what that displacement actually costs. It moves only the
+     * geometry the *generator* is fed; every scored channel stays measured against the box centre,
+     * because that is what an anticheat sees regardless of where the aura decided to aim.
+     *
+     * Vertical only. A player box is three times taller than it is wide and PointTracker's modes
+     * differ mostly in height, while its horizontal choice stays near the centre line.
+     */
+    const val CENTRE_AIM_POINT = 0.5f
 
     /**
      * Replays the target motion of [sequences] and lets [source] generate its own aim over it, then
@@ -246,7 +321,8 @@ object CloneEval {
         source: AimSource,
         sequences: List<AimSequence>,
         seed: Long = CloneTrainer.DEFAULT_SEED,
-        temperature: Float? = null
+        temperature: Float? = null,
+        aimPoint: Float = CENTRE_AIM_POINT
     ): Report? {
         val usable = sequences.filter { it.ticks.size >= MIN_TICKS }
         if (usable.isEmpty()) {
@@ -262,7 +338,7 @@ object CloneEval {
         for (sequence in usable) {
             realStreams.add(realStream(sequence, hits.real))
 
-            val rollout = rollout(source, sequence, hits.generated)
+            val rollout = rollout(source, sequence, hits.generated, anchors(sequence, aimPoint))
             cloneStreams.add(rollout.stream)
             gcds.add(sequence.gcd)
             offGrid += countOffGrid(listOf(rollout.rawSteps), sequence.gcd)
@@ -277,8 +353,36 @@ object CloneEval {
             offGrid = offGrid,
             seed = seed,
             hits = hits,
-            temperature = temperature
+            temperature = temperature,
+            aimPoint = aimPoint
         )
+    }
+
+    /**
+     * The angles the generator is told to aim at, two floats per tick.
+     *
+     * At the centre these are simply the recorded target angles. Displaced, the anchor is lifted by
+     * its share of the hitbox height and re-projected from the recorded distance, which is the same
+     * geometry a point higher up the body subtends. Computed for the whole sequence in one pass
+     * because the target-velocity features are differences between *consecutive* anchors, and
+     * displacing one tick without the one before it would invent a spike out of nothing.
+     */
+    private fun anchors(sequence: AimSequence, aimPoint: Float): FloatArray {
+        val ticks = sequence.ticks
+        val result = FloatArray(ticks.size * 2)
+
+        for ((i, tick) in ticks.withIndex()) {
+            result[i * 2] = tick.targetYaw
+            result[i * 2 + 1] = if (aimPoint == CENTRE_AIM_POINT || tick.distance <= 0f) {
+                tick.targetPitch
+            } else {
+                val lift = (aimPoint - CENTRE_AIM_POINT) * tick.targetHeight
+                // Pitch counts downwards, so a point higher on the body is a smaller one.
+                tick.targetPitch - Math.toDegrees(atan2(lift, tick.distance).toDouble()).toFloat()
+            }
+        }
+
+        return result
     }
 
     /** The hitbox counts for both streams, filled in the same pass that builds them. */
@@ -294,7 +398,8 @@ object CloneEval {
         offGrid: Int,
         seed: Long,
         hits: Hits,
-        temperature: Float?
+        temperature: Float?,
+        aimPoint: Float
     ): Report {
         val realYawSteps = axis(realStreams, C_DX)
         val realPitchSteps = axis(realStreams, C_DY)
@@ -306,6 +411,7 @@ object CloneEval {
             sequences = sequences.size,
             source = source.label,
             temperature = temperature,
+            aimPoint = aimPoint,
             decidesAttacks = source.decidesAttacks,
             realYaw = statsOf(realYawSteps),
             cloneYaw = statsOf(cloneYawSteps),
@@ -322,6 +428,8 @@ object CloneEval {
             cloneRhythm = rhythm(cloneStreams, sequences),
             realPathEfficiency = medianEfficiency(realStreams),
             clonePathEfficiency = medianEfficiency(cloneStreams),
+            realConvergence = convergence(realStreams),
+            cloneConvergence = convergence(cloneStreams),
             realAimPoint = aimPointStats(realStreams),
             cloneAimPoint = aimPointStats(cloneStreams),
             realHitbox = hits.real,
@@ -348,6 +456,171 @@ object CloneEval {
     private fun medianEfficiency(streams: List<FloatArray>): Float {
         val values = streams.flatMap(AggregateFeatures::approachEfficiencies).sorted()
         return if (values.isEmpty()) Float.NaN else values[values.size / 2]
+    }
+
+    /** An approach begins once the crosshair is this far off; it lands at [ON_TARGET_ANGLE]. */
+    private const val APPROACH_START_ANGLE = 15f
+
+    /** An approach that has not landed in three seconds is not going to; the target is lost. */
+    private const val APPROACH_TIMEOUT_TICKS = 60
+
+    /**
+     * One pass per stream over the residual channels. The stall accounting mirrors
+     * [CloneDriftRescue] tick for tick — same floor, same progress threshold — but records the
+     * run lengths instead of acting on them, so the report can say how often the deployed rescue
+     * would have fired and how the player's own numbers compare on the same recording.
+     */
+    private fun convergence(streams: List<FloatArray>): Convergence {
+        val residuals = mutableListOf<Float>()
+        val stalls = mutableListOf<Int>()
+        val landings = mutableListOf<Int>()
+        var approaches = 0
+        var lost = 0
+
+        for (stream in streams) {
+            var previous = Float.NaN
+            var stall = 0
+            var approachStart = -1
+
+            for (i in 0 until stream.size / CHANNELS) {
+                val offset = i * CHANNELS
+                if (stream[offset + C_HAS_TARGET] < 0.5f) {
+                    if (stall > 0) {
+                        stalls.add(stall)
+                    }
+                    stall = 0
+                    previous = Float.NaN
+                    // A target lost to tracking is not an approach the aim failed; drop it.
+                    approachStart = -1
+                    continue
+                }
+
+                val residual = hypot(
+                    stream[offset + C_DELTA_YAW],
+                    stream[offset + C_DELTA_PITCH]
+                )
+                residuals.add(residual)
+
+                val progressed = previous.isNaN() ||
+                    previous - residual > CloneDriftRescue.STALL_PROGRESS
+                if (residual < CloneDriftRescue.STALL_MIN_ANGLE || progressed) {
+                    if (stall > 0) {
+                        stalls.add(stall)
+                    }
+                    stall = 0
+                } else {
+                    stall++
+                }
+                previous = residual
+
+                if (approachStart < 0) {
+                    if (residual >= APPROACH_START_ANGLE) {
+                        approachStart = i
+                    }
+                } else if (residual <= ON_TARGET_ANGLE) {
+                    approaches++
+                    landings.add(i - approachStart)
+                    approachStart = -1
+                } else if (i - approachStart >= APPROACH_TIMEOUT_TICKS) {
+                    // Counted as lost, then re-armed: a generator parked 40° off produces one
+                    // lost approach every three seconds instead of one per fight, which is the
+                    // honest weight of being parked there.
+                    approaches++
+                    lost++
+                    approachStart = -1
+                }
+            }
+            if (stall > 0) {
+                stalls.add(stall)
+            }
+        }
+
+        residuals.sort()
+        stalls.sort()
+        landings.sort()
+
+        return Convergence(
+            medianResidual = percentileOf(residuals, 0.5f),
+            p90Residual = percentileOf(residuals, 0.9f),
+            stallP95 = if (stalls.isEmpty()) 0 else stalls[((stalls.size - 1) * 0.95f).toInt()],
+            stallMax = stalls.lastOrNull() ?: 0,
+            approaches = approaches,
+            medianTicksToLand = if (landings.isEmpty()) {
+                Float.NaN
+            } else {
+                landings[landings.size / 2].toFloat()
+            },
+            lostShare = if (approaches == 0) 0f else lost.toFloat() / approaches,
+            lagTicks = effectiveLag(streams)
+        )
+    }
+
+    private fun percentileOf(sorted: List<Float>, fraction: Float): Float =
+        if (sorted.isEmpty()) Float.NaN else sorted[((sorted.size - 1) * fraction).toInt()]
+
+    /** Offsets tried when locating the pursuit lag. Negative `k` compares against the target's past. */
+    private const val LAG_MIN_OFFSET = -15
+    private const val LAG_MAX_OFFSET = 2
+
+    /**
+     * The `k` minimising `mean |angleDifference(targetYaw[t+k], ownYaw[t])|`, aggregated over every
+     * stream, returned as a positive "ticks behind". The absolute yaw series are rebuilt from the
+     * stream itself — own yaw by accumulating the emitted steps, the target's by adding the
+     * residual measured at each tick head — so both sides are reconstructed the same way and the
+     * comparison needs nothing the anticheat could not also derive.
+     */
+    private fun effectiveLag(streams: List<FloatArray>): Float {
+        val offsets = LAG_MAX_OFFSET - LAG_MIN_OFFSET + 1
+        val sums = DoubleArray(offsets)
+        val counts = LongArray(offsets)
+
+        for (stream in streams) {
+            val ticks = stream.size / CHANNELS
+            if (ticks < 2) {
+                continue
+            }
+
+            // Anchored at zero: only differences are ever taken, so the anchor cancels.
+            val own = FloatArray(ticks)
+            val target = FloatArray(ticks)
+            var accumulated = 0f
+            for (i in 0 until ticks) {
+                val offset = i * CHANNELS
+                own[i] = accumulated
+                target[i] = if (stream[offset + C_HAS_TARGET] >= 0.5f) {
+                    accumulated + stream[offset + C_DELTA_YAW]
+                } else {
+                    Float.NaN
+                }
+                accumulated += stream[offset + C_DX]
+            }
+
+            for (t in 0 until ticks) {
+                for (index in 0 until offsets) {
+                    val j = t + LAG_MIN_OFFSET + index
+                    if (j < 0 || j >= ticks || target[j].isNaN()) {
+                        continue
+                    }
+                    sums[index] += abs(angleDifference(target[j], own[t])).toDouble()
+                    counts[index]++
+                }
+            }
+        }
+
+        var bestIndex = -1
+        var best = Double.MAX_VALUE
+        for (index in 0 until offsets) {
+            if (counts[index] == 0L) {
+                continue
+            }
+            val mean = sums[index] / counts[index]
+            if (mean < best) {
+                best = mean
+                bestIndex = index
+            }
+        }
+
+        return if (bestIndex < 0) Float.NaN else -(LAG_MIN_OFFSET + bestIndex).toFloat()
     }
 
     /** Aim point across the ticks that carried a swing — the moment an anticheat records it. */
@@ -545,7 +818,12 @@ object CloneEval {
      * next step sees, exactly as in game. Errors compound here in a way they never do during
      * teacher-forced training, which is precisely what makes this worth measuring.
      */
-    private fun rollout(source: AimSource, sequence: AimSequence, hits: HitboxHits): Rollout {
+    private fun rollout(
+        source: AimSource,
+        sequence: AimSequence,
+        hits: HitboxHits,
+        anchors: FloatArray
+    ): Rollout {
         source.onDiscontinuity()
 
         val ticks = sequence.ticks
@@ -558,27 +836,29 @@ object CloneEval {
         for (i in ticks.indices) {
             val tick = ticks[i]
 
-            // Measured from the generator's own rotation rather than the recorded one. That drift
-            // is the point: it is the error it has to keep correcting, and it never appears while
-            // a model is being trained against ticks that always start where the player was.
+            // Measured from the generator's own rotation rather than the recorded one, and against
+            // the box centre rather than the anchor the generator was given: that drift is the
+            // error an anticheat reads, and it never appears while a model is being trained
+            // against ticks that always start where the player was.
             val deltaYaw = angleDifference(tick.targetYaw, state.yaw)
             val deltaPitch = angleDifference(tick.targetPitch, state.pitch)
 
             val current = Rotation(state.yaw, state.pitch)
-            fillFeatures(features, ticks, i, state, current)
+            fillFeatures(features, ticks, i, state, current, gcd.toFloat(), anchors)
             hits.record(tick, current)
 
             val step = source.step(
                 AimSource.Context(
                     features = features,
                     current = current,
-                    target = Rotation(tick.targetYaw, tick.targetPitch),
+                    target = Rotation(anchors[i * 2], anchors[i * 2 + 1]),
                     hasTarget = tick.hasTarget,
-                    distance = tick.distance
+                    distance = tick.distance,
+                    gcd = gcd
                 )
             )
-            raw[i * 2] = step.deltaYaw
-            raw[i * 2 + 1] = step.deltaPitch
+            raw[i * 2] = step.rawDeltaYaw
+            raw[i * 2 + 1] = step.rawDeltaPitch
 
             val dx = (step.deltaYaw / gcd).roundToInt() * gcd
             val dy = (step.deltaPitch / gcd).roundToInt() * gcd
@@ -603,12 +883,15 @@ object CloneEval {
         return Rollout(output, raw)
     }
 
+    @Suppress("LongParameterList")
     private fun fillFeatures(
         out: FloatArray,
         ticks: List<AimTick>,
         index: Int,
         state: RolloutState,
-        aim: Rotation
+        aim: Rotation,
+        gcd: Float,
+        anchors: FloatArray
     ) {
         val tick = ticks[index]
         val previous = if (index > 0) ticks[index - 1] else null
@@ -623,19 +906,26 @@ object CloneEval {
             moveStrafe = tick.moveStrafe,
             attackedPrev = state.previousAttack,
             hasTarget = tick.hasTarget,
-            targetYaw = tick.targetYaw,
-            targetPitch = tick.targetPitch,
+            targetYaw = anchors[index * 2],
+            targetPitch = anchors[index * 2 + 1],
             distance = tick.distance,
             hadPrevTarget = state.hadPrevious && previous?.hasTarget == true,
-            prevTargetYaw = previous?.targetYaw ?: 0f,
-            prevTargetPitch = previous?.targetPitch ?: 0f,
+            prevTargetYaw = if (previous == null) 0f else anchors[(index - 1) * 2],
+            prevTargetPitch = if (previous == null) 0f else anchors[(index - 1) * 2 + 1],
             prevDistance = previous?.distance ?: 0f,
             hurtTime = tick.hurtTime,
             onTarget = HitboxHits.entersBox(tick, aim),
             cooldown = tick.attackCooldown,
             sprinting = tick.sprinting,
+            sneaking = tick.sneaking,
+            onGround = tick.onGround,
             usingItem = tick.usingItem,
-            knockedBack = previous?.receivedVelocity == true
+            knockedBack = previous?.receivedVelocity == true,
+            tookDamage = previous?.tookDamage == true,
+            targetChanged = previous != null && tick.targetId != previous.targetId,
+            gcd = gcd,
+            targetWidth = tick.targetWidth,
+            targetHeight = tick.targetHeight
         )
     }
 

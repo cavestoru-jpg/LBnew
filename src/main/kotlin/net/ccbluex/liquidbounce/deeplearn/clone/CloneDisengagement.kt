@@ -163,12 +163,11 @@ class CloneDisengagement(
         /**
          * What a marked tick counts for, against 1 for every other tick.
          *
-         * Deliberately not zero. The clone will still find itself at 150° in play, and a geometry
-         * the objective gave literally no signal on is one it extrapolates in — a failure mode of
-         * its own, traded for the one being fixed. At a fifth, the marked stretches hold 7.9 % and
-         * 7.2 % of the weight the past-45° geometry carries, down from 29.9 % and 27.8 %: still
-         * represented, no longer the majority of what that geometry teaches.
+         * Zero by design in schema v5. A slow, sustained turn-away is not a noisy example of aim;
+         * it is a different task (disengaging) that the runtime is never asked to perform. Giving
+         * it even a fifth of a tick still made the recurrent state learn how to enter and remain in
+         * that mode. Large geometry remains covered by the fast turns rescued above.
          */
-        const val WEIGHT = 0.2f
+        const val WEIGHT = 0f
     }
 }

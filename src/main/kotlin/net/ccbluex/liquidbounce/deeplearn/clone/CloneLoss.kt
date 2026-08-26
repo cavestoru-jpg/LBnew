@@ -26,28 +26,34 @@ import ai.djl.ndarray.types.Shape
 import ai.djl.nn.Activation
 import ai.djl.training.loss.Loss
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_ATTACK
-import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_AXIS_X
-import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_AXIS_Y
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_ATTACK_DX
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_ATTACK_DY
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.K
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.L_ATTACKED
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.L_MOVE_STATE
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.LOG_SIGMA_MAX
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.LOG_SIGMA_MIN
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.L_DX
-import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.L_IS_ZERO_X
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_MIX_LOGITS
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_MIX_LOG_SIGMA_X
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_MIX_LOG_SIGMA_Y
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_MIX_MU_X
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_MIX_MU_Y
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_MIX_RHO
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_MOVE_STATE
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.MOVE_STATES
 
 /**
- * Negative log-likelihood of a hurdle model: a Bernoulli "did the mouse move at all" head plus a
- * Gaussian mixture over the size of the move, per axis.
+ * Negative log-likelihood of a joint hurdle model: a four-way exact-zero state plus a correlated
+ * bivariate Gaussian mixture over the non-zero movement.
  *
  * Training a regression on the mouse deltas with a squared error — as the previous system did —
  * fits the *conditional mean*, which is the smoothest curve consistent with the data and therefore
  * the least human one. A likelihood over the whole distribution is what lets the model reproduce
  * the shape of the player's noise instead of averaging it away.
  *
- * Labels: `[(B, T, 4) targets, (B, T, 1) per-tick weight]` where targets are
- * `[dxNormalized, dyNormalized, isZeroX, isZeroY]`. The result is the weighted mean over ticks, so a
- * weight of zero drops a tick — which is how warmup ticks are excluded — and anything above it says
- * how much that tick counts relative to the rest.
+ * Labels are `[dx, dy, oneHot(still/yaw/pitch/both), attacked]`. The result is the weighted mean
+ * over ticks, so a weight of zero drops a warmup or sanitised tick.
  * Predictions: `[(B, T, HEADS) heads, state]` — the state is ignored here.
  */
 class CloneLoss(
@@ -67,14 +73,13 @@ class CloneLoss(
         val targets = labels[0]
         val weight = labels[1].squeeze(-1)
 
-        val zeroLogits = heads.get(NDIndex(":, :, 0:2"))
-        val isZero = targets.get(NDIndex(":, :, $L_IS_ZERO_X:${L_IS_ZERO_X + 2}"))
-
-        // Binary cross entropy from logits: softplus(z) - z * t. Numerically safe for large |z|
-        // because softPlus is, and it avoids taking a log of a sigmoid that may have saturated.
-        val zeroLoss = Activation.softPlus(zeroLogits)
-            .sub(zeroLogits.mul(isZero))
+        val movementState = targets.get(NDIndex(":, :, $L_MOVE_STATE:${L_MOVE_STATE + MOVE_STATES}"))
+        val movementLoss = heads
+            .get(NDIndex(":, :, $H_MOVE_STATE:${H_MOVE_STATE + MOVE_STATES}"))
+            .logSoftmax(-1)
+            .mul(movementState)
             .sum(intArrayOf(-1))
+            .neg()
 
         // The attack head is scored on every tick, including the ones where the axes did not move:
         // "held still and did not swing" is as much a part of the click pattern as swinging is.
@@ -82,49 +87,99 @@ class CloneLoss(
         // Class-weighted cross entropy from logits, in the form that stays stable for large |z|:
         //   w * t * softplus(-z) + (1 - t) * softplus(z)
         val attackLogit = heads.get(NDIndex(":, :, $H_ATTACK"))
+            .add(
+                heads.get(NDIndex(":, :, $H_ATTACK_DX"))
+                    .clip(-MAX_ATTACK_ACTION_COEFFICIENT, MAX_ATTACK_ACTION_COEFFICIENT)
+                    .mul(targets.get(NDIndex(":, :, $L_DX")))
+            )
+            .add(
+                heads.get(NDIndex(":, :, $H_ATTACK_DY"))
+                    .clip(-MAX_ATTACK_ACTION_COEFFICIENT, MAX_ATTACK_ACTION_COEFFICIENT)
+                    .mul(targets.get(NDIndex(":, :, ${L_DX + 1}")))
+            )
         val attacked = targets.get(NDIndex(":, :, $L_ATTACKED"))
         val attackLoss = Activation.softPlus(attackLogit.neg())
             .mul(attacked)
             .mul(attackWeight)
             .add(Activation.softPlus(attackLogit).mul(attacked.neg().add(1f)))
 
-        // A zero step carries no size information, so the mixture is only scored where the player
-        // actually moved. Otherwise the mixture would be pulled towards zero twice over.
-        val nonZeroX = isZero.get(NDIndex(":, :, 0")).neg().add(1f)
-        val nonZeroY = isZero.get(NDIndex(":, :, 1")).neg().add(1f)
+        val mixtureLoss = mixtureNll(
+            heads,
+            targets.get(NDIndex(":, :, $L_DX")),
+            targets.get(NDIndex(":, :, ${L_DX + 1}")),
+            movementState
+        )
 
-        val mixtureLoss = mixtureNll(heads, targets.get(NDIndex(":, :, $L_DX")), H_AXIS_X)
-            .mul(nonZeroX)
-            .add(mixtureNll(heads, targets.get(NDIndex(":, :, ${L_DX + 1}")), H_AXIS_Y).mul(nonZeroY))
-
-        val total = zeroLoss.add(attackLoss).add(mixtureLoss).mul(weight)
+        val total = movementLoss.add(attackLoss).add(mixtureLoss).mul(weight)
         return total.sum().div(weight.sum().maximum(1f))
     }
 
     /**
-     * `-log sum_k softmax(logits)_k * N(x | mu_k, sigma_k)` for one axis, evaluated with the
-     * log-sum-exp trick (DJL has no built-in) so a confident component cannot overflow.
+     * Mixture likelihood for the selected movement state. A one-axis state uses the corresponding
+     * marginal; `both` uses the correlated bivariate density; `still` carries no size loss.
      */
-    private fun mixtureNll(heads: NDArray, x: NDArray, offset: Int): NDArray {
-        val logits = heads.get(NDIndex(":, :, $offset:${offset + K}"))
-        val mu = heads.get(NDIndex(":, :, ${offset + K}:${offset + 2 * K}"))
-        val logSigma = heads.get(NDIndex(":, :, ${offset + 2 * K}:${offset + 3 * K}"))
-            .clip(LOG_SIGMA_MIN, LOG_SIGMA_MAX)
+    private fun mixtureNll(
+        heads: NDArray,
+        x: NDArray,
+        y: NDArray,
+        state: NDArray
+    ): NDArray {
+        val logits = heads.get(NDIndex(":, :, $H_MIX_LOGITS:${H_MIX_LOGITS + K}"))
+        val muX = heads.get(NDIndex(":, :, $H_MIX_MU_X:${H_MIX_MU_X + K}"))
+        val muY = heads.get(NDIndex(":, :, $H_MIX_MU_Y:${H_MIX_MU_Y + K}"))
+        val logSigmaX = heads.get(
+            NDIndex(":, :, $H_MIX_LOG_SIGMA_X:${H_MIX_LOG_SIGMA_X + K}")
+        ).clip(LOG_SIGMA_MIN, LOG_SIGMA_MAX)
+        val logSigmaY = heads.get(
+            NDIndex(":, :, $H_MIX_LOG_SIGMA_Y:${H_MIX_LOG_SIGMA_Y + K}")
+        ).clip(LOG_SIGMA_MIN, LOG_SIGMA_MAX)
+        val rho = Activation.tanh(
+            heads.get(NDIndex(":, :, $H_MIX_RHO:${H_MIX_RHO + K}"))
+        ).clip(-MAX_CORRELATION, MAX_CORRELATION)
 
-        val standardized = x.expandDims(-1).sub(mu).div(logSigma.exp())
-        val componentLogProb = logSigma.neg()
+        val zx = x.expandDims(-1).sub(muX).div(logSigmaX.exp())
+        val zy = y.expandDims(-1).sub(muY).div(logSigmaY.exp())
+        val logWeights = logits.logSoftmax(-1)
+
+        val yawLogProb = logSigmaX.neg()
             .sub(HALF_LOG_TWO_PI)
-            .sub(standardized.pow(2).mul(0.5f))
+            .sub(zx.pow(2).mul(0.5f))
+        val pitchLogProb = logSigmaY.neg()
+            .sub(HALF_LOG_TWO_PI)
+            .sub(zy.pow(2).mul(0.5f))
 
-        val weighted = logits.logSoftmax(-1).add(componentLogProb)
+        val oneMinusRho2 = rho.pow(2).neg().add(1f)
+        val quadratic = zx.pow(2)
+            .sub(zx.mul(zy).mul(rho).mul(2f))
+            .add(zy.pow(2))
+            .div(oneMinusRho2.mul(2f))
+        val bothLogProb = logSigmaX.neg()
+            .sub(logSigmaY)
+            .sub(LOG_TWO_PI)
+            .sub(oneMinusRho2.log().mul(0.5f))
+            .sub(quadratic)
+
+        val yawNll = mixtureLogSumExp(logWeights.add(yawLogProb))
+        val pitchNll = mixtureLogSumExp(logWeights.add(pitchLogProb))
+        val bothNll = mixtureLogSumExp(logWeights.add(bothLogProb))
+
+        return yawNll.mul(state.get(NDIndex(":, :, 1")))
+            .add(pitchNll.mul(state.get(NDIndex(":, :, 2"))))
+            .add(bothNll.mul(state.get(NDIndex(":, :, 3"))))
+    }
+
+    /** Negative log-sum-exp over the mixture-component axis. */
+    private fun mixtureLogSumExp(weighted: NDArray): NDArray {
         val maximum = weighted.max(intArrayOf(-1), true)
         val logSumExp = weighted.sub(maximum).exp().sum(intArrayOf(-1), true).log().add(maximum)
-
         return logSumExp.squeeze(-1).neg()
     }
 
     companion object {
         private val HALF_LOG_TWO_PI = (0.5 * Math.log(2.0 * Math.PI)).toFloat()
+        private val LOG_TWO_PI = Math.log(2.0 * Math.PI).toFloat()
+        private const val MAX_CORRELATION = 0.95f
+        private const val MAX_ATTACK_ACTION_COEFFICIENT = 3f
 
         /** Weight used by [selfTest], chosen so the weighting path is actually exercised. */
         private const val SELF_TEST_WEIGHT = 2f
@@ -146,16 +201,14 @@ class CloneLoss(
         /**
          * Loss of the case built by [selfTest], worked out by hand.
          *
-         * The scored tick has every logit at zero, a yaw axis that did not move, a pitch axis that
-         * did (drawn from three identical unit Gaussians centred on it), and an attack scored at
+         * The scored tick has every logit at zero, a pitch-only movement state (drawn from three
+         * identical unit Gaussian marginals centred on it), and an attack scored at
          * [SELF_TEST_WEIGHT]:
          *
-         *   zero heads = 2 * softplus(0)                  = 2 ln2         = 1.3862944
+         *   move state = -log(1/4)                        = 2 ln2         = 1.3862944
          *   attack     = 2 * softplus(0)                  = 2 ln2         = 1.3862944
          *   mixture    = 0.5 ln(2 pi)   (pitch axis only)                 = 0.9189385
-         *
-         * The yaw mixture drops out because that axis did not move, and the first tick is masked
-         * out entirely.
+         * The first tick is masked out entirely.
          */
         const val SELF_TEST_EXPECTED = 3.6915273f
 
@@ -172,20 +225,16 @@ class CloneLoss(
          * number up instead of nudging it.
          */
         fun selfTest(): Float {
-            val heads = floatArrayOf(
-                // Masked tick: absurd values that must not reach the result.
-                50f, 50f, 50f,
-                10f, 10f, 10f, 100f, 100f, 100f, 3f, 3f, 3f,
-                10f, 10f, 10f, 100f, 100f, 100f, 3f, 3f, 3f,
-                // Scored tick: uniform mixture of unit Gaussians at zero, even logits throughout.
-                0f, 0f, 0f,
-                0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f,
-                0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f
-            )
-            val labels = floatArrayOf(
-                50f, 50f, 0f, 0f, 0f,
-                0f, 0f, 1f, 0f, 1f
-            )
+            val heads = FloatArray(2 * FeatureSchema.HEADS)
+            val labels = FloatArray(2 * FeatureSchema.LABELS)
+            // Masked tick: absurd labels that must not reach the result.
+            labels[0] = 50f
+            labels[1] = 50f
+            labels[L_MOVE_STATE + 3] = 1f
+            // Scored tick: pitch-only movement at the mean, and an attack.
+            val scored = FeatureSchema.LABELS
+            labels[scored + L_MOVE_STATE + 2] = 1f
+            labels[scored + L_ATTACKED] = 1f
             val mask = floatArrayOf(0f, 1f)
 
             NDManager.newBaseManager().use { manager ->

@@ -19,6 +19,7 @@
 package net.ccbluex.liquidbounce.deeplearn.clone.eval
 
 import ai.djl.Model
+import ai.djl.engine.Engine
 import ai.djl.ndarray.NDList
 import ai.djl.ndarray.NDManager
 import ai.djl.ndarray.types.Shape
@@ -181,6 +182,10 @@ object WindowClassifier {
         val manager = NDManager.newBaseManager()
 
         return runCatching {
+            // Kotlin's shuffle seed does not seed DJL's Xavier initializer. Without this, two eval
+            // runs with the advertised same seed trained different adversaries and could move the
+            // verdict across a threshold for no change in the clone.
+            Engine.getInstance().setRandomSeed(seed.toInt())
             val block = SequentialBlock()
                 .add(
                     GRU.builder()

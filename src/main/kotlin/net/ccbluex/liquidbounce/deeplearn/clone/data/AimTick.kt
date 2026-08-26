@@ -67,6 +67,16 @@ data class AimTick(
     val targetHeight: Float,
 
     /**
+     * Runtime entity id of the tracked target.
+     *
+     * It is only meaningful inside one sequence and is deliberately not a UUID: the trainer only
+     * needs to know whether two adjacent rows describe the same opponent. Without that bit a
+     * switch turns the angle between two unrelated players into an impossible target velocity.
+     */
+    @SerializedName("tid")
+    val targetId: Int,
+
+    /**
      * Own horizontal movement in blocks per tick, resolved into the direction the player is
      * facing. Stored yaw-relative rather than as a world vector or a bare speed, because what
      * couples to aim is *how the player is moving relative to where they are looking* — strafing
@@ -113,25 +123,5 @@ data class AimTick(
     @SerializedName("kb")
     val receivedVelocity: Boolean,
     @SerializedName("dmg")
-    val tookDamage: Boolean,
-    @SerializedName("hp")
-    val health: Float,
-
-    /** How many enemies were in range — what makes a target switch make sense. */
-    @SerializedName("tc")
-    val targetsInRange: Int,
-
-    @SerializedName("pg")
-    val ping: Int,
-
-    /**
-     * Ticks since this recording session began.
-     *
-     * Kept so a model can eventually learn how a person drifts over a session — warming up,
-     * tiring, tilting. A clone that samples from one fixed distribution forever is detectable by
-     * the *absence* of that drift, and it is the one thing that cannot be reconstructed after the
-     * fact from a recording that did not carry it.
-     */
-    @SerializedName("st")
-    val sessionTick: Int
+    val tookDamage: Boolean
 )

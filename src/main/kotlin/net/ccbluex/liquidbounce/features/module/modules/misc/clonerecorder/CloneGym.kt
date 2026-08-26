@@ -18,17 +18,20 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.misc.clonerecorder
 
+import com.mojang.authlib.GameProfile
 import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
+import net.ccbluex.liquidbounce.deeplearn.clone.CloneCombatSignals
 import net.ccbluex.liquidbounce.event.events.PacketEvent
 import net.ccbluex.liquidbounce.event.events.WorldChangeEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.event.tickHandler
+import net.ccbluex.liquidbounce.features.command.commands.ingame.fakeplayer.FakePlayer
 import net.ccbluex.liquidbounce.utils.network.entityIdC2SInteractOrAttack
+import net.minecraft.network.protocol.game.ServerboundAttackPacket
 import net.minecraft.sounds.SoundEvents
 import net.minecraft.sounds.SoundSource
 import net.minecraft.world.entity.Entity
 import net.minecraft.world.entity.LivingEntity
-import net.minecraft.world.entity.monster.zombie.Zombie
 import net.minecraft.world.phys.Vec3
 import java.util.UUID
 import kotlin.math.cos
@@ -44,12 +47,21 @@ import kotlin.random.Random
  * controlled angles, which is what the model needs most of; it is meant to be mixed with real
  * recordings, not to replace them.
  *
- * The dummy is a zombie, not a slime: its hitbox (0.6×1.95) is the player's within centimetres,
- * and the box is the one thing the model cannot be told about afterwards — box dimensions are not
- * a feature, so aim habits learned against a knee-high slime box (pitch to its centre, what counts
- * as on-target) would leak indistinguishably into fights against people. It also *strafes* by
- * default: a static target teaches no tracking at all, and the target-velocity features of a gym
- * profile would be a constant zero the model then meets non-zero in every real fight.
+ * The dummy is a [FakePlayer] — the same 0.6×1.8 box as the opponents the clone is deployed
+ * against. This is load-bearing since schema v5 made the target box dimensions *features*: the
+ * zombie that stood here before is 1.95 tall, about two standard deviations away in normalized
+ * units, so a model could learn "tall box = drill, short box = match" and quietly refuse to carry
+ * the drilled skill into fights. The dummy also *strafes* by default: a static target teaches no
+ * tracking at all, and the target-velocity features of a gym profile would be a constant zero the
+ * model then meets non-zero in every real fight.
+ *
+ * The dummy survives several hits before it "dies" and relocates — see [hitsToKill]. The first gym
+ * killed it on every hit, which taught a poisonous correlation: 61 % of one measured profile was
+ * gym ticks in which every landed attack was instantly followed by a target switch (a fifth of
+ * them to *behind* the player). A model marinated in that answers a landed hit in a real fight
+ * with "the target relocates now" — and sometimes samples the relocation turn even though the
+ * features say the target is still in front. Hit → target persists is what real combat looks
+ * like, so it has to be what the drill looks like.
  */
 object CloneGym : ToggleableValueGroup(ModuleCloneRecorder, "Gym", false) {
 
@@ -61,6 +73,20 @@ object CloneGym : ToggleableValueGroup(ModuleCloneRecorder, "Gym", false) {
     private val moving by boolean("Moving", true)
 
     /**
+     * How many landed hits the dummy absorbs before it "dies" and respawns elsewhere.
+     *
+     * Rolled per spawn from this range. More than one is the point: most landed hits must be
+     * followed by the same target still being there — tracked, hit again — because that is the
+     * pattern of a real fight, and a kill-per-hit gym overrepresents target switches by an order
+     * of magnitude (a switch every 1.2 s in the measured profile against maybe a few per minute
+     * in play).
+     */
+    private val hitsToKill by intRange("HitsToKill", 2..5, 1..10, "hits")
+
+    /** Whether the dummy hops like a strafing player, so pitch tracking gets trained too. */
+    private val jumping by boolean("Jumping", true)
+
+    /**
      * Chance that a respawn is an ambush: the dummy appears *behind* the player (±120–180° off
      * their view) instead of inside [yawSpread].
      *
@@ -70,12 +96,28 @@ object CloneGym : ToggleableValueGroup(ModuleCloneRecorder, "Gym", false) {
      * still, faithfully. The committed turn-and-fight has to be *put into* the data, and a fight
      * cannot be relied on to produce it often: this makes it a drill. The spawn sound is
      * positional, so the cue → reaction → snap chain is the same one a real backstab triggers.
-     * Every hit despawns the dummy, so the drill repeats itself once per kill.
+     *
+     * The default is deliberately modest. At 0.35 with a kill-per-hit dummy the measured profile
+     * ended up with a behind-teleport every five seconds — a rare emergency turned into a fifth of
+     * all switches, which the model then reproduced unprompted. Raise it only for a dedicated
+     * short snap-drill session, not for bulk recording.
      */
-    private val ambushChance by float("AmbushChance", 0.35f, 0f..1f)
+    private val ambushChance by float("AmbushChance", 0.15f, 0f..1f)
 
     var target: LivingEntity? = null
         private set
+
+    /** Hits the current dummy still absorbs before it relocates. */
+    private var hitsLeft = 1
+
+    /** Tick index inside the current hop, or `-1` between hops. */
+    private var jumpTick = -1
+
+    /**
+     * Client-only ids, negative so they can never collide with server entities — and far from
+     * `.fakeplayer`'s own negative range, which counts down from −1.
+     */
+    private var nextId = FIRST_GYM_ID
 
     /** Polar position of the dummy around the player, in the yaw convention (0 = +Z). */
     private var angle = 0.0
@@ -106,8 +148,19 @@ object CloneGym : ToggleableValueGroup(ModuleCloneRecorder, "Gym", false) {
     }
 
     /**
-     * Removes the dummy the moment the player hits it and swallows the packet, so the server never
-     * learns about an entity that only exists on this client.
+     * Swallows every packet aimed at the dummy, so the server never learns about an entity that
+     * only exists on this client.
+     *
+     * A swing is labelled through [CloneCombatSignals.notePracticeAttack] before the cancellation
+     * — the cancel is bookkeeping toward the server, not a veto of the player's real click, and
+     * without the label the attack-centred sanitizer discards the whole drill. The hit then counts
+     * against [hitsLeft], and only the killing one relocates the dummy: every earlier hit leaves
+     * the target tracked, hit, and still there — the shape of a real exchange, and the pattern
+     * whose absence taught earlier clones that a landed hit means the target teleports. The
+     * replacement spawns in the *same tick*: a target-less tick is a hard sequence boundary, so a
+     * per-kill gap would chop the session into sub-[AimSequence.MIN_LENGTH] fragments; a same-tick
+     * swap keeps one continuous sequence in which every kill is a clean `targetChanged` switch. A
+     * right-click is cancelled too but is neither a hit nor a reason to move anything.
      */
     @Suppress("unused")
     private val packetHandler = handler<PacketEvent> { event ->
@@ -116,7 +169,15 @@ object CloneGym : ToggleableValueGroup(ModuleCloneRecorder, "Gym", false) {
             return@handler
         }
 
-        despawn()
+        if (event.packet is ServerboundAttackPacket) {
+            CloneCombatSignals.notePracticeAttack(current.id)
+
+            if (--hitsLeft <= 0) {
+                despawn()
+                target = spawn()
+            }
+        }
+
         event.cancelEvent()
     }
 
@@ -127,13 +188,16 @@ object CloneGym : ToggleableValueGroup(ModuleCloneRecorder, "Gym", false) {
     }
 
     private fun spawn(): LivingEntity {
-        val zombie = Zombie(world)
-        zombie.setUUID(UUID.randomUUID())
-        // The gym owns its kinematics completely — no groaning at the player, no falling out of
-        // the ring the settings describe.
-        zombie.isSilent = true
-        zombie.setNoGravity(true)
-        zombie.interpolation.setInterpolationLength(LERP_STEPS)
+        // A player entity, not a mob: the box has to be the one the clone is deployed against.
+        // A random UUID keeps it out of the level's by-UUID lookups for real players; the id sits
+        // in its own negative range. No removal callback — the gym tracks its dummy itself.
+        val dummy = FakePlayer(world, GameProfile(UUID.randomUUID(), DUMMY_NAME))
+        dummy.id = nextId--
+        // The gym owns its kinematics completely — no sounds of its own, no physics pulling it
+        // off the ring the settings describe.
+        dummy.isSilent = true
+        dummy.setNoGravity(true)
+        dummy.interpolation.setInterpolationLength(LERP_STEPS)
 
         val offset = if (Random.nextDouble() < ambushChance) {
             val side = if (Random.nextBoolean()) 1 else -1
@@ -148,12 +212,15 @@ object CloneGym : ToggleableValueGroup(ModuleCloneRecorder, "Gym", false) {
         )
         orbitDirection = if (Random.nextBoolean()) 1 else -1
         speed = Random.nextDouble(MIN_SPEED, MAX_SPEED)
+        hitsLeft = hitsToKill.random()
+        jumpTick = -1
 
         val position = positionOnRing()
-        zombie.setPos(position)
-        zombie.yRot = facingPlayerYaw()
-        zombie.yHeadRot = zombie.yRot
-        world.addEntity(zombie)
+        dummy.setPos(position)
+        dummy.yRot = facingPlayerYaw()
+        dummy.yHeadRot = dummy.yRot
+        dummy.yBodyRot = dummy.yRot
+        world.addEntity(dummy)
 
         world.playLocalSound(
             position.x,
@@ -166,14 +233,16 @@ object CloneGym : ToggleableValueGroup(ModuleCloneRecorder, "Gym", false) {
             false
         )
 
-        return zombie
+        return dummy
     }
 
     /**
-     * One tick of strafing: mostly a steady orbit, with the reversals and speed changes a person
-     * strafing produces. Applied through the entity's own interpolation handler — the same path a
-     * remote player's movement takes — so the dummy glides between ticks instead of stepping at
-     * 20 Hz, and the hand tracking it records the motion it would record against a person.
+     * One tick of strafing: mostly a steady orbit, with the reversals, speed changes and hops a
+     * person strafing produces. Applied through the entity's own interpolation handler — the same
+     * path a remote player's movement takes — so the dummy glides between ticks instead of
+     * stepping at 20 Hz, and the hand tracking it records the motion it would record against a
+     * person. The hop follows the vanilla jump parabola closely enough for the pitch tracking it
+     * exists to train.
      */
     private fun move(entity: LivingEntity) {
         if (Random.nextDouble() < REVERSAL_CHANCE) {
@@ -187,7 +256,23 @@ object CloneGym : ToggleableValueGroup(ModuleCloneRecorder, "Gym", false) {
             .coerceIn(minDistance.toDouble(), maxDistance.toDouble().coerceAtLeast(minDistance + 0.1))
         angle += orbitDirection * speed / radius
 
-        entity.moveOrInterpolateTo(positionOnRing(), facingPlayerYaw(), 0f)
+        if (!jumping) {
+            jumpTick = -1
+        } else if (jumpTick < 0) {
+            if (Random.nextDouble() < JUMP_CHANCE) {
+                jumpTick = 0
+            }
+        } else if (++jumpTick >= JUMP_TICKS) {
+            jumpTick = -1
+        }
+
+        val hop = if (jumpTick >= 0) {
+            (JUMP_VELOCITY * jumpTick - JUMP_DRAG * jumpTick * jumpTick).coerceAtLeast(0.0)
+        } else {
+            0.0
+        }
+
+        entity.moveOrInterpolateTo(positionOnRing().add(0.0, hop, 0.0), facingPlayerYaw(), 0f)
     }
 
     /** Where the ring around the player currently puts the dummy, on the player's own floor. */
@@ -213,4 +298,17 @@ object CloneGym : ToggleableValueGroup(ModuleCloneRecorder, "Gym", false) {
 
     /** Ticks the entity's interpolation spreads each step over. */
     private const val LERP_STEPS = 2
+
+    /** Per-tick chance a hop starts — one every couple of seconds, like a strafing player. */
+    private const val JUMP_CHANCE = 0.03
+
+    /** Vanilla-shaped hop: initial rise per tick, quadratic pulldown, back down within a second. */
+    private const val JUMP_VELOCITY = 0.42
+    private const val JUMP_DRAG = 0.04
+    private const val JUMP_TICKS = 11
+
+    /** Far below `.fakeplayer`'s own negative id range, so the two can never collide. */
+    private const val FIRST_GYM_ID = -1_000_000
+
+    private const val DUMMY_NAME = "Sparring"
 }

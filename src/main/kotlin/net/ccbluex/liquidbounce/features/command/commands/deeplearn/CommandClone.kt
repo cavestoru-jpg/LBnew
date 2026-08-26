@@ -157,6 +157,13 @@ object CommandClone : Command.Factory {
                 .optional()
                 .build()
         )
+        .parameter(
+            ParameterBuilder
+                .begin<Float>("aimPoint")
+                .verifiedBy(AIM_POINT_VALIDATOR)
+                .optional()
+                .build()
+        )
         .suspendHandler {
             val name = args[0] as String
             val folder = CloneModels.folderOf(name)
@@ -168,12 +175,16 @@ object CommandClone : Command.Factory {
             // client is not running describes something nobody is playing.
             val temperature = (args.getOrNull(1) as? Float) ?: liveTemperature()
 
+            // The box centre, which is what the recorder labelled against, unless the user asks for
+            // a displaced anchor to find out what the aura's own aim point costs.
+            val aimPoint = (args.getOrNull(2) as? Float) ?: CloneEval.CENTRE_AIM_POINT
+
             requireEngine()
             chat(regular("Evaluating "), variable(name), regular(" against profile "),
                 variable(metadata.profile), regular("..."))
 
             withContext(Dispatchers.Default) {
-                runCatching { evaluate(name, folder, metadata, temperature) }
+                runCatching { evaluate(name, folder, metadata, temperature, aimPoint) }
                     .onFailure { error ->
                         chat(markAsError("Evaluation failed: ${error.localizedMessage}"))
                     }
@@ -199,11 +210,15 @@ object CommandClone : Command.Factory {
                         .asText()
                 )
 
-            if (smooth.derivesTargetFromEntity) {
+            if (smooth.derivesTargetFromEntity || smooth is CloneAngleSmooth) {
                 throw CommandException(
-                    ("'${smooth.name}' takes its aim point from the live target rather than from the " +
-                        "angle it is given, so it cannot be replayed over a recording. Score the " +
-                        "model it drives with .clone eval instead.").asText()
+                    if (smooth is CloneAngleSmooth) {
+                        "Score the selected Clone model with .clone eval, not .clone evalmode."
+                            .asText()
+                    } else {
+                        ("'${smooth.name}' takes its aim point from the live target rather than from the " +
+                            "angle it is given, so it cannot be replayed over a recording.").asText()
+                    }
                 )
             }
 
@@ -249,11 +264,13 @@ object CommandClone : Command.Factory {
             chat(regular("Recalibrating "), variable(name), regular(" against profile "),
                 variable(profile), regular("..."))
 
-            withContext(Dispatchers.Default) {
+            val outcome = withContext(Dispatchers.Default) {
                 runCatching { recalibrate(name, folder, metadata, profile) }
-                    .onFailure { error ->
-                        chat(markAsError("Recalibration failed: ${error.localizedMessage}"))
-                    }
+            }
+            outcome.onFailure { error ->
+                chat(markAsError("Recalibration failed: ${error.localizedMessage}"))
+            }.onSuccess {
+                CloneModels.reload()
             }
         }
         .build()
@@ -420,7 +437,7 @@ object CommandClone : Command.Factory {
 
         chat(regular("Training "), variable(name), regular(" on profile "), variable(profile), regular("..."))
 
-        withContext(Dispatchers.Default) {
+        val outcome = withContext(Dispatchers.Default) {
             runCatching {
                 val progress = CloneTrainer.Progress(
                     onMessage = { message -> chat(regular(message)) },
@@ -439,22 +456,28 @@ object CommandClone : Command.Factory {
                     )
                 }
                 result!! to time
-            }.onFailure { error ->
-                chat(markAsError("Training failed: ${error.localizedMessage}"))
-            }.onSuccess { (result, time) ->
-                CloneModels.reload()
-
-                chat(
-                    regular("Trained "),
-                    variable(name),
-                    regular(" on "),
-                    variable("${result.windows}"),
-                    regular(" windows in "),
-                    variable(time.toString(DurationUnit.MINUTES, decimals = 2)),
-                    regular(".")
-                )
-                chat(regular("Now run "), variable(".clone eval $name"), regular(" to see if it holds up."))
             }
+        }
+
+        outcome.onFailure { error ->
+            chat(markAsError("Training failed: ${error.localizedMessage}"))
+        }.onSuccess { (result, time) ->
+            // Selector rebuilding and old-session disposal touch live config/UI state and must
+            // happen back on the command's game-thread context, never the training dispatcher.
+            CloneModels.reload()
+
+            chat(
+                regular("Trained "),
+                variable(name),
+                regular(" on "),
+                variable("${result.scoredTicks}"),
+                regular(" scored ticks ("),
+                variable("${result.stepsPerEpoch}"),
+                regular(" chunks per epoch) in "),
+                variable(time.toString(DurationUnit.MINUTES, decimals = 2)),
+                regular(".")
+            )
+            chat(regular("Now run "), variable(".clone eval $name"), regular(" to see if it holds up."))
         }
     }
 
@@ -463,7 +486,8 @@ object CommandClone : Command.Factory {
         name: String,
         folder: java.io.File,
         metadata: ModelMetadata,
-        temperature: Float
+        temperature: Float,
+        aimPoint: Float
     ) {
         val holdout = holdoutOf(metadata.profile, metadata) ?: return
 
@@ -474,7 +498,12 @@ object CommandClone : Command.Factory {
         }
 
         model.use {
-            val report = CloneEval.evaluate(model, holdout.sequences, temperature)
+            val report = CloneEval.evaluate(
+                model = model,
+                sequences = holdout.sequences,
+                temperature = temperature,
+                aimPoint = aimPoint
+            )
             if (report == null) {
                 chat(markAsError("Not enough held-out data to evaluate."))
                 return
@@ -574,8 +603,6 @@ object CommandClone : Command.Factory {
             chat(markAsError("Model '$name' could not be loaded."))
             return
         }
-
-        CloneModels.reload()
 
         if (!fit.isFitted) {
             line("Attack bias", "%+.2f logits — no held-out ticks, so this is only the class weight"
@@ -724,6 +751,20 @@ object CommandClone : Command.Factory {
 
     /** Upper bound of the Temperature slider on the smoother. */
     private const val MAX_TEMPERATURE = 1.5f
+
+    /**
+     * Height on the hitbox to point the clone at, as a fraction from its feet. `0.5` is the box
+     * centre the recorder labelled against; anything else measures what the aura's own aim point
+     * costs the model — see [CloneEval.CENTRE_AIM_POINT].
+     */
+    private val AIM_POINT_VALIDATOR: Parameter.Verificator<Float> = Parameter.Verificator { text ->
+        val value = text.toFloatOrNull()
+        when {
+            value == null -> Parameter.Verificator.Result.Error("'$text' is not a number")
+            value in 0f..1f -> Parameter.Verificator.Result.Ok(value)
+            else -> Parameter.Verificator.Result.Error("AimPoint is a hitbox fraction, 0 to 1")
+        }
+    }
 
     private fun smootherParameter() = ParameterBuilder
         .begin<String>("smoother")

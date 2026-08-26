@@ -29,14 +29,15 @@ import net.ccbluex.liquidbounce.utils.aiming.utils.RotationUtil.angleDifference
  */
 object FeatureSchema {
 
-    // 4: normalization no longer amplifies constant columns, and inputs are clamped. Models built
-    // before this carry a broken scale in their metadata and cannot be reused.
-    const val VERSION = 4
+    // 5: combat-only rows carry target identity, sensitivity grid and the context that is also
+    // available at inference. The output is now one joint 2D action distribution instead of two
+    // independent axes, and the click head is conditioned on that sampled action.
+    const val VERSION = 5
 
     /** Number of mixture components per axis. */
     const val K = 3
 
-    const val FEATURES = 19
+    const val FEATURES = 26
 
     // Feature column indices.
     const val F_PREV_DX = 0
@@ -65,6 +66,17 @@ object FeatureSchema {
 
     /** Knockback landed on the previous tick — the aim correction that follows is a reaction. */
     const val F_KNOCKED_BACK = 18
+    const val F_TARGET_CHANGED = 19
+
+    /** Current sensitivity GCD in degrees per mouse count. */
+    const val F_GCD = 20
+    const val F_TARGET_WIDTH = 21
+    const val F_TARGET_HEIGHT = 22
+    const val F_SNEAKING = 23
+    const val F_ON_GROUND = 24
+
+    /** Damage landed on the previous tick, paired with the correction that follows it. */
+    const val F_TOOK_DAMAGE = 25
 
     /**
      * Columns that are already 0/1 indicators. Standardizing them would only turn a clean flag
@@ -76,7 +88,11 @@ object FeatureSchema {
         F_HAS_TARGET,
         F_SPRINTING,
         F_USING_ITEM,
-        F_KNOCKED_BACK
+        F_KNOCKED_BACK,
+        F_TARGET_CHANGED,
+        F_SNEAKING,
+        F_ON_GROUND,
+        F_TOOK_DAMAGE
     )
 
     /**
@@ -94,7 +110,9 @@ object FeatureSchema {
         F_TARGET_VEL_YAW,
         F_TARGET_VEL_PITCH,
         F_RADIAL_VEL,
-        F_HURT_TIME
+        F_HURT_TIME,
+        F_TARGET_WIDTH,
+        F_TARGET_HEIGHT
     )
 
     /**
@@ -114,40 +132,37 @@ object FeatureSchema {
     }
 
     /**
-     * Head layout: a zero-probability logit per axis, an attack logit, then a mixture block per
-     * axis.
+     * Joint head layout.
      *
-     * The zero heads exist because human aim is dominated by ticks with no movement at all.
-     * A Gaussian cannot put finite mass on a single point, so without a separate discrete head the
-     * model would smear that spike into a narrow bump around zero and produce a permanent, tiny,
-     * inhuman tremor.
-     *
-     * The attack head is what couples clicking to aiming. A player clicks *because* the crosshair
-     * arrived, after their own reaction delay, and sometimes swings at nothing — so the joint
-     * distribution of "where was the crosshair when the attack packet went out" is one of the most
-     * characteristic things about them, and one of the easiest for a classifier to check. A clicker
-     * that fires on its own schedule cannot reproduce it no matter how good the aim is.
+     * Four movement-state logits represent `still`, `yaw only`, `pitch only` and `both`. That
+     * preserves the exact mass on both zero axes without pretending their decisions are
+     * independent. The mixture after them is bivariate and shares one component across yaw and
+     * pitch: logits, both means, both log sigmas and a correlation per component. Finally, the
+     * attack logit has two action coefficients, so clicking is conditioned on the movement that
+     * was actually sampled instead of only sharing an upstream hidden state with it.
      */
-    const val HEADS = 3 + 2 * (3 * K)
+    const val H_MOVE_STATE = 0
+    const val MOVE_STATES = 4
+    const val H_ATTACK = H_MOVE_STATE + MOVE_STATES
+    const val H_ATTACK_DX = H_ATTACK + 1
+    const val H_ATTACK_DY = H_ATTACK_DX + 1
+    const val H_MIXTURE = H_ATTACK_DY + 1
 
-    const val H_ZERO_X = 0
-    const val H_ZERO_Y = 1
-    const val H_ATTACK = 2
+    const val H_MIX_LOGITS = H_MIXTURE
+    const val H_MIX_MU_X = H_MIX_LOGITS + K
+    const val H_MIX_MU_Y = H_MIX_MU_X + K
+    const val H_MIX_LOG_SIGMA_X = H_MIX_MU_Y + K
+    const val H_MIX_LOG_SIGMA_Y = H_MIX_LOG_SIGMA_X + K
+    const val H_MIX_RHO = H_MIX_LOG_SIGMA_Y + K
+    const val HEADS = H_MIX_RHO + K
 
-    /** Start of the mixture block for the yaw axis: logits[K], mu[K], logSigma[K]. */
-    const val H_AXIS_X = 3
-
-    /** Start of the mixture block for the pitch axis. */
-    const val H_AXIS_Y = H_AXIS_X + 3 * K
-
-    const val LABELS = 5
+    const val LABELS = 7
     const val L_DX = 0
     const val L_DY = 1
-    const val L_IS_ZERO_X = 2
-    const val L_IS_ZERO_Y = 3
-    const val L_ATTACKED = 4
+    const val L_MOVE_STATE = 2
+    const val L_ATTACKED = L_MOVE_STATE + MOVE_STATES
 
-    /** Ticks at the start of a training window that only build up hidden state and are not scored. */
+    /** Burn-in on overlapping mid-sequence windows; the true sequence start is scored cold. */
     const val WARMUP = 8
 
     /** Log sigma is clamped so a component cannot collapse onto a single point and blow up the loss. */
@@ -161,7 +176,7 @@ object FeatureSchema {
      * the label. [prevDxDeg]/[prevDyDeg] are the action of the preceding tick, which is what makes
      * the model able to continue a movement it already started rather than re-deciding every tick.
      */
-    @Suppress("LongParameterList")
+    @Suppress("LongParameterList", "CognitiveComplexMethod")
     fun fill(
         out: FloatArray,
         prevDxDeg: Float,
@@ -181,8 +196,15 @@ object FeatureSchema {
         onTarget: Boolean,
         cooldown: Float,
         sprinting: Boolean,
+        sneaking: Boolean,
+        onGround: Boolean,
         usingItem: Boolean,
-        knockedBack: Boolean
+        knockedBack: Boolean,
+        tookDamage: Boolean,
+        targetChanged: Boolean,
+        gcd: Float,
+        targetWidth: Float,
+        targetHeight: Float
     ) {
         out[F_PREV_DX] = prevDxDeg
         out[F_PREV_DY] = prevDyDeg
@@ -193,8 +215,13 @@ object FeatureSchema {
         out[F_HAS_TARGET] = if (hasTarget) 1f else 0f
         out[F_COOLDOWN] = cooldown
         out[F_SPRINTING] = if (sprinting) 1f else 0f
+        out[F_SNEAKING] = if (sneaking) 1f else 0f
+        out[F_ON_GROUND] = if (onGround) 1f else 0f
         out[F_USING_ITEM] = if (usingItem) 1f else 0f
         out[F_KNOCKED_BACK] = if (knockedBack) 1f else 0f
+        out[F_TOOK_DAMAGE] = if (tookDamage) 1f else 0f
+        out[F_TARGET_CHANGED] = if (targetChanged) 1f else 0f
+        out[F_GCD] = gcd
 
         if (hasTarget) {
             out[F_DELTA_YAW] = deltaYaw
@@ -205,6 +232,8 @@ object FeatureSchema {
             out[F_RADIAL_VEL] = radialVel
             out[F_HURT_TIME] = hurtTime / 10f
             out[F_ON_TARGET] = if (onTarget) 1f else 0f
+            out[F_TARGET_WIDTH] = targetWidth
+            out[F_TARGET_HEIGHT] = targetHeight
         } else {
             out[F_DELTA_YAW] = 0f
             out[F_DELTA_PITCH] = 0f
@@ -214,6 +243,8 @@ object FeatureSchema {
             out[F_RADIAL_VEL] = 0f
             out[F_HURT_TIME] = 0f
             out[F_ON_TARGET] = 0f
+            out[F_TARGET_WIDTH] = 0f
+            out[F_TARGET_HEIGHT] = 0f
         }
     }
 
@@ -244,10 +275,17 @@ object FeatureSchema {
         onTarget: Boolean,
         cooldown: Float,
         sprinting: Boolean,
+        sneaking: Boolean,
+        onGround: Boolean,
         usingItem: Boolean,
-        knockedBack: Boolean
+        knockedBack: Boolean,
+        tookDamage: Boolean,
+        targetChanged: Boolean,
+        gcd: Float,
+        targetWidth: Float,
+        targetHeight: Float
     ) {
-        val trackable = hasTarget && hadPrevTarget
+        val trackable = hasTarget && hadPrevTarget && !targetChanged
         fill(
             out = out,
             prevDxDeg = prevDxDeg,
@@ -267,8 +305,15 @@ object FeatureSchema {
             onTarget = onTarget,
             cooldown = cooldown,
             sprinting = sprinting,
+            sneaking = sneaking,
+            onGround = onGround,
             usingItem = usingItem,
-            knockedBack = knockedBack
+            knockedBack = knockedBack,
+            tookDamage = tookDamage,
+            targetChanged = targetChanged,
+            gcd = gcd,
+            targetWidth = targetWidth,
+            targetHeight = targetHeight
         )
     }
 

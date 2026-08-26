@@ -52,6 +52,17 @@ internal object CloneReportPrinter {
             line("Temperature", "%.2f — the aim was sampled at this, the clicks are not scaled by it"
                 .format(temperature))
         }
+        if (report.aimPoint != CloneEval.CENTRE_AIM_POINT) {
+            line(
+                "Aim point",
+                ("%.2f of the hitbox height, not the %.2f centre the recorder labelled against — " +
+                    "every figure below still measures the error to the centre, so this run says " +
+                    "what a displaced anchor costs").format(
+                    report.aimPoint,
+                    CloneEval.CENTRE_AIM_POINT
+                )
+            )
+        }
         printMotion(report)
         printClicks(report)
         printRhythm(report)
@@ -74,9 +85,58 @@ internal object CloneReportPrinter {
                 report.clonePathEfficiency
             )
         )
-        line("Off-grid steps", "${report.offGridSteps} (must be 0)")
+        printConvergence(report)
+        // A continuous sample almost never lands exactly on a count, so a large share here is
+        // normal — the quantizer absorbs the remainder and the wire stays exact. The old label
+        // said "must be 0", which was true only while this counted the already-quantized output.
+        line(
+            "Grid rounding",
+            "%d of %d raw samples sat off the count grid before quantization (absorbed; the wire is exact)"
+                .format(report.offGridSteps, report.ticks)
+        )
         printAdversaries(report, profileTicks)
     }
+
+    /**
+     * The longitudinal half of the report: not whether the steps look right but whether the aim
+     * arrives and stays. These are the numbers behind "the clone drifts off the target" — a stream
+     * can pass every distribution check while losing approaches the player always lands.
+     */
+    private fun printConvergence(report: CloneEval.Report) {
+        val real = report.realConvergence
+        val clone = report.cloneConvergence
+
+        line(
+            "Residual",
+            "player %.1f°/%.1f°, clone %.1f°/%.1f° (median/p90 off the box centre)".format(
+                real.medianResidual, real.p90Residual,
+                clone.medianResidual, clone.p90Residual
+            )
+        )
+        line(
+            "Stalls",
+            "player p95 %d ticks (worst %d), clone p95 %d (worst %d) — no-progress runs past 15°"
+                .format(real.stallP95, real.stallMax, clone.stallP95, clone.stallMax)
+        )
+        line(
+            "Approaches 15°→3°",
+            "player lands in %s ticks, loses %.1f%% of %d; clone %s ticks, loses %.1f%% of %d"
+                .format(
+                    formatTicks(real.medianTicksToLand), real.lostShare * 100f, real.approaches,
+                    formatTicks(clone.medianTicksToLand), clone.lostShare * 100f, clone.approaches
+                )
+        )
+        line(
+            "Pursuit lag",
+            ("player %s, clone %s ticks behind the target (50 ms each; effective lag — " +
+                "reaction time plus whatever tracking gain fails to close)").format(
+                formatTicks(real.lagTicks),
+                formatTicks(clone.lagTicks)
+            )
+        )
+    }
+
+    private fun formatTicks(value: Float) = if (value.isNaN()) "-" else "%.0f".format(value)
 
     private fun printMotion(report: CloneEval.Report) {
         line(

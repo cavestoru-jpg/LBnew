@@ -38,8 +38,8 @@ class SequenceTensor(sequence: AimSequence) : FeatureSchema.RowSource {
 
     override val actionRows = FloatArray(rowCount * 2)
 
-    /** `1` where the player did not move that axis at all during the tick. */
-    val zeroRows = FloatArray(rowCount * 2)
+    /** One-hot `still`, `yaw only`, `pitch only`, `both` movement state per tick. */
+    val movementStateRows = FloatArray(rowCount * FeatureSchema.MOVE_STATES)
 
     /** `1` on ticks where the player swung. */
     val attackRows = FloatArray(rowCount)
@@ -78,15 +78,27 @@ class SequenceTensor(sequence: AimSequence) : FeatureSchema.RowSource {
                 onTarget = tick.onTarget,
                 cooldown = tick.attackCooldown,
                 sprinting = tick.sprinting,
+                sneaking = tick.sneaking,
+                onGround = tick.onGround,
                 usingItem = tick.usingItem,
-                knockedBack = previous?.receivedVelocity == true
+                knockedBack = previous?.receivedVelocity == true,
+                tookDamage = previous?.tookDamage == true,
+                targetChanged = previous != null && tick.targetId != previous.targetId,
+                gcd = gcd,
+                targetWidth = tick.targetWidth,
+                targetHeight = tick.targetHeight
             )
             row.copyInto(featureRows, i * FEATURES)
 
             actionRows[i * 2] = tick.dx * gcd
             actionRows[i * 2 + 1] = tick.dy * gcd
-            zeroRows[i * 2] = if (tick.dx == 0) 1f else 0f
-            zeroRows[i * 2 + 1] = if (tick.dy == 0) 1f else 0f
+            val movementState = when {
+                tick.dx == 0 && tick.dy == 0 -> 0
+                tick.dy == 0 -> 1
+                tick.dx == 0 -> 2
+                else -> 3
+            }
+            movementStateRows[i * FeatureSchema.MOVE_STATES + movementState] = 1f
             attackRows[i] = if (tick.attacked) 1f else 0f
 
             targetAngle[i] = if (tick.hasTarget) {

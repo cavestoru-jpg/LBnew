@@ -107,7 +107,7 @@ class CloneNet(
     }
 
     companion object {
-        private const val VERSION: Byte = 1
+        private const val VERSION: Byte = 2
 
         /**
          * Trainable parameters for a given size, without building the net.

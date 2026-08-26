@@ -23,6 +23,7 @@ import net.ccbluex.liquidbounce.utils.aiming.RotationTarget
 import net.ccbluex.liquidbounce.utils.aiming.RotationsValueGroup
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.RotationProcessor
+import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.CloneAngleSmooth
 import net.ccbluex.liquidbounce.utils.client.RestrictedSingleUseAction
 import net.minecraft.world.entity.Entity
 import kotlin.random.Random
@@ -31,6 +32,18 @@ object KillAuraRotationsValueGroup : RotationsValueGroup(ModuleKillAura, combatS
 
     val rotationTiming by enumChoice("RotationTiming", KillAuraRotationTiming.NORMAL)
     val aimThroughWalls by boolean("ThroughWalls", false)
+
+    /**
+     * Snap timings replace or bypass the selected processor, and OnTick overwrites its result with
+     * an immediate raw rotation packet. Neither is the Clone that was selected. Keep its learned
+     * trajectory and delayed action intact regardless of a stale timing value in the config.
+     */
+    val effectiveRotationTiming: KillAuraRotationTiming
+        get() = if (activeAngleSmooth is CloneAngleSmooth) {
+            KillAuraRotationTiming.NORMAL
+        } else {
+            rotationTiming
+        }
 
     /**
      * Gate is open only on ticks where the clicker plans to click within the next tick. That
@@ -116,7 +129,7 @@ object KillAuraRotationsValueGroup : RotationsValueGroup(ModuleKillAura, combatS
     ): RotationTarget {
         val base = super.toRotationTarget(rotation, entity, considerInventory, whenReached)
 
-        return when (rotationTiming) {
+        return when (effectiveRotationTiming) {
             KillAuraRotationTiming.SNAP -> RotationTarget(
                 base.rotation,
                 base.entity,

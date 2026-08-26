@@ -19,7 +19,7 @@
 package net.ccbluex.liquidbounce.features.module.modules.combat.killaura
 
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoWeapon
-import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.KillAuraRotationsValueGroup.rotationTiming
+import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.KillAuraRotationsValueGroup.effectiveRotationTiming
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura.simulateInventoryClosing
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.features.KillAuraAutoBlock
 import net.ccbluex.liquidbounce.features.module.modules.combat.velocity.mode.VelocityReduce
@@ -184,7 +184,8 @@ object KillAuraClicker : Clicker<ModuleKillAura>(
         }
 
         // 3. Rotate to target (if we have on-tick enabled)
-        if (rotationTiming == KillAuraRotationsValueGroup.KillAuraRotationTiming.ON_TICK && rotation != null) {
+        if (effectiveRotationTiming == KillAuraRotationsValueGroup.KillAuraRotationTiming.ON_TICK &&
+            rotation != null) {
             network.send(
                 PosRot(
                     player.x,
@@ -202,7 +203,8 @@ object KillAuraClicker : Clicker<ModuleKillAura>(
         click(attack)
 
         // 1. Rotate back
-        if (rotationTiming == KillAuraRotationsValueGroup.KillAuraRotationTiming.ON_TICK && rotation != null) {
+        if (effectiveRotationTiming == KillAuraRotationsValueGroup.KillAuraRotationTiming.ON_TICK &&
+            rotation != null) {
             network.send(
                 PosRot(
                     player.x,

@@ -43,6 +43,7 @@ object CloneModels : EventListener, ValueGroup("AI") {
 
     private val logger = clientLogger("AI/Clone")
 
+    @Volatile
     private var loaded = emptyMap<String, CloneModel>()
 
     /**
@@ -64,9 +65,8 @@ object CloneModels : EventListener, ValueGroup("AI") {
         ?.sortedBy { it.name }
         ?: emptyList()
 
+    @Synchronized
     fun load() {
-        unload()
-
         val models = linkedMapOf<String, CloneModel>()
         for (folder in discover()) {
             runCatching {
@@ -88,13 +88,17 @@ object CloneModels : EventListener, ValueGroup("AI") {
             }
         }
 
+        val previous = loaded
         loaded = models
         refreshSelectors()
+        previous.values.forEach(CloneModel::close)
     }
 
+    @Synchronized
     fun unload() {
-        loaded.values.forEach(CloneModel::close)
+        val previous = loaded
         loaded = emptyMap()
+        previous.values.forEach(CloneModel::close)
     }
 
     fun reload() {

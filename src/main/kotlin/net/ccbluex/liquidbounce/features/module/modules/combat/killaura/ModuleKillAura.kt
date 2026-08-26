@@ -230,7 +230,7 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
             return@tickHandler
         }
 
-        val rotation = (if (rotations.rotationTiming == ON_TICK) {
+        val rotation = (if (rotations.effectiveRotationTiming == ON_TICK) {
             findRotation(target, range.interactionRange, range.interactionThroughWallsRange)?.rotation
         } else {
             null
@@ -407,7 +407,7 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
         // GrimSnap strikes with the rotation actually ON THE WIRE: the click gate raytraces
         // with the server-known rotation, so a hit can only fire while the snap has genuinely
         // arrived on the hitbox — never off a client-side plan the server has not seen yet.
-        val gateRotation = if (rotations.rotationTiming == GRIM_SNAP) {
+        val gateRotation = if (rotations.effectiveRotationTiming == GRIM_SNAP) {
             RotationManager.serverRotation
         } else {
             rotation
@@ -533,7 +533,7 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
         val ticks = rotations.calculateTicks(rotation)
         debugParameter("Rotation Ticks") { ticks }
 
-        when (rotations.rotationTiming) {
+        when (rotations.effectiveRotationTiming) {
 
             // SNAP holds the player's natural rotation until a click is imminent, then hands the
             // rotation target to the regular RotationManager pipeline. The chosen AngleSmooth
@@ -731,6 +731,16 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
      * returns true only once that many milliseconds have elapsed. Disabled group = always ready.
      */
     private fun hitDelayElapsed(): Boolean {
+        // While the clone decides the clicks, its own reaction time is already in the sampled
+        // distribution — the recording contains the player's real first-hit latency, and the
+        // calibration reproduces their rate. Stacking the hand-rolled delay on top censors the
+        // model's decisions the same way the clicker's recharge gate used to, and the deployed
+        // click pattern stops being the one the evaluation scored.
+        if ((rotations.activeAngleSmooth as? CloneAngleSmooth)?.attackDecisionThisTick != null) {
+            aimAcquiredAt = 0L
+            return true
+        }
+
         if (!HitDelay.enabled) {
             aimAcquiredAt = 0L
             return true

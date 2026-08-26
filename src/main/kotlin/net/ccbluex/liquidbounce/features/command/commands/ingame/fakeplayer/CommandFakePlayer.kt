@@ -46,7 +46,9 @@ import net.ccbluex.liquidbounce.utils.client.world
 import net.ccbluex.liquidbounce.utils.entity.getDamageFromExplosion
 import net.ccbluex.liquidbounce.utils.entity.getEffectiveDamage
 import net.ccbluex.liquidbounce.utils.network.entityIdC2SInteractOrAttack
+import net.ccbluex.liquidbounce.deeplearn.clone.CloneCombatSignals
 import net.minecraft.network.protocol.game.ClientboundExplodePacket
+import net.minecraft.network.protocol.game.ServerboundAttackPacket
 import net.minecraft.world.entity.Entity
 import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.entity.ai.attributes.Attributes
@@ -321,6 +323,12 @@ object CommandFakePlayer : Command.Factory, EventListener {
          */
         val interactEntityId = packet.entityIdC2SInteractOrAttack ?: return@handler
         if (fakePlayers.any { fakePlayer -> interactEntityId == fakePlayer.id }) {
+            // The cancellation is bookkeeping toward the server, not a veto of the click. The aim
+            // recorder labels ticks by attacks that reached the wire, so without this a whole
+            // session spent against a fake player holds no attacks at all and is discarded whole.
+            if (packet is ServerboundAttackPacket) {
+                CloneCombatSignals.notePracticeAttack(interactEntityId)
+            }
             it.cancelEvent()
         }
     }

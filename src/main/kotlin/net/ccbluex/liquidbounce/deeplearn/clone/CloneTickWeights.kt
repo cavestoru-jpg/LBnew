@@ -131,27 +131,6 @@ class CloneTickWeights(
         }
 
         /**
-         * Scales a per-tick weight channel so the [scored] entries in it average exactly 1.
-         *
-         * A fitted table already averages 1 across the split it came from, but only part of that
-         * split is ever scored — warmup ticks are cut and a capped dataset is a sub-sample — so the
-         * average over what is scored drifts either way. Pinning it keeps the divisor in the loss
-         * equal to the number of ticks, and so keeps the number a run reports on the scale it would
-         * have had with no weighting at all.
-         */
-        fun normalizeMean(weight: FloatArray, scored: Int) {
-            val sum = weight.sum()
-            if (scored <= 0 || sum <= 0f) {
-                return
-            }
-
-            val scale = scored / sum
-            for (i in weight.indices) {
-                weight[i] *= scale
-            }
-        }
-
-        /**
          * Ticks per bucket, read from the raw feature rows.
          *
          * Raw degrees, before standardization: an edge given in standard deviations would stand for

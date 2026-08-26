@@ -21,6 +21,7 @@ package net.ccbluex.liquidbounce.features.module.modules.misc.clonerecorder
 import net.ccbluex.liquidbounce.config.gson.adapter.toUnderlinedString
 import net.ccbluex.liquidbounce.config.gson.publicGson
 import net.ccbluex.liquidbounce.deeplearn.clone.CloneCombatSignals
+import net.ccbluex.liquidbounce.deeplearn.clone.CloneRecordingSanitizer
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema
 import net.ccbluex.liquidbounce.deeplearn.clone.data.AimSequence
 import net.ccbluex.liquidbounce.deeplearn.clone.data.AimTick
@@ -43,9 +44,7 @@ import net.ccbluex.liquidbounce.utils.combat.TargetPriority
 import net.ccbluex.liquidbounce.utils.combat.TargetTracker
 import net.ccbluex.liquidbounce.utils.entity.box
 import net.ccbluex.liquidbounce.utils.entity.lastPos
-import net.ccbluex.liquidbounce.utils.entity.lastRotation
 import net.ccbluex.liquidbounce.utils.entity.rotation
-import net.ccbluex.liquidbounce.utils.entity.ping
 import net.ccbluex.liquidbounce.utils.raytracing.findEntityInCrosshair
 import net.minecraft.world.entity.LivingEntity
 import java.time.LocalDateTime
@@ -56,11 +55,11 @@ import kotlin.math.roundToInt
 /**
  * Records the player's own aim so a clone can be trained from it.
  *
- * The value of the recording is that it is *untouched*: overshoots, corrections, idle ticks and
- * plain misses are the shape of a specific person's aim, and any filtering of "bad" ticks would
- * remove exactly what makes the profile theirs. The only thing rejected here is data that is not
- * the player's own — anything recorded while a module was steering the rotation would teach the
- * clone to imitate the client it is supposed to replace.
+ * Ordinary misses, overshoots and fast corrective turns are kept untouched. Rows outside a real
+ * fight are not: a target merely remaining in scan range while the player turns away is a different
+ * task, and teaching it as aim made the clone reproduce the disengagement during PvP. Finished
+ * candidate runs are therefore cut to real attack-centred combat and sanitised before they reach
+ * disk; anything recorded while a module steers the rotation is rejected at capture time.
  */
 object ModuleCloneRecorder : ClientModule("CloneRecorder", ModuleCategories.MISC, disableOnQuit = true) {
 
@@ -78,24 +77,10 @@ object ModuleCloneRecorder : ClientModule("CloneRecorder", ModuleCategories.MISC
         )
     )
 
-    /**
-     * Keep only the ticks around combat. Off, the profile captures the whole session — useful for
-     * studying idle behaviour, wasteful for training a clone.
-     */
-    private val onlyAroundCombat by boolean("OnlyAroundCombat", true)
-
     private val gym = tree(CloneGym)
 
     /** Flush this often so a crash costs at most a few minutes of recording. */
     private const val FLUSH_INTERVAL = 5_000
-
-    /**
-     * Ticks kept either side of a fight. Two seconds each way, matching the context an anticheat
-     * cuts around an attack — the approach and the disengage are behaviour, the walk between
-     * fights is not.
-     */
-    private const val LEAD_TICKS = 40
-    private const val TRAIL_TICKS = 40
 
     /** Fraction of a grid step a delta may sit off before it counts as contaminated. */
     private const val GRID_TOLERANCE = 0.05
@@ -103,20 +88,19 @@ object ModuleCloneRecorder : ClientModule("CloneRecorder", ModuleCategories.MISC
     /** A handful of stray ticks is float noise; a steady stream is another module. */
     private const val GRID_WARN_AFTER = 40
 
+    /** Dropped ticks before saying that something else is aiming — a second of it is deliberate. */
+    private const val STEERED_WARN_AFTER = 20
+
     private val sequences = mutableListOf<AimSequence>()
     private val ticks = mutableListOf<AimTick>()
 
-    /** Recent target-less ticks, kept only long enough to become the lead-in of the next fight. */
-    private val leadIn = ArrayDeque<AimTick>()
-    private var sinceTarget = 0
-
-    private var recordedTotal = 0
     private var sinceFlush = 0
+    private var sanitizedAway = 0
+    private var disengagedAway = 0
 
     /** State captured at the start of the previous tick, waiting for its action to be known. */
     private var pending: Pending? = null
     private var sequenceGcd = 0.0
-    private var sessionTick = 0
 
     /** Serializes background writes so two flushes cannot interleave in the profile folder. */
     private val flushLock = Any()
@@ -124,6 +108,10 @@ object ModuleCloneRecorder : ClientModule("CloneRecorder", ModuleCategories.MISC
     /** Ticks whose movement did not land on the sensitivity grid — see [checkGridPurity]. */
     private var offGridTicks = 0
     private var gridWarned = false
+
+    /** Ticks dropped because a module was driving the rotation — see [warnIfSteered]. */
+    private var steeredTicks = 0
+    private var steeredWarned = false
 
     @Suppress("LongParameterList")
     private class Pending(
@@ -134,6 +122,7 @@ object ModuleCloneRecorder : ClientModule("CloneRecorder", ModuleCategories.MISC
         val hurtTime: Int,
         val targetWidth: Float,
         val targetHeight: Float,
+        val targetId: Int,
         val moveForward: Float,
         val moveStrafe: Float,
         val onTarget: Boolean,
@@ -142,21 +131,19 @@ object ModuleCloneRecorder : ClientModule("CloneRecorder", ModuleCategories.MISC
         val sprinting: Boolean,
         val sneaking: Boolean,
         val onGround: Boolean,
-        val usingItem: Boolean,
-        val health: Float,
-        val targetsInRange: Int,
-        val ping: Int,
-        val sessionTick: Int
+        val usingItem: Boolean
     )
 
     override fun onEnabled() {
         sequences.clear()
         ticks.clear()
-        recordedTotal = 0
         sinceFlush = 0
-        sessionTick = 0
+        sanitizedAway = 0
+        disengagedAway = 0
         offGridTicks = 0
         gridWarned = false
+        steeredTicks = 0
+        steeredWarned = false
         pending = null
         sequenceGcd = RotationUtil.gcd
 
@@ -179,14 +166,27 @@ object ModuleCloneRecorder : ClientModule("CloneRecorder", ModuleCategories.MISC
         // path read the same quantities — the attack flag counts real ServerboundAttackPackets
         // that survived cancellation, which is exactly what the label has to mean.
         val attackedDuringLastTick = CloneCombatSignals.attackedLastTick
+        val attackedEntityDuringLastTick = CloneCombatSignals.attackedEntityIdLastTick
         val velocityDuringLastTick = CloneCombatSignals.receivedVelocity
         val damageDuringLastTick = CloneCombatSignals.tookDamage
-        sessionTick++
 
         // A rotation the player did not produce is not a sample of the player. This is the one
         // guard that has to hold, because a poisoned profile is not visible in the data — it only
         // shows up later as a clone that imitates the previous smoother.
-        if (RotationManager.currentRotation != null || mc.screen != null || player.isDeadOrDying) {
+        //
+        // Counted and announced, because it is silent otherwise and looks like nothing else: an
+        // aura steers the rotation on exactly the ticks it attacks on, so the swings land in the
+        // ticks this drops while the gaps between them survive with no attack in them. The whole
+        // recording is then thrown away by the attack-centred sanitizer, and from the outside it
+        // reads as "my hits do not count".
+        if (RotationManager.currentRotation != null) {
+            steeredTicks++
+            warnIfSteered()
+            breakSequence()
+            return@handler
+        }
+
+        if (mc.screen != null || player.isDeadOrDying) {
             breakSequence()
             return@handler
         }
@@ -205,6 +205,7 @@ object ModuleCloneRecorder : ClientModule("CloneRecorder", ModuleCategories.MISC
             rotation,
             gcd,
             attackedDuringLastTick,
+            attackedEntityDuringLastTick,
             velocityDuringLastTick,
             damageDuringLastTick
         )
@@ -224,6 +225,7 @@ object ModuleCloneRecorder : ClientModule("CloneRecorder", ModuleCategories.MISC
             hurtTime = target?.hurtTime ?: 0,
             targetWidth = target?.box?.let { (it.maxX - it.minX).toFloat() } ?: 0f,
             targetHeight = target?.box?.let { (it.maxY - it.minY).toFloat() } ?: 0f,
+            targetId = target?.id ?: -1,
             moveForward = movement[0],
             moveStrafe = movement[1],
             onTarget = target != null && isInCrosshair(target, rotation),
@@ -232,11 +234,7 @@ object ModuleCloneRecorder : ClientModule("CloneRecorder", ModuleCategories.MISC
             sprinting = player.isSprinting,
             sneaking = player.isShiftKeyDown,
             onGround = player.onGround(),
-            usingItem = player.isUsingItem,
-            health = player.health,
-            targetsInRange = targetTracker.targets().count(),
-            ping = player.ping,
-            sessionTick = sessionTick
+            usingItem = player.isUsingItem
         )
 
         // Completed sequences go to disk, but the one in progress keeps running — chopping it here
@@ -257,6 +255,7 @@ object ModuleCloneRecorder : ClientModule("CloneRecorder", ModuleCategories.MISC
         current: Rotation,
         gcd: Double,
         attacked: Boolean,
+        attackedEntityId: Int,
         receivedVelocity: Boolean,
         tookDamage: Boolean
     ) {
@@ -264,7 +263,21 @@ object ModuleCloneRecorder : ClientModule("CloneRecorder", ModuleCategories.MISC
 
         val deltaYaw = angleDifference(current.yaw, previous.rotation.yaw)
         val deltaPitch = angleDifference(current.pitch, previous.rotation.pitch)
-        checkGridPurity(deltaYaw, deltaPitch, gcd)
+        if (!checkGridPurity(deltaYaw, deltaPitch, gcd)) {
+            // The contaminated action must not be rounded into a plausible-looking mouse count.
+            // Closing here preserves everything before it and starts fresh from the next tick.
+            breakSequence()
+            return
+        }
+
+        if (attacked && (attackedEntityId < 0 || attackedEntityId != previous.targetId)) {
+            // TargetTracker selected somebody other than the entity vanilla actually attacked.
+            // A direct packet with no AttackEntityEvent is also automation rather than a manual
+            // click. Either way its geometry cannot label this action, and a wrong target on the
+            // most important row is worse than losing the row.
+            breakSequence()
+            return
+        }
 
         accept(
             AimTick(
@@ -278,6 +291,7 @@ object ModuleCloneRecorder : ClientModule("CloneRecorder", ModuleCategories.MISC
                 hurtTime = previous.hurtTime,
                 targetWidth = previous.targetWidth,
                 targetHeight = previous.targetHeight,
+                targetId = previous.targetId,
                 moveForward = previous.moveForward,
                 moveStrafe = previous.moveStrafe,
                 onTarget = previous.onTarget,
@@ -289,59 +303,22 @@ object ModuleCloneRecorder : ClientModule("CloneRecorder", ModuleCategories.MISC
                 onGround = previous.onGround,
                 usingItem = previous.usingItem,
                 receivedVelocity = receivedVelocity,
-                tookDamage = tookDamage,
-                health = previous.health,
-                targetsInRange = previous.targetsInRange,
-                ping = previous.ping,
-                sessionTick = previous.sessionTick
+                tookDamage = tookDamage
             )
         )
         sinceFlush++
     }
 
     /**
-     * Files one finished tick, keeping only what sits around combat.
-     *
-     * The clone is only ever asked to aim at something, and the detectors that matter only look at
-     * combat too — Shard collects nothing outside a couple of seconds of an attack. Recording an
-     * hour of walking to get ten minutes of fighting spends the training budget on a regime that
-     * is never deployed, and it is what made the first profiles read as 1% attacks with the
-     * "target" behind the player.
-     *
-     * So: while a target is tracked the tick is kept; ticks just before one appears are kept as
-     * lead-in (they hold the approach); ticks just after it goes are kept as trail (the disengage,
-     * and the rotation handing itself back). Anything beyond that closes the sequence.
+     * Files one candidate tick. Target-less rows are a runtime reset, not an action the model ever
+     * generates, so they are hard sequence boundaries rather than lead/trail padding.
      */
     private fun accept(tick: AimTick) {
-        if (!onlyAroundCombat) {
-            ticks.add(tick)
-            return
-        }
-
         if (tick.hasTarget) {
-            if (ticks.isEmpty()) {
-                ticks.addAll(leadIn)
-            }
-            leadIn.clear()
             ticks.add(tick)
-            sinceTarget = 0
             return
         }
-
-        if (ticks.isEmpty()) {
-            // Nothing in progress: hold the tick only as possible lead-in for the next fight.
-            leadIn.addLast(tick)
-            while (leadIn.size > LEAD_TICKS) {
-                leadIn.removeFirst()
-            }
-            return
-        }
-
-        ticks.add(tick)
-        sinceTarget++
-        if (sinceTarget >= TRAIL_TICKS) {
-            breakSequence()
-        }
+        breakSequence()
     }
 
     /**
@@ -352,18 +329,18 @@ object ModuleCloneRecorder : ClientModule("CloneRecorder", ModuleCategories.MISC
      * that thing rather than of the player. Catching it in the first seconds is worth a great deal
      * more than discovering it after an hour of play.
      */
-    private fun checkGridPurity(deltaYaw: Float, deltaPitch: Float, gcd: Double) {
+    private fun checkGridPurity(deltaYaw: Float, deltaPitch: Float, gcd: Double): Boolean {
         val tolerance = gcd * GRID_TOLERANCE
         val yawOff = abs(deltaYaw - (deltaYaw / gcd).roundToInt() * gcd) > tolerance
         val pitchOff = abs(deltaPitch - (deltaPitch / gcd).roundToInt() * gcd) > tolerance
 
         if (!yawOff && !pitchOff) {
-            return
+            return true
         }
 
         offGridTicks++
         if (gridWarned || offGridTicks < GRID_WARN_AFTER) {
-            return
+            return false
         }
 
         gridWarned = true
@@ -371,6 +348,29 @@ object ModuleCloneRecorder : ClientModule("CloneRecorder", ModuleCategories.MISC
             markAsError(
                 "Recorded movement is not on the sensitivity grid — something is rewriting your " +
                     "rotation. Disable other modules before recording, or this profile is useless."
+            )
+        )
+        return false
+    }
+
+    /**
+     * Says once that something is aiming for the player, because the shape of the failure hides it.
+     *
+     * The dropped ticks are precisely the ones worth having, so what reaches disk is the quiet
+     * stretches between engagements — a recording that looks plausible right up to the moment the
+     * sanitizer finds no attacks in it and discards the lot.
+     */
+    private fun warnIfSteered() {
+        if (steeredWarned || steeredTicks < STEERED_WARN_AFTER) {
+            return
+        }
+
+        steeredWarned = true
+        chat(
+            markAsError(
+                "A module is steering your rotation — those ticks are being dropped, because a " +
+                    "recording of the bot is not a recording of you. Turn KillAura (and anything " +
+                    "else that aims) off while recording, or this profile stays empty."
             )
         )
     }
@@ -382,25 +382,23 @@ object ModuleCloneRecorder : ClientModule("CloneRecorder", ModuleCategories.MISC
 
     private fun breakSequence() {
         pending = null
-        sinceTarget = 0
-        leadIn.clear()
-
-        if (ticks.size < AimSequence.MIN_LENGTH) {
+        if (ticks.isEmpty()) {
             ticks.clear()
             return
         }
 
-        sequences.add(
-            AimSequence(
+        val candidate = AimSequence(
                 version = AimSequence.VERSION,
                 profile = profile,
                 gcd = sequenceGcd,
                 sensitivity = mc.options.sensitivity().get(),
                 timestamp = System.currentTimeMillis(),
                 ticks = ticks.toList()
-            )
         )
-        recordedTotal += ticks.size
+        val cleaned = CloneRecordingSanitizer.sanitize(candidate)
+        sequences.addAll(cleaned.sequences)
+        sanitizedAway += cleaned.candidateTicks - cleaned.keptTicks
+        disengagedAway += cleaned.disengagedTicks
         ticks.clear()
     }
 
@@ -409,7 +407,7 @@ object ModuleCloneRecorder : ClientModule("CloneRecorder", ModuleCategories.MISC
 
         if (sequences.isEmpty()) {
             if (final) {
-                chat(regular("No aim recorded."))
+                reportNoUsableCombat()
             }
             return
         }
@@ -463,9 +461,53 @@ object ModuleCloneRecorder : ClientModule("CloneRecorder", ModuleCategories.MISC
                             regular(" with a target) to "),
                             clickablePath(file)
                         )
+                        if (final) {
+                            reportRejectedTicks()
+                        }
                     }
                 }
             }
         }
+    }
+
+    private fun reportNoUsableCombat() {
+        val suffix = if (sanitizedAway > 0) {
+            " ($sanitizedAway candidate ticks rejected)."
+        } else {
+            "."
+        }
+        chat(regular("No usable combat recorded$suffix"))
+        reportSteeredTicks()
+    }
+
+    /**
+     * The one number that explains an empty profile when everything else looked fine.
+     */
+    private fun reportSteeredTicks() {
+        if (steeredTicks <= 0) {
+            return
+        }
+
+        chat(
+            regular("Dropped "),
+            variable("$steeredTicks"),
+            regular(" ticks where a module was aiming for you — the swings happen on exactly those "),
+            regular("ticks, so what is left has none in it.")
+        )
+    }
+
+    private fun reportRejectedTicks() {
+        reportSteeredTicks()
+
+        if (sanitizedAway <= 0) {
+            return
+        }
+        chat(
+            regular("Rejected "),
+            variable("$sanitizedAway"),
+            regular(" non-combat/short ticks; "),
+            variable("$disengagedAway"),
+            regular(" of them were sustained slow turn-aways.")
+        )
     }
 }

@@ -35,7 +35,10 @@ import kotlin.random.Random
 object TreeDiscriminator {
 
     private const val WINDOW = 64
-    private const val STRIDE = 32
+    // Adjacent 64-tick windows used to overlap by 32 ticks and were shuffled across train/test,
+    // giving the tree half of every held-out example during fitting. Non-overlap removes that
+    // direct leakage; sequence-level splitting would leave too few test runs on small profiles.
+    private const val STRIDE = WINDOW
     private const val TEST_FRACTION = 0.25
     private const val MIN_WINDOWS_PER_CLASS = 24
 

@@ -79,8 +79,20 @@ object ShardSimulation {
     /** `buffer += (probability - THRESHOLD) * MULTIPLIER` (`ai.buffer.multiplier`). */
     const val MULTIPLIER = 100.0
 
-    /** Subtracted when the probability drops below [LOW_PROBABILITY] (`ai.buffer.decrease`). */
-    const val DECREASE = 0.25
+    /**
+     * Subtracted when the probability drops below [LOW_PROBABILITY] (`ai.buffer.decrease`).
+     *
+     * 1.0 in the shipped `next/2.0` config, read from the source (was 0.25 in the 1.0 line this
+     * was first modelled from). Larger means the buffer bleeds down four times faster on a clearly
+     * human window, so a clone that produces occasional confident-innocent windows recovers more
+     * of its violation level between the suspicious ones — this direction helps a good clone.
+     *
+     * Not modelled here, and worth knowing: `next/2.0` adds a persistent buffer
+     * (`ai.persistent-buffer`) that survives a disconnect for 48 h (restored up to 40, decaying
+     * 2/h). Relogging no longer resets accumulated suspicion, so a clone cannot bank on a fresh
+     * buffer each session — the run has to stay under the threshold, not merely reach it slowly.
+     */
+    const val DECREASE = 1.0
 
     /** Nothing below this contributes anything to the violation level at all. */
     const val THRESHOLD = 0.9

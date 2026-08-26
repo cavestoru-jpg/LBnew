@@ -50,11 +50,7 @@ data class AimSequence(
     val ticks: List<AimTick>
 ) {
 
-    /**
-     * Share of ticks where an enemy was tracked. The rest is approach, disengage and idle — real
-     * behaviour, but not what the clone is deployed for, so a profile dominated by it trains a
-     * model on the wrong regime.
-     */
+    /** Share of valid combat rows. Schema v5 recordings should always report one. */
     val targetFraction: Float
         get() = if (ticks.isEmpty()) 0f else ticks.count { it.hasTarget }.toFloat() / ticks.size
 
@@ -73,7 +69,7 @@ data class AimSequence(
          * dumps mean something different. Mismatched sequences are dropped at load rather than
          * silently trained on.
          */
-        const val VERSION = 4
+        const val VERSION = 5
 
         /**
          * Shortest sequence worth keeping: one whole training window.

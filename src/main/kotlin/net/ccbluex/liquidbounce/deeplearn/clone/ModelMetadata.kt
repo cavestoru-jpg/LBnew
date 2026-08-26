@@ -169,8 +169,16 @@ data class ModelMetadata(
             actionMean != null && actionMean.size == 2 &&
             actionStd != null && actionStd.size == 2 &&
             maxStep != null && maxStep.size == 2 &&
-            zeroFraction != null &&
-            approachSpeed != null
+            zeroFraction != null && zeroFraction.size == 2 &&
+            approachSpeed != null && approachSpeed.size == APPROACH_BUCKETS &&
+            hidden > 0 && layers > 0 &&
+            featureMean.all(Float::isFinite) &&
+            featureStd.all { it.isFinite() && it > 0f } &&
+            actionMean.all(Float::isFinite) &&
+            actionStd.all { it.isFinite() && it > 0f } &&
+            maxStep.all { it.isFinite() && it >= 0f } &&
+            zeroFraction.all { it.isFinite() && it in 0f..1f } &&
+            approachSpeed.all { it.isFinite() && it >= 0f }
 
     fun normalization() = FeatureSchema.Normalization(featureMean, featureStd, actionMean, actionStd)
 

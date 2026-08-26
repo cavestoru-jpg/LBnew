@@ -18,7 +18,9 @@
  */
 package net.ccbluex.liquidbounce.deeplearn.clone.eval
 
+import net.ccbluex.liquidbounce.deeplearn.clone.CloneDriftRescue
 import net.ccbluex.liquidbounce.deeplearn.clone.CloneModel
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema
 import net.ccbluex.liquidbounce.utils.aiming.RotationTarget
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.aiming.features.MovementCorrection
@@ -26,6 +28,7 @@ import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.Ang
 import net.ccbluex.liquidbounce.utils.aiming.utils.RotationUtil.angleDifference
 import net.minecraft.world.entity.Entity
 import java.util.random.RandomGenerator
+import kotlin.math.hypot
 
 /**
  * Whatever is producing the aim that [CloneEval] replays and scores.
@@ -37,7 +40,7 @@ import java.util.random.RandomGenerator
  * each implementation pays whatever conversion its own generator needs, and the statistics and
  * adversaries downstream never learn which one they are looking at.
  */
-interface AimSource {
+interface AimSource : AutoCloseable {
 
     /** Names the generator in the report, so a run says what produced the numbers. */
     val label: String
@@ -55,6 +58,8 @@ interface AimSource {
      * carries memory across ticks decides whether this is a break it would also see in game.
      */
     fun onDiscontinuity()
+
+    override fun close() = Unit
 
     /** Generates the movement for one replayed tick. */
     fun step(tick: Context): Step
@@ -77,14 +82,25 @@ interface AimSource {
          * recording measured it. Zero when [hasTarget] is false — the schema's sentinel for "there
          * was nothing there", not a target standing on top of the player.
          */
-        val distance: Float
+        val distance: Float,
+        val gcd: Double
     )
 
     /**
-     * Mouse movement for one tick in degrees, before the rollout quantizes it onto the sensitivity
-     * grid, plus whether a swing went out.
+     * Mouse movement for one tick in degrees plus whether a swing went out.
+     *
+     * [rawDeltaYaw]/[rawDeltaPitch] are the same movement *before* grid quantization, feeding the
+     * off-grid cost statistic. A source that quantizes internally (the clone's session) reports
+     * its true pre-grid sample here; for one that emits unquantized degrees the raw values simply
+     * equal the deltas — the rollout's own rounding then measures the loss either way.
      */
-    class Step(val deltaYaw: Float, val deltaPitch: Float, val attack: Boolean)
+    class Step(
+        val deltaYaw: Float,
+        val deltaPitch: Float,
+        val attack: Boolean,
+        val rawDeltaYaw: Float = deltaYaw,
+        val rawDeltaPitch: Float = deltaPitch
+    )
 }
 
 /**
@@ -97,6 +113,16 @@ class ModelAimSource(
     private val random: RandomGenerator
 ) : AimSource {
 
+    private val session = model.newSession()
+
+    /**
+     * The same stall detector the live smoother runs, with the same thresholds — without it the
+     * report would score a policy that is never deployed, and the one number the drift rescue
+     * exists to move (how long the clone stays parked off the target) would be measured against
+     * the un-rescued model.
+     */
+    private val rescue = CloneDriftRescue()
+
     override val label: String get() = model.name
 
     override val decidesAttacks: Boolean get() = true
@@ -105,12 +131,47 @@ class ModelAimSource(
      * The GRU's hidden state means "this is the third tick of a flick", which is false about the
      * first tick of an unrelated sequence.
      */
-    override fun onDiscontinuity() = model.resetState()
-
-    override fun step(tick: AimSource.Context): AimSource.Step {
-        val step = model.step(tick.features, temperature, random)
-        return AimSource.Step(step.deltaYaw, step.deltaPitch, step.attack)
+    override fun onDiscontinuity() {
+        session.reset()
+        rescue.reset()
     }
+
+    /**
+     * No one-tick buffer here, deliberately, even though the live smoother holds one. The buffer
+     * is a *packet-clock* mechanism: at runtime, features are measured at a tick head while the
+     * resulting action only reaches the wire in the next tick's movement packet. The rollout has
+     * no packet clock — a row IS the (features, action, click) triple of one head, and the state
+     * advances by the row's action between rows, which is exactly where the packet boundary sits.
+     * Buffering here shifted both halves of every sample one row late, so the generated rows
+     * paired each action and click with the *next* row's geometry — a misalignment the real rows
+     * do not have, and a free discriminator signal.
+     */
+    override fun step(tick: AimSource.Context): AimSource.Step {
+        // The features are still raw here — the session standardizes its own copy — so the
+        // residual channels carry degrees, the same quantity the live smoother feeds its rescue.
+        if (tick.hasTarget) {
+            val residual = hypot(
+                tick.features[FeatureSchema.F_DELTA_YAW],
+                tick.features[FeatureSchema.F_DELTA_PITCH]
+            )
+            if (rescue.shouldReset(residual)) {
+                session.reset()
+            }
+        } else {
+            rescue.reset()
+        }
+
+        val step = session.step(tick.features, tick.gcd, temperature, random)
+        return AimSource.Step(
+            step.deltaYaw,
+            step.deltaPitch,
+            step.attack,
+            step.rawDeltaYaw,
+            step.rawDeltaPitch
+        )
+    }
+
+    override fun close() = session.close()
 }
 
 /**

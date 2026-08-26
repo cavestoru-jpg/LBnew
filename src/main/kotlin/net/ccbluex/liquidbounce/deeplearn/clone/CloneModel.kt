@@ -7,14 +7,6 @@
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, either version 3 of the License, or
  * (at your option) any later version.
- *
- * LiquidBounce is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with LiquidBounce. If not, see <https://www.gnu.org/licenses/>.
  */
 package net.ccbluex.liquidbounce.deeplearn.clone
 
@@ -28,28 +20,30 @@ import ai.djl.training.ParameterStore
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.FEATURES
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.HEADS
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_ATTACK
-import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_AXIS_X
-import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_AXIS_Y
-import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_ZERO_X
-import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_ZERO_Y
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_ATTACK_DX
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_ATTACK_DY
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_MIX_LOGITS
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_MIX_LOG_SIGMA_X
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_MIX_LOG_SIGMA_Y
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_MIX_MU_X
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_MIX_MU_Y
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_MIX_RHO
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_MOVE_STATE
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.K
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.LOG_SIGMA_MAX
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.LOG_SIGMA_MIN
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.MOVE_STATES
 import java.io.Closeable
 import java.io.File
 import java.util.random.RandomGenerator
 import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+import kotlin.math.tanh
 
-/**
- * A trained clone, ready to generate one tick of aim at a time.
- *
- * The GRU's hidden state is carried across calls rather than rebuilt from a window, so the model
- * stays inside whatever movement it is currently making. That state is the only thing that
- * distinguishes "the player is 3 ticks into a flick" from "the player just started one" given
- * otherwise identical geometry, so [resetState] must be called whenever the continuity is broken.
- */
+/** A trained clone whose immutable weights can serve several independent recurrent sessions. */
 class CloneModel private constructor(
     val name: String,
     val metadata: ModelMetadata,
@@ -58,119 +52,227 @@ class CloneModel private constructor(
 ) : Closeable {
 
     val normalization = metadata.normalization()
-
-    /**
-     * Read once, because [sampleAttack] runs on the tick thread. Zero on a model that carries no
-     * calibration, which leaves the head exactly as it was trained rather than guessing at one.
-     */
     private val attackBias = metadata.attackBias ?: 0f
-
     private val parameterStore = ParameterStore(model.getNDManager(), false)
-
-    /** Owns the hidden state, which has to outlive the per-step scratch manager. */
-    private val stateManager: NDManager = model.getNDManager().newSubManager()
-
-    private var state: NDArray? = null
-
-    private val heads = FloatArray(HEADS)
 
     @Volatile
     private var closed = false
 
     /**
-     * Forgets the current movement. Call on target switch, on a gap in the tick stream, or on
-     * world change — anywhere the next tick does not actually follow the previous one.
-     */
-    @Synchronized
-    fun resetState() {
-        state?.close()
-        state = null
-    }
-
-    /**
-     * One tick of generated behaviour: how far the mouse moved on each axis, in degrees before the
-     * caller quantizes onto the sensitivity grid, and whether the player would have swung.
-     */
-    class Step(val deltaYaw: Float, val deltaPitch: Float, val attack: Boolean)
-
-    /**
-     * Runs one tick and samples an action from the predicted distribution.
+     * One grid-quantized action and its click decision.
      *
-     * [features] must be raw (un-normalized) and laid out per [FeatureSchema]; normalization is
-     * applied here so callers cannot use stale statistics.
+     * [rawDeltaYaw]/[rawDeltaPitch] carry the sampled degrees *before* the clamp-and-quantize —
+     * the quantized output is on the grid by construction, so only the raw values can say how much
+     * the grid is costing (`.clone eval`'s off-grid statistic). Zero on a still axis, which is the
+     * truth rather than a sentinel: the movement-state head decided no movement was sampled.
      */
-    @Synchronized
-    fun step(features: FloatArray, temperature: Float, random: RandomGenerator): Step {
-        require(features.size == FEATURES) { "Expected $FEATURES features, got ${features.size}" }
-        check(!closed) { "Model '$name' is closed" }
+    class Step(
+        val deltaYaw: Float,
+        val deltaPitch: Float,
+        val attack: Boolean,
+        val rawDeltaYaw: Float = deltaYaw,
+        val rawDeltaPitch: Float = deltaPitch
+    )
 
-        normalization.applyFeatures(features)
+    /**
+     * Recurrent state belongs to a consumer, never to the shared model.
+     *
+     * KillAura and SpearElytraTarget can select the same weights. Sharing one hidden state made
+     * their calls interleave into a sequence that never existed and let either consumer's reset
+     * erase the other's movement. A session isolates both the GRU state and sampling scratch.
+     */
+    inner class Session internal constructor() : Closeable {
+        private val stateManager: NDManager = model.getNDManager().newSubManager()
+        private var state: NDArray? = null
+        private val heads = FloatArray(HEADS)
+        private var sessionClosed = false
 
-        model.getNDManager().newSubManager().use { scratch ->
-            val input = scratch.create(features, Shape(1, 1, FEATURES.toLong()))
-            val inputs = state?.let { NDList(input, it) } ?: NDList(input)
-
-            val output = net.forward(parameterStore, inputs, false)
-            output[0].toFloatArray().copyInto(heads)
-
-            // The fresh state was allocated on the scratch manager, which is about to close.
-            val nextState = output[1]
-            nextState.detach()
-            nextState.attach(stateManager)
-
+        @Synchronized
+        fun reset() {
             state?.close()
-            state = nextState
+            state = null
         }
 
-        return Step(
-            deltaYaw = sample(H_ZERO_X, H_AXIS_X, 0, temperature, random),
-            deltaPitch = sample(H_ZERO_Y, H_AXIS_Y, 1, temperature, random),
-            attack = sampleAttack(temperature, random)
-        )
-    }
+        /** Runs one raw feature row and returns an action already on [gcd]'s mouse-count grid. */
+        @Suppress("LongMethod")
+        @Synchronized
+        fun step(
+            features: FloatArray,
+            gcd: Double,
+            temperature: Float,
+            random: RandomGenerator
+        ): Step {
+            require(features.size == FEATURES) { "Expected $FEATURES features, got ${features.size}" }
+            require(gcd.isFinite() && gcd > 0.0) { "Invalid sensitivity GCD: $gcd" }
+            check(!sessionClosed) { "Session for '$name' is closed" }
+            check(features.all(Float::isFinite)) { "Clone input contains a non-finite value" }
 
-    /**
-     * Whether the player would have swung on this tick, drawn from the attack head.
-     *
-     * Sampled rather than thresholded so click timing keeps its natural jitter: a player who
-     * clicks at roughly 11 CPS does not click on an exact cadence, and a threshold would turn a
-     * learned probability into precisely the kind of metronome the old clicker produces.
-     *
-     * [temperature] deliberately does not scale this, and does not scale the zero-movement heads
-     * either — it belongs to the aim alone. Widening the click distribution would not make the
-     * clone a looser version of the player, it would just make it swing at the wrong moments.
-     * The only thing it decides here is sample versus threshold.
-     */
-    private fun sampleAttack(temperature: Float, random: RandomGenerator): Boolean {
-        val probability = sigmoid(heads[H_ATTACK] + attackBias)
-        return if (temperature <= 0f) {
-            probability > 0.5f
-        } else {
-            random.nextFloat() < probability
+            val normalized = features.copyOf()
+            normalization.applyFeatures(normalized)
+            check(normalized.all(Float::isFinite)) { "Clone normalization produced a non-finite value" }
+
+            synchronized(this@CloneModel) {
+                check(!closed) { "Model '$name' is closed" }
+                model.getNDManager().newSubManager().use { scratch ->
+                    val input = scratch.create(normalized, Shape(1, 1, FEATURES.toLong()))
+                    val inputs = state?.let { NDList(input, it) } ?: NDList(input)
+                    val output = net.forward(parameterStore, inputs, false)
+                    output[0].toFloatArray().copyInto(heads)
+
+                    val nextState = output[1]
+                    nextState.detach()
+                    nextState.attach(stateManager)
+                    state?.close()
+                    state = nextState
+                }
+            }
+            check(heads.all(Float::isFinite)) { "Clone produced non-finite distribution heads" }
+
+            val movementState = sampleCategorical(H_MOVE_STATE, MOVE_STATES, 1f, temperature <= 0f, random)
+            var normalizedYaw = 0f
+            var normalizedPitch = 0f
+
+            if (movementState != 0) {
+                val component = sampleCategorical(
+                    H_MIX_LOGITS,
+                    K,
+                    max(temperature, MIN_TEMPERATURE),
+                    temperature <= 0f,
+                    random
+                )
+                val meanYaw = heads[H_MIX_MU_X + component]
+                val meanPitch = heads[H_MIX_MU_Y + component]
+
+                if (temperature <= 0f) {
+                    normalizedYaw = meanYaw
+                    normalizedPitch = meanPitch
+                } else {
+                    val sigmaYaw = exp(
+                        heads[H_MIX_LOG_SIGMA_X + component].coerceIn(LOG_SIGMA_MIN, LOG_SIGMA_MAX)
+                    ) * temperature
+                    val sigmaPitch = exp(
+                        heads[H_MIX_LOG_SIGMA_Y + component].coerceIn(LOG_SIGMA_MIN, LOG_SIGMA_MAX)
+                    ) * temperature
+                    val rho = tanh(heads[H_MIX_RHO + component])
+                        .coerceIn(-MAX_CORRELATION, MAX_CORRELATION)
+                    val z1 = random.nextGaussian().toFloat()
+                    val z2 = random.nextGaussian().toFloat()
+                    normalizedYaw = meanYaw + sigmaYaw * z1
+                    normalizedPitch = meanPitch + sigmaPitch *
+                        (rho * z1 + sqrt(1f - rho * rho) * z2)
+                }
+            }
+
+            val rawYaw = if (movementState == 1 || movementState == 3) {
+                normalization.denormalizeAction(normalizedYaw, 0)
+            } else {
+                0f
+            }
+            val rawPitch = if (movementState == 2 || movementState == 3) {
+                normalization.denormalizeAction(normalizedPitch, 1)
+            } else {
+                0f
+            }
+            // A still axis quantizes to zero on its own, so it needs no case of its own.
+            val yaw = quantize(rawYaw, 0, gcd)
+            val pitch = quantize(rawPitch, 1, gcd)
+
+            val attackYaw = if (yaw == 0f) 0f else normalization.normalizeAction(yaw, 0)
+            val attackPitch = if (pitch == 0f) 0f else normalization.normalizeAction(pitch, 1)
+            return Step(
+                yaw,
+                pitch,
+                sampleAttack(attackYaw, attackPitch, temperature, random),
+                rawYaw,
+                rawPitch
+            )
+        }
+
+        private fun quantize(value: Float, axis: Int, gcd: Double): Float {
+            check(value.isFinite()) { "Clone sampled a non-finite action" }
+            val limit = metadata.maxStep[axis] * MAX_STEP_TOLERANCE
+            val bounded = value.coerceIn(-limit, limit)
+            val counts = (bounded / gcd).roundToInt()
+            return (counts * gcd).toFloat()
+        }
+
+        private fun sampleAttack(
+            actionYaw: Float,
+            actionPitch: Float,
+            temperature: Float,
+            random: RandomGenerator
+        ): Boolean {
+            val coefficientYaw = heads[H_ATTACK_DX]
+                .coerceIn(-MAX_ATTACK_ACTION_COEFFICIENT, MAX_ATTACK_ACTION_COEFFICIENT)
+            val coefficientPitch = heads[H_ATTACK_DY]
+                .coerceIn(-MAX_ATTACK_ACTION_COEFFICIENT, MAX_ATTACK_ACTION_COEFFICIENT)
+            val probability = sigmoid(
+                heads[H_ATTACK] + coefficientYaw * actionYaw + coefficientPitch * actionPitch + attackBias
+            )
+            return if (temperature <= 0f) probability > 0.5f else random.nextFloat() < probability
+        }
+
+        private fun sampleCategorical(
+            offset: Int,
+            count: Int,
+            scale: Float,
+            deterministic: Boolean,
+            random: RandomGenerator
+        ): Int {
+            var maximum = Float.NEGATIVE_INFINITY
+            for (i in 0 until count) {
+                maximum = max(maximum, heads[offset + i] / scale)
+            }
+
+            var total = 0f
+            val weights = FloatArray(count)
+            for (i in 0 until count) {
+                val weight = exp(heads[offset + i] / scale - maximum)
+                weights[i] = weight
+                total += weight
+            }
+            check(total.isFinite() && total > 0f) { "Clone produced an invalid categorical distribution" }
+
+            if (deterministic) {
+                return weights.indices.maxBy { weights[it] }
+            }
+
+            var threshold = random.nextFloat() * total
+            for (i in weights.indices) {
+                threshold -= weights[i]
+                if (threshold <= 0f) {
+                    return i
+                }
+            }
+            return weights.lastIndex
+        }
+
+        @Synchronized
+        override fun close() {
+            if (sessionClosed) {
+                return
+            }
+            sessionClosed = true
+            state?.close()
+            state = null
+            stateManager.close()
         }
     }
 
-    /**
-     * The attack head's logit on each of [rowCount] raw feature rows in [rows], fed teacher-forced
-     * as one continuous run.
-     *
-     * Raw, without [ModelMetadata.attackBias]: the bias is fitted against exactly these numbers and
-     * added on top of them only at sampling time. Applying it here as well would make each
-     * calibration measure the previous one, and running `.clone recalibrate` twice would stack two
-     * corrections on a head that only ever needed one.
-     *
-     * [rows] is left as it was found, and so is the hidden state [step] carries, so measuring a
-     * model cannot disturb a rollout that is using it.
-     */
+    fun newSession(): Session {
+        check(!closed) { "Model '$name' is closed" }
+        return Session()
+    }
+
+    /** Raw attack logits over teacher-forced rows, conditioned on their paired actions. */
+    @Suppress("NestedBlockDepth")
     @Synchronized
-    fun attackLogits(rows: FloatArray, rowCount: Int): FloatArray {
+    fun attackLogits(rows: FloatArray, actions: FloatArray, rowCount: Int): FloatArray {
         require(rows.size >= rowCount * FEATURES) { "Expected $rowCount rows of $FEATURES features" }
+        require(actions.size >= rowCount * 2) { "Expected $rowCount action rows" }
         check(!closed) { "Model '$name' is closed" }
 
         val result = FloatArray(rowCount)
-
-        // The run is cut into chunks only to bound the size of one forward pass; the state is
-        // carried across the cuts, so the model sees an unbroken sequence either way.
         val carrier = model.getNDManager().newSubManager()
         var carried: NDArray? = null
 
@@ -187,95 +289,42 @@ class CloneModel private constructor(
                     val input = scratch.create(chunk, Shape(1, length.toLong(), FEATURES.toLong()))
                     val inputs = carried?.let { NDList(input, it) } ?: NDList(input)
                     val output = net.forward(parameterStore, inputs, false)
+                    val attackHeads = output[0]
+                        .get(NDIndex(":, :, $H_ATTACK:${H_ATTACK_DY + 1}"))
+                        .toFloatArray()
 
-                    output[0].get(NDIndex(":, :, $H_ATTACK")).toFloatArray().copyInto(result, start)
+                    for (t in 0 until length) {
+                        val actionIndex = (start + t) * 2
+                        val yaw = actions[actionIndex]
+                        val pitch = actions[actionIndex + 1]
+                        val normalizedYaw = if (yaw == 0f) 0f else normalization.normalizeAction(yaw, 0)
+                        val normalizedPitch = if (pitch == 0f) 0f else normalization.normalizeAction(pitch, 1)
+                        val head = t * 3
+                        result[start + t] = attackHeads[head] +
+                            attackHeads[head + 1].coerceIn(
+                                -MAX_ATTACK_ACTION_COEFFICIENT,
+                                MAX_ATTACK_ACTION_COEFFICIENT
+                            ) * normalizedYaw +
+                            attackHeads[head + 2].coerceIn(
+                                -MAX_ATTACK_ACTION_COEFFICIENT,
+                                MAX_ATTACK_ACTION_COEFFICIENT
+                            ) * normalizedPitch
+                    }
 
                     val nextState = output[1]
                     nextState.detach()
                     nextState.attach(carrier)
-
                     carried?.close()
                     carried = nextState
                 }
-
                 start += length
             }
         } finally {
             carried?.close()
             carrier.close()
         }
-
+        check(result.all(Float::isFinite)) { "Clone produced non-finite attack logits" }
         return result
-    }
-
-    /**
-     * Draws from the hurdle model: first decide whether the mouse moved at all, then which mixture
-     * component the move came from, then the move itself.
-     *
-     * [temperature] scales both the spread of the chosen component and the sharpness of the
-     * component choice, so 0 collapses to the single most likely behaviour and values above 1
-     * exaggerate the player's own variability.
-     */
-    private fun sample(
-        zeroIndex: Int,
-        axisOffset: Int,
-        axis: Int,
-        temperature: Float,
-        random: RandomGenerator
-    ): Float {
-        val zeroProbability = sigmoid(heads[zeroIndex])
-        if (temperature <= 0f) {
-            if (zeroProbability > 0.5f) {
-                return 0f
-            }
-        } else if (random.nextFloat() < zeroProbability) {
-            return 0f
-        }
-
-        val component = sampleComponent(axisOffset, temperature, random)
-        val mean = heads[axisOffset + K + component]
-
-        val value = if (temperature <= 0f) {
-            mean
-        } else {
-            val logSigma = heads[axisOffset + 2 * K + component]
-                .coerceIn(LOG_SIGMA_MIN, LOG_SIGMA_MAX)
-            mean + random.nextGaussian().toFloat() * exp(logSigma) * temperature
-        }
-
-        val degrees = normalization.denormalizeAction(value, axis)
-        val limit = metadata.maxStep[axis] * MAX_STEP_TOLERANCE
-        return degrees.coerceIn(-limit, limit)
-    }
-
-    private fun sampleComponent(axisOffset: Int, temperature: Float, random: RandomGenerator): Int {
-        val scale = max(temperature, MIN_TEMPERATURE)
-
-        var maximum = Float.NEGATIVE_INFINITY
-        for (k in 0 until K) {
-            maximum = max(maximum, heads[axisOffset + k] / scale)
-        }
-
-        var total = 0f
-        val weights = FloatArray(K)
-        for (k in 0 until K) {
-            val w = exp(heads[axisOffset + k] / scale - maximum)
-            weights[k] = w
-            total += w
-        }
-
-        if (temperature <= 0f) {
-            return weights.indices.maxBy { weights[it] }
-        }
-
-        var threshold = random.nextFloat() * total
-        for (k in 0 until K) {
-            threshold -= weights[k]
-            if (threshold <= 0f) {
-                return k
-            }
-        }
-        return K - 1
     }
 
     @Synchronized
@@ -284,23 +333,14 @@ class CloneModel private constructor(
             return
         }
         closed = true
-
-        state?.close()
-        state = null
-        stateManager.close()
         model.close()
     }
 
     companion object {
-        /**
-         * How far past the largest step ever recorded the model is allowed to go. A mixture tail
-         * is unbounded, and one absurd sample would be a harder tell than any amount of smoothing.
-         */
         private const val MAX_STEP_TOLERANCE = 1.1f
-
+        private const val MAX_CORRELATION = 0.95f
+        private const val MAX_ATTACK_ACTION_COEFFICIENT = 3f
         private const val MIN_TEMPERATURE = 1e-3f
-
-        /** Ticks per forward pass in [attackLogits]. A held-out split can run to six figures. */
         private const val LOGIT_CHUNK = 2048
 
         const val PARAMETER_PREFIX = "clone"
@@ -309,11 +349,6 @@ class CloneModel private constructor(
 
         fun isModelFolder(folder: File) = folder.isDirectory && ModelMetadata.load(folder) != null
 
-        /**
-         * Loads a model from its folder, or returns `null` if it holds no compatible metadata.
-         * Throws if the metadata is fine but the weights cannot be read, since that is a real
-         * failure rather than an older or foreign folder.
-         */
         fun load(folder: File): CloneModel? {
             val metadata = ModelMetadata.load(folder) ?: return null
             val net = CloneNet(metadata.hidden, metadata.layers)
