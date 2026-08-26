@@ -19,7 +19,7 @@
 
 package net.ccbluex.liquidbounce.utils.render.trajectory
 
-import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleFreeze
+import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleAirStuck
 import net.ccbluex.liquidbounce.render.WorldRenderEnvironment
 import net.ccbluex.liquidbounce.render.drawBox
 import net.ccbluex.liquidbounce.render.drawBoxSide
@@ -118,8 +118,8 @@ class TrajectoryInfoRenderer @Suppress("LongParameterList") constructor(
                 cos(yawRadians) * cos(pitchRadians).toDouble()
             ).withLength(trajectoryInfo.initialVelocity)
 
-            //In Freeze, this momentum is the residual value before freezing.
-            if (trajectoryInfo.copiesPlayerVelocity && !ModuleFreeze.running) {
+            //While AirStuck is active, this momentum is the residual value before freezing.
+            if (trajectoryInfo.copiesPlayerVelocity && !ModuleAirStuck.running) {
                 velocity = velocity.add(
                     owner.deltaMovement.x,
                     if (owner.onGround()) 0.0 else owner.deltaMovement.y,

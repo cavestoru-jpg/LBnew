@@ -30,7 +30,7 @@ import net.ccbluex.liquidbounce.event.waitTicks
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.KillAuraRequirements
-import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleFreeze
+import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleAirStuck
 import net.ccbluex.liquidbounce.features.module.modules.player.ModuleBlink
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug.debugParameter
 import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.ModuleScaffold
@@ -112,7 +112,7 @@ object ModuleAutoRod : ClientModule("AutoRod", ModuleCategories.COMBAT) {
             && player.mainHandItem.item !in holdingItemsForIgnore
             && !ModuleBlink.running
             && !ModuleScaffold.running
-            && !ModuleFreeze.running
+            && !ModuleAirStuck.running
             && maxEnemiesNearby == 0 || targetTracker.countTargets() <= maxEnemiesNearby
 
     private var fishingBobberEntity by computedOn<GameTickEvent, FishingHook?>(

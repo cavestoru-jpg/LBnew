@@ -24,7 +24,7 @@ import net.ccbluex.liquidbounce.event.events.MovementInputEvent
 import net.ccbluex.liquidbounce.event.events.RotationUpdateEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.event.repeated
-import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleFreeze
+import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleAirStuck
 import net.ccbluex.liquidbounce.features.module.modules.player.nofall.ModuleNoFall
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
 import net.ccbluex.liquidbounce.utils.aiming.RotationsValueGroup
@@ -87,7 +87,7 @@ internal object NoFallMLG : NoFallMode("MLG") {
     const val SCAFFOLDING_SNEAKING_TICKS = 3
 
     override val running: Boolean
-        get() = super.running && !ModuleFreeze.running
+        get() = super.running && !ModuleAirStuck.running
 
     override fun disable() {
         SilentHotbar.resetSlot(this)

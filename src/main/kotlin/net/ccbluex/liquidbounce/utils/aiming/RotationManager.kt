@@ -30,7 +30,7 @@ import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.blink.BlinkManager
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.modules.combat.backtrack.ModuleBacktrack
-import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleFreeze
+import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleAirStuck
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.aiming.features.MovementCorrection
 import net.ccbluex.liquidbounce.utils.aiming.utils.RotationUtil.angleDifference
@@ -106,7 +106,7 @@ object RotationManager : EventListener {
         get() = BlinkManager.isLagging || ModuleBacktrack.isLagging()
 
     private val freezing
-        get() = ModuleFreeze.running
+        get() = ModuleAirStuck.running
 
     val serverRotation: Rotation
         get() = if (fakeLagging || freezing) theoreticalServerRotation else actualServerRotation
