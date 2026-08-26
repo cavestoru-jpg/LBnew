@@ -20,31 +20,40 @@ package net.ccbluex.liquidbounce.utils.combat.autoanchor
 
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
 import net.ccbluex.liquidbounce.utils.client.mc
-import net.minecraft.util.Mth
 import kotlin.math.abs
 
 /**
- * Port of echo's `RotationConvergenceTracker`: tracks the per-tick yaw/pitch delta
- * from the previous tick for the Grim DuplicateRotPlace bypass -- the check gates
- * on `deltaX > 2`, so as long as we only fire interactions on a tick where last
- * tick's delta was small (or non-duplicating while falling), we never trip it.
+ * Gate for Grim's `DuplicateRotPlace` check (experimental), matched against its SOURCE rather than
+ * ported blind: the echo original (and this class before 2026-08-26) keyed on the PITCH delta, but
+ * the check actually compares YAW only:
  *
- * LB routes every outgoing rotation through [RotationManager.serverRotation]
- * (silent or not) -- that is exactly what Grim sees, so only that rotation needs
- * tracking (echo tracks the visible and silent rotations separately).
+ * ```
+ * // DuplicateRotPlace.onPostFlyingBlockPlace; deltaX = |player.yaw - player.lastYaw| (raw)
+ * if (deltaX > 2) {
+ *     if (Math.abs(deltaX - lastPlacedDeltaX) < 0.0001) flag(); else reward();
+ * } else reward();
+ * ```
+ *
+ * `lastPlacedDeltaX` carries across PLACEMENTS (however many ticks apart), and the delta consumed
+ * at a placement is that of the flying packet PRECEDING the place packet — which is exactly what
+ * a tick-head [update] samples. An interaction is therefore safe when last tick's yaw delta stayed
+ * under the 2-degree gate (Grim's reward branch), or when it does not numerically repeat the delta
+ * the previous interaction went out with.
+ *
+ * LB routes every outgoing rotation through [RotationManager.serverRotation] (silent or not) --
+ * that is exactly what Grim sees, so only that rotation needs tracking. The delta is the RAW
+ * difference of sent yaws, no wrapping, mirroring Grim's `player.yaw - player.lastYaw`.
  */
 class RotationConvergenceTracker {
     private var prevYaw = 0f
-    private var prevPitch = 0f
     private var lastDeltaYaw = Float.MAX_VALUE
-    private var lastDeltaPitch = Float.MAX_VALUE
-    private var lastInteractionPitchDelta = 0f
+    private var lastInteractionYawDelta = 0f
     private var primed = false
-    private var hasInteractionPitchDelta = false
+    private var hasInteractionYawDelta = false
 
     fun reset() {
         primed = false
-        hasInteractionPitchDelta = false
+        hasInteractionYawDelta = false
     }
 
     /** Must run at tick HEAD, before this tick's rotation is applied/sent. */
@@ -55,34 +64,31 @@ class RotationConvergenceTracker {
         }
 
         val current = RotationManager.serverRotation
-        if (primed) {
-            lastDeltaYaw = abs(Mth.wrapDegrees(current.yaw - prevYaw))
-            lastDeltaPitch = abs(current.pitch - prevPitch)
-        } else {
-            // First sample of the session: no delta yet, force "not settled".
-            lastDeltaYaw = Float.MAX_VALUE
-            lastDeltaPitch = Float.MAX_VALUE
-        }
+        // First sample of the session has no delta yet -- force "not settled".
+        lastDeltaYaw = if (primed) abs(current.yaw - prevYaw) else Float.MAX_VALUE
         prevYaw = current.yaw
-        prevPitch = current.pitch
         primed = true
     }
 
     /**
-     * Grim's DuplicateRotPlace check keys off pitch delta only. A stable low pitch
-     * delta is always fine; while falling the required pitch keeps changing, which
-     * is allowed as long as it is not duplicating the previous interaction's
-     * pitch delta.
+     * True when an interaction sent this tick cannot trip DuplicateRotPlace. [threshold] must stay
+     * below Grim's 2-degree gate (both callers use 1.7).
      */
     fun isDuplicateRotPlaceSafe(threshold: Float): Boolean {
         if (!primed) return false
-        if (lastDeltaPitch < threshold) return true
-        return !hasInteractionPitchDelta || abs(lastDeltaPitch - lastInteractionPitchDelta) >= 0.001f
+        if (lastDeltaYaw < threshold) return true
+        // Above the gate: safe only while the delta does not duplicate the previous interaction's.
+        // Grim flags at < 0.0001; demand a 10x margin.
+        return !hasInteractionYawDelta || abs(lastDeltaYaw - lastInteractionYawDelta) >= DUPLICATE_EPSILON
     }
 
     fun markInteraction() {
         if (!primed) return
-        lastInteractionPitchDelta = lastDeltaPitch
-        hasInteractionPitchDelta = true
+        lastInteractionYawDelta = lastDeltaYaw
+        hasInteractionYawDelta = true
+    }
+
+    private companion object {
+        private const val DUPLICATE_EPSILON = 0.001f
     }
 }

@@ -28,6 +28,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.AnchorRotationsVa
 import net.ccbluex.liquidbounce.features.module.modules.combat.AnchorRotationsValueGroup.AnchorRotationTiming.NORMAL
 import net.ccbluex.liquidbounce.features.module.modules.combat.AnchorRotationsValueGroup.AnchorRotationTiming.ON_TICK
 import net.ccbluex.liquidbounce.features.module.modules.combat.AnchorRotationsValueGroup.AnchorRotationTiming.SNAP
+import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura
 import net.ccbluex.liquidbounce.render.drawBox
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.renderEnvironmentForWorld
@@ -36,12 +37,14 @@ import net.ccbluex.liquidbounce.utils.aiming.RotationManager
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.combat.autoanchor.AnchorAimSearch
 import net.ccbluex.liquidbounce.utils.combat.autoanchor.RotationConvergenceTracker
+import net.ccbluex.liquidbounce.utils.client.SilentHotbar
 import net.ccbluex.liquidbounce.utils.client.chat
 import net.ccbluex.liquidbounce.utils.combat.shouldBeAttacked
 import net.ccbluex.liquidbounce.utils.entity.getDamageFromExplosion
 import net.ccbluex.liquidbounce.utils.inventory.Slots
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.ccbluex.liquidbounce.utils.world.respawnAnchorWorks
+import net.minecraft.client.multiplayer.ClientLevel
 import net.minecraft.core.BlockPos
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket
 import net.minecraft.world.InteractionHand
@@ -117,6 +120,12 @@ import kotlin.math.min
  *   (see [swapTo]).
  * - *DuplicateRotPlace* — gated through the shared [RotationConvergenceTracker].
  * - *FarPlace* — the clicked box is clamped to `blockInteractionRange`.
+ * - *MultiActionsF / MultiActionsE* — a block click and an entity attack in one tick window flag
+ *   whichever comes second, so the module fully yields to KillAura while it holds a target; and
+ *   nothing is ever sent while an item is in use (the swing would flag, and no vanilla client
+ *   clicks blocks mid-use anyway).
+ * - *SilentHotbar* — while another module enforces a silent slot the carried-item announcement
+ *   would not carry ours, so the module stands down entirely.
  *
  * The detonation swap is normally free: the slot restored after charging IS the slot the anchor is
  * detonated with, so a full cycle costs one SetCarriedItem per direction and nothing extra — and
@@ -126,8 +135,11 @@ import kotlin.math.min
  * APPEAR, within [maxAge]. The ledger is a per-tick rebuild of the scan volume: a position can only
  * be stamped fresh when it sat inside the PREVIOUS tick's volume *without* an anchor on it, so
  * walking up to an anchor that was already standing there never looks like a placement, and a
- * re-placement on a spot whose anchor just blew up does. Freshness gates only the ACQUISITION —
- * once a glowstone has been spent ([committedAnchor]) the cycle always finishes.
+ * re-placement on a spot whose anchor just blew up does. The scan keeps running on paused ticks
+ * (a mid-pause placement ages from its real tick, not from the end of the pause) and the ledger
+ * is dropped wholesale on a world change (same coordinates, different dimension). Freshness gates
+ * only the ACQUISITION — once a glowstone has been spent ([committedAnchor]) the cycle always
+ * finishes; the commitment survives pauses and ends only when the anchor block is gone.
  */
 @Suppress("TooManyFunctions", "MagicNumber", "ReturnCount")
 object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.COMBAT) {
@@ -192,7 +204,6 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
     // ── Pauses ───────────────────────────────────────────────────────────────
 
     private object Pause : ToggleableValueGroup(this, "Pause", true) {
-        val onEat by boolean("OnEat", true)
         val onMine by boolean("OnMine", true)
 
         /** Pause below this total health (health + absorption); 0 disables the check. */
@@ -276,6 +287,7 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
     private val anchorFirstSeen = HashMap<Long, Long>()
     private var previousScanCenter: BlockPos? = null
     private var previousScanRadius = 0
+    private var previousScanWorld: ClientLevel? = null
 
     /**
      * Anchor we already spent a glowstone on. Freshness gates ACQUIRING a target, never finishing
@@ -286,6 +298,7 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
     override fun onEnabled() {
         rotationTracker.reset()
         resetSequence()
+        committedAnchor = null
         clock = 0
         nextActionTick = Int.MIN_VALUE
         lastSwapTick = Int.MIN_VALUE
@@ -294,6 +307,7 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         anchorFirstSeen.clear()
         previousScanCenter = null
         previousScanRadius = 0
+        previousScanWorld = null
         super.onEnabled()
     }
 
@@ -311,7 +325,9 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         slotBeforeCharge = -1
         anchorFirstSeen.clear()
         previousScanCenter = null
+        previousScanWorld = null
         resetSequence()
+        committedAnchor = null
         super.onDisabled()
     }
 
@@ -324,8 +340,20 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         // Must sample at tick HEAD, before this tick's rotation is applied and sent.
         rotationTracker.update()
 
+        // A committed anchor whose block is gone (detonated by us or anyone else, or broken) is
+        // finished business — without this the commitment could dangle forever and exempt a
+        // future, unrelated anchor on the same spot from the freshness gate.
+        committedAnchor?.let { pos ->
+            if (world.getBlockState(pos).block !== Blocks.RESPAWN_ANCHOR) {
+                committedAnchor = null
+            }
+        }
+
         val runnable = canRun()
-        val anchor = if (runnable) findBestAnchor() else null
+        // The scan runs on paused ticks too: the freshness ledger keeps stamping first-seen
+        // times while we cannot act, so an anchor placed mid-pause ages from its real placement
+        // tick instead of from the end of the pause.
+        val anchor = findBestAnchor(score = runnable)
         if (anchor == null) {
             debug(if (runnable) "no usable anchor (${anchorsInRange()} in range)" else "paused: canRun() false")
             releaseSequence()
@@ -428,6 +456,9 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
      * reads `[swap]`, `[swap, use]` or `[use]` and never `[use, swap]` (Grim PacketOrderE).
      */
     private fun flushRestoreIfOwed() {
+        // Never yank the hotbar mid item-use: a slot change cancels the player's own eat/drink.
+        // The restore just stays owed until the use ends.
+        if (player.isUsingItem) return
         pendingSwapBack?.let(::swapTo)
     }
 
@@ -446,6 +477,15 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
             return
         }
 
+        // Grim DuplicateRotPlace: never interact when the last look packet's yaw delta repeats the
+        // delta the previous interaction went out with. Checked BEFORE the OnTick spoof — the old
+        // order could leave a spoofed flying on the wire with no interaction and no restore behind
+        // it (the gate samples tick-head deltas, so it never depends on the spoof).
+        if (!rotationTracker.isDuplicateRotPlaceSafe(ROTATION_SETTLE_THRESHOLD)) {
+            debug("waiting for the rotation to settle (DuplicateRotPlace gate)")
+            return
+        }
+
         // OnTick: put the aim on the wire right now, so the gate below sees it. This is the extra
         // flying vanilla never sends — the mode's documented cost.
         val spoofed = rotations.rotationTiming == ON_TICK && spoofAimOnWire(anchor)
@@ -455,13 +495,6 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         val hitResult = readyHit(anchor) ?: run {
             debug("raytrace: server rotation does not hit the anchor yet")
             if (spoofed) restoreRotationOnWire()
-            return
-        }
-
-        // Grim DuplicateRotPlace: never interact on a tick whose rotation delta repeats the
-        // previous interaction's delta.
-        if (!rotationTracker.isDuplicateRotPlaceSafe(ROTATION_SETTLE_THRESHOLD)) {
-            debug("waiting for the rotation to settle (DuplicateRotPlace gate)")
             return
         }
 
@@ -494,7 +527,9 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         }
 
         if (slotBeforeCharge == -1) {
-            slotBeforeCharge = player.inventory.selectedSlot
+            // An owed restore from an aborted cycle IS the player's real slot — the current
+            // selection would be whatever that cycle left in hand (usually the glowstone slot).
+            slotBeforeCharge = pendingSwapBack ?: player.inventory.selectedSlot
         }
         if (!swapTo(glowstoneSlot) || player.mainHandItem.item !== Items.GLOWSTONE) {
             debug("swap to glowstone slot $glowstoneSlot blocked (one swap per tick)")
@@ -510,6 +545,7 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
     /** Detonation step: click the charged anchor with anything that is not respawn fuel. */
     private fun detonateAnchor(hitResult: BlockHitResult) {
         val slot = findDetonationSlot() ?: run {
+            debug("no non-fuel detonation slot in the hotbar")
             releaseSequence()
             return
         }
@@ -522,12 +558,15 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
 
         if (interactWithAnchor(hitResult)) {
             // Usually the detonation swap IS the restore. It is not when the pre-charge slot held
-            // glowstone or a block item, so owe the restore for a later tick's post-move slot.
+            // glowstone or a block item, so owe the restore for a later tick's head-of-tick flush.
             val owed = slotBeforeCharge
             if (owed in 0..8 && owed != slot) {
                 pendingSwapBack = owed
             }
             slotBeforeCharge = -1
+            // The detonation click ends the commitment (the block-gone validation would catch it
+            // next tick anyway; this just keeps the state exact).
+            committedAnchor = null
             resetSequence()
         }
     }
@@ -591,7 +630,9 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         return count
     }
 
-    private fun findBestAnchor(): BlockPos? {
+    private fun findBestAnchor(score: Boolean): BlockPos? {
+        resetLedgerIfWorldChanged()
+
         val eyePos = player.eyePosition
         val maxDist = min(range.toDouble(), player.blockInteractionRange() - 0.05)
         val maxDistSq = maxDist * maxDist
@@ -608,30 +649,27 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         var best: BlockPos? = null
         var bestDamage = Float.NEGATIVE_INFINITY
 
-        for (x in -r..r) {
-            for (y in -r..r) {
-                for (z in -r..r) {
-                    val pos = center.offset(x, y, z)
-                    val state = world.getBlockState(pos)
-                    if (state.block !== Blocks.RESPAWN_ANCHOR) continue
+        // betweenClosed reuses one MutableBlockPos — every escaping use needs immutable().
+        for (pos in BlockPos.betweenClosed(center.offset(-r, -r, -r), center.offset(r, r, r))) {
+            val state = world.getBlockState(pos)
+            if (state.block !== Blocks.RESPAWN_ANCHOR) continue
 
-                    val firstSeen = firstSeenStamp(pos, now)
-                    seenThisTick[pos.asLong()] = firstSeen
+            val firstSeen = firstSeenStamp(pos, now)
+            seenThisTick[pos.asLong()] = firstSeen
 
-                    val damage = scoreAnchor(
-                        pos = pos,
-                        state = state,
-                        eyePos = eyePos,
-                        maxDistSq = maxDistSq,
-                        canCharge = canCharge,
-                        firstSeen = firstSeen,
-                        now = now
-                    )
-                    if (damage != null && damage > bestDamage) {
-                        bestDamage = damage
-                        best = pos
-                    }
-                }
+            if (!score) continue
+            val damage = scoreAnchor(
+                pos = pos,
+                state = state,
+                eyePos = eyePos,
+                maxDistSq = maxDistSq,
+                canCharge = canCharge,
+                firstSeen = firstSeen,
+                now = now
+            ) ?: continue
+            if (damage > bestDamage) {
+                bestDamage = damage
+                best = pos.immutable()
             }
         }
 
@@ -641,6 +679,18 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         previousScanRadius = r
 
         return best
+    }
+
+    /**
+     * A dimension change reuses coordinates: a stamp or scan volume carried across worlds would
+     * let an anchor that was always standing in the OTHER world pass as freshly placed.
+     */
+    private fun resetLedgerIfWorldChanged() {
+        if (previousScanWorld !== world) {
+            anchorFirstSeen.clear()
+            previousScanCenter = null
+            previousScanWorld = world
+        }
     }
 
     /**
@@ -682,6 +732,10 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
 
         // An empty anchor is only worth it when we can actually charge it.
         if (state.getValue(RespawnAnchorBlock.CHARGE) <= 0 && !canCharge) return null
+
+        // An anchor no ray from the eye can land on cannot be clicked; letting it win the ranking
+        // would park the aim on it while the raytrace gate skips forever, ignoring usable anchors.
+        if (AnchorAimSearch.findClearAimPointOrNull(pos, 1.0f) == null) return null
 
         return evaluateAnchor(pos)
     }
@@ -869,6 +923,10 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         if (mc.player == null || mc.level == null) return false
         // No vanilla client interacts with a screen open.
         if (mc.screen != null) return false
+        // No vanilla client clicks a block mid item-use either, and Grim MultiActionsE flags the
+        // swing outright while an item is in use (an offhand use bypasses even its slot
+        // comparison). A hard gate, not a Pause option — packet-pattern rule, not a preference.
+        if (player.isUsingItem) return false
         // `ServerPlayerGameMode.useItemOn` skips the block interaction entirely while sneaking with
         // a non-empty hand and falls through to `stack.useOn` — neither the charge nor the
         // detonation would land, so acting here would only put dead packets on the wire.
@@ -879,22 +937,34 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         }
         // Grim MultiActionsG: actions from a vehicle.
         if (player.vehicle != null) return false
+        // Grim MultiActionsF: a block click and an entity attack inside one tick window flag
+        // whichever arrives second. KillAura acts on the same tick head, so yield fully while it
+        // holds a live target (the same rule the crystal module follows).
+        if (ModuleKillAura.running && ModuleKillAura.targetTracker.target != null) return false
+        // Another module is enforcing a silent hotbar slot: MixinMultiPlayerGameMode makes every
+        // carried-item announcement report THAT slot, so our real-slot swap would never reach the
+        // wire and the server would resolve the click with an item we never chose. Stand down.
+        if (SilentHotbar.isSlotModified()) return false
         // Where the anchor works it sets spawn instead of exploding — nothing to optimize.
         if (world.respawnAnchorWorks) return false
 
         if (!Pause.enabled) return true
-        if (Pause.onEat && player.isUsingItem) return false
         if (Pause.onMine && interaction.isDestroying) return false
         return Pause.health <= 0.0f || totalHealth(player) >= Pause.health
     }
 
     // ── Sequence bookkeeping ─────────────────────────────────────────────────
 
+    /**
+     * Drops the acquisition state. [committedAnchor] deliberately survives: the commitment to
+     * finish a charged anchor must outlive transient pauses (a screen, a sneak, KillAura engaging)
+     * or a short [maxAge] strands charged anchors. It ends only with the detonation click, with
+     * the anchor block disappearing, or on toggle.
+     */
     private fun resetSequence() {
         activeAnchor = null
         aimAnchor = null
         aimPoint = null
-        committedAnchor = null
     }
 
     /**

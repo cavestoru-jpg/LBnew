@@ -121,8 +121,13 @@ object AnchorRotationsValueGroup : RotationsValueGroup(ModuleAnchorOptimizer) {
          * interaction and a second one restores the real rotation right after.
          *
          * This is the ONLY mode here that emits packets vanilla would not: three flying packets in
-         * a tick where vanilla sends one. It is fast and it defeats every rotation check by
-         * construction, but the extra flyings are themselves a signature. Not Grim-safe.
+         * a tick where vanilla sends one. On modern Grim that is not a mere signature but an
+         * instant detection — since 1.21.2 every flying pairs with CLIENT_TICK_END and TickTimer
+         * (NOT experimental, setback on the first violation) counts flyings per tick, flagging
+         * twice per use. The 1.17 duplicate-position exemption that once made extra flyings cheap
+         * is hard-disabled for 1.21+ clients, so Timer additionally books +100 ms of balance per
+         * use, and BadPacketsV / PacketOrderO (experimental) flag the unchanged-position packets
+         * on top. Kept only for anticheats that do not track flying cadence. Not Grim-safe.
          */
         ON_TICK("OnTick"),
 

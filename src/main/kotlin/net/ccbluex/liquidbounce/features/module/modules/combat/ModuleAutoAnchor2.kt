@@ -706,9 +706,9 @@ object ModuleAutoAnchor2 : ClientModule("AutoAnchor2", ModuleCategories.COMBAT) 
     }
 
     private fun isReadyToPlace(placementHit: AnchorPlacementHit): Boolean {
-        // Grim's DuplicateRotPlace compares pitch delta against the previous
-        // place packet. Falling changes the needed pitch every tick, so allow
-        // those non-duplicate deltas instead of waiting until we land.
+        // Grim's DuplicateRotPlace compares the YAW delta of the flying before
+        // this place against the one before the previous place (flags only
+        // above 2 deg when they repeat within 1e-4) - see the tracker's KDoc.
         if (!rotationTracker.isDuplicateRotPlaceSafe(ROTATION_SETTLE_THRESHOLD)) return false
 
         val serverRotation = RotationManager.serverRotation

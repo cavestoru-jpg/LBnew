@@ -41,9 +41,13 @@ import java.util.concurrent.ThreadLocalRandom
 object AnchorAimSearch {
 
     /** Find an aim point on [anchorPos] that raycasts cleanly from the player's eye. */
-    fun findClearAimPoint(anchorPos: BlockPos, partialTick: Float): Vec3 {
-        val player = mc.player ?: return Vec3.atCenterOf(anchorPos)
-        if (mc.level == null) return Vec3.atCenterOf(anchorPos)
+    fun findClearAimPoint(anchorPos: BlockPos, partialTick: Float): Vec3 =
+        findClearAimPointOrNull(anchorPos, partialTick) ?: Vec3.atCenterOf(anchorPos)
+
+    /** [findClearAimPoint], but null when no sample point on any visible face raycasts cleanly. */
+    fun findClearAimPointOrNull(anchorPos: BlockPos, partialTick: Float): Vec3? {
+        val player = mc.player ?: return null
+        if (mc.level == null) return null
 
         val eye = player.getEyePosition(partialTick)
         val anchorCenter = Vec3.atCenterOf(anchorPos)
@@ -57,7 +61,7 @@ object AnchorAimSearch {
             val candidate = searchFace(eye, anchorPos, anchorCenter, faceDir)
             if (candidate != null) return candidate
         }
-        return anchorCenter
+        return null
     }
 
     /** True if [aimPoint] raycasts from [eye] and lands on [anchorPos] (not an adjacent block). */
