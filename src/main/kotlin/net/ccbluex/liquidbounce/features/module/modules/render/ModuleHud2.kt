@@ -43,6 +43,7 @@ import net.ccbluex.liquidbounce.features.module.modules.player.ModuleItemBind
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.gui.ItemImageAtlas
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
+import net.ccbluex.liquidbounce.utils.entity.getActualHealth
 import net.ccbluex.liquidbounce.utils.entity.rotation
 import net.ccbluex.liquidbounce.utils.combat.intel.TargetIntel
 import net.ccbluex.liquidbounce.utils.combat.intel.TargetIntel.nametagHealth
@@ -59,14 +60,17 @@ import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.entity.player.Player
 import net.minecraft.world.item.Item
 import net.minecraft.world.item.ItemStack
-import java.awt.RenderingHints
 import java.awt.image.BufferedImage
 import org.joml.Matrix3x2f
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
+import java.util.Locale
 import kotlin.math.ceil
 import kotlin.math.cos
+import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.random.Random
 
 /**
  * Hud2 module
@@ -82,6 +86,7 @@ import kotlin.math.sin
  * client's shared render utilities. The region-limited background blur is provided by
  * [WatermarkGlass].
  */
+@Suppress("LargeClass")
 object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
 
     private const val CORNER_SEGMENTS = 10
@@ -273,6 +278,7 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
 
     override fun onEnabled() {
         enabledAt = System.currentTimeMillis()
+        TargetHud.resetPresence()
         super.onEnabled()
     }
 
@@ -643,6 +649,7 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
     // TargetHud element
     // =============================================================================================
 
+    @Suppress("LargeClass", "TooManyFunctions")
     private object TargetHud : ToggleableValueGroup(this, "TargetHud", true) {
 
         private const val PAD_X = 7f
@@ -650,10 +657,25 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
         private const val GAP = 6f
         private const val BAR_HEIGHT = 7f
 
+        private val mode by enumChoice("Mode", Mode.GLASS)
+
         private var offsetX by float("OffsetX", 60f, -2000f..2000f)
         private var offsetY by float("OffsetY", 20f, -2000f..2000f)
         private val scale by float("Scale", 1f, 0.5f..3f)
         private val itemScale by float("ItemScale", 1f, 0.5f..3f)
+
+        /**
+         * [GLASS] — the module's own glass card. [DIMASIK] — a 1:1 port of the DimasikSRC target
+         * panel, laid out in native screen pixels the way the original element space works.
+         * [RING] — the same native-pixel space, but the health lives in a ring on the right and
+         * the equipment row moves inside the card.
+         */
+        @Suppress("unused")
+        enum class Mode(override val tag: String) : Tagged {
+            GLASS("Glass"),
+            DIMASIK("Dimasik"),
+            RING("Ring"),
+        }
 
         val bounds = PanelBounds()
 
@@ -668,6 +690,7 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
         }
 
         /** Snapshot of the rendered target — real or fake (preview). */
+        @Suppress("LongParameterList")
         private class TargetInfo(
             val name: String,
             val health: Float,
@@ -677,17 +700,49 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
             val armor: List<ItemStack>,
             val mainHand: ItemStack,
             val offHand: ItemStack,
+            /** Health without absorption and the unscaled max — the Dimasik bars read these. */
+            val baseHealth: Float = health,
+            val baseMaxHealth: Float = maxHealth,
+            val absorption: Float = 0f,
+            val hurtTime: Int = 0,
         ) {
             val pct: Float get() = (health / maxHealth.coerceAtLeast(1f)).coerceIn(0f, 1f)
             val items: List<ItemStack> get() = armor + listOf(mainHand, offHand)
+
+            val healthPct: Float get() = (baseHealth / baseMaxHealth.coerceAtLeast(1f)).coerceIn(0f, 1f)
+            val absorptionPct: Float get() = (absorption / baseMaxHealth.coerceAtLeast(1f)).coerceIn(0f, 1f)
+
+            /** Equipment in the original's order: helmet → boots, then main and off hand. */
+            val dimasikItems: List<ItemStack>
+                get() = (armor + listOf(mainHand, offHand)).filter { !it.isEmpty }
         }
 
         // Smoothly animated displayed health (+ a slower "damage ghost" trail) + appear state
         private var displayedPct = 1f
         private var ghostPct = 1f
+
+        // Dimasik / Ring modes: their own damped health / absorption follow
+        private var dimHealthPct = 1f
+        private var dimAbsorptionPct = 0f
+        private var ringPct = 1f
         private var lastFrameNs = 0L
         private var currentKey = ""
-        private var shownSince = 0L
+
+        /**
+         * 0..1 presence of the whole element, walked at [APPEAR_MS] in both directions: the panel
+         * fades and scales in when a target shows up and, just as importantly, plays the same thing
+         * backwards from the last snapshot once the target is gone, instead of blinking out.
+         */
+        private var visibility = 0f
+        private var lastInfo: TargetInfo? = null
+
+        /** Forgets the last target so the panel animates in again after a toggle. */
+        fun resetPresence() {
+            visibility = 0f
+            lastInfo = null
+            currentKey = ""
+            ringParticles.clear()
+        }
 
         // Hit reaction (head shake + red flash) — triggered only by OUR attacks on the target
         private const val DAMAGE_FX_MS = 700f
@@ -700,22 +755,54 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
                 return@handler
             }
 
+            val dt = frameDelta()
+
             // Only real targets; while a screen is open the player's own (real) data is shown,
             // so the panel can still be dragged around from the inventory
-            val info = currentTarget()
-                ?: (if (editMode()) selfInfo() else null)
-                ?: run {
+            val live = currentTarget() ?: if (editMode()) selfInfo() else null
+
+            // Per-target state: reset the bars and the burst pool on target change
+            if (live != null && live.name != currentKey) {
+                currentKey = live.name
+                displayedPct = live.pct
+                ghostPct = live.pct
+                dimHealthPct = live.healthPct
+                dimAbsorptionPct = live.absorptionPct
+                ringPct = live.pct
+                lastHurtTime = live.hurtTime
+                ringParticles.clear()
+            }
+
+            // Walk the presence towards 1 while there is a target and back to 0 once there is not;
+            // the last snapshot stays on screen for exactly as long as the fade out takes
+            val walk = dt / (APPEAR_MS / 1000f)
+            if (live != null) {
+                lastInfo = live
+                visibility = (visibility + walk).coerceAtMost(1f)
+            } else {
+                visibility = (visibility - walk).coerceAtLeast(0f)
+                if (visibility <= 0.001f) {
+                    lastInfo = null
                     currentKey = ""
-                    shownSince = 0L
+                    ringParticles.clear()
+                    return@handler
+                }
+            }
+
+            val info = lastInfo ?: return@handler
+
+            when (mode) {
+                Mode.DIMASIK -> {
+                    renderDimasik(event, info, dt)
                     return@handler
                 }
 
-            // Per-target state: reset the bar + replay the appear animation on target change
-            if (info.name != currentKey) {
-                currentKey = info.name
-                displayedPct = info.pct
-                ghostPct = info.pct
-                shownSince = System.currentTimeMillis()
+                Mode.RING -> {
+                    renderRing(event, info, dt)
+                    return@handler
+                }
+
+                Mode.GLASS -> Unit
             }
 
             // Hit reaction: only when OUR attack landed on the displayed target
@@ -731,9 +818,6 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
 
             // Health bar interpolation (frame-time based); the ghost trail lags behind on damage
             // and snaps up on healing — a classic fighting-game delayed bar.
-            val nowNs = System.nanoTime()
-            val dt = if (lastFrameNs == 0L) 0f else ((nowNs - lastFrameNs) / 1_000_000_000.0).toFloat()
-            lastFrameNs = nowNs
             displayedPct += (info.pct - displayedPct) * (dt * 10f).coerceIn(0f, 1f)
             ghostPct = if (displayedPct > ghostPct) {
                 displayedPct
@@ -776,7 +860,7 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
             val height = PAD_Y * 2f + topBlockHeight
             val rowY = height + 2f
 
-            val appear = appearProgress(shownSince)
+            val appear = visibility
             val alphaF = fadeAlpha(appear)
             val pop = 0.96f + 0.04f * easeOutBack(appear)
 
@@ -868,6 +952,10 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
                     .map { target.getItemBySlot(it) },
                 mainHand = target.getItemBySlot(EquipmentSlot.MAINHAND),
                 offHand = target.getItemBySlot(EquipmentSlot.OFFHAND),
+                baseHealth = target.getActualHealth(),
+                baseMaxHealth = target.maxHealth,
+                absorption = target.absorptionAmount,
+                hurtTime = target.hurtTime,
             )
         }
 
@@ -884,12 +972,18 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
                     .map { self.getItemBySlot(it) },
                 mainHand = self.getItemBySlot(EquipmentSlot.MAINHAND),
                 offHand = self.getItemBySlot(EquipmentSlot.OFFHAND),
+                baseHealth = self.health,
+                baseMaxHealth = self.maxHealth,
+                absorption = self.absorptionAmount,
+                hurtTime = self.hurtTime,
             )
         }
 
         /**
          * The target's face + hat from their skin as AA rounded contour fills; placeholder
-         * otherwise. [flash] (0..1) overlays a red tint — the hit feedback.
+         * otherwise. [flash] (0..1) overlays a red tint — the hit feedback. [cornerRadius],
+         * [hat] and [tint] let the Dimasik layout draw the same head its own way: a bigger
+         * corner radius, no hat layer and the hurt-time tint multiplied into the face.
          */
         @Suppress("LongParameterList")
         private fun submitHead(
@@ -901,14 +995,17 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
             density: Float,
             alphaF: Float,
             flash: Float = 0f,
+            cornerRadius: Float = 3f,
+            hat: Boolean = true,
+            tintColor: Int = -1,
         ) {
-            val r = 3f.coerceAtMost(size * 0.5f)
+            val r = cornerRadius.coerceAtMost(size * 0.5f)
             val feather = (1f / density.coerceAtLeast(0.01f)).coerceIn(0.2f, 1.5f)
             val contour = buildContour(x, y, x + size, y + size, r, 0f)
             val contourFeather = buildContour(x, y, x + size, y + size, r, feather)
             val centerX = x + size * 0.5f
             val centerY = y + size * 0.5f
-            val tint = scaleAlpha(-1, alphaF)
+            val tint = scaleAlpha(tintColor, alphaF)
 
             if (skin == null) {
                 val placeholder = scaleAlpha(0xFF373A44.toInt(), alphaF)
@@ -955,8 +1052,10 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
                     emitFill(contour, centerX, centerY) { vx, vy ->
                         addVertexWith2DPose(pose, vx, vy).setUv(uFace(vx), vFace(vy)).setColor(tint)
                     }
-                    emitFill(contour, centerX, centerY) { vx, vy ->
-                        addVertexWith2DPose(pose, vx, vy).setUv(uHat(vx), vFace(vy)).setColor(tint)
+                    if (hat) {
+                        emitFill(contour, centerX, centerY) { vx, vy ->
+                            addVertexWith2DPose(pose, vx, vy).setUv(uHat(vx), vFace(vy)).setColor(tint)
+                        }
                     }
                     emitRing(
                         contour, contourFeather,
@@ -1086,6 +1185,14 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
          * clean.
          */
         private object SuperSampledIcons {
+
+            /**
+             * Width of the resample window as a fraction of a destination pixel. 1 is a plain box
+             * average (smooth, the pixel art goes soft); this keeps it tight so texel blocks stay
+             * flat and only their borders get a sub-pixel blend.
+             */
+            private const val ICON_SHARPNESS = 0.4f
+
             private var keyItems: List<Item?> = emptyList()
             private var keySize = 0
             private var texture: DynamicTexture? = null
@@ -1112,47 +1219,22 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
 
             private fun rebuild(items: List<ItemStack>, ids: List<Item?>, deviceSize: Int): TextureSetup {
                 val slots = items.size.coerceAtLeast(1)
-                val strip = BufferedImage(deviceSize * slots, deviceSize, BufferedImage.TYPE_INT_ARGB)
-                val graphics = strip.createGraphics()
-                try {
-                    // Scale during the blit with bilinear + quality hints instead of
-                    // Image.getScaledInstance(SCALE_SMOOTH): that returns a *lazily produced*
-                    // image, so drawing it with a null ImageObserver can commit a half-finished
-                    // downscale, and its AreaAveragingScaleFilter is the slowest path in AWT.
-                    graphics.setRenderingHint(
-                        RenderingHints.KEY_INTERPOLATION,
-                        RenderingHints.VALUE_INTERPOLATION_BILINEAR,
-                    )
-                    graphics.setRenderingHint(
-                        RenderingHints.KEY_RENDERING,
-                        RenderingHints.VALUE_RENDER_QUALITY,
-                    )
+                val nativeImage = NativeImage(NativeImage.Format.RGBA, deviceSize * slots, deviceSize, false)
 
-                    for ((index, stack) in items.withIndex()) {
-                        if (stack.isEmpty) {
-                            continue
+                for ((index, stack) in items.withIndex()) {
+                    val offsetX = index * deviceSize
+                    val source = if (stack.isEmpty) null else ItemImageAtlas.getItemImage(stack.item)
+                    if (source == null) {
+                        for (py in 0 until deviceSize) {
+                            for (px in 0 until deviceSize) {
+                                nativeImage.setPixel(offsetX + px, py, 0)
+                            }
                         }
-                        val source = ItemImageAtlas.getItemImage(stack.item) ?: continue
-                        val x = index * deviceSize
-                        graphics.drawImage(
-                            source,
-                            x, 0, x + deviceSize, deviceSize,
-                            0, 0, source.width, source.height,
-                            null,
-                        )
+                        continue
                     }
-                } finally {
-                    graphics.dispose()
+                    resampleInto(nativeImage, offsetX, source, deviceSize)
                 }
 
-                val nativeImage = NativeImage(NativeImage.Format.RGBA, strip.width, strip.height, false)
-                val row = IntArray(strip.width)
-                for (py in 0 until strip.height) {
-                    strip.getRGB(0, py, strip.width, 1, row, 0, strip.width)
-                    for (px in 0 until strip.width) {
-                        nativeImage.setPixel(px, py, row[px])
-                    }
-                }
                 texture?.close()
                 val newTexture = DynamicTexture(Suppliers.ofInstance("Hud2 item strip ${deviceSize}px"), nativeImage)
                 texture = newTexture
@@ -1162,6 +1244,104 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
                     newTexture.textureView,
                     RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR),
                 ).also { setup = it }
+            }
+
+            /**
+             * Sharp coverage resample of one 64 px item bake down to [size], written straight into
+             * the strip at [offsetX].
+             *
+             * Java2D's bilinear blit only ever takes 2x2 taps, so any reduction beyond 2:1 — which
+             * 64 px down to a HUD-sized icon always is — both blurs the sprite and aliases it; that
+             * is what made scaled icons look chewed up. Instead every source pixel is weighted by
+             * how much of the sample window it covers, and that window is deliberately **narrower**
+             * than the destination pixel ([ICON_SHARPNESS]): wide enough to antialias a texel
+             * border over a fraction of a pixel, far too narrow to smear a whole texel into its
+             * neighbours. The result reads like nearest-neighbour — flat texel blocks, hard edges,
+             * the same sprite as unscaled — without nearest's ragged, unevenly wide texels. Whole
+             * ratios (64→32, 64→16) come out as an exact texel copy. The average runs in
+             * premultiplied alpha, otherwise transparent pixels drag a dark fringe into the edges.
+             */
+            private fun resampleInto(target: NativeImage, offsetX: Int, source: BufferedImage, size: Int) {
+                val sourceWidth = source.width
+                val sourceHeight = source.height
+                val pixels = source.getRGB(0, 0, sourceWidth, sourceHeight, null, 0, sourceWidth)
+                val scaleX = sourceWidth.toFloat() / size
+                val scaleY = sourceHeight.toFloat() / size
+                // Half of the sample window, centred on the destination pixel centre. Never below
+                // half a source pixel, or the window could fall between samples entirely.
+                val halfX = (scaleX * 0.5f * ICON_SHARPNESS).coerceAtLeast(0.5f)
+                val halfY = (scaleY * 0.5f * ICON_SHARPNESS).coerceAtLeast(0.5f)
+
+                for (dy in 0 until size) {
+                    val centerY = (dy + 0.5f) * scaleY
+                    for (dx in 0 until size) {
+                        val centerX = (dx + 0.5f) * scaleX
+                        val packed = samplePixel(
+                            pixels = pixels,
+                            sourceWidth = sourceWidth,
+                            sourceHeight = sourceHeight,
+                            left = centerX - halfX,
+                            right = centerX + halfX,
+                            top = centerY - halfY,
+                            bottom = centerY + halfY,
+                        )
+                        target.setPixel(offsetX + dx, dy, packed)
+                    }
+                }
+            }
+
+            /** One destination pixel: the premultiplied average over its sample window. */
+            @Suppress("LongParameterList")
+            private fun samplePixel(
+                pixels: IntArray,
+                sourceWidth: Int,
+                sourceHeight: Int,
+                left: Float,
+                right: Float,
+                top: Float,
+                bottom: Float,
+            ): Int {
+                var weightSum = 0f
+                var alphaSum = 0f
+                var redSum = 0f
+                var greenSum = 0f
+                var blueSum = 0f
+
+                val firstRow = top.toInt().coerceAtLeast(0)
+                val lastRow = ceil(bottom).toInt().coerceAtMost(sourceHeight)
+                val firstColumn = left.toInt().coerceAtLeast(0)
+                val lastColumn = ceil(right).toInt().coerceAtMost(sourceWidth)
+
+                for (sy in firstRow until lastRow) {
+                    val weightY = minOf(bottom, sy + 1f) - maxOf(top, sy.toFloat())
+                    if (weightY <= 0f) {
+                        continue
+                    }
+                    val rowOffset = sy * sourceWidth
+                    for (sx in firstColumn until lastColumn) {
+                        val weightX = minOf(right, sx + 1f) - maxOf(left, sx.toFloat())
+                        if (weightX <= 0f) {
+                            continue
+                        }
+                        val weight = weightX * weightY
+                        val argb = pixels[rowOffset + sx]
+                        val alpha = (argb ushr 24 and 0xFF) * weight
+                        weightSum += weight
+                        alphaSum += alpha
+                        redSum += alpha * (argb ushr 16 and 0xFF)
+                        greenSum += alpha * (argb ushr 8 and 0xFF)
+                        blueSum += alpha * (argb and 0xFF)
+                    }
+                }
+
+                if (alphaSum <= 0f || weightSum <= 0f) {
+                    return 0
+                }
+                val alpha = (alphaSum / weightSum).roundToInt().coerceIn(0, 255)
+                val red = (redSum / alphaSum).roundToInt().coerceIn(0, 255)
+                val green = (greenSum / alphaSum).roundToInt().coerceIn(0, 255)
+                val blue = (blueSum / alphaSum).roundToInt().coerceIn(0, 255)
+                return (alpha shl 24) or (red shl 16) or (green shl 8) or blue
             }
         }
 
@@ -1329,6 +1509,965 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
                             val capColor = scaleAlpha(accentAt(pct, alphaF), 0.45f)
                             radialGlow(pose, x + fillWidth, y + height * 0.5f, height * 1.1f, capColor)
                         }
+                    }
+                }
+            )
+        }
+
+        // -----------------------------------------------------------------------------------------
+        // Dimasik mode: a 1:1 port of the DimasikSRC target panel
+        // -----------------------------------------------------------------------------------------
+        //
+        // The original element lives in *native screen pixels*: it divides the gui scale out of its
+        // pose before drawing, so the card keeps the same physical size at any GUI scale. This port
+        // keeps that space (one local unit is one physical pixel), so every number below is the
+        // original's, unchanged: a 188x64 card with a 10 px corner radius and a 1 px outline, the
+        // 48x48 skin face inset by 8 px inside a 1.5 px ring, the name at 12 px, the "Hp: x.x" line
+        // at 10 px, a 116x5 health bar with the absorption bar stacked over it, and the equipment
+        // row of 16 px icons sitting directly on top of the card.
+
+        private const val DIM_WIDTH = 188f
+        private const val DIM_HEIGHT = 64f
+        private const val DIM_RADIUS = 10f
+        private const val DIM_PAD = 8f
+        private const val DIM_HEAD_SIZE = 48f
+        private const val DIM_HEAD_RADIUS = 8f
+        private const val DIM_HEAD_RING = 1.5f
+        private const val DIM_COLUMN_X = 64f
+        private const val DIM_NAME_Y = 12f
+        private const val DIM_NAME_PX = 12f
+        private const val DIM_HP_Y = 29f
+        private const val DIM_HP_PX = 10f
+        private const val DIM_BAR_Y = 47f
+        private const val DIM_BAR_WIDTH = 116f
+        private const val DIM_BAR_HEIGHT = 5f
+        private const val DIM_BAR_RADIUS = 2f
+        private const val DIM_ITEM = 16f
+
+        /** The head stays red for the ten hurt ticks the entity keeps after taking damage. */
+        private const val DIM_HURT_TICKS = 10f
+
+        /** Per-second retention of the bar follow, the original's damped step. */
+        private const val DIM_SMOOTHING = 1.0E-5f
+
+        private val dimAbsorptionFrom = 0xFFF2C55C.toInt()
+        private val dimAbsorptionTo = 0xFFC08A2A.toInt()
+
+        /** Everything the two native-pixel cards need to place themselves for this frame. */
+        @Suppress("LongParameterList")
+        private class CardFrame(
+            val centerX: Float,
+            val centerY: Float,
+            /** Gui units per native pixel, without and with the appear animation. */
+            val es: Float,
+            val esa: Float,
+            val alphaF: Float,
+            val density: Float,
+            val width: Float,
+            val height: Float,
+        ) {
+            /** A local (native pixel) point of the card in gui coordinates. */
+            fun guiX(localX: Float) = centerX + (localX - width * 0.5f) * esa
+
+            fun guiY(localY: Float) = centerY + (localY - height * 0.5f) * esa
+        }
+
+        /**
+         * The frame both native-pixel cards share: one local unit is one physical pixel, the card
+         * grows out of its own center on appear, and it stays draggable while a screen is open.
+         */
+        private fun nativeCardFrame(width: Float, height: Float): CardFrame {
+            val guiScale = mc.window.guiScale.toFloat().coerceAtLeast(1f)
+            val es = scale / guiScale
+            val alphaF = fadeAlpha(visibility)
+
+            // Dragging with the mouse while a screen (e.g. the inventory) is open
+            val screenWidth = mc.window.guiScaledWidth.toFloat()
+            val screenHeight = mc.window.guiScaledHeight.toFloat()
+            if (dragging == DragTarget.TARGET_HUD && editMode()) {
+                offsetX = (mouseGuiX() - grabDX - screenWidth * 0.5f).coerceIn(-2000f, 2000f)
+                offsetY = (mouseGuiY() - grabDY - screenHeight * 0.5f).coerceIn(-2000f, 2000f)
+            }
+
+            // Position relative to the screen center
+            val x = screenWidth * 0.5f + offsetX
+            val y = screenHeight * 0.5f + offsetY
+            bounds.set(x, y, width * es, height * es)
+
+            return CardFrame(
+                centerX = x + width * es * 0.5f,
+                centerY = y + height * es * 0.5f,
+                es = es,
+                esa = es * alphaF.coerceAtLeast(0.02f),
+                alphaF = alphaF,
+                density = density(es),
+                width = width,
+                height = height,
+            )
+        }
+
+        /** Puts the pose into the card's local space: (0,0) is the card's top-left corner. */
+        private fun pushCardPose(ctx: GuiGraphicsExtractor, frame: CardFrame) {
+            ctx.pose().pushMatrix()
+            ctx.pose().translate(frame.centerX, frame.centerY)
+            ctx.pose().scale(frame.esa, frame.esa)
+            ctx.pose().translate(-frame.width * 0.5f, -frame.height * 0.5f)
+        }
+
+        /** Seconds since this element's previous frame (0 on the first one, capped after a stall). */
+        private fun frameDelta(): Float {
+            val nowNs = System.nanoTime()
+            val dt = if (lastFrameNs == 0L) 0f else ((nowNs - lastFrameNs) / 1_000_000_000.0).toFloat()
+            lastFrameNs = nowNs
+            return dt.coerceIn(0f, 0.25f)
+        }
+
+        /** Frame-time damped follow factor, the original's step. */
+        private fun followStep(dt: Float): Float =
+            if (dt <= 0f) 1f else (1f - DIM_SMOOTHING.pow(dt)).coerceIn(0f, 1f)
+
+        private fun renderDimasik(event: OverlayRenderEvent, info: TargetInfo, dt: Float) {
+            val ctx = event.context
+            val frame = nativeCardFrame(DIM_WIDTH, DIM_HEIGHT)
+            val density = frame.density
+            val alphaF = frame.alphaF
+
+            // Both bars follow the real values with a frame-time damped step
+            val step = followStep(dt)
+            dimHealthPct += (info.healthPct - dimHealthPct) * step
+            dimAbsorptionPct += (info.absorptionPct - dimAbsorptionPct) * step
+
+            pushCardPose(ctx, frame)
+
+            submitDimasikCard(ctx, DIM_WIDTH, DIM_HEIGHT, density, alphaF)
+
+            // Skin face, tinted red for as long as the target keeps hurt ticks
+            val hurt = (info.hurtTime / DIM_HURT_TICKS).coerceIn(0f, 1f)
+            submitHead(
+                ctx = ctx,
+                skin = info.skin,
+                x = DIM_PAD,
+                y = DIM_PAD,
+                size = DIM_HEAD_SIZE,
+                density = density,
+                alphaF = alphaF,
+                cornerRadius = DIM_HEAD_RADIUS,
+                hat = false,
+                tintColor = lerpArgb(0xFFFFFFFF.toInt(), 0xFFFF0000.toInt(), hurt),
+            )
+            submitRoundedOutline(
+                ctx = ctx,
+                x0 = DIM_PAD,
+                y0 = DIM_PAD,
+                x1 = DIM_PAD + DIM_HEAD_SIZE,
+                y1 = DIM_PAD + DIM_HEAD_SIZE,
+                r = DIM_HEAD_RADIUS,
+                thickness = DIM_HEAD_RING,
+                color = accentAt(0.5f, alphaF),
+                density = density,
+            )
+
+            WatermarkFont.BRAND.submit(ctx, info.name, DIM_COLUMN_X, DIM_NAME_Y, DIM_NAME_PX, density) {
+                scaleAlpha(-1, alphaF)
+            }
+
+            // "Hp: 20.0", always with a dot, the way the original forces it
+            val hpText = "Hp: %.1f".format(Locale.ROOT, info.baseHealth)
+            val hpColor = scaleAlpha(infoColor.argb, alphaF)
+            WatermarkFont.TEXT.submit(ctx, hpText, DIM_COLUMN_X, DIM_HP_Y, DIM_HP_PX, density) { hpColor }
+
+            submitDimasikBars(ctx, density, alphaF)
+
+            ctx.pose().popMatrix()
+
+            // Equipment row on top of the card: helmet, chest, legs, boots, main hand, off hand.
+            // Kept at the original's tight 16 px grid — this mode is a 1:1 port, so the row does not
+            // grow into the card's spare width the way the Ring one does. One native pixel is one
+            // device pixel times the element scale, so that product is the nominal icon size in
+            // device pixels; taken without the appear animation, so the supersampled strip is not
+            // rebuilt on every frame of it.
+            val itemDevice = cardIconDevice(DIM_ITEM * scale * itemScale)
+            val itemGui = itemDevice / mc.window.guiScale.toFloat().coerceAtLeast(1f)
+            submitCardItems(
+                ctx = ctx,
+                items = info.dimasikItems,
+                rowGuiX = frame.guiX(0f),
+                rowGuiY = frame.guiY(0f) - itemGui,
+                gapGui = 0f,
+                deviceSize = itemDevice,
+                alphaF = alphaF,
+            )
+        }
+
+        /** The flat card: body fill with an AA edge, then the hairline outline on top of it. */
+        private fun submitDimasikCard(
+            ctx: GuiGraphicsExtractor,
+            width: Float,
+            height: Float,
+            density: Float,
+            alphaF: Float,
+        ) {
+            val feather = (1f / density.coerceAtLeast(0.01f)).coerceIn(0.2f, 1.5f)
+            val body = scaleAlpha(backgroundBottom.argb, alphaF)
+            val edge = buildContour(0f, 0f, width, height, DIM_RADIUS, 0f)
+            val edgeFeather = buildContour(0f, 0f, width, height, DIM_RADIUS, feather)
+
+            ctx.guiRenderState.addGuiElement(
+                WatermarkGuiElement(
+                    RenderPipelines.GUI,
+                    TextureSetup.noTexture(),
+                    Matrix3x2f(ctx.pose()),
+                    ctx.scissorStack.peek(),
+                    ctx.watermarkBounds(-2f, -2f, width + 2f, height + 2f),
+                ) { pose ->
+                    emitFill(edge, width * 0.5f, height * 0.5f) { vx, vy ->
+                        addVertexWith2DPose(pose, vx, vy).setColor(body)
+                    }
+                    emitRing(
+                        edge, edgeFeather,
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(body) },
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(body and 0xFFFFFF) },
+                    )
+                }
+            )
+
+            submitRoundedOutline(
+                ctx = ctx,
+                x0 = 0f,
+                y0 = 0f,
+                x1 = width,
+                y1 = height,
+                r = DIM_RADIUS,
+                thickness = 1f,
+                color = scaleAlpha(0xFFFFFFFF.toInt(), 0.10f * alphaF),
+                density = density,
+            )
+        }
+
+        /** Health track, the accent health fill and the absorption bar stacked over it. */
+        private fun submitDimasikBars(ctx: GuiGraphicsExtractor, density: Float, alphaF: Float) {
+            val feather = (1f / density.coerceAtLeast(0.01f)).coerceIn(0.2f, 1.5f)
+            val trackColor = scaleAlpha(0xFF000000.toInt(), 0.45f * alphaF)
+            val healthWidth = (DIM_BAR_WIDTH * dimHealthPct).coerceIn(0f, DIM_BAR_WIDTH)
+            val absorptionWidth = (DIM_BAR_WIDTH * dimAbsorptionPct).coerceIn(0f, DIM_BAR_WIDTH)
+            val barRight = DIM_COLUMN_X + DIM_BAR_WIDTH
+            val barBottom = DIM_BAR_Y + DIM_BAR_HEIGHT
+            val barMidY = DIM_BAR_Y + DIM_BAR_HEIGHT * 0.5f
+
+            ctx.guiRenderState.addGuiElement(
+                WatermarkGuiElement(
+                    RenderPipelines.GUI,
+                    TextureSetup.noTexture(),
+                    Matrix3x2f(ctx.pose()),
+                    ctx.scissorStack.peek(),
+                    ctx.watermarkBounds(DIM_COLUMN_X - 2f, DIM_BAR_Y - 2f, barRight + 2f, barBottom + 2f),
+                ) { pose ->
+                    val track = buildContour(DIM_COLUMN_X, DIM_BAR_Y, barRight, barBottom, DIM_BAR_RADIUS, 0f)
+                    val trackFeather =
+                        buildContour(DIM_COLUMN_X, DIM_BAR_Y, barRight, barBottom, DIM_BAR_RADIUS, feather)
+                    emitFill(track, DIM_COLUMN_X + DIM_BAR_WIDTH * 0.5f, barMidY) { vx, vy ->
+                        addVertexWith2DPose(pose, vx, vy).setColor(trackColor)
+                    }
+                    emitRing(
+                        track, trackFeather,
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(trackColor) },
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(trackColor and 0xFFFFFF) },
+                    )
+
+                    // Health: the accent gradient sampled across the whole track, not the fill
+                    dimasikBarFill(pose, healthWidth, feather) { vx ->
+                        accentAt(((vx - DIM_COLUMN_X) / DIM_BAR_WIDTH).coerceIn(0f, 1f), alphaF)
+                    }
+
+                    // Absorption is drawn over the health, exactly as the original stacks them
+                    dimasikBarFill(pose, absorptionWidth, feather) { vx ->
+                        val fraction = ((vx - DIM_COLUMN_X) / DIM_BAR_WIDTH).coerceIn(0f, 1f)
+                        scaleAlpha(lerpArgb(dimAbsorptionFrom, dimAbsorptionTo, fraction), alphaF)
+                    }
+                }
+            )
+        }
+
+        /** One rounded bar fill growing from the track's left edge, with an AA edge. */
+        private fun VertexConsumer.dimasikBarFill(
+            pose: Matrix3x2f,
+            width: Float,
+            feather: Float,
+            colorAt: (Float) -> Int,
+        ) {
+            if (width <= 0.5f) {
+                return
+            }
+            val r = DIM_BAR_RADIUS.coerceAtMost(width * 0.5f)
+            val barBottom = DIM_BAR_Y + DIM_BAR_HEIGHT
+            val fill = buildContour(DIM_COLUMN_X, DIM_BAR_Y, DIM_COLUMN_X + width, barBottom, r, 0f)
+            val fillFeather = buildContour(DIM_COLUMN_X, DIM_BAR_Y, DIM_COLUMN_X + width, barBottom, r, feather * 0.7f)
+            emitFill(fill, DIM_COLUMN_X + width * 0.5f, DIM_BAR_Y + DIM_BAR_HEIGHT * 0.5f) { vx, vy ->
+                addVertexWith2DPose(pose, vx, vy).setColor(colorAt(vx))
+            }
+            emitRing(
+                fill, fillFeather,
+                { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(colorAt(vx)) },
+                { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(colorAt(vx) and 0xFFFFFF) },
+            )
+        }
+
+        /**
+         * A [thickness] wide rounded-rect outline drawn inside the given rectangle, feathered on
+         * both sides so it stays a clean hairline at any scale.
+         */
+        @Suppress("LongParameterList")
+        private fun submitRoundedOutline(
+            ctx: GuiGraphicsExtractor,
+            x0: Float,
+            y0: Float,
+            x1: Float,
+            y1: Float,
+            r: Float,
+            thickness: Float,
+            color: Int,
+            density: Float,
+        ) {
+            val feather = (1f / density.coerceAtLeast(0.01f)).coerceIn(0.2f, 1.5f)
+            val outer = buildContour(x0, y0, x1, y1, r, 0f)
+            val inner = buildContour(x0, y0, x1, y1, r, -thickness)
+            val outerFeather = buildContour(x0, y0, x1, y1, r, feather)
+            val innerFeather = buildContour(x0, y0, x1, y1, r, -thickness - feather)
+            val fade = color and 0xFFFFFF
+
+            ctx.guiRenderState.addGuiElement(
+                WatermarkGuiElement(
+                    RenderPipelines.GUI,
+                    TextureSetup.noTexture(),
+                    Matrix3x2f(ctx.pose()),
+                    ctx.scissorStack.peek(),
+                    ctx.watermarkBounds(x0 - 2f, y0 - 2f, x1 + 2f, y1 + 2f),
+                ) { pose ->
+                    emitRing(
+                        inner, outer,
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(color) },
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(color) },
+                    )
+                    emitRing(
+                        outer, outerFeather,
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(color) },
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(fade) },
+                    )
+                    emitRing(
+                        innerFeather, inner,
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(fade) },
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(color) },
+                    )
+                }
+            )
+        }
+
+        /**
+         * Icon size in device pixels for a row that nominally wants [nominalDevice] of them: the
+         * asked-for size, rounded to a whole device pixel so the icon still lands on the pixel grid.
+         *
+         * Nothing is quantized beyond that — scaling the cards is continuous, and the icon simply
+         * follows. Sizes that happen to be a whole multiple of the native 16 px get the vanilla
+         * sprite path for free (an exact texel copy, glint included); every other size is
+         * resampled by [SuperSampledIcons] with a sub-pixel-sharp window, which keeps texel blocks
+         * flat and hard-edged instead of interpolating them into mush.
+         */
+        private fun cardIconDevice(nominalDevice: Float): Int =
+            nominalDevice.roundToInt().coerceAtLeast(8)
+
+        /**
+         * The equipment row of the native-pixel cards. Icons are drawn at an exact device-pixel
+         * size with the origin snapped to the device grid: whole multiples of the native 16 px go
+         * through the vanilla sprite path, every other size is supersampled from the 64 px
+         * [ItemImageAtlas] bake — the vanilla path only stays clean at whole factors, which is
+         * what made scaled icons look chewed up. Badges are ours as well, so the durability bar
+         * and the stack count stay sharp instead of being a minified vanilla overlay.
+         */
+        @Suppress("LongParameterList")
+        private fun submitCardItems(
+            ctx: GuiGraphicsExtractor,
+            items: List<ItemStack>,
+            rowGuiX: Float,
+            rowGuiY: Float,
+            gapGui: Float,
+            deviceSize: Int,
+            alphaF: Float,
+        ) {
+            if (items.isEmpty() || deviceSize <= 0) {
+                return
+            }
+            val guiScale = mc.window.guiScale.toFloat().coerceAtLeast(1f)
+            val stripSetup = if (deviceSize % 16 != 0) SuperSampledIcons.setupFor(items, deviceSize) else null
+
+            // Whole device-pixel factor for the vanilla sprite path; the strip keeps the exact size
+            val wholeFactor = if (deviceSize % 16 == 0) {
+                deviceSize / 16f
+            } else {
+                Math.round(deviceSize / 16f).coerceAtLeast(1).toFloat()
+            }
+            val sizeGui = if (stripSetup != null) deviceSize / guiScale else 16f * wholeFactor / guiScale
+
+            // Icons are packed against each other: the row is laid out from the icon size, not from
+            // a cell grid, so nothing is padded out with slack the icons could have used instead
+            val stepGui = sizeGui + gapGui
+            val originsX = FloatArray(items.size) { index ->
+                Math.round((rowGuiX + index * stepGui) * guiScale) / guiScale
+            }
+            val originY = Math.round(rowGuiY * guiScale) / guiScale
+
+            if (stripSetup != null) {
+                submitIconStrip(ctx, items, originsX, originY, sizeGui, stripSetup, alphaF)
+            } else {
+                submitIconSprites(ctx, items, originsX, originY, wholeFactor / guiScale)
+            }
+
+            for ((index, stack) in items.withIndex()) {
+                if (stack.isEmpty) {
+                    continue
+                }
+                submitItemBadges(
+                    ctx = ctx,
+                    stack = stack,
+                    x = originsX[index],
+                    y = originY,
+                    size = sizeGui,
+                    guiScale = guiScale,
+                    alphaF = alphaF,
+                )
+            }
+        }
+
+        /** The row as one textured quad per icon, sampled 1:1 from the supersampled strip. */
+        @Suppress("LongParameterList")
+        private fun submitIconStrip(
+            ctx: GuiGraphicsExtractor,
+            items: List<ItemStack>,
+            originsX: FloatArray,
+            originY: Float,
+            sizeGui: Float,
+            setup: TextureSetup,
+            alphaF: Float,
+        ) {
+            val tint = scaleAlpha(-1, alphaF)
+            val slots = items.size
+
+            ctx.guiRenderState.addGuiElement(
+                WatermarkGuiElement(
+                    RenderPipelines.GUI_TEXTURED,
+                    setup,
+                    Matrix3x2f(ctx.pose()),
+                    ctx.scissorStack.peek(),
+                    ctx.watermarkBounds(
+                        originsX.first(), originY,
+                        originsX.last() + sizeGui, originY + sizeGui,
+                    ),
+                ) { pose ->
+                    for ((index, stack) in items.withIndex()) {
+                        if (stack.isEmpty) {
+                            continue
+                        }
+                        val gx = originsX[index]
+                        val u0 = index.toFloat() / slots
+                        val u1 = (index + 1).toFloat() / slots
+                        addVertexWith2DPose(pose, gx, originY).setUv(u0, 0f).setColor(tint)
+                        addVertexWith2DPose(pose, gx, originY + sizeGui).setUv(u0, 1f).setColor(tint)
+                        addVertexWith2DPose(pose, gx + sizeGui, originY + sizeGui).setUv(u1, 1f).setColor(tint)
+                        addVertexWith2DPose(pose, gx + sizeGui, originY).setUv(u1, 0f).setColor(tint)
+                    }
+                }
+            )
+        }
+
+        /** The row through the vanilla sprite path, at a whole device-pixel factor. */
+        private fun submitIconSprites(
+            ctx: GuiGraphicsExtractor,
+            items: List<ItemStack>,
+            originsX: FloatArray,
+            originY: Float,
+            itemGuiScale: Float,
+        ) {
+            for ((index, stack) in items.withIndex()) {
+                if (stack.isEmpty) {
+                    continue
+                }
+                ctx.pose().pushMatrix()
+                ctx.pose().translate(originsX[index], originY)
+                ctx.pose().scale(itemGuiScale, itemGuiScale)
+                ctx.item(stack, 0, 0)
+                ctx.pose().popMatrix()
+            }
+        }
+
+        /**
+         * Vanilla's item badges rebuilt with our own primitives so they stay sharp at any icon
+         * size: the durability bar (13x2 at +2,+13 of the 16 px grid) and the stack count,
+         * right-aligned with a one-device-pixel drop shadow. Drawn in gui units, straight on top
+         * of the icons.
+         */
+        @Suppress("LongParameterList")
+        private fun submitItemBadges(
+            ctx: GuiGraphicsExtractor,
+            stack: ItemStack,
+            x: Float,
+            y: Float,
+            size: Float,
+            guiScale: Float,
+            alphaF: Float,
+        ) {
+            val unit = size / 16f
+
+            if (stack.isBarVisible) {
+                val barX = x + 2f * unit
+                val barY = y + 13f * unit
+                val barWidth = 13f * unit
+                val barHeight = 2f * unit
+                val fillWidth = stack.barWidth * unit
+                val back = scaleAlpha(0xFF000000.toInt(), alphaF)
+                val fill = scaleAlpha(0xFF000000.toInt() or stack.barColor, alphaF)
+
+                ctx.guiRenderState.addGuiElement(
+                    WatermarkGuiElement(
+                        RenderPipelines.GUI,
+                        TextureSetup.noTexture(),
+                        Matrix3x2f(ctx.pose()),
+                        ctx.scissorStack.peek(),
+                        ctx.watermarkBounds(barX, barY, barX + barWidth, barY + barHeight),
+                    ) { pose ->
+                        addVertexWith2DPose(pose, barX, barY).setColor(back)
+                        addVertexWith2DPose(pose, barX, barY + barHeight).setColor(back)
+                        addVertexWith2DPose(pose, barX + barWidth, barY + barHeight).setColor(back)
+                        addVertexWith2DPose(pose, barX + barWidth, barY).setColor(back)
+                        if (fillWidth > 0f) {
+                            addVertexWith2DPose(pose, barX, barY).setColor(fill)
+                            addVertexWith2DPose(pose, barX, barY + barHeight * 0.5f).setColor(fill)
+                            addVertexWith2DPose(pose, barX + fillWidth, barY + barHeight * 0.5f).setColor(fill)
+                            addVertexWith2DPose(pose, barX + fillWidth, barY).setColor(fill)
+                        }
+                    }
+                )
+            }
+
+            if (stack.count != 1) {
+                val text = stack.count.toString()
+                // Vanilla digits are 8 px tall on a 16 px icon; density is gui units → device px
+                val px = 8f * unit
+                val textWidth = WatermarkFont.BRAND.width(text, px, guiScale)
+                val textX = x + 17f * unit - textWidth
+                val textY = y + 9f * unit
+                val offset = 1f / guiScale
+                val shadow = scaleAlpha(0xFF3F3F3F.toInt(), alphaF)
+                val white = scaleAlpha(-1, alphaF)
+                WatermarkFont.BRAND.submit(ctx, text, textX + offset, textY + offset, px, guiScale) { shadow }
+                WatermarkFont.BRAND.submit(ctx, text, textX, textY, px, guiScale) { white }
+            }
+        }
+
+        // -----------------------------------------------------------------------------------------
+        // Ring mode
+        // -----------------------------------------------------------------------------------------
+        //
+        // Same native-pixel space as the Dimasik card, different composition: the health is a ring
+        // on the right instead of a bar, the equipment row moves inside the card, and the ring
+        // carries the feedback — it glows in its own colour, turns gold while the target wears
+        // absorption hearts, and throws a burst of soft, colourful particles that run along the
+        // circumference whenever the target takes a hit.
+
+        // The card is built *around* its equipment row: ItemScale picks the icon size, and the
+        // head, the ring and the card itself all follow from it. So the icons always fill their
+        // cells exactly, the card never carries slack the icons could have used, and turning
+        // ItemScale up grows the panel instead of overflowing it.
+
+        private const val RING_SLOTS = 6
+        private const val RING_PAD = 6f
+        private const val RING_HEAD_GAP = 8f
+        private const val RING_NAME_Y = 8f
+        private const val RING_ITEM_GAP = 1f
+
+        /** Breathing room the row leaves before the ring. */
+        private const val RING_ITEM_RESERVE = 3f
+
+        /** Icon size the row settles on at ItemScale 1, and the ceiling it may not pass. */
+        private const val RING_ICON_BASE = 20f
+        private const val RING_ICON_MAX = 48f
+
+        /** Card height: this much furniture (paddings plus the name block) on top of the row. */
+        private const val RING_HEIGHT_OVERHEAD = 32f
+        private const val RING_MIN_HEIGHT = 52f
+
+        /** The ring the rest of the ornament is authored against. */
+        private const val RING_REFERENCE_OUTER = 20f
+
+        private const val RING_SEGMENTS = 64
+        private const val RING_GLOW_LAYERS = 3
+
+        /** Over how many degrees the glow fades out at each end, so the ends read as round caps. */
+        private const val RING_CAP_DEG = 16f
+
+        /** Twelve o'clock: the arc starts there and grows clockwise. */
+        private const val RING_START_DEG = -90f
+
+        private const val RING_BURST = 14
+        private const val RING_PARTICLE_CAP = 64
+
+        /** The ring's proportions, all tied to its radius so nothing drifts apart when it grows. */
+        private class RingGeometry(val cx: Float, val cy: Float, val outer: Float) {
+            val stroke: Float get() = outer * 0.25f
+            val inner: Float get() = outer - stroke
+            val mid: Float get() = outer - stroke * 0.5f
+            val glow: Float get() = outer * 0.125f
+            val numberPx: Float get() = outer * 0.6f
+
+            /** Particle sizes and drifts are authored against [RING_REFERENCE_OUTER]. */
+            val unit: Float get() = outer / RING_REFERENCE_OUTER
+        }
+
+        /** One soft particle running along the ring after a hit. */
+        private class RingParticle(
+            var angle: Float,
+            var speed: Float,
+            var radial: Float,
+            val drift: Float,
+            val size: Float,
+            val color: Int,
+            val maxLife: Float,
+            var life: Float,
+        )
+
+        private val ringParticles = ArrayList<RingParticle>()
+        private var lastHurtTime = 0
+
+        @Suppress("detekt:LongMethod")
+        private fun renderRing(event: OverlayRenderEvent, info: TargetInfo, dt: Float) {
+            val ctx = event.context
+            val guiScale = mc.window.guiScale.toFloat().coerceAtLeast(1f)
+
+            // The row first: ItemScale sets the icon size, and the rest of the card is laid out
+            // around whatever that turns out to be
+            val items = info.dimasikItems.take(RING_SLOTS)
+            val wanted = (RING_ICON_BASE * itemScale).coerceIn(8f, RING_ICON_MAX)
+            val iconDevice = cardIconDevice(wanted * scale)
+            val iconGui = iconDevice / guiScale
+            val icon = iconDevice / scale.coerceAtLeast(0.01f)
+
+            // The row is always sized for a full set, so the card and the ring stay put while the
+            // target swaps gear instead of the whole panel breathing on every hotbar change
+            val rowWidth = RING_SLOTS * icon + (RING_SLOTS - 1) * RING_ITEM_GAP
+            val height = maxOf(RING_MIN_HEIGHT, RING_HEIGHT_OVERHEAD + icon)
+            val head = height - RING_PAD * 2f
+            val columnX = RING_PAD + head + RING_HEAD_GAP
+            val width = columnX + rowWidth + RING_ITEM_RESERVE + head + RING_PAD
+            val ring = RingGeometry(width - RING_PAD - head * 0.5f, height * 0.5f, head * 0.5f)
+            val namePx = height * 0.23f
+
+            val frame = nativeCardFrame(width, height)
+            val density = frame.density
+            val alphaF = frame.alphaF
+
+            ringPct += (info.pct - ringPct) * followStep(dt)
+
+            // Any fresh damage (ours or not) sends a burst off the head of the arc
+            if (info.hurtTime > lastHurtTime) {
+                spawnRingBurst(RING_START_DEG + 360f * ringPct)
+            }
+            lastHurtTime = info.hurtTime
+
+            pushCardPose(ctx, frame)
+
+            submitDimasikCard(ctx, width, height, density, alphaF)
+
+            val hurt = (info.hurtTime / DIM_HURT_TICKS).coerceIn(0f, 1f)
+            submitHead(
+                ctx = ctx,
+                skin = info.skin,
+                x = RING_PAD,
+                y = RING_PAD,
+                size = head,
+                density = density,
+                alphaF = alphaF,
+                cornerRadius = head * 0.175f,
+                hat = false,
+                tintColor = lerpArgb(0xFFFFFFFF.toInt(), 0xFFFF0000.toInt(), hurt),
+            )
+            submitRoundedOutline(
+                ctx = ctx,
+                x0 = RING_PAD,
+                y0 = RING_PAD,
+                x1 = RING_PAD + head,
+                y1 = RING_PAD + head,
+                r = head * 0.175f,
+                thickness = DIM_HEAD_RING,
+                color = accentAt(0.5f, alphaF),
+                density = density,
+            )
+
+            WatermarkFont.BRAND.submit(ctx, info.name, columnX, RING_NAME_Y, namePx, density) {
+                scaleAlpha(-1, alphaF)
+            }
+
+            // Golden hearts read straight off the ring: it goes gold while absorption is up
+            val ringColor = if (info.absorption > 0f) dimAbsorptionFrom else healthGrade(ringPct)
+            submitHealthRing(ctx, ring, ringPct, ringColor, density, alphaF)
+            submitRingParticles(ctx, ring, density, alphaF, dt)
+
+            // The value lives inside the ring, optically centred on the digits
+            val text = ceil(info.health).toInt().toString()
+            val textWidth = WatermarkFont.BRAND.width(text, ring.numberPx, density)
+            val textTop = ring.cy + ring.numberPx * 0.36f - WatermarkFont.BRAND.ascent(ring.numberPx, density)
+            val textColor = scaleAlpha(-1, alphaF)
+            WatermarkFont.BRAND.submit(
+                ctx, text,
+                ring.cx - textWidth * 0.5f, textTop,
+                ring.numberPx, density,
+            ) { textColor }
+
+            ctx.pose().popMatrix()
+
+            // Equipment row inside the card, under the name, packed against each other
+            submitCardItems(
+                ctx = ctx,
+                items = items,
+                rowGuiX = frame.guiX(columnX),
+                rowGuiY = frame.guiY(height - RING_PAD) - iconGui,
+                gapGui = RING_ITEM_GAP * frame.esa,
+                deviceSize = iconDevice,
+                alphaF = alphaF,
+            )
+        }
+
+        /** Red at nothing, gold mid-way, green at full — the classic health grade. */
+        private fun healthGrade(pct: Float): Int {
+            val low = 0xFFE05555.toInt()
+            val mid = 0xFFF2C55C.toInt()
+            val high = 0xFF7FCB8F.toInt()
+            return if (pct < 0.5f) {
+                lerpArgb(low, mid, pct * 2f)
+            } else {
+                lerpArgb(mid, high, (pct - 0.5f) * 2f)
+            }
+        }
+
+        /**
+         * The ring: a dark track, the soft glow bloom that makes it read as lit, the arc itself
+         * from twelve o'clock clockwise, and a glowing head at its tip. Arc-tessellated with the
+         * same one-device-pixel AA feathering the panels use.
+         */
+        @Suppress("detekt:LongMethod", "LongParameterList")
+        private fun submitHealthRing(
+            ctx: GuiGraphicsExtractor,
+            ring: RingGeometry,
+            pct: Float,
+            color: Int,
+            density: Float,
+            alphaF: Float,
+        ) {
+            val cx = ring.cx
+            val cy = ring.cy
+            val feather = (1f / density.coerceAtLeast(0.01f)).coerceIn(0.2f, 1.5f)
+            val outer = ring.outer
+            val inner = ring.inner
+            val fraction = pct.coerceIn(0f, 1f)
+            val sweep = 360f * fraction
+            val segments = Math.round(RING_SEGMENTS * fraction).coerceIn(2, RING_SEGMENTS)
+            val trackColor = scaleAlpha(0xFF000000.toInt(), 0.45f * alphaF)
+            val arcColor = scaleAlpha(color, alphaF)
+            val margin = ring.glow + 4f
+            val mid = ring.mid
+            val cap = ring.stroke * 0.5f
+            // The glow dies out over the last degrees at both ends: a flat cut across the whole
+            // bloom width is what made the arc end look like a rectangle sticking out of the ring
+            val taper = if (sweep <= 0f) 1f else (RING_CAP_DEG / sweep).coerceIn(0.03f, 0.5f)
+
+            ctx.guiRenderState.addGuiElement(
+                WatermarkGuiElement(
+                    RenderPipelines.GUI,
+                    TextureSetup.noTexture(),
+                    Matrix3x2f(ctx.pose()),
+                    ctx.scissorStack.peek(),
+                    ctx.watermarkBounds(
+                        cx - outer - margin, cy - outer - margin,
+                        cx + outer + margin, cy + outer + margin,
+                    ),
+                ) { pose ->
+                    // Track: the full circle the arc runs on
+                    val trackInner = arcPoints(cx, cy, inner, 360f, 0f, RING_SEGMENTS)
+                    val trackOuter = arcPoints(cx, cy, outer, 360f, 0f, RING_SEGMENTS)
+                    emitStrip(
+                        trackInner, trackOuter,
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(trackColor) },
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(trackColor) },
+                    )
+                    emitStrip(
+                        arcPoints(cx, cy, inner - feather, 360f, 0f, RING_SEGMENTS), trackInner,
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(trackColor and 0xFFFFFF) },
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(trackColor) },
+                    )
+                    emitStrip(
+                        trackOuter, arcPoints(cx, cy, outer + feather, 360f, 0f, RING_SEGMENTS),
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(trackColor) },
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(trackColor and 0xFFFFFF) },
+                    )
+
+                    if (sweep < 1f) {
+                        return@WatermarkGuiElement
+                    }
+
+                    val from = RING_START_DEG + sweep
+                    val to = RING_START_DEG
+
+                    // Glow bloom: soft layers on both sides of the stroke, quadratic falloff
+                    // across the stroke and a smooth taper to nothing along the arc's two ends
+                    for (layer in 0 until RING_GLOW_LAYERS) {
+                        val d0 = ring.glow * layer / RING_GLOW_LAYERS
+                        val d1 = ring.glow * (layer + 1) / RING_GLOW_LAYERS
+                        val a0 = ringGlowAlpha(d0, ring.glow) * alphaF
+                        val a1 = ringGlowAlpha(d1, ring.glow) * alphaF
+                        emitStripAlong(
+                            arcPoints(cx, cy, outer + d0, from, to, segments),
+                            arcPoints(cx, cy, outer + d1, from, to, segments),
+                            { vx, vy, t ->
+                                addVertexWith2DPose(pose, vx, vy).setColor(scaleAlpha(color, a0 * ringTaper(t, taper)))
+                            },
+                            { vx, vy, t ->
+                                addVertexWith2DPose(pose, vx, vy).setColor(scaleAlpha(color, a1 * ringTaper(t, taper)))
+                            },
+                        )
+                        emitStripAlong(
+                            arcPoints(cx, cy, inner - d1, from, to, segments),
+                            arcPoints(cx, cy, inner - d0, from, to, segments),
+                            { vx, vy, t ->
+                                addVertexWith2DPose(pose, vx, vy).setColor(scaleAlpha(color, a1 * ringTaper(t, taper)))
+                            },
+                            { vx, vy, t ->
+                                addVertexWith2DPose(pose, vx, vy).setColor(scaleAlpha(color, a0 * ringTaper(t, taper)))
+                            },
+                        )
+                    }
+
+                    // The arc itself
+                    val arcInner = arcPoints(cx, cy, inner, from, to, segments)
+                    val arcOuter = arcPoints(cx, cy, outer, from, to, segments)
+                    emitStrip(
+                        arcInner, arcOuter,
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(arcColor) },
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(arcColor) },
+                    )
+                    emitStrip(
+                        arcPoints(cx, cy, inner - feather, from, to, segments), arcInner,
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(arcColor and 0xFFFFFF) },
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(arcColor) },
+                    )
+                    emitStrip(
+                        arcOuter, arcPoints(cx, cy, outer + feather, from, to, segments),
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(arcColor) },
+                        { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(arcColor and 0xFFFFFF) },
+                    )
+
+                    // Round caps close both ends of the band, so neither end is a flat cut
+                    val tip = Math.toRadians(from.toDouble())
+                    val start = Math.toRadians(to.toDouble())
+                    val tipX = cx + mid * cos(tip).toFloat()
+                    val tipY = cy + mid * sin(tip).toFloat()
+                    val startX = cx + mid * cos(start).toFloat()
+                    val startY = cy + mid * sin(start).toFloat()
+                    emitDisc(pose, startX, startY, cap, feather, arcColor)
+                    emitDisc(pose, tipX, tipY, cap, feather, arcColor)
+
+                    // Lit head at the tip, and a fainter one where the arc starts
+                    radialGlow(pose, tipX, tipY, ring.stroke * 1.4f, scaleAlpha(color, 0.26f * alphaF), 14)
+                    radialGlow(pose, startX, startY, ring.stroke, scaleAlpha(color, 0.14f * alphaF), 12)
+                }
+            )
+        }
+
+        private fun ringGlowAlpha(distance: Float, reach: Float): Float {
+            val falloff = 1f - (distance / reach.coerceAtLeast(0.001f)).coerceIn(0f, 1f)
+            return 0.24f * falloff * falloff
+        }
+
+        /** Angular taper along the arc: 0 at both ends, 1 in the middle, smoothed. */
+        private fun ringTaper(position: Float, capFraction: Float): Float {
+            val edge = (minOf(position, 1f - position) / capFraction.coerceAtLeast(0.001f)).coerceIn(0f, 1f)
+            return edge * edge * (3f - 2f * edge)
+        }
+
+        /** A hit throws colourful, soft-edged particles off the head of the arc. */
+        private fun spawnRingBurst(tipAngle: Float) {
+            repeat(RING_BURST) {
+                if (ringParticles.size >= RING_PARTICLE_CAP) {
+                    return
+                }
+                val life = 0.55f + Random.nextFloat() * 0.65f
+                ringParticles += RingParticle(
+                    angle = tipAngle + (Random.nextFloat() - 0.5f) * 44f,
+                    speed = (90f + Random.nextFloat() * 260f) * (if (Random.nextFloat() < 0.22f) -1f else 1f),
+                    radial = (Random.nextFloat() - 0.5f) * 4f,
+                    drift = (Random.nextFloat() - 0.35f) * 9f,
+                    size = 1.5f + Random.nextFloat() * 2.3f,
+                    color = Color4b.ofHSB(Random.nextFloat(), 0.45f + Random.nextFloat() * 0.3f, 1f).argb,
+                    maxLife = life,
+                    life = life,
+                )
+            }
+        }
+
+        /**
+         * Advances and draws the burst: every particle is a bright core inside a wide soft halo
+         * that blooms as it fades, so the trail reads as fur rather than as dots.
+         */
+        @Suppress("LongParameterList")
+        private fun submitRingParticles(
+            ctx: GuiGraphicsExtractor,
+            ring: RingGeometry,
+            density: Float,
+            alphaF: Float,
+            dt: Float,
+        ) {
+            if (ringParticles.isEmpty()) {
+                return
+            }
+            val iterator = ringParticles.iterator()
+            while (iterator.hasNext()) {
+                val particle = iterator.next()
+                particle.life -= dt
+                if (particle.life <= 0f) {
+                    iterator.remove()
+                    continue
+                }
+                particle.angle += particle.speed * dt
+                particle.speed *= (1f - dt * 1.6f).coerceIn(0f, 1f)
+                particle.radial += particle.drift * dt
+            }
+            if (ringParticles.isEmpty()) {
+                return
+            }
+
+            val cx = ring.cx
+            val cy = ring.cy
+            val unit = ring.unit
+            val margin = ring.outer + 14f * unit
+            // Halos are wide and soft; one device pixel is the smallest they may get
+            val minSize = (1f / density.coerceAtLeast(0.01f)).coerceAtLeast(0.3f)
+
+            ctx.guiRenderState.addGuiElement(
+                WatermarkGuiElement(
+                    RenderPipelines.GUI,
+                    TextureSetup.noTexture(),
+                    Matrix3x2f(ctx.pose()),
+                    ctx.scissorStack.peek(),
+                    ctx.watermarkBounds(cx - margin, cy - margin, cx + margin, cy + margin),
+                ) { pose ->
+                    for (particle in ringParticles) {
+                        val t = (particle.life / particle.maxLife).coerceIn(0f, 1f)
+                        val fade = t * t
+                        val radius = ring.mid + particle.radial * unit
+                        val angle = Math.toRadians(particle.angle.toDouble())
+                        val px = cx + radius * cos(angle).toFloat()
+                        val py = cy + radius * sin(angle).toFloat()
+                        val size = particle.size * unit
+                        val halo = scaleAlpha(particle.color, 0.26f * fade * alphaF)
+                        val core = scaleAlpha(particle.color, 0.85f * fade * alphaF)
+                        radialGlow(pose, px, py, (size * (2f - t)).coerceAtLeast(minSize), halo, 10)
+                        radialGlow(pose, px, py, (size * 0.42f).coerceAtLeast(minSize), core, 8)
                     }
                 }
             )
@@ -4491,6 +5630,74 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
         }
     }
 
+    /**
+     * Points along an arc as an x/y interleaved open loop. Walked from [fromDeg] to [toDeg]; pass
+     * a decreasing pair so fans and strips built from it match the GUI quad winding, exactly like
+     * [buildContour]. Angles are screen angles: 0° is three o'clock, growing clockwise, so twelve
+     * o'clock is -90°.
+     */
+    @Suppress("LongParameterList")
+    private fun arcPoints(
+        cx: Float,
+        cy: Float,
+        r: Float,
+        fromDeg: Float,
+        toDeg: Float,
+        segments: Int,
+    ): FloatArray {
+        val points = FloatArray((segments + 1) * 2)
+        val step = (toDeg - fromDeg) / segments
+        var index = 0
+        for (i in 0..segments) {
+            val angle = Math.toRadians((fromDeg + step * i).toDouble())
+            points[index++] = cx + r * cos(angle).toFloat()
+            points[index++] = cy + r * sin(angle).toFloat()
+        }
+        return points
+    }
+
+    /** Open quad strip between two matching arcs (inner→outer) — [emitRing] without the wrap. */
+    private inline fun emitStrip(
+        inner: FloatArray,
+        outer: FloatArray,
+        crossinline vertexInner: (Float, Float) -> Unit,
+        crossinline vertexOuter: (Float, Float) -> Unit,
+    ) {
+        for (i in 0 until inner.size / 2 - 1) {
+            val j = i + 1
+            vertexInner(inner[i * 2], inner[i * 2 + 1])
+            vertexOuter(outer[i * 2], outer[i * 2 + 1])
+            vertexOuter(outer[j * 2], outer[j * 2 + 1])
+            vertexInner(inner[j * 2], inner[j * 2 + 1])
+        }
+    }
+
+    /**
+     * [emitStrip] with the normalized position along the strip (0 at the first point, 1 at the
+     * last) handed to the callbacks — lets a strip fade out towards its two ends.
+     */
+    private inline fun emitStripAlong(
+        inner: FloatArray,
+        outer: FloatArray,
+        crossinline vertexInner: (Float, Float, Float) -> Unit,
+        crossinline vertexOuter: (Float, Float, Float) -> Unit,
+    ) {
+        val count = inner.size / 2
+        if (count < 2) {
+            return
+        }
+        val last = (count - 1).toFloat()
+        for (i in 0 until count - 1) {
+            val j = i + 1
+            val ti = i / last
+            val tj = j / last
+            vertexInner(inner[i * 2], inner[i * 2 + 1], ti)
+            vertexOuter(outer[i * 2], outer[i * 2 + 1], ti)
+            vertexOuter(outer[j * 2], outer[j * 2 + 1], tj)
+            vertexInner(inner[j * 2], inner[j * 2 + 1], tj)
+        }
+    }
+
     /** Quad strip between two matching contours (inner→outer), e.g. feathers and shadow rings. */
     private inline fun emitRing(
         inner: FloatArray,
@@ -4563,18 +5770,42 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
         addVertexWith2DPose(pose, x1 - inset, y0 + 0.5f).setColor(sheenTop)
     }
 
+    /** A solid antialiased disc — used as the round cap of a stroked arc. */
+    @Suppress("LongParameterList")
+    private fun VertexConsumer.emitDisc(
+        pose: Matrix3x2f,
+        cx: Float,
+        cy: Float,
+        radius: Float,
+        feather: Float,
+        argb: Int,
+    ) {
+        if (radius <= 0f) {
+            return
+        }
+        val core = buildContour(cx - radius, cy - radius, cx + radius, cy + radius, radius, -feather * 0.5f)
+        val edge = buildContour(cx - radius, cy - radius, cx + radius, cy + radius, radius, feather * 0.5f)
+        emitFill(core, cx, cy) { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(argb) }
+        emitRing(
+            core, edge,
+            { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(argb) },
+            { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(argb and 0xFFFFFF) },
+        )
+    }
+
     /** Soft radial glow: a circle fan fading from [argb] at the center to transparent at the rim. */
+    @Suppress("LongParameterList")
     private fun VertexConsumer.radialGlow(
         pose: Matrix3x2f,
         cx: Float,
         cy: Float,
         radius: Float,
         argb: Int,
+        segments: Int = 24,
     ) {
         if (radius <= 0f) {
             return
         }
-        val segments = 24
         val edge = argb and 0xFFFFFF // alpha 0, same hue
         val step = -360f / segments // decreasing angle keeps the GUI quad winding
         for (i in 0 until segments) {
