@@ -16,7 +16,7 @@ build/deploy workflow changes.
 - Custom ("ours") modules: see the map below. Ports come from source trees
   in `C:\Users\caves\Music\` (paths in the Porting section).
 - Grim-safety is a HARD requirement for anything that sends packets. Grim
-  clone: `C:\Users\caves\Music\lb+b\Grim`. Per-module invariants: Porting
+  clone: `C:\Users\caves\Music\lb+b\New folder\Grim`. Per-module invariants: Porting
   section; audit workflow: "Adding a new module" section.
 - Language: the user chats in Russian; code, comments, docs and commit
   messages stay in English.
@@ -45,7 +45,7 @@ when they conflict with being fast or agreeable, be slow and correct.
    writing code.
 4. **Mechanic before code.** Anything that depends on game or anticheat
    behavior starts by reading the actual source (Grim clone:
-   `C:\Users\caves\Music\lb+b\Grim`; MC via the mappings in this repo).
+   `C:\Users\caves\Music\lb+b\New folder\Grim`; MC via the mappings in this repo).
    Implementing a guessed mechanic is the most expensive failure mode
    in this repo.
 5. **A checkable claim must be checked.** If one grep / read / compile
@@ -512,7 +512,7 @@ $z.Dispose()
   (AirLiquidBreak), swap-back deferred to next tick head (PacketOrderE), >=300 ms between
   a dig STOP and the next START (FastBreak measures FINISH->START, both modes).
 - (old) `ModuleAutoCrystal` also had an `ExperimentalChecks` mode (for Grim servers with
-  `experimental-checks: true`; Grim reference clone: `C:\Users\caves\Music\lb+b\Grim`).
+  `experimental-checks: true`; Grim reference clone: `C:\Users\caves\Music\lb+b\New folder\Grim`).
   Its invariants, do NOT regress: `actedThisTick` one-action-per-tick mutex
   (PacketOrderJ/MultiActionsF/MultiPlace/MultiInteractA), HitFactor force-off + no raw
   id-attack fallback (BadPacketsW), DuplicateRotPlace tracked per outgoing look packet
@@ -534,6 +534,25 @@ $z.Dispose()
   (FastBreak), timestamp-based (<40 ms) window mutex in experimental mode (handler order
   between modules is undefined — never use per-tick flags for this), AC swap-back flush
   respects `bilateralLock`.
+- `ModuleAnchorOptimizer.kt` (+ shared `utils/combat/autoanchor/` helpers) — fully automatic
+  respawn-anchor charge/detonate cycle, Grim-audited 2026-08-26 against the clone (swarm audit,
+  checks quoted from source). Invariants, do NOT regress: everything (swap, place, swing, restore)
+  is emitted at the HEAD of the client tick (`RotationUpdateEvent`) — before vanilla's sneak/sprint
+  ENTITY_ACTION and this tick's flying, so a Grim window never reads `[use, swap]` (PacketOrderE/F)
+  and nothing lands between a flying and CLIENT_TICK_END (PacketOrderO/Post); swaps only via
+  `ensureHasSentCarriedItem` (vanilla tracker dedup — BadPacketsA is SESSION-scoped on the
+  announced slot, never re-announce the same one); at most one interaction and one swap per tick,
+  paced on the ATTEMPT; the action fires only when a raytrace of `serverRotation` lands on the
+  anchor (stricter than RotationPlace's full-cube candidate set) and the DuplicateRotPlace gate
+  passes — `RotationConvergenceTracker` mirrors that check's YAW-delta logic (`deltaX > 2`
+  repeated within 1e-4 across placements; the pre-2026-08-26 pitch-based version was a mis-port
+  from echo); hard stands: never act while `isUsingItem` (MultiActionsE flags the swing, offhand
+  use bypasses its slot comparison), full yield to KillAura with a live target (MultiActionsF:
+  block + entity interact in one window), stand down while SilentHotbar is modified by another
+  module (the carried-item announce would carry the enforced slot, not ours), no acting from
+  vehicles (MultiActionsG). The OnTick rotation timing is documented NOT-for-Grim (TickTimer
+  counts flyings per CLIENT_TICK_END on 1.21.2+ — non-experimental, setback on first violation;
+  Timer books +100 ms balance per use; the 1.17 duplicate-position exemption is gone for 1.21+).
 - A port is NOT done when it merely compiles. Checklist:
   1. Read the ORIGINAL source fully; port semantics, not shape. Event mapping:
      echo `EventStartAttack.Pre` (pre-handleKeybinds click) -> raw GLFW press
