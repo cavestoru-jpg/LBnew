@@ -39,8 +39,6 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.core.Holder;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.sounds.SoundEvent;
-import net.minecraft.sounds.SoundEvents;
-import net.minecraft.sounds.SoundSource;
 import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.effect.MobEffect;
@@ -85,9 +83,6 @@ public abstract class MixinLivingEntity extends MixinEntity {
 
     @Shadow
     public abstract void setHealth(float health);
-
-    @Shadow
-    public abstract boolean isFallFlying();
 
     @Shadow
     protected abstract boolean canGlide();
@@ -247,26 +242,6 @@ public abstract class MixinLivingEntity extends MixinEntity {
             this.jumpFromGround();
             noJumpDelay = 10;
         }
-    }
-
-    @Unique
-    private boolean previousElytra = false;
-
-    @Inject(method = "updateFallFlying", at = @At("TAIL"))
-    public void recastIfLanded(CallbackInfo callbackInfo) {
-        if ((Object) this != Minecraft.getInstance().player) {
-            return;
-        }
-
-        var elytra = isFallFlying();
-        if (ModuleElytraRecast.INSTANCE.getRunning() && previousElytra && !elytra) {
-            Minecraft.getInstance().getSoundManager().stop(SoundEvents.ELYTRA_FLYING.location(),
-                    SoundSource.PLAYERS);
-            ModuleElytraRecast.INSTANCE.recastElytra();
-            noJumpDelay = 0;
-        }
-
-        previousElytra = elytra;
     }
 
     /**
