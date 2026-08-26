@@ -65,7 +65,8 @@
       "Skill",
       "NotebookEdit",
       "PowerShell(Get-Content *)",
-      "PowerShell"
+      "PowerShell",
+      "PowerShell($env:JAVA_HOME = \"C:\\\\Program Files\\\\Java\\\\jdk-25.0.3\"; .\\\\gradlew.bat compileKotlin -x generateGitProperties --console=plain --no-daemon | Select-Object -Last 25)"
     ]
   }
 }
