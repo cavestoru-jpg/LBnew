@@ -46,7 +46,6 @@ import net.minecraft.world.entity.LivingEntity;
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystal.ModuleAutoCrystal;
 import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
 import net.minecraft.world.entity.item.FallingBlockEntity;
-import net.minecraft.world.entity.item.PrimedTnt;
 import net.minecraft.world.phys.Vec3;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -160,8 +159,6 @@ public abstract class MixinEntityRenderer<T extends Entity, S extends EntityRend
             // Halo's model source reads vanilla's entity-outline target as its silhouette mask, so
             // its targets have to go through the same glow batch the Glow mode uses.
             return true;
-        } else if (ModuleTNTTimer.INSTANCE.getRunning() && ModuleTNTTimer.INSTANCE.getEsp() && entity instanceof PrimedTnt) {
-            return true;
         } else if (ModuleStorageESP.GlowMode.INSTANCE.getRunning()) {
             var category = ModuleStorageESP.categorize(entity);
             return category != null && category.shouldRender(entity);
@@ -183,8 +180,6 @@ public abstract class MixinEntityRenderer<T extends Entity, S extends EntityRend
             return ModuleESP.INSTANCE.getColor(livingEntity).argb();
         } else if (ModuleItemESP.GlowMode.INSTANCE.getRunning() && ModuleItemESP.INSTANCE.shouldRender(entity)) {
             return ModuleItemESP.INSTANCE.getColor().argb();
-        } else if (entity instanceof PrimedTnt tntEntity && ModuleTNTTimer.INSTANCE.getRunning() && ModuleTNTTimer.INSTANCE.getEsp()) {
-            return ModuleTNTTimer.INSTANCE.getTntColor(tntEntity.getFuse()).argb();
         } else if (ModuleStorageESP.GlowMode.INSTANCE.getRunning()) {
             var category = ModuleStorageESP.categorize(entity);
             if (category != null && category.shouldRender(entity)) {

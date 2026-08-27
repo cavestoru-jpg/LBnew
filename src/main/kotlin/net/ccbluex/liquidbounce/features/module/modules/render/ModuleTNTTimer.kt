@@ -28,14 +28,12 @@ import net.ccbluex.liquidbounce.render.drawRoundedRect
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.utils.entity.interpolateCurrentPosition
 import net.ccbluex.liquidbounce.utils.render.WorldToScreen
-import net.minecraft.util.Mth
 import net.minecraft.world.entity.item.PrimedTnt
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.Items
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.sin
 
 /**
  * TNTTimer module
@@ -70,11 +68,8 @@ import kotlin.math.sin
  * - Text is drawn with the vanilla font scaled to ~14 px tall to match the source's size-14 text
  *   (TntTimer.java:108,137); the SystemDLC custom `TextShader` font cannot be matched glyph-for-glyph,
  *   so plate width tracks OUR measured text width (`42 + textWidth`, exactly the source layout).
- * - [esp] and [getTntColor] are RETAINED from the previous LiquidBounce module because
- *   `MixinEntityRenderer` (a file this task must not edit) calls `ModuleTNTTimer.INSTANCE.getEsp()`
- *   and `getTntColor(int)` to drive the vanilla glow-outline ESP for primed TNT. The SystemDLC
- *   original has no ESP; these members exist purely to keep that mixin compiling and its glow
- *   feature working.
+ * - Only the timer plate is drawn: the previous module's entity-outline "glow" over primed TNT
+ *   was removed (user request), so no `MixinEntityRenderer` hook references this module any more.
  */
 object ModuleTNTTimer : ClientModule("TNTTimer", ModuleCategories.RENDER) {
 
@@ -89,15 +84,16 @@ object ModuleTNTTimer : ClientModule("TNTTimer", ModuleCategories.RENDER) {
     private val plateScale by float("PlateScale", 0.3F, 0.1F..1.0F)
 
     /**
-     * Glow ESP over primed TNT. Retained from the pre-port module: read by `MixinEntityRenderer`
-     * ([net.ccbluex.liquidbounce.injection.mixins.minecraft.render.entity.MixinEntityRenderer]) to
-     * add a vanilla entity-outline glow colored by [getTntColor]. Not part of the SystemDLC port.
+     * Reused stack for the plate icon (source: `new ItemStack(Items.TNT)`, TntTimer.java:33).
+     *
+     * `by lazy`, not an eager field: `MixinEntityRenderer` touches `ModuleTNTTimer.INSTANCE` from
+     * the entity-outline path, which can force this object's static init before the item component
+     * registry is bound. Building the `ItemStack` there read TNT's default DataComponents too early
+     * — `NullPointerException: Components not bound yet` in `<clinit>` → `ExceptionInInitializerError`
+     * → `NoClassDefFoundError` on world join. Deferring construction to first render (components
+     * long since bound) avoids the registry-freeze trap.
      */
-    @Suppress("unused")
-    val esp by boolean("ESP", true)
-
-    /** Reused stack for the plate icon (source: `new ItemStack(Items.TNT)`, TntTimer.java:33). */
-    private val tntStack = ItemStack(Items.TNT)
+    private val tntStack by lazy { ItemStack(Items.TNT) }
 
     /** Per-entity exponentially-smoothed scale (source `map`, TntTimer.java:34). */
     private val smoothedScale = HashMap<Int, Float>()
@@ -232,15 +228,6 @@ object ModuleTNTTimer : ClientModule("TNTTimer", ModuleCategories.RENDER) {
      */
     private fun formatSeconds(seconds: Double): String =
         if (seconds < 10.0) String.format("%.1fс", seconds) else String.format("%dс", seconds.toInt())
-
-    /**
-     * Glow color for the retained ESP: cycles red brightness by remaining fuse (faster as the fuse
-     * shrinks). Read by `MixinEntityRenderer`; NOT part of the SystemDLC port.
-     */
-    fun getTntColor(fuse: Int): Color4b {
-        val red = Mth.floor(255.0 * (1.0 + 0.5 * sin(2400.0 / (12 + fuse)))).coerceIn(0, 255)
-        return Color4b(red, 0, 0)
-    }
 
     override fun onDisabled() {
         smoothedScale.clear()

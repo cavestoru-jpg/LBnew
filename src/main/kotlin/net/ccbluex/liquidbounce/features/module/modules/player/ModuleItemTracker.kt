@@ -161,8 +161,12 @@ object ModuleItemTracker : ClientModule("ItemTracker", ModuleCategories.PLAYER) 
     private val ignoreFriends by boolean("IgnoreFriends", true)
 
     // --- Reused plaque icons (source itemStack3 / itemStack6, `:85,88`) ---
-    private val scrapStack = ItemStack(Items.NETHERITE_SCRAP)
-    private val kelpStack = ItemStack(Items.DRIED_KELP)
+    // `by lazy`, not eager fields: building an ItemStack reads the item's default DataComponents,
+    // which crashes ("Components not bound yet") if this object's init is forced before the item
+    // component registry binds. Deferring to first render (components long since bound) avoids the
+    // registry-freeze trap — same fix as ModuleTNTTimer.tntStack.
+    private val scrapStack by lazy { ItemStack(Items.NETHERITE_SCRAP) }
+    private val kelpStack by lazy { ItemStack(Items.DRIED_KELP) }
 
     // --- Main-thread state (all mutated only on the client thread) ---
 
