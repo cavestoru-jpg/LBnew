@@ -34,6 +34,7 @@ import net.ccbluex.liquidbounce.render.engine.font.system.SystemFont
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.engine.type.Vec3f
 import net.ccbluex.liquidbounce.render.gui.systemdlc.SystemDraw
+import net.ccbluex.liquidbounce.render.gui.systemdlc.drawPlateItem
 import net.ccbluex.liquidbounce.render.renderEnvironmentForWorld
 import net.ccbluex.liquidbounce.render.withPositionRelativeToCamera
 import net.ccbluex.liquidbounce.utils.entity.interpolateCurrentPosition
@@ -268,9 +269,11 @@ object ModuleItemNametag : ClientModule("ItemNametag", ModuleCategories.RENDER) 
             )
 
             // 16x16 item icon at (left + 6, -8) (f5 = f + 6, f2 = -8, ItemESP.java:267,264,271).
+            // Crisp per-on-screen-size raster (drawPlateItem) instead of the vanilla fixed-16px atlas
+            // blit, which aliases under this plate's screenScale (see PlateItemIcon).
             pose().pushMatrix()
             pose().translate(left + ICON_LEFT_PAD, -ICON_SIZE / 2.0F)
-            item(stack, 0, 0)
+            drawPlateItem(stack, 0.0F, 0.0F, ICON_SIZE, screenScale)
             pose().popMatrix()
 
             // Cursor advances left->right (ItemESP.java:277-294).

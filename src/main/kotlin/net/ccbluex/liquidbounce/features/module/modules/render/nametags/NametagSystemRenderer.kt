@@ -27,6 +27,7 @@ import net.ccbluex.liquidbounce.render.engine.font.system.SystemFont
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.gui.systemdlc.SystemDraw
 import net.ccbluex.liquidbounce.render.gui.systemdlc.TextAlign
+import net.ccbluex.liquidbounce.render.gui.systemdlc.drawPlateItem
 import net.ccbluex.liquidbounce.utils.client.mc
 import net.ccbluex.liquidbounce.utils.entity.interpolateCurrentPosition
 import net.ccbluex.liquidbounce.utils.render.WorldToScreen
@@ -423,7 +424,7 @@ object NametagSystemStyle : ValueGroup("System") {
 
         // 1. offhand item (itemStack = OFF hand)
         if (fOff > 0.001f && fOffP > 0.001f) {
-            drawSystemSlot(offhandStack, cursor, itemY, fOff * fOffP)
+            drawSystemSlot(offhandStack, cursor, itemY, fOff * fOffP, screenScale)
         }
         cursor += offhandWidth
         // 2. voice icon  -> gated off (voiceWidth == 0)
@@ -446,7 +447,7 @@ object NametagSystemStyle : ValueGroup("System") {
             for (i in 3 downTo 0) {
                 val p = pieces[i]
                 if (p > 0.001f) {
-                    drawSystemSlot(armorStacks[i], ax, itemY, fArm * p)
+                    drawSystemSlot(armorStacks[i], ax, itemY, fArm * p, screenScale)
                 }
                 ax += 16f * p * fArm
                 if (i > 0) {
@@ -458,14 +459,25 @@ object NametagSystemStyle : ValueGroup("System") {
         // 8. mainhand item (itemStack2 = MAIN hand)
         if (fMain > 0.001f && fMainP > 0.001f) {
             val mx = cursor + 6f * fMain * fMainP
-            drawSystemSlot(mainhandStack, mx, itemY, fMain * fMainP)
+            drawSystemSlot(mainhandStack, mx, itemY, fMain * fMainP, screenScale)
         }
 
         pose().popMatrix()
     }
 
-    /** Draws an item (or a muted "x" for a reserved empty slot), with a scale-based fade. */
-    private fun GuiGraphicsExtractor.drawSystemSlot(stack: ItemStack, leftX: Float, topY: Float, opacity: Float) {
+    /**
+     * Draws an item (or a muted "x" for a reserved empty slot), with a scale-based fade. [screenScale]
+     * is the plate's world->screen scale; combined with this slot's [opacity] fade it is the on-screen
+     * pixel scale the item icon is rasterized for, so it stays crisp (drawPlateItem) instead of aliasing
+     * from the vanilla fixed-16px atlas blit (see PlateItemIcon).
+     */
+    private fun GuiGraphicsExtractor.drawSystemSlot(
+        stack: ItemStack,
+        leftX: Float,
+        topY: Float,
+        opacity: Float,
+        screenScale: Float,
+    ) {
         if (opacity <= 0.001f) {
             return
         }
@@ -474,7 +486,7 @@ object NametagSystemStyle : ValueGroup("System") {
             pose().translate(leftX + 8f, topY + 8f)
             pose().scale(opacity, opacity)
             pose().translate(-8f, -8f)
-            item(stack, 0, 0)
+            drawPlateItem(stack, 0f, 0f, 16f, screenScale * opacity)
             if (itemCount && stack.count > 1) {
                 // Stack count in the imported SystemDLC font, size 8 (was an 8/9 vanilla-font scale),
                 // right-aligned to the 16 px item box's right edge, top y = 8. The active pose (plate

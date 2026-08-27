@@ -28,6 +28,7 @@ import net.ccbluex.liquidbounce.render.drawRoundedRect
 import net.ccbluex.liquidbounce.render.engine.font.system.SystemFont
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.gui.systemdlc.SystemDraw
+import net.ccbluex.liquidbounce.render.gui.systemdlc.drawPlateItem
 import net.ccbluex.liquidbounce.utils.entity.interpolateCurrentPosition
 import net.ccbluex.liquidbounce.utils.render.WorldToScreen
 import net.minecraft.world.entity.item.PrimedTnt
@@ -206,9 +207,11 @@ object ModuleTNTTimer : ClientModule("TNTTimer", ModuleCategories.RENDER) {
             )
 
             // TNT icon 16x16 at (left + 10, -8) (f9 = f7 + 10, f10 = -8, f16 = 16; TntTimer.java:122-131).
+            // Drawn crisply at the actual on-screen pixel size (drawPlateItem) instead of the vanilla
+            // fixed-16px atlas blit, which aliases under this plate's screenScale (see PlateItemIcon).
             pose().pushMatrix()
             pose().translate(left + ICON_LEFT_PAD, -ICON_SIZE / 2.0F)
-            item(tntStack, 0, 0)
+            drawPlateItem(tntStack, 0.0F, 0.0F, ICON_SIZE, screenScale)
             pose().popMatrix()
 
             // Text at (left + 32, -8.5), size 14, pure white, in the imported SystemDLC font. Drawn

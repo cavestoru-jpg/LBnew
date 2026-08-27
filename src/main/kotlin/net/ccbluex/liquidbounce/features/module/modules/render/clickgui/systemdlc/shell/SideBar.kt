@@ -63,12 +63,12 @@ class SideBar(private val quickMenu: QuickMenu) : Widget() {
 
     // "All" + the per-category tabs (from OUR registry)
     private val categoryAll = CategoryTab(CategoryType.ALL, "All").apply {
-        onSelect = { SystemGuiState.selectCategory(null) }
+        onSelect = { SystemGuiState.selectCategory(null); SearchState.clear() }
     }
     private val categoryTabs: List<Pair<ModuleCategory, CategoryTab>> =
         ModuleCategories.entries.map { category ->
             val tab = CategoryTab(iconFor(category), category.tag).apply {
-                onSelect = { SystemGuiState.selectCategory(category) }
+                onSelect = { SystemGuiState.selectCategory(category); SearchState.clear() }
             }
             category to tab
         }
@@ -76,18 +76,21 @@ class SideBar(private val quickMenu: QuickMenu) : Widget() {
     // Settings group
     private val configsTab = IconTab(CategoryType.CLOUDS, "Configs") {
         SystemGuiState.section = SystemGuiState.Section.CONFIGS
+        SearchState.clear()
     }
     private val friendsTab = IconTab(CategoryType.FRIENDS, "Friends") {
         SystemGuiState.section = SystemGuiState.Section.FRIENDS
+        SearchState.clear()
     }
     private val waypointsTab = IconTab(CategoryType.WAYPOINT, "Waypoints") {
         SystemGuiState.section = SystemGuiState.Section.WAYPOINTS
+        SearchState.clear()
     }
 
     // Bottom group
     private val settingsTab = IconTab(CategoryType.SETTINGS, "Settings") { toggleQuickMenu() }
-    // STUB: the source opened a SearchBar modal; the shell has no search field yet.
-    private val searchTab = IconTab(CategoryType.SEARCH, "Search") {}
+    // The Search tab focuses the header search field (source SideBar opened its SearchBar modal).
+    private val searchTab = IconTab(CategoryType.SEARCH, "Search") { SearchState.focus() }
 
     private val serverLabel = ServerLabel()
 

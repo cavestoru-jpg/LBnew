@@ -121,6 +121,12 @@ class TopBar : Widget() {
             }
         }
 
+        // search field: left of the right-icon cluster (the source drew a SearchBar near the top; this
+        // integrated port puts a compact filter field in the header, like the fork's Leet GUI).
+        val searchRight = cursor - SEARCH_GAP
+        val searchLeft = searchRight - SEARCH_W
+        SearchState.draw(ctx, searchLeft, y + SEARCH_TOP, SEARCH_W, SEARCH_H, alpha)
+
         // bottom border between the bar and the content
         SystemDraw.panel(ctx, x, y + BOTTOM_BORDER_Y, width, 1f, radius = 0f, fill = border)
     }
@@ -133,6 +139,11 @@ class TopBar : Widget() {
             if (icon.mouseClicked(mouseX, mouseY, button)) {
                 return true
             }
+        }
+        // a left click on the header search field focuses it
+        if (button == 0 && SearchState.inField(mouseX, mouseY)) {
+            SearchState.focus()
+            return true
         }
         return false
     }
@@ -164,5 +175,12 @@ class TopBar : Widget() {
 
         /** Bottom border y (source `value236 + 48`, TopBar.java:180). */
         const val BOTTOM_BORDER_Y = 48f
+
+        // Header search field: a 200x20 pill vertically centred in the 49 px bar, sitting left of the
+        // right-icon cluster with a 12 px gap.
+        const val SEARCH_W = 200f
+        const val SEARCH_H = 20f
+        const val SEARCH_TOP = 14f
+        const val SEARCH_GAP = 12f
     }
 }

@@ -39,6 +39,7 @@ import net.ccbluex.liquidbounce.render.drawRoundedRect
 import net.ccbluex.liquidbounce.render.engine.font.system.SystemFont
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.gui.systemdlc.SystemDraw
+import net.ccbluex.liquidbounce.render.gui.systemdlc.drawPlateItem
 import net.ccbluex.liquidbounce.utils.client.mc
 import net.ccbluex.liquidbounce.utils.client.notification
 import net.ccbluex.liquidbounce.utils.client.world
@@ -770,9 +771,11 @@ object ModuleItemTracker : ClientModule("ItemTracker", ModuleCategories.PLAYER) 
             )
 
             // 16x16 item icon at (left + 10, -8) (f9 = f7 + 10, f10 = -8; :959-965).
+            // Crisp per-on-screen-size raster (drawPlateItem) instead of the vanilla fixed-16px atlas
+            // blit, which aliases under this plate's screenScale (see PlateItemIcon).
             pose().pushMatrix()
             pose().translate(left + ICON_LEFT_PAD, -ICON_SIZE / 2.0F)
-            item(icon, 0, 0)
+            drawPlateItem(icon, 0.0F, 0.0F, ICON_SIZE, screenScale)
             pose().popMatrix()
 
             // Text at (left + 32, -8.5) size 14 white, in the imported SystemDLC font. Left-aligned so

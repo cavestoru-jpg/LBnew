@@ -18,9 +18,11 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.render.clickgui.systemdlc
 
+import com.mojang.blaze3d.platform.InputConstants
 import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.ClickGuiSearchAware
 import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.systemdlc.shell.NavBar
 import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.systemdlc.shell.QuickMenu
+import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.systemdlc.shell.SearchState
 import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.systemdlc.shell.SideBar
 import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.systemdlc.shell.SystemGuiState
 import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.systemdlc.widget.WidgetState
@@ -72,8 +74,14 @@ class SystemClickGuiScreen :
     NativeClientScreen,
     ClickGuiSearchAware {
 
-    // The shell has no live search field yet (the Search tab is a placeholder); never "typing a query".
-    override val isSearchFocused: Boolean get() = false
+    // True while the header search field owns the keyboard, so module keybinds do not fire mid-query
+    // (parity with the browser GUI's interop flag; read by ModuleClickGui.isInSearchBar).
+    override val isSearchFocused: Boolean get() = SearchState.focused
+
+    init {
+        // Each time the screen opens, start unfiltered (SearchState is a JVM-lifetime singleton).
+        SearchState.reset()
+    }
 
     private val quickMenu = QuickMenu(
         onChangeTheme = { SystemDlcTheme.dark = !SystemDlcTheme.dark },
@@ -229,6 +237,12 @@ class SystemClickGuiScreen :
         val my = toVirtualY(click.y.toFloat())
         val button = click.button()
 
+        // A left click outside the search field unfocuses it (the query is kept, so results persist).
+        // A click ON the field is handled by the TopBar below, which (re)focuses it.
+        if (button == 0 && SearchState.focused && !SearchState.inField(mx, my)) {
+            SearchState.blur()
+        }
+
         if (WidgetState.mouseClicked(mx, my, button)) {
             return true
         }
@@ -305,10 +319,31 @@ class SystemClickGuiScreen :
             return true
         }
         val key = input.key
+
+        // Ctrl+1..9 -> toggle the Nth visible search result (source ClickGuiScreen.java:509-514, which
+        // required the search focused + Ctrl held; there it ran the result's runnable, here it toggles
+        // the module card that IS the result).
+        if (SearchState.focused && isCtrlDown() && key >= GLFW.GLFW_KEY_1 && key <= GLFW.GLFW_KEY_9) {
+            if (SearchState.quickPick(key - GLFW.GLFW_KEY_1)) {
+                return true
+            }
+        }
+
+        // an open modal (QuickMenu) captures keys first
         if (WidgetState.keyPressed(key, 0, 0)) {
             return true
         }
+        // the focused search field captures editing keys (source: the SearchBar modal captured keys)
+        if (SearchState.focused && SearchState.keyPressed(key)) {
+            return true
+        }
+        // route to the active page (a focused setting text field consumes; nothing else does)
         if (navBar.keyPressed(key, 0, 0)) {
+            return true
+        }
+        // Ctrl+F and Tab open + focus the search field (source ClickGuiScreen.java:520 / :523)
+        if ((key == GLFW.GLFW_KEY_F && isCtrlDown()) || key == GLFW.GLFW_KEY_TAB) {
+            SearchState.focus()
             return true
         }
         if (key == GLFW.GLFW_KEY_ESCAPE) {
@@ -316,6 +351,12 @@ class SystemClickGuiScreen :
             return true
         }
         return super.keyPressed(input)
+    }
+
+    private fun isCtrlDown(): Boolean {
+        val window = mc.window
+        return InputConstants.isKeyDown(window, GLFW.GLFW_KEY_LEFT_CONTROL) ||
+            InputConstants.isKeyDown(window, GLFW.GLFW_KEY_RIGHT_CONTROL)
     }
 
     override fun charTyped(input: CharacterEvent): Boolean {
@@ -331,6 +372,10 @@ class SystemClickGuiScreen :
             return false
         }
         if (WidgetState.charTyped(ch, 0)) {
+            return true
+        }
+        // the focused search field takes typed characters before the page's setting fields
+        if (SearchState.focused && SearchState.charTyped(ch)) {
             return true
         }
         if (navBar.charTyped(ch, 0)) {

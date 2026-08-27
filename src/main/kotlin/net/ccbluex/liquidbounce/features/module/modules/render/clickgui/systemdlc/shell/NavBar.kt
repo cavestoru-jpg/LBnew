@@ -46,21 +46,35 @@ class NavBar : Widget() {
     private var shownKey: String? = null
     private var introStartMs: Long = 0L
 
-    private fun activePage(): Page = when (SystemGuiState.section) {
-        SystemGuiState.Section.CONFIGS -> configsPage
-        SystemGuiState.Section.FRIENDS -> friendsPage
-        SystemGuiState.Section.WAYPOINTS -> waypointsPage
-        SystemGuiState.Section.MODULES -> modulesPage
+    /** A non-blank search query overrides the section and shows the filtered module grid. */
+    private fun activePage(): Page = when {
+        SearchState.isFiltering -> modulesPage
+        SystemGuiState.section == SystemGuiState.Section.CONFIGS -> configsPage
+        SystemGuiState.section == SystemGuiState.Section.FRIENDS -> friendsPage
+        SystemGuiState.section == SystemGuiState.Section.WAYPOINTS -> waypointsPage
+        else -> modulesPage
     }
 
-    private fun pageKey(): String = when (SystemGuiState.section) {
-        SystemGuiState.Section.MODULES -> "modules:" + (SystemGuiState.selectedCategory?.tag ?: "all")
+    /**
+     * The key that fires [Page.onShown] + the content intro on a real page change. A stable "search" key
+     * while filtering means the intro plays ONCE on entering search, not on every keystroke (the per-query
+     * grid REBUILD is keyed separately, via the content key handed to [ModulesPage.show]).
+     */
+    private fun pageKey(): String = when {
+        SearchState.isFiltering -> "search"
+        SystemGuiState.section == SystemGuiState.Section.MODULES ->
+            "modules:" + (SystemGuiState.selectedCategory?.tag ?: "all")
         else -> SystemGuiState.section.name
     }
 
+    /** The per-query content key that drives the content grid to rebuild its cards as the query changes. */
+    private fun searchContentKey(): String = "search:" + SearchState.query.trim().lowercase()
+
     override fun render(ctx: GuiGraphicsExtractor, alpha: Float, mouseX: Float, mouseY: Float) {
-        // retarget the modules page to the current selection
-        if (SystemGuiState.section == SystemGuiState.Section.MODULES) {
+        // retarget the modules page: search results across all categories, else the selected category
+        if (SearchState.isFiltering) {
+            modulesPage.show("Search", searchContentKey(), SearchState.filtered())
+        } else if (SystemGuiState.section == SystemGuiState.Section.MODULES) {
             val category = SystemGuiState.selectedCategory
             if (category == null) {
                 modulesPage.show("All", "all", ModuleManager.toList())
