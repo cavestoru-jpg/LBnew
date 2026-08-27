@@ -66,6 +66,18 @@ object SystemIconAtlas {
     /** Supersampling factor for antialiased thin strokes; the hires render is box-averaged down. */
     private const val SS = 4
 
+    /**
+     * Stroke-weight bold factor. The SystemDLC client renders these icons crisply through its SVG
+     * fragment shader at the exact draw size; our raster-into-atlas path instead downsamples a fixed
+     * [CELL]-px cell to the (smaller) GUI draw size with LINEAR filtering, which softens+thins a native
+     * 1-unit stroke into a faint sub-pixel line. Widening the stroke here compensates so the drawn icon
+     * reads at the intended weight rather than "too thin". Only affects stroked (non-filled) icons.
+     */
+    private const val STROKE_BOLD = 1.6
+
+    /** Minimum stroke width in FINAL cell px, so a thin stroke never fades below a visible line. */
+    private const val MIN_STROKE_CELL_PX = 1.4
+
     /** Transparent gutter (atlas px) between packed cells so LINEAR filtering never bleeds neighbors. */
     private const val PAD = 2
 
@@ -271,8 +283,13 @@ object SystemIconAtlas {
         if (spec.filled) {
             g.fill(path)
         } else {
-            // strokeWidth is in native units; the active transform scales it to device px.
-            g.stroke = BasicStroke(spec.strokeWidth.toFloat(), BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+            // strokeWidth is in native units; the active transform (hs) scales it to hires device px.
+            // Bold it (STROKE_BOLD) to survive the atlas->draw-size LINEAR downsample, and enforce a
+            // floor in FINAL cell px (converted back through hs) so tiny icons keep a visible line.
+            val boldUnits = spec.strokeWidth * STROKE_BOLD
+            val floorUnits = MIN_STROKE_CELL_PX * SS / hs // MIN_STROKE_CELL_PX final-cell px -> native units
+            val strokeUnits = max(boldUnits, floorUnits).toFloat()
+            g.stroke = BasicStroke(strokeUnits, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
             g.draw(path)
         }
         g.dispose()
