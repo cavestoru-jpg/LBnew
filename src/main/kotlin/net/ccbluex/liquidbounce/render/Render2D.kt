@@ -35,6 +35,7 @@ import net.ccbluex.liquidbounce.render.gui.element.LambdaSimpleGuiElementRenderS
 import net.ccbluex.liquidbounce.render.gui.element.LineGuiElementRenderState
 import net.ccbluex.liquidbounce.render.gui.element.QuadGuiElementRenderState
 import net.ccbluex.liquidbounce.render.gui.element.RoundedRectGuiElementRenderState
+import net.ccbluex.liquidbounce.render.gui.element.RoundedRectShadowGuiElementRenderState
 import net.ccbluex.liquidbounce.render.gui.element.TexQuadGuiElementRenderState
 import net.ccbluex.liquidbounce.render.gui.element.TriangleGuiElementRenderState
 import net.ccbluex.liquidbounce.utils.render.VerticesSetupHandler
@@ -252,6 +253,67 @@ inline fun GuiGraphicsExtractor.drawQuadXYWH(
     fillColor: Color4b? = Color4b.TRANSPARENT,
     outlineColor: Color4b? = Color4b.TRANSPARENT,
 ) = drawQuad(x, y, x + w, y + h, fillColor, outlineColor)
+
+/**
+ * Drop-shadow for a rounded rectangle: a blurred rounded silhouette of the rect ([x], [y], [w], [h],
+ * corner [radius]) in [color], shifted by ([offsetX], [offsetY]) and fading out over [blur] GUI units
+ * past the box edge. It renders the same SDF rounded box as [drawRoundedRect] through a dedicated
+ * shadow pipeline ([ClientRenderPipelines.GUI.roundedRectShadow]) into an EXPANDED quad (grown by
+ * `blur + slack` on each side), so the antialiased falloff is never scissor-clipped.
+ *
+ * Draw the shadow FIRST and the opaque fill on top: shadow-then-fill is pixel-identical to a single
+ * composite because the opaque fill fully covers the silhouette it overlaps. All four corners share
+ * [radius] (uniform), which covers every shadow use.
+ *
+ * @param blur fade distance past the box edge, in GUI units (0 = a hard-edged offset copy).
+ * @see RoundedRectShadowGuiElementRenderState
+ */
+@Suppress("LongParameterList")
+fun GuiGraphicsExtractor.drawRoundedRectShadow(
+    x: Float,
+    y: Float,
+    w: Float,
+    h: Float,
+    radius: Float,
+    color: Color4b,
+    blur: Float,
+    offsetX: Float = 0.0f,
+    offsetY: Float = 0.0f,
+) {
+    if (color.isTransparent || w <= 0.0f || h <= 0.0f) {
+        return
+    }
+
+    // Half-expansion per side: the blur reach plus a little slack so the falloff never touches the
+    // quad edge (a hard cut there would show as a straight line through the soft shadow).
+    val margin = blur.coerceAtLeast(0.0f) + 1.0f
+
+    // Expanded quad = original rect shifted by the shadow offset and grown by `margin` on each side.
+    // Its centre coincides with the shadow centre, which is what the shader assumes when it maps
+    // UV0 (0..1 over this quad) back to box-local coordinates.
+    val ex0 = x + offsetX - margin
+    val ey0 = y + offsetY - margin
+    val ex1 = x + offsetX + w + margin
+    val ey1 = y + offsetY + h + margin
+
+    this.guiRenderState.addGuiElement(
+        RoundedRectShadowGuiElementRenderState(
+            ex0,
+            ey0,
+            ex1,
+            ey1,
+            w,
+            h,
+            radius.coerceAtLeast(0.0f),
+            margin,
+            blur.coerceAtLeast(0.0f),
+            color.argb,
+            copyPose(),
+            this.scissorStack.peek(),
+            getBounds(ex0, ey0, ex1, ey1),
+        )
+    )
+}
 
 private const val ROUNDED_RECT_MAX_ENCODED = 32767
 

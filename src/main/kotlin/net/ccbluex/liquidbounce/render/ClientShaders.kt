@@ -123,8 +123,22 @@ sealed class ClientShaders(val type: ShaderType) : ShaderSource {
         @JvmField
         val GuiRoundedRect = "gui_rounded_rect"("shaders/gui/rounded_rect.fsh")
 
+        /**
+         * Drop-shadow variant of [GuiRoundedRect]: same SDF rounded box, blurred silhouette output.
+         * Reuses [Vertex.GuiRoundedRect] + [ClientVertexFormats.GUI_ROUNDED_RECT].
+         */
+        @JvmField
+        val GuiRoundedRectShadow = "gui_rounded_rect_shadow"("shaders/gui/rounded_rect_shadow.fsh")
+
         @JvmField
         val MsdfText = "msdf_text"("shaders/gui/msdf_text.fsh")
+
+        /**
+         * System-font MSDF variant of [MsdfText] (DISTANCE_RANGE=12 for `type=mtsdf` atlases).
+         * Reuses [Vertex.MsdfText] + `DefaultVertexFormat.POSITION_TEX_COLOR`.
+         */
+        @JvmField
+        val SystemMsdfText = "system_msdf_text"("shaders/gui/system_msdf_text.fsh")
 
         @JvmField
         val RoundedTex = "rounded_tex"("shaders/gui/rounded_tex.fsh")

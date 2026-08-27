@@ -161,6 +161,22 @@ object ClientRenderPipelines {
         }
 
         /**
+         * Drop-shadow rounded rect: the same SDF rounded box as [RoundedRect], but the fragment
+         * shader outputs a blurred silhouette (alpha fades over `blur` GUI units past the edge).
+         * Drawn as an expanded quad BEHIND the opaque fill. Reuses the rounded-rect vertex shader
+         * and [ClientVertexFormats.GUI_ROUNDED_RECT] format (Size = original rect, Parameters.x =
+         * radius, Parameters.y = per-side margin, StrokeWidth = blur). Standard GUI alpha blend.
+         *
+         * @see net.ccbluex.liquidbounce.render.gui.element.RoundedRectShadowGuiElementRenderState
+         */
+        private val RoundedRectShadow = newPipeline("gui/rounded_rect_shadow") {
+            withSnippet(RenderPipelines.GUI_SNIPPET)
+            withVertexShader(ClientShaders.Vertex.GuiRoundedRect)
+            withFragmentShader(ClientShaders.Fragment.GuiRoundedRectShadow)
+            withVertexFormat(ClientVertexFormats.GUI_ROUNDED_RECT, VertexFormat.Mode.QUADS)
+        }
+
+        /**
          * MSDF text: samples a multi-channel signed-distance-field atlas (Sampler0) and
          * recovers crisp, resolution-independent glyph edges via [median] + screen-space
          * derivatives. Used by the native HUD font (not LB's downscaled bitmap font).
@@ -169,6 +185,20 @@ object ClientRenderPipelines {
             withSnippet(RenderPipelines.GUI_SNIPPET)
             withVertexShader(ClientShaders.Vertex.MsdfText)
             withFragmentShader(ClientShaders.Fragment.MsdfText)
+            withSampler("Sampler0")
+            withVertexFormat(DefaultVertexFormat.POSITION_TEX_COLOR, VertexFormat.Mode.QUADS)
+        }
+
+        /**
+         * System-font MSDF text: identical to [MsdfText] (same vertex shader, sampler, format and
+         * vertex-emit convention) but the fragment shader uses `DISTANCE_RANGE = 12`, matching the
+         * SystemDLC `type=mtsdf` atlases (distanceRange=12). Emit glyph quads exactly as HudFont
+         * does through [msdfText] — see SystemFont.
+         */
+        private val SystemMsdfText = newPipeline("gui/system_msdf_text") {
+            withSnippet(RenderPipelines.GUI_SNIPPET)
+            withVertexShader(ClientShaders.Vertex.MsdfText)
+            withFragmentShader(ClientShaders.Fragment.SystemMsdfText)
             withSampler("Sampler0")
             withVertexFormat(DefaultVertexFormat.POSITION_TEX_COLOR, VertexFormat.Mode.QUADS)
         }
@@ -242,7 +272,13 @@ object ClientRenderPipelines {
         fun roundedRect() = RoundedRect
 
         @JvmStatic
+        fun roundedRectShadow() = RoundedRectShadow
+
+        @JvmStatic
         fun msdfText() = MsdfText
+
+        @JvmStatic
+        fun systemMsdfText() = SystemMsdfText
 
         @JvmStatic
         fun roundedTex() = RoundedTex
