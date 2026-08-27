@@ -35,194 +35,58 @@ import java.awt.geom.Path2D
 import java.awt.image.BufferedImage
 import kotlin.math.max
 import kotlin.math.roundToInt
-import kotlin.math.sqrt
 
 /**
- * Rasterized icon atlas for the ported SystemDLC vector icon set.
+ * On-demand icon renderer for the ported SystemDLC vector icon set.
  *
  * Their client draws these icons through an SVG fragment shader (`svg.fsh`) fed by a per-element
  * uniform path array. This fork's GUI is vertex-attribute batched via `GuiGraphicsExtractor` and has
- * no such shader, so instead the icons are **rasterized once with Java2D** into a single texture
- * atlas at load time and drawn as tinted textured quads through the existing GUI textured path
- * (mirror of [net.ccbluex.liquidbounce.features.module.modules.render.clickgui] `Icons` and
- * [net.ccbluex.liquidbounce.render.engine.font.hud.HudFont]).
+ * no such shader, so the icons are rasterized with Java2D and drawn as tinted textured quads through
+ * the existing GUI textured path.
  *
- * Each icon's SVG path-`d` string(s) are parsed into a [java.awt.geom.Path2D] and rendered WHITE on a
- * transparent cell (so the GUI's vertex-color multiply tints them at draw time), supersampled by [SS]
- * for smooth thin strokes then box-downscaled to a [CELL]-sized cell that preserves the icon's native
- * aspect ratio (`width`/`height`). All cells are shelf-packed into one atlas, uploaded as a
- * `NativeImage -> DynamicTexture -> TextureSetup` with LINEAR clamp filtering.
+ * ## Why per-size instead of one fixed atlas
+ * A fixed 64px atlas cell drawn at the ~16px GUI size is a 4x LINEAR minification: bilinear
+ * undersampling softens+thins the strokes ("quality so-so"). Instead each icon is rasterized at the
+ * EXACT pixel size it is drawn at (aspect-fit), so the quad is a ~1:1 blit of a texture Java2D
+ * anti-aliased at that size — crisp. Rendered textures are kept in a small LRU cache keyed by
+ * (icon, drawn px); the GUI only uses a handful of sizes, so the cache stays tiny.
  *
- * GL resources are created lazily on the render thread ([ensureReady]); never touch them off-thread.
+ * Icons are rendered WHITE on transparent so the GUI's per-vertex color multiply tints them at draw
+ * time. GL resources are created lazily on the render thread; never touch them off-thread.
  *
  * Supported SVG path commands: `M/m L/l H/h V/v C/c S/s Q/q T/t Z/z`. Arc (`A/a`) is not present in
  * the ported set and falls back to a straight line to the arc endpoint (logged once).
  */
 object SystemIconAtlas {
 
-    /** Final per-icon cell size (px) for the icon's larger axis. Downscaled from [SS]x this. */
-    private const val CELL = 64
-
-    /** Supersampling factor for antialiased thin strokes; the hires render is box-averaged down. */
+    /** Supersampling factor for antialiased strokes; the hires render is box-averaged down. */
     private const val SS = 4
 
     /**
-     * Stroke-weight bold factor. The SystemDLC client renders these icons crisply through its SVG
-     * fragment shader at the exact draw size; our raster-into-atlas path instead downsamples a fixed
-     * [CELL]-px cell to the (smaller) GUI draw size with LINEAR filtering, which softens+thins a native
-     * 1-unit stroke into a faint sub-pixel line. Widening the stroke here compensates so the drawn icon
-     * reads at the intended weight rather than "too thin". Only affects stroked (non-filled) icons.
+     * Stroke-weight bold factor. Our raster path lacks the SVG shader's exact-size crispness; a native
+     * 1-unit stroke on a ~15-unit viewBox otherwise reads too thin. Widen it so the drawn icon has the
+     * intended weight. Only affects stroked (non-filled) icons.
      */
     private const val STROKE_BOLD = 1.6
 
-    /** Minimum stroke width in FINAL cell px, so a thin stroke never fades below a visible line. */
-    private const val MIN_STROKE_CELL_PX = 1.4
+    /** Minimum stroke width in FINAL px, so a thin stroke never fades below a visible line. */
+    private const val MIN_STROKE_PX = 1.35
 
-    /** Transparent gutter (atlas px) between packed cells so LINEAR filtering never bleeds neighbors. */
-    private const val PAD = 2
+    /** Max rendered icon dimension (px) — a guard on absurd draw sizes. */
+    private const val MAX_PX = 512
+
+    /** LRU cap on cached (icon, size) textures. The GUI uses ~a handful of sizes across 72 icons. */
+    private const val MAX_CACHE = 320
 
     private const val RESOURCE_DIR = "icons/system"
 
-    /** Atlas UV rect + rasterized cell pixel size (for aspect-preserving draw). */
-    class Sprite(
-        val u0: Float,
-        val v0: Float,
-        val u1: Float,
-        val v1: Float,
+    /** A rasterized icon texture at one specific pixel size, ready to blit ~1:1. */
+    class RenderedIcon(
+        val setup: TextureSetup,
+        val texture: DynamicTexture,
         val pxW: Int,
         val pxH: Int,
     )
-
-    private var atlasTexture: DynamicTexture? = null
-    private var atlasSetup: TextureSetup? = null
-    private val sprites = HashMap<SystemIcon, Sprite>()
-
-    private var ready = false
-    private var failed = false
-    private var warnedArc = false
-
-    /** Number of icons whose geometry rasterized to a non-empty cell in the last successful build. */
-    var rasterizedCount = 0
-        private set
-
-    /** Total icons the last successful build attempted (= number of enum entries with a JSON). */
-    var attemptedCount = 0
-        private set
-
-    /** Lazily builds the atlas on the calling (render) thread. Returns false if unavailable. */
-    fun ensureReady(): Boolean {
-        if (ready) return true
-        if (failed) return false
-        return try {
-            build()
-            ready = true
-            true
-        } catch (e: Throwable) {
-            failed = true
-            logger.error("SystemIconAtlas: failed to build atlas", e)
-            false
-        }
-    }
-
-    /** The atlas [TextureSetup], or null if the atlas is unavailable. */
-    fun setup(): TextureSetup? = if (ensureReady()) atlasSetup else null
-
-    /** The packed sprite for [icon], or null if the atlas is unavailable / the icon was dropped. */
-    fun sprite(icon: SystemIcon): Sprite? = if (ensureReady()) sprites[icon] else null
-
-    // ------------------------------------------------------------------------------------------------
-    // Atlas generation (render thread)
-    // ------------------------------------------------------------------------------------------------
-
-    private class Raster(val icon: SystemIcon, val image: BufferedImage)
-
-    private fun build() {
-        sprites.clear()
-        val rasters = ArrayList<Raster>(SystemIcon.entries.size)
-        var attempted = 0
-        var clean = 0
-        for (icon in SystemIcon.entries) {
-            attempted++
-            val spec = try {
-                loadSpec(icon)
-            } catch (e: Throwable) {
-                logger.warn("SystemIconAtlas: failed to load '${icon.iconName}'", e)
-                continue
-            }
-            val image = try {
-                rasterize(spec)
-            } catch (e: Throwable) {
-                logger.warn("SystemIconAtlas: failed to rasterize '${icon.iconName}'", e)
-                continue
-            }
-            if (image == null) {
-                logger.warn("SystemIconAtlas: '${icon.iconName}' produced an empty cell")
-                continue
-            }
-            rasters.add(Raster(icon, image))
-            clean++
-        }
-        attemptedCount = attempted
-        rasterizedCount = clean
-
-        if (rasters.isEmpty()) {
-            error("no icons rasterized")
-        }
-
-        // Shelf-pack: tallest cells first for a tighter atlas.
-        rasters.sortByDescending { it.image.height }
-        val maxCellW = rasters.maxOf { it.image.width }
-        val totalArea = rasters.sumOf { (it.image.width + PAD).toLong() * (it.image.height + PAD) }
-        val atlasW = max((sqrt(totalArea.toDouble()) * 1.2).toInt(), maxCellW + 2 * PAD)
-            .coerceIn(64, 4096)
-
-        data class Placed(val icon: SystemIcon, val image: BufferedImage, val x: Int, val y: Int)
-
-        val placed = ArrayList<Placed>(rasters.size)
-        var cx = PAD
-        var cy = PAD
-        var rowH = 0
-        for (r in rasters) {
-            if (cx + r.image.width + PAD > atlasW) {
-                cx = PAD
-                cy += rowH + PAD
-                rowH = 0
-            }
-            placed.add(Placed(r.icon, r.image, cx, cy))
-            cx += r.image.width + PAD
-            rowH = max(rowH, r.image.height)
-        }
-        val atlasH = (cy + rowH + PAD).coerceIn(64, 4096)
-
-        val atlas = BufferedImage(atlasW, atlasH, BufferedImage.TYPE_INT_ARGB)
-        val g = atlas.createGraphics()
-        for (p in placed) {
-            g.drawImage(p.image, p.x, p.y, null)
-            sprites[p.icon] = Sprite(
-                p.x.toFloat() / atlasW,
-                p.y.toFloat() / atlasH,
-                (p.x + p.image.width).toFloat() / atlasW,
-                (p.y + p.image.height).toFloat() / atlasH,
-                p.image.width,
-                p.image.height,
-            )
-        }
-        g.dispose()
-
-        val tex = atlas.toNativeImage().asTexture { "SystemIconAtlas ${atlasW}x$atlasH" }
-        atlasTexture = tex
-        atlasSetup = TextureSetup.singleTexture(
-            tex.textureView,
-            RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR),
-        )
-        logger.info(
-            "SystemIconAtlas: built ${sprites.size}/$attempted icons into ${atlasW}x$atlasH atlas",
-        )
-    }
-
-    // ------------------------------------------------------------------------------------------------
-    // Icon spec + rasterization
-    // ------------------------------------------------------------------------------------------------
 
     private class IconSpec(
         val width: Double,
@@ -231,6 +95,60 @@ object SystemIconAtlas {
         val filled: Boolean,
         val paths: List<String>,
     )
+
+    /** Parsed specs (or null for icons that failed to load), keyed by icon. */
+    private val specs = HashMap<SystemIcon, IconSpec?>()
+
+    /** LRU cache of rendered textures; access-order so the eldest entry is the least-recently-used. */
+    private val cache = object : LinkedHashMap<Long, RenderedIcon>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: Map.Entry<Long, RenderedIcon>): Boolean {
+            if (size > MAX_CACHE) {
+                runCatching { eldest.value.texture.close() }
+                return true
+            }
+            return false
+        }
+    }
+
+    private var warnedArc = false
+
+    /**
+     * Get (rendering + caching on first use) the icon rasterized to fit a `size`-px square box while
+     * preserving its native aspect. Must be called on the render thread. Returns null if unavailable.
+     */
+    fun get(icon: SystemIcon, size: Float): RenderedIcon? {
+        val spec = specOf(icon) ?: return null
+        val aspect = (spec.width / spec.height).toFloat()
+        var w = size
+        var h = size
+        if (aspect >= 1f) h = size / aspect else w = size * aspect
+        val pxW = w.roundToInt().coerceIn(1, MAX_PX)
+        val pxH = h.roundToInt().coerceIn(1, MAX_PX)
+
+        val key = (icon.ordinal.toLong() shl 40) or (pxW.toLong() shl 20) or pxH.toLong()
+        cache[key]?.let { return it }
+
+        val rendered = try {
+            renderAt(spec, pxW, pxH)
+        } catch (e: Throwable) {
+            logger.warn("SystemIconAtlas: failed to render '${icon.iconName}' at ${pxW}x$pxH", e)
+            null
+        } ?: return null
+        cache[key] = rendered
+        return rendered
+    }
+
+    private fun specOf(icon: SystemIcon): IconSpec? {
+        if (specs.containsKey(icon)) return specs[icon]
+        val spec = try {
+            loadSpec(icon)
+        } catch (e: Throwable) {
+            logger.warn("SystemIconAtlas: failed to load '${icon.iconName}'", e)
+            null
+        }
+        specs[icon] = spec
+        return spec
+    }
 
     private fun loadSpec(icon: SystemIcon): IconSpec {
         val text = LiquidBounce.resourceToString("$RESOURCE_DIR/${icon.iconName}.json")
@@ -250,32 +168,24 @@ object SystemIconAtlas {
     }
 
     /**
-     * Renders [spec] white-on-transparent into a cell whose larger axis is [CELL] px and whose aspect
-     * matches `width`/`height`. Returns null if the geometry is empty. Rendered supersampled ([SS]x)
-     * then box-downscaled.
+     * Render [spec] white-on-transparent into a [pxW]x[pxH] texture (supersampled [SS]x then
+     * box-downscaled), aspect-preserving. This is the exact GUI draw size, so the later blit is ~1:1.
      */
-    private fun rasterize(spec: IconSpec): BufferedImage? {
+    private fun renderAt(spec: IconSpec, pxW: Int, pxH: Int): RenderedIcon? {
         val path = buildPath(spec.paths)
         val bounds = path.bounds2D
         if (bounds.width <= 0.0 && bounds.height <= 0.0) return null
 
-        val maxDim = max(spec.width, spec.height)
-        if (maxDim <= 0.0) return null
-
-        val scale = CELL.toDouble() / maxDim // cell px per native unit (uniform, aspect-preserving)
-        val cellW = max(1, (spec.width * scale).roundToInt())
-        val cellH = max(1, (spec.height * scale).roundToInt())
-
-        val hiW = cellW * SS
-        val hiH = cellH * SS
+        val hiW = pxW * SS
+        val hiH = pxH * SS
         val hires = BufferedImage(hiW, hiH, BufferedImage.TYPE_INT_ARGB)
         val g = hires.createGraphics()
         g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
         g.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE)
         g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY)
 
-        // Map native viewBox coords -> hires pixels, uniform scale, centered in the (possibly rounded) cell.
-        val hs = scale * SS
+        // Map the native viewBox onto the hires pixels (uniform scale, centered).
+        val hs = pxW / spec.width * SS
         g.translate((hiW - spec.width * hs) / 2.0, (hiH - spec.height * hs) / 2.0)
         g.scale(hs, hs)
 
@@ -283,32 +193,37 @@ object SystemIconAtlas {
         if (spec.filled) {
             g.fill(path)
         } else {
-            // strokeWidth is in native units; the active transform (hs) scales it to hires device px.
-            // Bold it (STROKE_BOLD) to survive the atlas->draw-size LINEAR downsample, and enforce a
-            // floor in FINAL cell px (converted back through hs) so tiny icons keep a visible line.
+            // strokeWidth is in native units; the active transform (hs) scales it to hires px.
+            // Bold it and enforce a floor expressed in FINAL px (converted back through hs / SS).
             val boldUnits = spec.strokeWidth * STROKE_BOLD
-            val floorUnits = MIN_STROKE_CELL_PX * SS / hs // MIN_STROKE_CELL_PX final-cell px -> native units
+            val floorUnits = MIN_STROKE_PX * SS / hs
             val strokeUnits = max(boldUnits, floorUnits).toFloat()
             g.stroke = BasicStroke(strokeUnits, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
             g.draw(path)
         }
         g.dispose()
 
-        val cell = BufferedImage(cellW, cellH, BufferedImage.TYPE_INT_ARGB)
+        val cell = BufferedImage(pxW, pxH, BufferedImage.TYPE_INT_ARGB)
         val g2 = cell.createGraphics()
         g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR)
         g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
         g2.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY)
-        g2.drawImage(hires, 0, 0, cellW, cellH, null)
+        g2.drawImage(hires, 0, 0, pxW, pxH, null)
         g2.dispose()
-        return cell
+
+        val tex = cell.toNativeImage().asTexture { "SystemIcon ${pxW}x$pxH" }
+        val setup = TextureSetup.singleTexture(
+            tex.textureView,
+            RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR),
+        )
+        return RenderedIcon(setup, tex, pxW, pxH)
     }
 
     // ------------------------------------------------------------------------------------------------
     // SVG path parsing (subset: M L H V C S Q T Z, absolute + relative)
     // ------------------------------------------------------------------------------------------------
 
-    /** Builds a single [Path2D] from all path-`d` strings of an icon (NON_ZERO winding, as SVG default). */
+    /** Builds a single [Path2D] from all path-`d` strings of an icon (NON_ZERO winding, SVG default). */
     private fun buildPath(paths: List<String>): Path2D.Double {
         val out = Path2D.Double(Path2D.WIND_NON_ZERO)
         for (d in paths) {
@@ -438,7 +353,7 @@ object SystemIconAtlas {
                 }
                 'A', 'a' -> {
                     // Arc is absent from the ported icon set. Consume its 7 params and approximate with a
-                    // straight line to the endpoint rather than crash — logged once so a future arc icon is caught.
+                    // straight line to the endpoint rather than crash — logged once.
                     if (!warnedArc) {
                         logger.warn("SystemIconAtlas: SVG arc command '$cmd' approximated with a line (unsupported)")
                         warnedArc = true

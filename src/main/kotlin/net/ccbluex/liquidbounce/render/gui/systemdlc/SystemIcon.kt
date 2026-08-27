@@ -135,30 +135,23 @@ fun drawIcon(
     size: Float,
     color: Color4b,
 ) {
-    val setup = SystemIconAtlas.setup() ?: return
-    val sprite = SystemIconAtlas.sprite(icon) ?: return
-
-    var w = size
-    var h = size
-    val aspect = sprite.pxW.toFloat() / sprite.pxH.toFloat() // width / height
-    if (aspect >= 1f) {
-        h = size / aspect
-    } else {
-        w = size * aspect
-    }
+    // Rendered at exactly the aspect-fit pixel size for this `size`, so the blit is ~1:1 and crisp.
+    val rendered = SystemIconAtlas.get(icon, size) ?: return
+    val w = rendered.pxW.toFloat()
+    val h = rendered.pxH.toFloat()
     val ox = x + (size - w) / 2f
     val oy = y + (size - h) / 2f
 
     ctx.drawTexQuad(
-        setup,
+        rendered.setup,
         ox,
         oy,
         ox + w,
         oy + h,
-        sprite.u0,
-        sprite.v0,
-        sprite.u1,
-        sprite.v1,
+        0f,
+        0f,
+        1f,
+        1f,
         color.argb,
     )
 }
