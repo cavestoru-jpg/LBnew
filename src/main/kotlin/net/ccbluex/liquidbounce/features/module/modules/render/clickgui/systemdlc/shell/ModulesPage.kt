@@ -104,6 +104,11 @@ class ModulesPage : Page() {
         return contentArea.keyPressed(keyCode, scanCode, modifiers)
     }
 
+    override fun charTyped(char: Char, modifiers: Int): Boolean {
+        prepare()
+        return contentArea.charTyped(char, modifiers)
+    }
+
     private companion object {
         const val ALL_TITLE = "All"
     }

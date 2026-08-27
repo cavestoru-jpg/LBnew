@@ -332,6 +332,22 @@ class ModuleRow(val module: ClientModule) : Widget() {
         return false
     }
 
+    override fun keyPressed(keyCode: Int, scanCode: Int, modifiers: Int): Boolean {
+        if (expandProgress >= HALF && hasSettings()) {
+            layoutRows()
+            for (row in rows) if (row.keyPressed(keyCode, scanCode, modifiers)) return true
+        }
+        return false
+    }
+
+    override fun charTyped(char: Char, modifiers: Int): Boolean {
+        if (expandProgress >= HALF && hasSettings()) {
+            layoutRows()
+            for (row in rows) if (row.charTyped(char, modifiers)) return true
+        }
+        return false
+    }
+
     private companion object {
         const val CARD_PAD = 16f
         const val HEADER_H = 24f

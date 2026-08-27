@@ -222,6 +222,9 @@ class SystemClickGuiScreen :
         if (isClosing) {
             return true
         }
+        // Commit a focused text field when the user clicks anywhere (incl. blank space / another widget).
+        net.ccbluex.liquidbounce.features.module.modules.render.clickgui.systemdlc.shell.page.row.TextRow
+            .commitActive()
         val mx = toVirtualX(click.x.toFloat())
         val my = toVirtualY(click.y.toFloat())
         val button = click.button()

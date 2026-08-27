@@ -85,6 +85,12 @@ abstract class SettingRow(val value: Value<*>) {
         deltaY: Double,
     ): Boolean = false
 
+    /** Keyboard input, offered to every row; only a focused row (e.g. a text field) consumes it. */
+    open fun keyPressed(keyCode: Int, scanCode: Int, modifiers: Int): Boolean = false
+
+    /** Typed character, offered to every row; only a focused text field consumes it. */
+    open fun charTyped(char: Char, modifiers: Int): Boolean = false
+
     /** True while this row holds a pointer-drag capture (a slider being dragged). */
     open val capturing: Boolean get() = false
 
@@ -112,11 +118,16 @@ abstract class SettingRow(val value: Value<*>) {
          * row set but is never produced here — see its KDoc.
          */
         fun create(value: Value<*>): SettingRow = when (value) {
-            is ModeValueGroup<*> -> DropdownRow(value)
+            // Most-specific ValueGroup subtypes first: both group flavours become an expandable
+            // GroupRow, so they precede the choice-list DropdownRow arms and the plain ValueGroup.
+            is ToggleableValueGroup -> GroupRow(value)
+            is ModeValueGroup<*> -> GroupRow(value)
             is MultiChoiceListValue<*> -> DropdownRow(value)
             is ChoiceListValue<*> -> DropdownRow(value)
+            is ValueGroup -> GroupRow(value)
             is RangedValue<*> -> when (value.valueType) {
                 ValueType.FLOAT, ValueType.INT -> SliderRow(value)
+                ValueType.FLOAT_RANGE, ValueType.INT_RANGE -> RangeRow(value)
                 else -> PlaceholderRow(value)
             }
             else -> when (value.valueType) {
@@ -125,6 +136,7 @@ abstract class SettingRow(val value: Value<*>) {
                     BooleanRow(value as Value<Boolean>)
                 }
                 ValueType.COLOR -> ColorRow(value)
+                ValueType.TEXT -> TextRow(value)
                 else -> PlaceholderRow(value)
             }
         }

@@ -292,6 +292,13 @@ class ContentArea : ScrollableWidget() {
             }
             return consumed
         }
+        // Offer to every card; only a focused text field (in an expanded card) consumes.
+        for (row in rows) if (row.keyPressed(keyCode, scanCode, modifiers)) return true
+        return false
+    }
+
+    override fun charTyped(char: Char, modifiers: Int): Boolean {
+        for (row in rows) if (row.charTyped(char, modifiers)) return true
         return false
     }
 
