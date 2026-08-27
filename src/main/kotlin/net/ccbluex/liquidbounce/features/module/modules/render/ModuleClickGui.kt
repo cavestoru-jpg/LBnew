@@ -69,6 +69,7 @@ object ModuleClickGui :
     enum class Renderer(override val tag: String) : Tagged {
         NATIVE("Native"),
         HELLHIT("Hellhit"),
+        SYSTEM("System"),
         BROWSER("Browser"),
     }
 
@@ -94,7 +95,8 @@ object ModuleClickGui :
         screen is CustomSharedMinecraftScreen && screen.screenType == CustomScreenType.CLICK_GUI ||
             screen is CustomStandaloneMinecraftScreen && screen.screenType == CustomScreenType.CLICK_GUI ||
             screen is LeetClickGuiScreen ||
-            screen is HellhitClickGuiScreen
+            screen is HellhitClickGuiScreen ||
+            screen is net.ccbluex.liquidbounce.features.module.modules.render.clickgui.systemdlc.SystemClickGuiScreen
 
     val isInSearchBar: Boolean
         get() {
@@ -157,6 +159,16 @@ object ModuleClickGui :
             Renderer.HELLHIT -> {
                 mc.execute {
                     mc.setScreen(HellhitClickGuiScreen())
+                }
+                super.onEnabled()
+                return
+            }
+            Renderer.SYSTEM -> {
+                mc.execute {
+                    mc.setScreen(
+                        net.ccbluex.liquidbounce.features.module.modules.render.clickgui.systemdlc
+                            .SystemClickGuiScreen(),
+                    )
                 }
                 super.onEnabled()
                 return
