@@ -83,19 +83,21 @@ class CloneAngleSmooth(
     val temperature by float("Temperature", 1f, 0f..1.5f)
 
     /**
-     * Temporal correlation of the sampled noise, 0 to 0.9.
+     * Temporal correlation of the sampled noise, 0 to 0.9. Default 0.
      *
-     * The model draws a fresh Gaussian per tick, so its sampled wobble is white noise — the
-     * crosshair jitters rather than tracks (the "drunk" look; measured as a low step
-     * autocorrelation and a high path-per-degree). A real hand's noise is correlated over ~3 ticks
-     * (lag-1 ≈ 0.585). This carries the previous tick's latent Gaussian into the next by
-     * `z = ar·zPrev + sqrt(1 - ar²)·ε`, which leaves the per-tick step-size distribution untouched
-     * (so the discriminator marginals stay matched) while smoothing the noise in time toward the
-     * player's autocorrelation. Orthogonal to Temperature, which only scales the step magnitude —
-     * so it lifts coherence without the loss of variety that dropping Temperature costs. `0`
-     * reproduces the old behaviour exactly. Read by `.clone eval` so a run is scored as deployed.
+     * Carries the previous tick's latent Gaussian into the next by `z = ar·zPrev + sqrt(1 - ar²)·ε`,
+     * which leaves the per-tick step-size distribution untouched (discriminator marginals stay
+     * matched) while smoothing the noise in time toward a human's ~0.585 lag-1 autocorrelation.
+     *
+     * **Superseded by the v7 step-memory reparam and default OFF because of it.** v7 already carries
+     * coherence in the *mean* (`step = lambda·prevStep + delta`), so its momentum matches the player
+     * at ar = 0 (measured 0.58 vs 0.57). ar then stacks a *second* memory onto the noise, and
+     * through the `lambda·prevStep` feedback the two compound into the runaway 360 spins v7's
+     * damping exists to prevent (ar = 0.45 measured momentum 0.71 and spun in play). Leave this at 0
+     * for a v7 model; it is only useful on a v5-schema model whose mean has no memory of its own.
+     * Read by `.clone eval` so a run is scored as deployed.
      */
-    val noiseCorrelation by float("NoiseCorrelation", 0.45f, 0f..0.9f)
+    val noiseCorrelation by float("NoiseCorrelation", 0f, 0f..0.9f)
 
     /**
      * Whether the clone also decides when to click.

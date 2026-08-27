@@ -19,8 +19,9 @@
 package net.ccbluex.liquidbounce.deeplearn.clone
 
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.FEATURES
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.F_DELTA_PITCH
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.F_DELTA_YAW
-import kotlin.math.abs
+import kotlin.math.hypot
 
 /**
  * How much a training tick counts, taken from what the player is doing at that angle off the target.
@@ -148,7 +149,7 @@ class CloneTickWeights(
             for (tensor in tensors) {
                 val rows = tensor.featureRows
                 for (i in 0 until tensor.rowCount) {
-                    counts[bucketOf(abs(rows[i * FEATURES + F_DELTA_YAW]), edges)]++
+                    counts[bucketOf(errorOf(rows, i), edges)]++
                 }
             }
 
@@ -163,5 +164,21 @@ class CloneTickWeights(
             }
             return edges.size
         }
+
+        /**
+         * The TOTAL angle to the target, `hypot(dYaw, dPitch)` — not the yaw error alone.
+         *
+         * Weighting by yaw only meant a "look down" situation — large pitch error, small yaw error,
+         * e.g. an opponent at your feet — landed in the lightest (under-8-degree) bucket and was
+         * barely trained on. That is measured: 16.5% of combat needs to look down past 15 degrees,
+         * yet the clone under-produced the large pitch flicks (mean pitch step 1.3 vs the player's
+         * 2.2) and connected on 14% of hits at 3-4 blocks against the player's 35%. Bucketing by
+         * the combined angle gives a pitch-heavy tick the same emphasis a yaw-heavy one of the same
+         * magnitude gets. Callers must feed [weightFor] the same combined angle.
+         */
+        fun errorOf(rows: FloatArray, i: Int): Float = hypot(
+            rows[i * FEATURES + F_DELTA_YAW],
+            rows[i * FEATURES + F_DELTA_PITCH]
+        )
     }
 }
