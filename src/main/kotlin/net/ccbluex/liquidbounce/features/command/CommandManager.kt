@@ -37,6 +37,7 @@ import net.ccbluex.liquidbounce.features.command.commands.client.CommandLocalCon
 import net.ccbluex.liquidbounce.features.command.commands.client.CommandPanic
 import net.ccbluex.liquidbounce.features.command.commands.client.CommandScript
 import net.ccbluex.liquidbounce.features.command.commands.client.CommandTargets
+import net.ccbluex.liquidbounce.features.command.commands.client.CommandUnhook
 import net.ccbluex.liquidbounce.features.command.commands.aimlearn.CommandAimLearn
 import net.ccbluex.liquidbounce.features.command.commands.client.CommandToggle
 import net.ccbluex.liquidbounce.features.command.commands.client.CommandValue
@@ -138,6 +139,7 @@ object CommandManager : Collection<Command> by commandSet {
             CommandHide,
             CommandInvsee,
             CommandPanic,
+            CommandUnhook,
             CommandValue,
             CommandPing,
             CommandRemoteView,

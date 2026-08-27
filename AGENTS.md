@@ -150,6 +150,19 @@ CLAIM to be verified, not a result.
   arbitration with AutoCrystal (invariants: Porting section).
 - `misc/ModuleCrystalOptimizer.kt` — use-key crystal spammer (wyvern port),
   Raytrace/Rotate explode modes.
+- `misc/ModuleUnhook.kt` + `command/commands/client/CommandUnhook.kt` — "Unhook"
+  panic button, port of the SystemDLC PanicModule (studied 2026-08-26). One
+  keypress (or `.unhook`) closes the current screen and disables EVERY running
+  module (ModuleHud included -> arraylist/notifications gone). HONEST SCOPE:
+  Fabric mixins are applied at class-load and CANNOT be unloaded at runtime, so
+  unlike SystemDLC (which unloads a native JVMTI agent) this only makes hooks
+  inert by disabling their modules. Sends NO packets -> no Grim surface. Invariants:
+  the disable sweep runs inside `AutoConfig.withLoading` (config NOT persisted, so
+  the setup returns next launch; per-module toggle notifications suppressed);
+  `panic()` is the shared entry (module tickHandler self-disables -> push-button;
+  command calls it directly); ClickGUI stays reopenable (`running==true` always).
+  Related to the client destruct/wipe feature but softer (in-memory vanish, no
+  disk wipe).
 - `combat/crystalaura/` — upstream CrystalAura. DO NOT MODIFY (user's rule);
   may be used as read-only reference/imports.
 - `render/esp/` + `render/hawenesp/` — shader ESP (hawen port), see the
