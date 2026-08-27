@@ -19,22 +19,19 @@
 package net.ccbluex.liquidbounce.features.module.modules.render.clickgui.systemdlc.shell
 
 import net.ccbluex.liquidbounce.features.module.ClientModule
-import net.ccbluex.liquidbounce.features.module.modules.render.systemdlc.SystemDlcTheme
-import net.ccbluex.liquidbounce.render.gui.systemdlc.SystemDraw
-import net.ccbluex.liquidbounce.render.gui.systemdlc.TextAlign
+import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.systemdlc.shell.page.ContentArea
 import net.minecraft.client.gui.GuiGraphicsExtractor
 
 /**
  * The module-list content pane — the SystemDLC `client/gui/widget/ContentArea.java` role.
  *
- * ## STUB (C6): this cluster ships the SHELL only
- * The C7 cluster fills this body with the real scrollable `ContentArea` + `ModuleRow` grid. Here it is
- * an empty scrollable content area that shows the retargeted category's module count (and how many are
- * enabled), so the shell — sidebar selection driving the NavBar, TopBar title morph, the open/close
- * transform — is fully exercisable end-to-end without the row grid existing yet.
- *
- * C7 keeps this class's [Page] contract and the [show] retarget entry point; it replaces the [render]
- * body (and adds real scroll bookkeeping keyed via [SystemGuiState.scrollByKey], seeded here by [key]).
+ * ## C7: the real card grid
+ * This page hosts a [ContentArea] — the 3-column [net.ccbluex.liquidbounce.features.module.modules.render
+ * .clickgui.systemdlc.shell.page.ModuleRow] masonry with working toggles, keybind capture and the simple
+ * setting rows. The [Page] contract and the [show] retarget entry point are unchanged from the C6 stub;
+ * only the body is real now. Coordinates from the host ([NavBar]) are handed to the [ContentArea] via
+ * [ContentArea.place] before every draw AND before every input dispatch, so hit rects stay consistent
+ * with the rect actually used (the host restores the un-risen rect for input — see [NavBar]).
  */
 class ModulesPage : Page() {
 
@@ -45,13 +42,15 @@ class ModulesPage : Page() {
     var modules: List<ClientModule> = emptyList()
         private set
 
-    /** Stable scroll key for this view (category tag or "all"); C7 persists scroll under it. */
+    /** Stable scroll key for this view (category tag or "all"); scroll persists under it. */
     var key: String = "all"
         private set
 
+    private val contentArea = ContentArea()
+
     /**
-     * Host call: retarget this page to [title] / [modules] with a stable scroll [key]. A no-op when the
-     * key is unchanged, so the intro is not replayed on an unrelated frame.
+     * Host call: retarget this page to [title] / [modules] with a stable scroll [key]. The [ContentArea]
+     * rebuilds its cards (and re-seeds scroll) only when [key] actually changes.
      */
     fun show(title: String, key: String, modules: List<ClientModule>) {
         this.title = title
@@ -59,34 +58,53 @@ class ModulesPage : Page() {
         this.modules = modules
     }
 
-    override fun render(ctx: GuiGraphicsExtractor, mouseX: Float, mouseY: Float, alpha: Float) {
-        SystemDraw.scissor(ctx, contentX, contentY, contentWidth, contentHeight) {
-            val cx = contentX + contentWidth / 2f
-            val cy = contentY + contentHeight / 2f
-            val total = modules.size
-            val enabled = modules.count { it.enabled }
-
-            val headline = if (total == 0) "No modules in $title" else "$title — $total modules"
-            SystemDraw.text(
-                ctx, headline, cx, cy - COUNT_SIZE, COUNT_SIZE,
-                SystemDraw.withAlpha(SystemDlcTheme.primary(), alpha), align = TextAlign.CENTER,
-            )
-            if (total > 0) {
-                SystemDraw.text(
-                    ctx, "$enabled enabled  •  module grid coming soon", cx, cy + LINE_GAP, HINT_SIZE,
-                    SystemDraw.withAlpha(SystemDlcTheme.mutedFg(), alpha), align = TextAlign.CENTER,
-                )
-            }
-        }
+    override fun onShown() {
+        contentArea.onShown()
     }
 
-    /** Consume the wheel so an empty pane does not scroll the page behind it (C7 wires real scroll). */
-    override fun mouseScrolled(mouseX: Float, mouseY: Float, amount: Double): Boolean = true
+    override fun render(ctx: GuiGraphicsExtractor, mouseX: Float, mouseY: Float, alpha: Float) {
+        prepare()
+        contentArea.render(ctx, alpha, mouseX, mouseY)
+    }
+
+    /** Sync the content area to the current bounds + module list (called before draw and input). */
+    private fun prepare() {
+        contentArea.place(contentX, contentY, contentWidth, contentHeight)
+        contentArea.setContent(modules, key)
+    }
+
+    override fun mouseClicked(mouseX: Float, mouseY: Float, button: Int): Boolean {
+        prepare()
+        return contentArea.mouseClicked(mouseX, mouseY, button)
+    }
+
+    override fun mouseReleased(mouseX: Float, mouseY: Float, button: Int): Boolean {
+        prepare()
+        return contentArea.mouseReleased(mouseX, mouseY, button)
+    }
+
+    override fun mouseDragged(
+        mouseX: Float,
+        mouseY: Float,
+        button: Int,
+        deltaX: Double,
+        deltaY: Double,
+    ): Boolean {
+        prepare()
+        return contentArea.mouseDragged(mouseX, mouseY, button, deltaX, deltaY)
+    }
+
+    override fun mouseScrolled(mouseX: Float, mouseY: Float, amount: Double): Boolean {
+        prepare()
+        return contentArea.mouseScrolled(mouseX, mouseY, amount)
+    }
+
+    override fun keyPressed(keyCode: Int, scanCode: Int, modifiers: Int): Boolean {
+        prepare()
+        return contentArea.keyPressed(keyCode, scanCode, modifiers)
+    }
 
     private companion object {
         const val ALL_TITLE = "All"
-        const val COUNT_SIZE = 15f
-        const val HINT_SIZE = 12f
-        const val LINE_GAP = 6f
     }
 }
