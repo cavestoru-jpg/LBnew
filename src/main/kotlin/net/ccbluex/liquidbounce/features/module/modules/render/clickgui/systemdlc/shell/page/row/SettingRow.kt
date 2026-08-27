@@ -25,6 +25,7 @@ import net.ccbluex.liquidbounce.config.types.group.ModeValueGroup
 import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
 import net.ccbluex.liquidbounce.config.types.group.ValueGroup
 import net.ccbluex.liquidbounce.config.types.list.ChoiceListValue
+import net.ccbluex.liquidbounce.config.types.list.MultiChoiceListValue
 import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.systemdlc.widget.Widget
 import net.ccbluex.liquidbounce.features.module.modules.render.systemdlc.SystemDlcTheme
 import net.ccbluex.liquidbounce.render.gui.systemdlc.SystemDraw
@@ -111,8 +112,9 @@ abstract class SettingRow(val value: Value<*>) {
          * row set but is never produced here — see its KDoc.
          */
         fun create(value: Value<*>): SettingRow = when (value) {
-            is ModeValueGroup<*> -> ChoiceRow(value)
-            is ChoiceListValue<*> -> ChoiceRow(value)
+            is ModeValueGroup<*> -> DropdownRow(value)
+            is MultiChoiceListValue<*> -> DropdownRow(value)
+            is ChoiceListValue<*> -> DropdownRow(value)
             is RangedValue<*> -> when (value.valueType) {
                 ValueType.FLOAT, ValueType.INT -> SliderRow(value)
                 else -> PlaceholderRow(value)
@@ -122,6 +124,7 @@ abstract class SettingRow(val value: Value<*>) {
                     @Suppress("UNCHECKED_CAST")
                     BooleanRow(value as Value<Boolean>)
                 }
+                ValueType.COLOR -> ColorRow(value)
                 else -> PlaceholderRow(value)
             }
         }
