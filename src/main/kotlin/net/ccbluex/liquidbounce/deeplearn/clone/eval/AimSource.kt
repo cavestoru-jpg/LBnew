@@ -110,7 +110,8 @@ interface AimSource : AutoCloseable {
 class ModelAimSource(
     private val model: CloneModel,
     private val temperature: Float,
-    private val random: RandomGenerator
+    private val random: RandomGenerator,
+    private val noiseCorrelation: Float = 0f
 ) : AimSource {
 
     private val session = model.newSession()
@@ -161,7 +162,7 @@ class ModelAimSource(
             rescue.reset()
         }
 
-        val step = session.step(tick.features, tick.gcd, temperature, random)
+        val step = session.step(tick.features, tick.gcd, temperature, random, noiseCorrelation)
         return AimSource.Step(
             step.deltaYaw,
             step.deltaPitch,

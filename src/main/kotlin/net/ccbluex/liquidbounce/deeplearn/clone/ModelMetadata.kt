@@ -76,6 +76,14 @@ data class ModelMetadata(
     val attackRate: Float = 0f,
 
     /**
+     * v7 step-memory lambda: the damping on the output-innovation reparam. `step = lambda*prevStep
+     * + sampledInnovation`, so lambda is the sampled step's lag-1 autocorrelation (the momentum) —
+     * baked at train time (the label used the same lambda) and reapplied at inference. 1 is the
+     * undamped v6 integrator that spun; a value near the player's momentum (~0.6) is the target.
+     */
+    val stepMemory: Float = 1f,
+
+    /**
      * The 99th percentile of the angle to the target and of the distance to it, across training.
      *
      * A model asked about geometry well outside this has nothing to go on and will answer anyway,

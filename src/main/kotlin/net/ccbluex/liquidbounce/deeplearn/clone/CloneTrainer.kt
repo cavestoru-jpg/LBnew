@@ -58,6 +58,12 @@ object CloneTrainer {
     /** Hidden units unless the caller overrides them. See [CloneNet.suggestedHidden]. */
     const val DEFAULT_HIDDEN = 32
 
+    /**
+     * Default v7 step-memory lambda. Set near a real player's step autocorrelation (~0.6) so the
+     * reparam gives momentum without the undamped v6 spin. Tunable per `.clone train`.
+     */
+    const val DEFAULT_STEP_MEMORY = 0.5f
+
     /** Ticks per truncated-BPTT chunk — how far back a gradient reaches, not how much state exists. */
     const val WINDOW = 64
 
@@ -124,6 +130,7 @@ object CloneTrainer {
         layers: Int = 1,
         seed: Long = DEFAULT_SEED,
         continueFrom: File? = null,
+        stepMemory: Float = DEFAULT_STEP_MEMORY,
         progress: Progress
     ): Result {
         require(DeepLearningEngine.isInitialized) { "Deep learning engine is not initialized" }
@@ -180,6 +187,9 @@ object CloneTrainer {
             ModelMetadata.load(folder)
                 ?: throw IllegalArgumentException("Cannot improve an incompatible or incomplete model")
         }
+        // Improve must keep the original lambda: the loaded weights were fit against innovations
+        // damped by it, and re-labelling with a different lambda would move the target under them.
+        val effectiveStepMemory = (previous?.stepMemory ?: stepMemory).coerceIn(0f, 1f)
         if (previous != null && (previous.hidden != hidden || previous.layers != layers)) {
             throw IllegalArgumentException(
                 "Existing model is ${previous.hidden}x${previous.layers}, requested ${hidden}x$layers"
@@ -329,7 +339,7 @@ object CloneTrainer {
         try {
             NDManager.newBaseManager().use { manager ->
                 val baseRate = if (continueFrom == null) BASE_LEARNING_RATE else IMPROVE_LEARNING_RATE
-                val config = DefaultTrainingConfig(CloneLoss(attackWeight))
+                val config = DefaultTrainingConfig(CloneLoss(attackWeight, effectiveStepMemory))
                     .optInitializer(XavierInitializer(), "weight")
                     .optOptimizer(
                         Adam.builder()
@@ -461,6 +471,7 @@ object CloneTrainer {
             maxStep = maxStep(trainTensors),
             zeroFraction = zeroFraction(trainTensors),
             attackRate = attackRate,
+            stepMemory = effectiveStepMemory,
             coverageAngle = percentile(trainTensors) { it.targetAngle },
             coverageDistance = percentile(trainTensors) { tensor ->
                 // Target-less ticks carry distance 0, and 0 passes the >= 0 filter the percentile

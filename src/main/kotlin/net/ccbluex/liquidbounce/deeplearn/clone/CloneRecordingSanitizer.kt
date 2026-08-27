@@ -140,7 +140,11 @@ object CloneRecordingSanitizer {
         return result
     }
 
-    private fun valid(tick: AimTick) = tick.hasTarget && tick.targetId >= 0 &&
+    // targetId != NO_TARGET, not >= 0: a client-only practice dummy (CloneGym's fake player,
+    // `.fakeplayer`) carries a negative but valid id. hasTarget already excludes the no-target
+    // sentinel row; this only rejects the impossible "has target yet id is the no-target sentinel"
+    // state. Requiring a non-negative id here silently discarded every gym drill.
+    private fun valid(tick: AimTick) = tick.hasTarget && tick.targetId != NO_TARGET &&
         tick.ownYaw.isFinite() && tick.ownPitch.isFinite() &&
         tick.targetYaw.isFinite() && tick.targetPitch.isFinite() &&
         tick.distance.isFinite() && tick.distance > 0f &&
@@ -163,4 +167,7 @@ object CloneRecordingSanitizer {
 
     /** Two seconds either side, enough to retain the approach and the immediate recovery. */
     const val COMBAT_CONTEXT_TICKS = 40
+
+    /** The `AimTick.targetId` sentinel for a row that had no tracked target. */
+    private const val NO_TARGET = -1
 }

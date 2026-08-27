@@ -32,7 +32,22 @@ object FeatureSchema {
     // 5: combat-only rows carry target identity, sensitivity grid and the context that is also
     // available at inference. The output is now one joint 2D action distribution instead of two
     // independent axes, and the click head is conditioned on that sampled action.
-    const val VERSION = 5
+    //
+    // 6: the mixture predicts the *innovation* to the previous step (`step = prevStep + delta`),
+    // not the absolute step. The head only has to say how the movement *changes*, so a continuing
+    // motion is `delta ~= 0` and consecutive samples are correlated by construction — the temporal
+    // coherence (momentum) the absolute-step model could only learn from scratch and never fully
+    // did. Data (`AimSequence.VERSION`) is unchanged, so no re-record — only a retrain: the label
+    // math and the sampling differ, and a v5 model read under v6 inference would be wrong, so
+    // `schemaVersion` gates them apart.
+    //
+    // 7: the reparam is damped by a `stepMemory` coefficient lambda: `step = lambda*prevStep +
+    // delta`. v6 used lambda = 1, which is an undamped integrator — any small bias in the
+    // innovation accumulates and the crosshair runs away into full 360 spins (measured momentum
+    // 0.89 vs the player's 0.6). An AR(1) step with |lambda| < 1 is stationary and its lag-1
+    // autocorrelation IS lambda, so lambda directly sets the momentum. lambda is a per-model train
+    // parameter stored in the metadata; v6 models (lambda = 1) are rejected by the version gate.
+    const val VERSION = 7
 
     /** Number of mixture components per axis. */
     const val K = 3
@@ -156,11 +171,22 @@ object FeatureSchema {
     const val H_MIX_RHO = H_MIX_LOG_SIGMA_Y + K
     const val HEADS = H_MIX_RHO + K
 
-    const val LABELS = 7
+    const val LABELS = 9
     const val L_DX = 0
     const val L_DY = 1
     const val L_MOVE_STATE = 2
     const val L_ATTACKED = L_MOVE_STATE + MOVE_STATES
+
+    /**
+     * The previous tick's action, normalized the same way [L_DX]/[L_DY] are (0 when the axis was
+     * still). The v6 mixture is scored on the *innovation* `L_DX - L_PREV_DX`, so the head predicts
+     * how the step changes from the last one rather than the absolute step; inference adds the same
+     * previous step back before de-normalizing. Carried as a label rather than read from the
+     * previous row so the loss needs no cross-row lookup, and clean (un-perturbed) so the reparam
+     * baseline is the true prior step while the input feature `F_PREV_DX` may be noise-augmented.
+     */
+    const val L_PREV_DX = L_ATTACKED + 1
+    const val L_PREV_DY = L_PREV_DX + 1
 
     /** Burn-in on overlapping mid-sequence windows; the true sequence start is scored cold. */
     const val WARMUP = 8

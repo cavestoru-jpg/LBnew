@@ -83,6 +83,21 @@ class CloneAngleSmooth(
     val temperature by float("Temperature", 1f, 0f..1.5f)
 
     /**
+     * Temporal correlation of the sampled noise, 0 to 0.9.
+     *
+     * The model draws a fresh Gaussian per tick, so its sampled wobble is white noise — the
+     * crosshair jitters rather than tracks (the "drunk" look; measured as a low step
+     * autocorrelation and a high path-per-degree). A real hand's noise is correlated over ~3 ticks
+     * (lag-1 ≈ 0.585). This carries the previous tick's latent Gaussian into the next by
+     * `z = ar·zPrev + sqrt(1 - ar²)·ε`, which leaves the per-tick step-size distribution untouched
+     * (so the discriminator marginals stay matched) while smoothing the noise in time toward the
+     * player's autocorrelation. Orthogonal to Temperature, which only scales the step magnitude —
+     * so it lifts coherence without the loss of variety that dropping Temperature costs. `0`
+     * reproduces the old behaviour exactly. Read by `.clone eval` so a run is scored as deployed.
+     */
+    val noiseCorrelation by float("NoiseCorrelation", 0.45f, 0f..0.9f)
+
+    /**
      * Whether the clone also decides when to click.
      *
      * With this off the aim is the player's but the clicks are still the clicker's own cadence,
@@ -378,7 +393,8 @@ class CloneAngleSmooth(
                 features,
                 RotationUtil.gcd,
                 temperature,
-                ThreadLocalRandom.current()
+                ThreadLocalRandom.current(),
+                noiseCorrelation
             )
         }
             .getOrElse { error ->

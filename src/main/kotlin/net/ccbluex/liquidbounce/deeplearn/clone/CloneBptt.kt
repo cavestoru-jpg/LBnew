@@ -34,6 +34,8 @@ import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.LABELS
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.L_ATTACKED
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.L_DX
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.L_MOVE_STATE
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.L_PREV_DX
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.L_PREV_DY
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.MOVE_STATES
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.WARMUP
 import kotlin.math.abs
@@ -436,6 +438,18 @@ class CloneBptt(
                 (source + 1) * MOVE_STATES
             )
             chunkBuffer.labels[labelOffset + L_ATTACKED] = tensor.attackRows[source]
+
+            // v6 reparam baseline: the previous step, normalized like the action label (0 when the
+            // axis was still). Read from the raw feature row `row` (F_PREV_DX/DY are the prior
+            // step in degrees) BEFORE the input copy is noise-perturbed, so the innovation the loss
+            // scores is against the true prior step, not an augmented one. The loss forms
+            // `innovation = L_DX - L_PREV_DX`.
+            val prevYaw = row[F_PREV_DX]
+            val prevPitch = row[F_PREV_DY]
+            chunkBuffer.labels[labelOffset + L_PREV_DX] =
+                if (prevYaw == 0f) 0f else normalization.normalizeAction(prevYaw, 0)
+            chunkBuffer.labels[labelOffset + L_PREV_DY] =
+                if (prevPitch == 0f) 0f else normalization.normalizeAction(prevPitch, 1)
         }
     }
 

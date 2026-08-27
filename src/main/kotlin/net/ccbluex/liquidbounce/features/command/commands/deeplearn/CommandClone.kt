@@ -106,11 +106,19 @@ object CommandClone : Command.Factory {
                 .optional(CloneTrainer.DEFAULT_HIDDEN)
                 .build()
         )
+        .parameter(
+            ParameterBuilder
+                .begin<Float>("stepMemory")
+                .verifiedBy(STEP_MEMORY_VALIDATOR)
+                .optional()
+                .build()
+        )
         .suspendHandler {
             val name = args[0] as String
             val profile = args[1] as String
             val epochs = (args.getOrNull(2) as? Int) ?: CloneTrainer.DEFAULT_EPOCHS
             val hidden = (args.getOrNull(3) as? Int) ?: CloneTrainer.DEFAULT_HIDDEN
+            val stepMemory = (args.getOrNull(4) as? Float) ?: CloneTrainer.DEFAULT_STEP_MEMORY
 
             if (NAME_PATTERN.containsMatchIn(name)) {
                 throw CommandException("Model name must be alphanumeric with dashes only.".asText())
@@ -119,7 +127,7 @@ object CommandClone : Command.Factory {
                 throw CommandException("Model '$name' already exists — use improve instead.".asText())
             }
 
-            runTraining(name, profile, epochs, hidden, continueTraining = false)
+            runTraining(name, profile, epochs, hidden, stepMemory, continueTraining = false)
         }
         .build()
 
@@ -143,7 +151,11 @@ object CommandClone : Command.Factory {
             // The existing model's width, not the default. DJL loads parameters by name without
             // checking their shape, so a mismatch does not throw — it quietly trains the old,
             // narrower network while reporting the default size everywhere.
-            runTraining(name, metadata.profile, epochs, metadata.hidden, continueTraining = true)
+            // stepMemory is ignored on improve — the trainer keeps the existing model's lambda.
+            runTraining(
+                name, metadata.profile, epochs, metadata.hidden,
+                CloneTrainer.DEFAULT_STEP_MEMORY, continueTraining = true
+            )
         }
         .build()
 
@@ -431,6 +443,7 @@ object CommandClone : Command.Factory {
         profile: String,
         epochs: Int,
         hidden: Int = CloneTrainer.DEFAULT_HIDDEN,
+        stepMemory: Float = CloneTrainer.DEFAULT_STEP_MEMORY,
         continueTraining: Boolean
     ) {
         requireEngine()
@@ -452,6 +465,7 @@ object CommandClone : Command.Factory {
                         epochs = epochs,
                         hidden = hidden,
                         continueFrom = CloneModels.folderOf(name).takeIf { continueTraining },
+                        stepMemory = stepMemory,
                         progress = progress
                     )
                 }
@@ -489,6 +503,9 @@ object CommandClone : Command.Factory {
         temperature: Float,
         aimPoint: Float
     ) {
+        // Score at the live NoiseCorrelation too, for the same reason as Temperature: the clone at
+        // ar=0.45 is a different generator than at 0, and a report has to describe the one being run.
+        val noiseCorrelation = liveNoiseCorrelation()
         val holdout = holdoutOf(metadata.profile, metadata) ?: return
 
         val model = CloneModel.load(folder)
@@ -502,7 +519,8 @@ object CommandClone : Command.Factory {
                 model = model,
                 sequences = holdout.sequences,
                 temperature = temperature,
-                aimPoint = aimPoint
+                aimPoint = aimPoint,
+                noiseCorrelation = noiseCorrelation
             )
             if (report == null) {
                 chat(markAsError("Not enough held-out data to evaluate."))
@@ -735,6 +753,13 @@ object CommandClone : Command.Factory {
         ?.temperature
         ?: DEFAULT_TEMPERATURE
 
+    /** The NoiseCorrelation the Clone smoother is set to right now — the same live-generator logic. */
+    private fun liveNoiseCorrelation(): Float = smoothers()
+        .filterIsInstance<CloneAngleSmooth>()
+        .firstOrNull()
+        ?.noiseCorrelation
+        ?: 0f
+
     private const val DEFAULT_TEMPERATURE = 1f
 
     /** Property name in `metadata.json`; must match [ModelMetadata.evalAuc]. */
@@ -751,6 +776,20 @@ object CommandClone : Command.Factory {
 
     /** Upper bound of the Temperature slider on the smoother. */
     private const val MAX_TEMPERATURE = 1.5f
+
+    /**
+     * v7 step-memory lambda for `.clone train`: the AR(1) damping = the target step autocorrelation
+     * (momentum). 0 is the absolute-step model; 1 is the undamped integrator that spins; ~0.5-0.6
+     * matches a real player. Must be in [0, 1).
+     */
+    private val STEP_MEMORY_VALIDATOR: Parameter.Verificator<Float> = Parameter.Verificator { text ->
+        val value = text.toFloatOrNull()
+        when {
+            value == null -> Parameter.Verificator.Result.Error("'$text' is not a number")
+            value in 0f..0.95f -> Parameter.Verificator.Result.Ok(value)
+            else -> Parameter.Verificator.Result.Error("StepMemory (momentum) must be 0 to 0.95")
+        }
+    }
 
     /**
      * Height on the hitbox to point the clone at, as a fraction from its feet. `0.5` is the box

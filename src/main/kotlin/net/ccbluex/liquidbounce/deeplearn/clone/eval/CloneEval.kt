@@ -280,10 +280,11 @@ object CloneEval {
         sequences: List<AimSequence>,
         temperature: Float = 1f,
         seed: Long = CloneTrainer.DEFAULT_SEED,
-        aimPoint: Float = CENTRE_AIM_POINT
+        aimPoint: Float = CENTRE_AIM_POINT,
+        noiseCorrelation: Float = 0f
     ): Report? {
         val random: RandomGenerator = Random(seed).asJavaRandom()
-        return ModelAimSource(model, temperature, random).use { source ->
+        return ModelAimSource(model, temperature, random, noiseCorrelation).use { source ->
             evaluate(source, sequences, seed, temperature, aimPoint)
         }
     }

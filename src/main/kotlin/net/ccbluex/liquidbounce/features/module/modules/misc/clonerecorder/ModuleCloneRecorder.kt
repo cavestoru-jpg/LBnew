@@ -79,6 +79,14 @@ object ModuleCloneRecorder : ClientModule("CloneRecorder", ModuleCategories.MISC
 
     private val gym = tree(CloneGym)
 
+    /**
+     * The `attackedEntityId` value that means "an attack packet went out with no AttackEntityEvent
+     * behind it" — a direct/automated send rather than a vanilla click. Must match
+     * `CloneCombatSignals.NO_ENTITY`. A real or client-only target id (including a negative fake
+     * player id) is never this, so it is not mistaken for the sentinel.
+     */
+    private const val NO_ATTACK_ENTITY = -1
+
     /** Flush this often so a crash costs at most a few minutes of recording. */
     private const val FLUSH_INTERVAL = 5_000
 
@@ -270,11 +278,18 @@ object ModuleCloneRecorder : ClientModule("CloneRecorder", ModuleCategories.MISC
             return
         }
 
-        if (attacked && (attackedEntityId < 0 || attackedEntityId != previous.targetId)) {
+        if (attacked && (attackedEntityId == NO_ATTACK_ENTITY ||
+                attackedEntityId != previous.targetId)) {
             // TargetTracker selected somebody other than the entity vanilla actually attacked.
-            // A direct packet with no AttackEntityEvent is also automation rather than a manual
-            // click. Either way its geometry cannot label this action, and a wrong target on the
-            // most important row is worse than losing the row.
+            // A direct packet with no AttackEntityEvent (sentinel NO_ATTACK_ENTITY) is automation
+            // rather than a manual click. Either way its geometry cannot label this action, and a
+            // wrong target on the most important row is worse than losing the row.
+            //
+            // The test is exactly the sentinel, not "any negative id": a client-only practice
+            // dummy (CloneGym's fake player, `.fakeplayer`) carries a negative but perfectly valid
+            // id, and `notePracticeAttack` labels the swing with it. Rejecting every negative id
+            // discarded the whole gym drill — "No usable combat recorded" — because every gym
+            // attack failed this gate and was never labelled.
             breakSequence()
             return
         }

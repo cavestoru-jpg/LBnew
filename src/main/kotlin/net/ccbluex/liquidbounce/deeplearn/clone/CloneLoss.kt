@@ -34,6 +34,8 @@ import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.L_MOVE_STATE
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.LOG_SIGMA_MAX
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.LOG_SIGMA_MIN
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.L_DX
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.L_PREV_DX
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.L_PREV_DY
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_MIX_LOGITS
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_MIX_LOG_SIGMA_X
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_MIX_LOG_SIGMA_Y
@@ -65,7 +67,15 @@ class CloneLoss(
      * clone trained without this does. Set from the observed attack rate so the two classes carry
      * comparable gradient.
      */
-    private val attackWeight: Float = 1f
+    private val attackWeight: Float = 1f,
+
+    /**
+     * v7 step-memory lambda: the mixture is scored on `innovation = dx - lambda*prevDx`, so the head
+     * predicts what to add on top of `lambda*prevStep`. lambda IS the sampled step's lag-1
+     * autocorrelation (an AR(1) step), i.e. the momentum — 1 is the undamped integrator that
+     * spins, 0 is the old absolute-step model. Must equal the value inference reconstructs with.
+     */
+    private val stepMemory: Float = 1f
 ) : Loss("CloneLoss") {
 
     override fun evaluate(labels: NDList, predictions: NDList): NDArray {
@@ -103,12 +113,17 @@ class CloneLoss(
             .mul(attackWeight)
             .add(Activation.softPlus(attackLogit).mul(attacked.neg().add(1f)))
 
-        val mixtureLoss = mixtureNll(
-            heads,
-            targets.get(NDIndex(":, :, $L_DX")),
-            targets.get(NDIndex(":, :, ${L_DX + 1}")),
-            movementState
-        )
+        // v7: the mixture is scored on the DAMPED innovation `dx - lambda*prevDx`, so the head
+        // predicts what to add on top of `lambda*prevStep`; inference reconstructs
+        // `step = lambda*prevStep + sample`. lambda < 1 makes the step an AR(1) with lag-1
+        // autocorrelation lambda (the momentum) — lambda = 1 is the undamped integrator that spun.
+        // `prevDx` is the clean prior step (`L_PREV_DX`), so a continuing motion is a near-zero
+        // target and the sigmas learn the small innovation spread, not the full step spread.
+        val innovationX = targets.get(NDIndex(":, :, $L_DX"))
+            .sub(targets.get(NDIndex(":, :, $L_PREV_DX")).mul(stepMemory))
+        val innovationY = targets.get(NDIndex(":, :, ${L_DX + 1}"))
+            .sub(targets.get(NDIndex(":, :, $L_PREV_DY")).mul(stepMemory))
+        val mixtureLoss = mixtureNll(heads, innovationX, innovationY, movementState)
 
         val total = movementLoss.add(attackLoss).add(mixtureLoss).mul(weight)
         return total.sum().div(weight.sum().maximum(1f))

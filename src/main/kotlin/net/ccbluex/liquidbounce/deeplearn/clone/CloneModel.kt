@@ -18,6 +18,8 @@ import ai.djl.ndarray.index.NDIndex
 import ai.djl.ndarray.types.Shape
 import ai.djl.training.ParameterStore
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.FEATURES
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.F_PREV_DX
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.F_PREV_DY
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.HEADS
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_ATTACK
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_ATTACK_DX
@@ -53,6 +55,9 @@ class CloneModel private constructor(
 
     val normalization = metadata.normalization()
     private val attackBias = metadata.attackBias ?: 0f
+
+    /** v7 step-memory lambda — see [ModelMetadata.stepMemory]. Baked at train time, applied here. */
+    private val stepMemory = metadata.stepMemory
     private val parameterStore = ParameterStore(model.getNDManager(), false)
 
     @Volatile
@@ -87,10 +92,26 @@ class CloneModel private constructor(
         private val heads = FloatArray(HEADS)
         private var sessionClosed = false
 
+        /**
+         * Carried latent Gaussians for the temporal-noise AR(1). The model samples an i.i.d.
+         * `z ~ N(0,1)` per axis each tick, so consecutive sampled steps share no noise — the
+         * crosshair jitters instead of tracking, which is the "drunk" wobble (measured as a low
+         * step autocorrelation and a high path-per-degree). A real hand's noise is correlated: its
+         * micro-movements smear over ~3 ticks (lag-1 autocorrelation ≈ 0.585). When
+         * `noiseCorrelation` > 0 these hold the previous tick's z and each new draw is
+         * `z = ar·zPrev + sqrt(1 - ar²)·ε`, which keeps the per-tick marginal exactly N(0,1) (so
+         * the step-size distribution the discriminator sees is unchanged) but couples the noise in
+         * time toward the player's autocorrelation. Reset on any stream discontinuity, like [state].
+         */
+        private var zYawPrev = 0f
+        private var zPitchPrev = 0f
+
         @Synchronized
         fun reset() {
             state?.close()
             state = null
+            zYawPrev = 0f
+            zPitchPrev = 0f
         }
 
         /** Runs one raw feature row and returns an action already on [gcd]'s mouse-count grid. */
@@ -100,7 +121,8 @@ class CloneModel private constructor(
             features: FloatArray,
             gcd: Double,
             temperature: Float,
-            random: RandomGenerator
+            random: RandomGenerator,
+            noiseCorrelation: Float = 0f
         ): Step {
             require(features.size == FEATURES) { "Expected $FEATURES features, got ${features.size}" }
             require(gcd.isFinite() && gcd > 0.0) { "Invalid sensitivity GCD: $gcd" }
@@ -129,6 +151,15 @@ class CloneModel private constructor(
             check(heads.all(Float::isFinite)) { "Clone produced non-finite distribution heads" }
 
             val movementState = sampleCategorical(H_MOVE_STATE, MOVE_STATES, 1f, temperature <= 0f, random)
+            // v6 reparam baseline: the previous step normalized like the action label (0 when the
+            // axis was still), read from the raw feature row. The mixture below samples an
+            // INNOVATION, and `step = prevStepNorm + innovation` reconstructs the absolute step —
+            // so a continuing motion (`innovation ~= 0`) carries the previous step forward, which
+            // is the momentum the absolute-step model lacked.
+            val prevYawNorm =
+                features[F_PREV_DX].let { if (it == 0f) 0f else normalization.normalizeAction(it, 0) }
+            val prevPitchNorm =
+                features[F_PREV_DY].let { if (it == 0f) 0f else normalization.normalizeAction(it, 1) }
             var normalizedYaw = 0f
             var normalizedPitch = 0f
 
@@ -155,21 +186,32 @@ class CloneModel private constructor(
                     ) * temperature
                     val rho = tanh(heads[H_MIX_RHO + component])
                         .coerceIn(-MAX_CORRELATION, MAX_CORRELATION)
-                    val z1 = random.nextGaussian().toFloat()
-                    val z2 = random.nextGaussian().toFloat()
+                    // AR(1) on each latent Gaussian across ticks — see [zYawPrev]. `rho` here is
+                    // the model's *spatial* yaw/pitch correlation within a tick; `ar` is the new
+                    // *temporal* correlation across ticks, orthogonal to it and to temperature
+                    // (which only scales sigma). ar = 0 reproduces the original i.i.d. draw exactly.
+                    val ar = noiseCorrelation.coerceIn(0f, MAX_NOISE_CORRELATION)
+                    val innovation = sqrt(1f - ar * ar)
+                    val z1 = ar * zYawPrev + innovation * random.nextGaussian().toFloat()
+                    val z2 = ar * zPitchPrev + innovation * random.nextGaussian().toFloat()
+                    zYawPrev = z1
+                    zPitchPrev = z2
                     normalizedYaw = meanYaw + sigmaYaw * z1
                     normalizedPitch = meanPitch + sigmaPitch *
                         (rho * z1 + sqrt(1f - rho * rho) * z2)
                 }
             }
 
+            // Reconstruct the absolute step from the sampled innovation before de-normalizing:
+            // `stepNorm = lambda*prevStepNorm + innovation` (lambda = [stepMemory]). A still axis
+            // stays exactly zero.
             val rawYaw = if (movementState == 1 || movementState == 3) {
-                normalization.denormalizeAction(normalizedYaw, 0)
+                normalization.denormalizeAction(stepMemory * prevYawNorm + normalizedYaw, 0)
             } else {
                 0f
             }
             val rawPitch = if (movementState == 2 || movementState == 3) {
-                normalization.denormalizeAction(normalizedPitch, 1)
+                normalization.denormalizeAction(stepMemory * prevPitchNorm + normalizedPitch, 1)
             } else {
                 0f
             }
@@ -339,6 +381,9 @@ class CloneModel private constructor(
     companion object {
         private const val MAX_STEP_TOLERANCE = 1.1f
         private const val MAX_CORRELATION = 0.95f
+
+        /** Upper bound on the temporal noise AR(1) coefficient; above this the noise barely renews. */
+        private const val MAX_NOISE_CORRELATION = 0.9f
         private const val MAX_ATTACK_ACTION_COEFFICIENT = 3f
         private const val MIN_TEMPERATURE = 1e-3f
         private const val LOGIT_CHUNK = 2048
