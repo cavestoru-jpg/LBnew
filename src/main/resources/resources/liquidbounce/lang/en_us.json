@@ -814,6 +814,7 @@
   "liquidbounce.module.radar.description": "Shows the direction of rendered entities on GUI.",
   "liquidbounce.module.triangular.description": "Points arrows around the crosshair at nearby entities.",
   "liquidbounce.module.dashTrail.description": "Leaves a sprite trail behind moving players.",
+  "liquidbounce.module.frameSync.description": "Caps rendered frames at the monitor refresh rate while the game loop keeps running, cutting GPU load without adding input latency.",
   "liquidbounce.module.fragEffects.description": "Flashes the screen and bursts the body on a kill.",
   "liquidbounce.module.totemPopESP.description": "Leaves a fading ghost where a player popped a totem.",
   "liquidbounce.module.guiCloser.description": "Closes GUIs if their title matches specified patterns.",

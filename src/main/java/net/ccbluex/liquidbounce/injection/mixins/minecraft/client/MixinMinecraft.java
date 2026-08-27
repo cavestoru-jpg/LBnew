@@ -20,6 +20,7 @@ package net.ccbluex.liquidbounce.injection.mixins.minecraft.client;
 
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.ModifyReceiver;
+import com.llamalad7.mixinextras.injector.ModifyReturnValue;
 import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
 import com.llamalad7.mixinextras.sugar.Local;
 import com.mojang.blaze3d.platform.Window;
@@ -36,6 +37,7 @@ import net.ccbluex.liquidbounce.features.module.modules.exploit.ModuleMultiActio
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleMiddleClickAction;
 import net.ccbluex.liquidbounce.features.module.modules.player.ModuleAutoBreak;
 import net.ccbluex.liquidbounce.features.module.modules.player.ModuleNoBlockInteract;
+import net.ccbluex.liquidbounce.features.module.modules.render.ModuleFrameSync;
 import net.ccbluex.liquidbounce.features.module.modules.player.ModuleReach;
 import net.ccbluex.liquidbounce.features.module.modules.player.cheststealer.features.FeatureSilentScreen;
 import net.ccbluex.liquidbounce.integration.backend.BrowserBackendManager;
@@ -411,6 +413,16 @@ public abstract class MixinMinecraft {
         ordinal = 0, shift = At.Shift.AFTER, opcode = Opcodes.PUTSTATIC))
     private void hookFpsChange(CallbackInfo ci) {
         EventManager.INSTANCE.callEvent(new FpsChangeEvent(this.getFps()));
+    }
+
+    /**
+     * While FrameSync limits rendering, the vanilla counter tallies loop iterations, not
+     * rendered frames, and reads inflated. Overriding the getter here feeds the measured
+     * rate to every consumer at once — F3, native HUDs, the web theme and logs.
+     */
+    @ModifyReturnValue(method = "getFps", at = @At("RETURN"))
+    private int hookFrameSyncRealFps(int original) {
+        return ModuleFrameSync.INSTANCE.effectiveFps(original);
     }
 
     @Inject(method = "onResourceLoadFinished", at = @At("HEAD"))

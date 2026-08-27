@@ -251,6 +251,7 @@ import net.ccbluex.liquidbounce.features.module.modules.render.ModuleItemTags
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleJumpEffect
 import net.ccbluex.liquidbounce.features.module.modules.render.dashtrail.ModuleDashTrail
 import net.ccbluex.liquidbounce.features.module.modules.render.frageffects.ModuleFragEffects
+import net.ccbluex.liquidbounce.features.module.modules.render.ModuleFrameSync
 import net.ccbluex.liquidbounce.features.module.modules.render.killeffect.ModuleKillEffect
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleLogoffSpot
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleMobOwners
@@ -769,6 +770,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             { ModuleItemTags },
             { ModuleDashTrail },
             { ModuleFragEffects },
+            { ModuleFrameSync },
             { ModuleJumpEffect },
             { ModuleKillEffect },
             { ModuleMobOwners },

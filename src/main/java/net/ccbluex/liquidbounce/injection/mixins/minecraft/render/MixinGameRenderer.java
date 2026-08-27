@@ -81,10 +81,27 @@ public abstract class MixinGameRenderer {
     private Lightmap lightmap;
 
     /**
+     * FrameSync decides once per loop iteration whether this frame's extract+render pair
+     * runs. Cancelling extract skips the CPU-side render-state build; the paired check in
+     * {@link #hookGameRender} skips the GPU submission. The client loop itself keeps
+     * spinning, so input polling, picking and ticks stay at full rate.
+     */
+    @Inject(method = "extract", at = @At("HEAD"), cancellable = true)
+    private void hookFrameSyncExtract(CallbackInfo ci) {
+        if (ModuleFrameSync.INSTANCE.startFrame()) {
+            ci.cancel();
+        }
+    }
+
+    /**
      * Hook game render event
      */
-    @Inject(method = "render", at = @At("HEAD"))
+    @Inject(method = "render", at = @At("HEAD"), cancellable = true)
     public void hookGameRender(CallbackInfo callbackInfo) {
+        if (ModuleFrameSync.INSTANCE.isFrameSkipped()) {
+            callbackInfo.cancel();
+            return;
+        }
         EventManager.INSTANCE.callEvent(GameRenderEvent.INSTANCE);
     }
 

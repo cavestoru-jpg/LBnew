@@ -638,6 +638,7 @@
   "liquidbounce.scripts.debug.support": "Скрипт %s настроен на запуск с поддержкой отладчика на: ",
   "liquidbounce.module.triangular.description": "Стрелки вокруг прицела, указывающие на ближайших сущностей.",
   "liquidbounce.module.dashTrail.description": "Оставляет спрайтовый шлейф за движущимися игроками.",
+  "liquidbounce.module.frameSync.description": "Ограничивает отрисовку кадров частотой монитора, не замедляя игровой цикл: меньше нагрузка на GPU без роста задержки ввода.",
   "liquidbounce.module.fragEffects.description": "Вспышка, виньетка, частицы и обесцвечивание при фраге.",
   "liquidbounce.module.totemPopESP.description": "Оставляет тающего призрака там, где игрок спопал тотем.",
   "liquidbounce.tooltip.clickToCopy": "Кликни для копирования",
