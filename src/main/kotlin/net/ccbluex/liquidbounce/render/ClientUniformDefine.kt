@@ -64,6 +64,14 @@ enum class ClientUniformDefine(val uboName: String, val size: Int) {
      * `BurnData` in the burninghands .fsh files is verbatim from the source.
      */
     BURN_DATA("BurnData", std140Size { vec4 + vec4 + vec4 + vec4 }),
+    SATURATION("SaturationData", std140Size { vec4 }),
+    SKY_DATA(
+        "SkyData",
+        std140Size {
+            vec2 + float + float + float + float + float + float + float + float +
+                vec3 + vec3 + vec3 + vec3 + vec3 + vec3 + vec3 + vec4
+        },
+    ),
     ;
 
     fun label(): String = "${LiquidBounce.CLIENT_NAME} Uniform ${this.uboName} (${this.size}b)"

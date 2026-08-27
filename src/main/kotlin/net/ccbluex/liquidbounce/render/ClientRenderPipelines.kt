@@ -490,6 +490,20 @@ object ClientRenderPipelines {
         withDepthStencilState(optional())
     }
 
+    /**
+     * Full-screen saturation post-pass (SystemDLC port). Samples a copy of the scene, so it must
+     * never be pointed at the target it is drawing into.
+     */
+    @JvmField
+    val Saturation = newPipeline("saturation/saturation") {
+        screenQuadSnippet()
+        withFragmentShader(ClientShaders.Fragment.Saturation)
+        withSampler("InSampler")
+        withUniformBuffer(ClientUniformDefine.SATURATION)
+        withColorTargetState(ColorTargetState.DEFAULT)
+        withDepthStencilState(optional())
+    }
+
     // Special
 
     /**
@@ -566,6 +580,48 @@ object ClientRenderPipelines {
         withUniformBuffer(ClientUniformDefine.SCAN_WAVE)
         withColorTargetState(ColorTargetState(BlendFunction.ADDITIVE))
         withDepthStencilState(optional())
+    }
+
+    // SkyShader (SystemDLC port): five procedural full-screen sky programs sharing SKY_DATA.
+    @JvmField
+    val SkyNebula = newPipeline("sky_nebula") {
+        screenQuadSnippet()
+        withVertexShader(ClientShaders.Vertex.SkyNebula)
+        withFragmentShader(ClientShaders.Fragment.SkyNebula)
+        withUniformBuffer(ClientUniformDefine.SKY_DATA)
+        withColorTargetState(ColorTargetState(BlendFunction.TRANSLUCENT))
+    }
+    @JvmField
+    val SkyAurora = newPipeline("sky_aurora") {
+        screenQuadSnippet()
+        withVertexShader(ClientShaders.Vertex.SkyAurora)
+        withFragmentShader(ClientShaders.Fragment.SkyAurora)
+        withUniformBuffer(ClientUniformDefine.SKY_DATA)
+        withColorTargetState(ColorTargetState(BlendFunction.TRANSLUCENT))
+    }
+    @JvmField
+    val SkyStars = newPipeline("sky_stars") {
+        screenQuadSnippet()
+        withVertexShader(ClientShaders.Vertex.SkyStars)
+        withFragmentShader(ClientShaders.Fragment.SkyStars)
+        withUniformBuffer(ClientUniformDefine.SKY_DATA)
+        withColorTargetState(ColorTargetState(BlendFunction.TRANSLUCENT))
+    }
+    @JvmField
+    val SkyPlasma = newPipeline("sky_plasma") {
+        screenQuadSnippet()
+        withVertexShader(ClientShaders.Vertex.SkyPlasma)
+        withFragmentShader(ClientShaders.Fragment.SkyPlasma)
+        withUniformBuffer(ClientUniformDefine.SKY_DATA)
+        withColorTargetState(ColorTargetState(BlendFunction.TRANSLUCENT))
+    }
+    @JvmField
+    val SkyNeon = newPipeline("sky_neon") {
+        screenQuadSnippet()
+        withVertexShader(ClientShaders.Vertex.SkyNeon)
+        withFragmentShader(ClientShaders.Fragment.SkyNeon)
+        withUniformBuffer(ClientUniformDefine.SKY_DATA)
+        withColorTargetState(ColorTargetState(BlendFunction.TRANSLUCENT))
     }
 
     /**

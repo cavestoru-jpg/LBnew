@@ -206,6 +206,7 @@ import net.ccbluex.liquidbounce.features.module.modules.player.ModuleNoBlockInte
 import net.ccbluex.liquidbounce.features.module.modules.player.ModuleNoEntityInteract
 import net.ccbluex.liquidbounce.features.module.modules.player.ModuleNoRotateSet
 import net.ccbluex.liquidbounce.features.module.modules.player.ModuleNoSlotSet
+import net.ccbluex.liquidbounce.features.module.modules.player.ModuleItemTracker
 import net.ccbluex.liquidbounce.features.module.modules.player.ModulePotionSpoof
 import net.ccbluex.liquidbounce.features.module.modules.player.ModuleReach
 import net.ccbluex.liquidbounce.features.module.modules.player.ModuleAutoGap
@@ -247,6 +248,9 @@ import net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleHudTheme
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleItemChams
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleItemESP
+import net.ccbluex.liquidbounce.features.module.modules.render.ModuleItemColor
+import net.ccbluex.liquidbounce.features.module.modules.render.ModuleItemNametag
+import net.ccbluex.liquidbounce.features.module.modules.render.ModuleItemRadius
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleItemTags
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleJumpEffect
 import net.ccbluex.liquidbounce.features.module.modules.render.dashtrail.ModuleDashTrail
@@ -267,7 +271,9 @@ import net.ccbluex.liquidbounce.features.module.modules.render.ModuleQuickPerspe
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleRadar
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleRotations
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleSilentHotbar
+import net.ccbluex.liquidbounce.features.module.modules.render.ModuleSaturation
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleSkinChanger
+import net.ccbluex.liquidbounce.features.module.modules.render.ModuleSkyShader
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleSmoothCamera
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleSpeedometer
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleStorageESP
@@ -741,6 +747,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             { ModuleAutoGap },
             { ModuleItemBind },
             { ModuleReplenish },
+            { ModuleItemTracker },
             { ModulePotionSpoof },
 
             // Render
@@ -759,6 +766,8 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             { ModuleEntityFinder },
             { ModuleLogoffSpot },
             { ModuleFreeCam },
+            { ModuleSaturation },
+            { ModuleSkyShader },
             { ModuleSmoothCamera },
             { ModuleFreeLook },
             { ModuleFullBright },
@@ -767,6 +776,9 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             { ModuleHudTheme },
             { ModuleHats },
             { ModuleItemESP },
+            { ModuleItemColor },
+            { ModuleItemNametag },
+            { ModuleItemRadius },
             { ModuleItemTags },
             { ModuleDashTrail },
             { ModuleFragEffects },

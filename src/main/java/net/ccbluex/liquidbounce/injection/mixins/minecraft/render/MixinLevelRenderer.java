@@ -115,6 +115,9 @@ public abstract class MixinLevelRenderer {
         // target and the depth buffer is complete, while the HUD has not been drawn yet.
         KillEffectScanMode.render();
         FragEffectsShader.apply();
+        // Saturation's OnlyWorld=true branch: same before-HUD point. applyWorld() self-gates on
+        // running && onlyWorld and the dead-band, so it is inert unless that mode is active.
+        ModuleSaturation.applyWorld();
     }
 
     @Inject(method = "lambda$addMainPass$0", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/OutlineBufferSource;endOutlineBatch()V", shift = At.Shift.BEFORE))

@@ -20,6 +20,7 @@ package net.ccbluex.liquidbounce.features.module.modules.render.nametags
 
 import net.ccbluex.fastutil.Pool
 import net.ccbluex.liquidbounce.config.types.CurveValue.Axis.Companion.axis
+import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.events.OverlayRenderEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.ClientModule
@@ -46,6 +47,19 @@ object ModuleNametags : ClientModule("Nametags", ModuleCategories.RENDER) {
     init {
         tree(NametagTextFormatter)
         tree(NametagEquipment)
+        tree(NametagSystemStyle)
+    }
+
+    /**
+     * Rendering style. [NametagStyle.DEFAULT] is the unchanged LiquidBounce plate;
+     * [NametagStyle.SYSTEM] restyles the plate to the SystemDLC look ([NametagSystemStyle]).
+     * Default MUST stay [NametagStyle.DEFAULT] so existing behavior is byte-identical.
+     */
+    internal val style by enumChoice("Style", NametagStyle.DEFAULT)
+
+    internal enum class NametagStyle(override val tag: String) : Tagged {
+        DEFAULT("Default"),
+        SYSTEM("System"),
     }
 
     internal val borderWidth by float("BorderWidth", 1f, 0f..8f)
@@ -78,6 +92,7 @@ object ModuleNametags : ClientModule("Nametags", ModuleCategories.RENDER) {
         RenderedEntities.unsubscribe(this)
         nametagPool.recycleAll(nametagsToRender)
         nametagsToRender.clear()
+        NametagSystemStyle.reset()
     }
 
     override fun onEnabled() {
@@ -95,6 +110,11 @@ object ModuleNametags : ClientModule("Nametags", ModuleCategories.RENDER) {
     }
 
     private fun GuiGraphicsExtractor.drawNametags(tickDelta: Float) {
+        if (style == NametagStyle.SYSTEM) {
+            NametagSystemStyle.render(this, tickDelta, nametagsToRender)
+            return
+        }
+
         for (nametagInfo in nametagsToRender) {
             val (x, y) = nametagInfo.calculateScreenPos(tickDelta) ?: continue
 
@@ -112,7 +132,9 @@ object ModuleNametags : ClientModule("Nametags", ModuleCategories.RENDER) {
         for (entity in RenderedEntities) {
             val distance = entity.position().cameraDistance().toFloat()
             val scale = scale.transform(distance)
-            if (scale > 0.01f) {
+            // The SYSTEM style computes its own distance scale, so it must not be dropped by the
+            // DEFAULT Scale curve — but DEFAULT still gates exactly as before.
+            if (scale > 0.01f || style == NametagStyle.SYSTEM) {
                 val nametag = nametagPool.borrow()
                 nametag.update(entity, scale)
                 nametagsToRender += nametag

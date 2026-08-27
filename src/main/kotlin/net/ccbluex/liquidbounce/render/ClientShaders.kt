@@ -78,6 +78,17 @@ sealed class ClientShaders(val type: ShaderType) : ShaderSource {
         @JvmField
         val BurnComposite = "burn_composite"("shaders/burninghands/burn_composite.vsh")
 
+        @JvmField
+        val SkyNebula = "sky_nebula"("shaders/sky/sky_nebula.vsh")
+        @JvmField
+        val SkyAurora = "sky_aurora"("shaders/sky/sky_aurora.vsh")
+        @JvmField
+        val SkyStars = "sky_stars"("shaders/sky/sky_stars.vsh")
+        @JvmField
+        val SkyPlasma = "sky_plasma"("shaders/sky/sky_plasma.vsh")
+        @JvmField
+        val SkyNeon = "sky_neon"("shaders/sky/sky_neon.vsh")
+
     }
 
     object Fragment : ClientShaders(ShaderType.FRAGMENT) {
@@ -156,6 +167,20 @@ sealed class ClientShaders(val type: ShaderType) : ShaderSource {
 
         @JvmField
         val BurnComposite = "burn_composite"("shaders/burninghands/burn_composite.fsh")
+
+        @JvmField
+        val Saturation = "saturation"("shaders/saturation/saturation.fsh")
+
+        @JvmField
+        val SkyNebula = "sky_nebula"("shaders/sky/sky_nebula.fsh")
+        @JvmField
+        val SkyAurora = "sky_aurora"("shaders/sky/sky_aurora.fsh")
+        @JvmField
+        val SkyStars = "sky_stars"("shaders/sky/sky_stars.fsh")
+        @JvmField
+        val SkyPlasma = "sky_plasma"("shaders/sky/sky_plasma.fsh")
+        @JvmField
+        val SkyNeon = "sky_neon"("shaders/sky/sky_neon.fsh")
 
     }
 
