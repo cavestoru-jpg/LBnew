@@ -23,7 +23,10 @@ import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.features.misc.FriendManager
 import net.ccbluex.liquidbounce.features.module.modules.render.systemdlc.SystemDlcTheme
 import net.ccbluex.liquidbounce.render.drawRoundedRect
+import net.ccbluex.liquidbounce.render.engine.font.system.SystemFont
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
+import net.ccbluex.liquidbounce.render.gui.systemdlc.SystemDraw
+import net.ccbluex.liquidbounce.render.gui.systemdlc.TextAlign
 import net.ccbluex.liquidbounce.utils.client.mc
 import net.ccbluex.liquidbounce.utils.entity.interpolateCurrentPosition
 import net.ccbluex.liquidbounce.utils.render.WorldToScreen
@@ -55,7 +58,7 @@ import kotlin.math.roundToInt
  * distance-scale factor). That shader billboard is NOT ported. Instead the plate anchor
  * (`interpolateCurrentPosition + bbHeight + 0.5`) is projected with
  * [WorldToScreen.calculateScreenPos] and the whole plate is drawn with our GUI render API
- * (`drawRoundedRect` + `item` + vanilla font). The world-space `DistanceScale` factor is
+ * (`drawRoundedRect` + `item` + the imported SystemDLC font). The world-space `DistanceScale` factor is
  * converted to a screen-pixel scale by measuring how many screen pixels one world block
  * spans along the camera-up axis at the anchor depth — identical to TntTimer's approach.
  *
@@ -81,8 +84,10 @@ import kotlin.math.roundToInt
  *   fade is reproduced as a center scale (item grows/shrinks with the animating slot
  *   width). Fully-shown items (scale 1) are pixel-identical.
  * - **Empty-slot cross**: SystemDLC draws a `CategoryType.CLOSE` SVG in a reserved-but-empty
- *   slot. We draw a muted vanilla-font "x" instead (a generic close mark, not a branded
- *   asset). `HideEmptySlots` collapses the slot entirely, as in the source.
+ *   slot. We draw a muted "×" (U+00D7) instead (a generic close mark, not a branded asset).
+ *   This ONE glyph stays on the vanilla font: the imported SystemDLC atlases do not contain
+ *   U+00D7 (verified: b/bb glyph sets), so drawing it through [SystemFont] would render blank.
+ *   `HideEmptySlots` collapses the slot entirely, as in the source.
  * - **MB health bypass reduced**: SystemDLC's MB mode scans every scoreboard objective for
  *   a health/hp/heart name (else the LIST slot). `Scoreboard.getObjectives()` /
  *   `DisplaySlot.LIST` are NOT referenced anywhere in this fork and could not be verified,
@@ -91,8 +96,9 @@ import kotlin.math.roundToInt
  * - **Players only**: the source iterates `world.getPlayers()`. SYSTEM plates are drawn for
  *   [Player] entities only; non-player [net.ccbluex.liquidbounce.utils.entity.RenderedEntities]
  *   are skipped in this mode (they get no plate).
- * - Text is the vanilla font scaled to size 14; plate width tracks OUR measured widths
- *   (the SystemDLC `TextShader` font cannot be matched glyph-for-glyph — same call as TntTimer).
+ * - Text (name/prefix/HP, and the stack count) is the imported SystemDLC MSDF font ([SystemFont],
+ *   family [SystemFont.Family.B]) at the source sizes 14 / 8; plate width tracks the measured font
+ *   widths (same call as TntTimer). The lone exception is the empty-slot "×" (see below).
  */
 object NametagSystemStyle : ValueGroup("System") {
 
@@ -178,6 +184,13 @@ object NametagSystemStyle : ValueGroup("System") {
     private val animMap = HashMap<UUID, SystemAnim>()
     private val seen = HashSet<UUID>()
     private var lastFrameTime = System.currentTimeMillis()
+
+    /** SystemDLC text sizes: name/prefix/HP at size 14, the in-slot stack count at size 8. */
+    private const val NAME_SIZE = 14f
+    private const val COUNT_SIZE = 8f
+
+    /** Imported SystemDLC body atlas (Latin `b` / Cyrillic `bb`), the source's primary body weight. */
+    private val TEXT_FAMILY = SystemFont.Family.B
 
     fun reset() {
         animMap.clear()
@@ -417,14 +430,14 @@ object NametagSystemStyle : ValueGroup("System") {
         // 3. friend badge -> gated off (friendBadgeWidth == 0)
         // 4. prefix
         if (prefixPresent) {
-            drawText14(prefixText, cursor, textTop, prefixColor.argb)
+            drawText14(prefixText, cursor, textTop, prefixColor)
             cursor += prefixWidth + 6f
         }
         // 5. name
-        drawText14(plainName, cursor, textTop, nameColor.argb)
+        drawText14(plainName, cursor, textTop, nameColor)
         cursor += nameWidth + 6f
         // 6. HP text (chip already under the background)
-        drawText14(hpString, cursor + 4f, textTop, hpTextColor.argb)
+        drawText14(hpString, cursor + 4f, textTop, hpTextColor)
         cursor += hpWidth + 8f
         // 7. armor row (right -> left, i = 3 downTo 0)
         if (fArm > 0.001f && maxArmor > 0.001f) {
@@ -463,14 +476,19 @@ object NametagSystemStyle : ValueGroup("System") {
             pose().translate(-8f, -8f)
             item(stack, 0, 0)
             if (itemCount && stack.count > 1) {
-                val countStr = stack.count.toString()
-                val nativeWidth = mc.font.width(countStr)
-                val sc = 8f / 9f
-                pose().pushMatrix()
-                pose().translate(16f - nativeWidth * sc, 8f)
-                pose().scale(sc, sc)
-                centeredText(mc.font, countStr, nativeWidth / 2, 0, SystemDlcTheme.foreground().argb)
-                pose().popMatrix()
+                // Stack count in the imported SystemDLC font, size 8 (was an 8/9 vanilla-font scale),
+                // right-aligned to the 16 px item box's right edge, top y = 8. The active pose (plate
+                // screenScale + this slot's opacity scale) scales it 1:1 with the icon.
+                SystemDraw.text(
+                    this,
+                    stack.count.toString(),
+                    16f,
+                    8f,
+                    COUNT_SIZE,
+                    SystemDlcTheme.foreground(),
+                    TEXT_FAMILY,
+                    TextAlign.RIGHT,
+                )
             }
             pose().popMatrix()
         } else if (!hideEmptySlots) {
@@ -483,19 +501,17 @@ object NametagSystemStyle : ValueGroup("System") {
         }
     }
 
-    /** Draws left-aligned text at [leftX], top [topY], scaled to SystemDLC size 14. */
-    private fun GuiGraphicsExtractor.drawText14(text: String, leftX: Float, topY: Float, colorArgb: Int) {
-        val nativeWidth = mc.font.width(text)
-        val sc = 14f / 9f
-        pose().pushMatrix()
-        pose().translate(leftX, topY)
-        pose().scale(sc, sc)
-        centeredText(mc.font, text, nativeWidth / 2, 0, colorArgb)
-        pose().popMatrix()
+    /**
+     * Draws left-aligned text with its left edge at [leftX] and top at [topY], at SystemDLC size 14
+     * in the imported font ([SystemFont]). SystemFont draws at real px and treats `y` as the line top;
+     * the active pose (anchor + screenScale) scales the glyphs 1:1 with the plate.
+     */
+    private fun GuiGraphicsExtractor.drawText14(text: String, leftX: Float, topY: Float, color: Color4b) {
+        SystemDraw.text(this, text, leftX, topY, NAME_SIZE, color, TEXT_FAMILY)
     }
 
-    /** Width of [text] in SystemDLC "size 14" units (our font width scaled 14/9). */
-    private fun width14(text: String): Float = mc.font.width(text) * (14f / 9f)
+    /** Width of [text] at SystemDLC size 14 in the imported font. */
+    private fun width14(text: String): Float = SystemDraw.textWidth(text, NAME_SIZE, TEXT_FAMILY)
 
     // --- health (HealthTracker.java) ---
 

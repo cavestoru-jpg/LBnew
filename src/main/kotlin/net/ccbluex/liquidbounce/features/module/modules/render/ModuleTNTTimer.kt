@@ -25,7 +25,9 @@ import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.render.systemdlc.SystemDlcTheme
 import net.ccbluex.liquidbounce.render.drawRoundedRect
+import net.ccbluex.liquidbounce.render.engine.font.system.SystemFont
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
+import net.ccbluex.liquidbounce.render.gui.systemdlc.SystemDraw
 import net.ccbluex.liquidbounce.utils.entity.interpolateCurrentPosition
 import net.ccbluex.liquidbounce.utils.render.WorldToScreen
 import net.minecraft.world.entity.item.PrimedTnt
@@ -65,9 +67,9 @@ import kotlin.math.min
  *   (TntTimer.java:56). We have no equivalent stream-bypass gate, so it is skipped.
  * - The fuse text uses a Cyrillic "с" suffix (seconds), reproducing `TimeFormat.getStringByDouble`
  *   (TimeFormat.java:8): `sec < 10 -> "%.1fс"`, else `"%dс"`.
- * - Text is drawn with the vanilla font scaled to ~14 px tall to match the source's size-14 text
- *   (TntTimer.java:108,137); the SystemDLC custom `TextShader` font cannot be matched glyph-for-glyph,
- *   so plate width tracks OUR measured text width (`42 + textWidth`, exactly the source layout).
+ * - Text is drawn with the imported SystemDLC MSDF font ([SystemFont], family [SystemFont.Family.B])
+ *   at the source's size 14 (TntTimer.java:108,137); the plate width tracks the measured font width
+ *   (`42 + textWidth`, exactly the source layout).
  * - Only the timer plate is drawn: the previous module's entity-outline "glow" over primed TNT
  *   was removed (user request), so no `MixinEntityRenderer` hook references this module any more.
  */
@@ -179,10 +181,9 @@ object ModuleTNTTimer : ClientModule("TNTTimer", ModuleCategories.RENDER) {
         screenScale: Float,
         text: String,
     ) {
-        // Text measured at size 14 (source `f3`, TntTimer.java:108-110). Vanilla font is 9 px tall,
-        // so scale it by 14/9 and measure our width at that size for the plate width.
-        val nativeWidth = mc.font.width(text)
-        val textWidth = nativeWidth * TEXT_SIZE / VANILLA_FONT_HEIGHT
+        // Text width at the source's size 14, measured in the imported SystemDLC font (SystemFont.kt),
+        // so the plate auto-fits the real glyphs (source `f3`, TntTimer.java:108-110).
+        val textWidth = SystemDraw.textWidth(text, TEXT_SIZE, TEXT_FAMILY)
         val plateWidth = PLATE_BASE_WIDTH + textWidth // f5 = 42 + textWidth (TntTimer.java:111-112)
         val left = -plateWidth / 2.0F               // f7 = -f5 / 2 (TntTimer.java:114)
 
@@ -210,13 +211,19 @@ object ModuleTNTTimer : ClientModule("TNTTimer", ModuleCategories.RENDER) {
             item(tntStack, 0, 0)
             pose().popMatrix()
 
-            // Text at (left + 32, -8.5), size 14, pure white (f11 = f9 + 16 + 6, f12 = -8.5,
-            // b0 = -1; TntTimer.java:134-139).
-            pose().pushMatrix()
-            pose().translate(left + ICON_LEFT_PAD + ICON_SIZE + TEXT_GAP, TEXT_TOP)
-            pose().scale(TEXT_SIZE / VANILLA_FONT_HEIGHT, TEXT_SIZE / VANILLA_FONT_HEIGHT)
-            centeredText(mc.font, text, nativeWidth / 2, 0, Color4b.WHITE.argb)
-            pose().popMatrix()
+            // Text at (left + 32, -8.5), size 14, pure white, in the imported SystemDLC font. Drawn
+            // left-aligned so its left edge lands at f11 = f9 + 16 + 6 and its top at f12 = -8.5
+            // (TntTimer.java:134-139). The active pose (anchor + screenScale) scales the glyphs 1:1
+            // with the plate, so no local 14/9 scale is needed — SystemFont draws at real px size.
+            SystemDraw.text(
+                this,
+                text,
+                left + ICON_LEFT_PAD + ICON_SIZE + TEXT_GAP,
+                TEXT_TOP,
+                TEXT_SIZE,
+                Color4b.WHITE,
+                TEXT_FAMILY,
+            )
 
             pose().popMatrix()
         }
@@ -244,5 +251,7 @@ object ModuleTNTTimer : ClientModule("TNTTimer", ModuleCategories.RENDER) {
     private const val TEXT_GAP = 6.0F             // f11 = f9 + 16 + 6
     private const val TEXT_TOP = -8.5F            // f12
     private const val TEXT_SIZE = 14.0F           // f13 / f20
-    private const val VANILLA_FONT_HEIGHT = 9.0F  // mc.font line height, target for the 14 px scale
+
+    /** Imported SystemDLC body atlas (Latin `b` / Cyrillic `bb`), the source's primary body weight. */
+    private val TEXT_FAMILY = SystemFont.Family.B
 }

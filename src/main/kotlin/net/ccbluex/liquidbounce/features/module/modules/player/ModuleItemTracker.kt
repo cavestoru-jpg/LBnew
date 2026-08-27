@@ -36,7 +36,9 @@ import net.ccbluex.liquidbounce.features.module.modules.render.systemdlc.SystemD
 import net.ccbluex.liquidbounce.features.module.modules.render.systemdlc.SystemDlcTheme
 import net.ccbluex.liquidbounce.features.module.modules.render.systemdlc.TrackedItem
 import net.ccbluex.liquidbounce.render.drawRoundedRect
+import net.ccbluex.liquidbounce.render.engine.font.system.SystemFont
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
+import net.ccbluex.liquidbounce.render.gui.systemdlc.SystemDraw
 import net.ccbluex.liquidbounce.utils.client.mc
 import net.ccbluex.liquidbounce.utils.client.notification
 import net.ccbluex.liquidbounce.utils.client.world
@@ -102,7 +104,7 @@ import kotlin.math.sqrt
  * (`onCameraFloatItemTrackEntryMatrixStackVec3dDoubleString`, `:928-976`). That stack is NOT ported.
  * As [ModuleTNTTimer] does, the plaque anchor (sound position + 1 block up, `:934`) is projected with
  * [WorldToScreen.calculateScreenPos] and drawn in an [OverlayRenderEvent] with `drawRoundedRect` + a
- * 16x16 item icon + the vanilla font. The world-space `DistanceScale` factor is converted to a
+ * 16x16 item icon + the imported SystemDLC font. The world-space `DistanceScale` factor is converted to a
  * screen-pixel scale by measuring how many pixels one world block spans along the camera-up axis at
  * the anchor depth. The plate geometry (`42 + textWidth` wide, 26 tall, radius 8, icon at left+10,
  * text at left+32 size 14 white) is byte-identical to the source and to [ModuleTNTTimer].
@@ -745,8 +747,9 @@ object ModuleItemTracker : ClientModule("ItemTracker", ModuleCategories.PLAYER) 
         icon: ItemStack,
         text: String,
     ) {
-        val nativeWidth = mc.font.width(text)
-        val textWidth = nativeWidth * TEXT_SIZE / VANILLA_FONT_HEIGHT
+        // Text width at the source's size 14, measured in the imported SystemDLC font (SystemFont.kt),
+        // so the plate auto-fits the real glyphs.
+        val textWidth = SystemDraw.textWidth(text, TEXT_SIZE, TEXT_FAMILY)
         val plateWidth = PLATE_BASE_WIDTH + textWidth // f5 = 42 + textWidth (:945)
         val left = -plateWidth / 2.0F                 // f7 = -f5 / 2 (:947)
 
@@ -772,12 +775,18 @@ object ModuleItemTracker : ClientModule("ItemTracker", ModuleCategories.PLAYER) 
             item(icon, 0, 0)
             pose().popMatrix()
 
-            // Text at (left + 32, -8.5) size 14 white (f11 = f9 + 16 + 6, f12 = -8.5; :967-972).
-            pose().pushMatrix()
-            pose().translate(left + ICON_LEFT_PAD + ICON_SIZE + TEXT_GAP, TEXT_TOP)
-            pose().scale(TEXT_SIZE / VANILLA_FONT_HEIGHT, TEXT_SIZE / VANILLA_FONT_HEIGHT)
-            centeredText(mc.font, text, nativeWidth / 2, 0, Color4b.WHITE.argb)
-            pose().popMatrix()
+            // Text at (left + 32, -8.5) size 14 white, in the imported SystemDLC font. Left-aligned so
+            // its left edge lands at f11 = f9 + 16 + 6, top at f12 = -8.5 (:967-972). SystemFont draws
+            // at real px; the active pose (anchor + screenScale) scales the glyphs 1:1 with the plate.
+            SystemDraw.text(
+                this,
+                text,
+                left + ICON_LEFT_PAD + ICON_SIZE + TEXT_GAP,
+                TEXT_TOP,
+                TEXT_SIZE,
+                Color4b.WHITE,
+                TEXT_FAMILY,
+            )
 
             pose().popMatrix()
         }
@@ -1151,7 +1160,9 @@ object ModuleItemTracker : ClientModule("ItemTracker", ModuleCategories.PLAYER) 
     private const val TEXT_GAP = 6.0F
     private const val TEXT_TOP = -8.5F
     private const val TEXT_SIZE = 14.0F
-    private const val VANILLA_FONT_HEIGHT = 9.0F
+
+    /** Imported SystemDLC body atlas (Latin `b` / Cyrillic `bb`), the source's primary body weight. */
+    private val TEXT_FAMILY = SystemFont.Family.B
 
     // getStringByString regexes (:522).
     private val COLOR_CODE_REGEX = Regex("(?i)§[0-9a-fk-or]")

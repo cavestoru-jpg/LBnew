@@ -30,8 +30,10 @@ import net.ccbluex.liquidbounce.features.module.modules.render.systemdlc.SystemD
 import net.ccbluex.liquidbounce.render.drawBox
 import net.ccbluex.liquidbounce.render.drawLinesWithWidth
 import net.ccbluex.liquidbounce.render.drawRoundedRect
+import net.ccbluex.liquidbounce.render.engine.font.system.SystemFont
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.engine.type.Vec3f
+import net.ccbluex.liquidbounce.render.gui.systemdlc.SystemDraw
 import net.ccbluex.liquidbounce.render.renderEnvironmentForWorld
 import net.ccbluex.liquidbounce.render.withPositionRelativeToCamera
 import net.ccbluex.liquidbounce.utils.entity.interpolateCurrentPosition
@@ -65,8 +67,8 @@ import kotlin.math.max
  * the (negative) `DistanceScale` factor and rasterizes shape/icon/text through its own shaders
  * (ItemESP.java:167-259, 442-446). That shader stack is NOT ported. Instead — exactly as
  * [ModuleTNTTimer] does — the plate anchor is projected with [WorldToScreen.calculateScreenPos] and
- * the plate is drawn in an [OverlayRenderEvent] with our GUI API (`drawRoundedRect` + `item` +
- * vanilla font). The world-space distance-scale factor is converted to a screen-pixel scale by
+ * the plate is drawn in an [OverlayRenderEvent] with our GUI API (`drawRoundedRect` + `item` + the
+ * imported SystemDLC font). The world-space distance-scale factor is converted to a screen-pixel scale by
  * measuring how many screen pixels one world block spans along the camera-up axis at the anchor
  * depth (perpendicular to view, never foreshortens), reproducing the perspective sizing.
  *
@@ -234,12 +236,10 @@ object ModuleItemNametag : ClientModule("ItemNametag", ModuleCategories.RENDER) 
         val hasCount = count > 1                                      // flag (ItemESP.java:353)
         val countText = if (hasCount) "x$count" else ""              // text2 (ItemESP.java:354)
 
-        // Widths in plate-local units: OUR font width * (size / 9) matching the source size-14 name
-        // and size-12 count (ItemESP.java:355-356). Native widths feed centeredText post-scale.
-        val nativeNameWidth = mc.font.width(name)
-        val nameWidth = nativeNameWidth * NAME_SIZE / VANILLA_FONT_HEIGHT           // value3
-        val nativeCountWidth = if (hasCount) mc.font.width(countText) else 0
-        val countWidth = if (hasCount) nativeCountWidth * COUNT_SIZE / VANILLA_FONT_HEIGHT else 0.0F
+        // Widths in plate-local units: the imported SystemDLC font width at the source size-14 name
+        // and size-12 count (ItemESP.java:355-356), so the plate auto-fits the real glyphs.
+        val nameWidth = SystemDraw.textWidth(name, NAME_SIZE, TEXT_FAMILY)           // value3
+        val countWidth = if (hasCount) SystemDraw.textWidth(countText, COUNT_SIZE, TEXT_FAMILY) else 0.0F
 
         // value5 = 22 + (count ? 4 + countW : 0) + 6 + nameW + 6 (ItemESP.java:357).
         val plateWidth = 22.0F + (if (hasCount) 4.0F + countWidth else 0.0F) + 6.0F + nameWidth + 6.0F
@@ -277,11 +277,11 @@ object ModuleItemNametag : ClientModule("ItemNametag", ModuleCategories.RENDER) 
             if (hasCount) {
                 // count at left + 26 (icon + 4), size 12, mutedFg (ItemESP.java:278-287).
                 val countX = left + 22.0F + 4.0F
-                drawScaledText(countText, countX, COUNT_SIZE, SystemDlcTheme.mutedFg().argb, nativeCountWidth)
+                drawScaledText(countText, countX, COUNT_SIZE, SystemDlcTheme.mutedFg())
             }
             // name after icon(+count) + 6, size 14 (ItemESP.java:290-294).
             val nameX = left + 28.0F + if (hasCount) 4.0F + countWidth else 0.0F
-            drawScaledText(name, nameX, NAME_SIZE, nameColor.argb, nativeNameWidth)
+            drawScaledText(name, nameX, NAME_SIZE, nameColor)
 
             pose().popMatrix()
         }
@@ -289,22 +289,17 @@ object ModuleItemNametag : ClientModule("ItemNametag", ModuleCategories.RENDER) 
 
     /**
      * Draws [text] left-aligned at plate-local x [leftX], vertically centred on the plate centre,
-     * at the given [size] (scaled from the 9 px vanilla font). Uses `centeredText` with x =
-     * nativeWidth/2 so the text's left edge lands on [leftX].
+     * at the given [size], in the imported SystemDLC font ([SystemFont]). SystemFont's `y` is the
+     * line top, so `-size/2` centres a `size`-tall line on the plate centre (ItemESP.java:264-266).
+     * The active pose (anchor + screenScale) scales the glyphs 1:1 with the plate.
      */
     private fun GuiGraphicsExtractor.drawScaledText(
         text: String,
         leftX: Float,
         size: Float,
-        argb: Int,
-        nativeWidth: Int,
+        color: Color4b,
     ) {
-        pose().pushMatrix()
-        // Top y = -size/2 centres a `size`-tall line on the plate centre (ItemESP.java:264-266).
-        pose().translate(leftX, -size / 2.0F)
-        pose().scale(size / VANILLA_FONT_HEIGHT, size / VANILLA_FONT_HEIGHT)
-        centeredText(mc.font, text, nativeWidth / 2, 0, argb)
-        pose().popMatrix()
+        SystemDraw.text(this, text, leftX, -size / 2.0F, size, color, TEXT_FAMILY)
     }
 
     // ---- box (render9 + check3: Box or Both) ----
@@ -440,7 +435,6 @@ object ModuleItemNametag : ClientModule("ItemNametag", ModuleCategories.RENDER) 
     }
 
     private const val MAX_DISTANCE_SQ = 128.0 * 128.0     // d2 = 128 (ItemESP.java:188)
-    private const val VANILLA_FONT_HEIGHT = 9.0F           // mc.font line height, target for size scale
     private const val NAME_SIZE = 14.0F                    // f11 (ItemESP.java:293)
     private const val COUNT_SIZE = 12.0F                   // f9 (ItemESP.java:284)
     private const val PLATE_HEIGHT = 32.0F                 // f3 (ItemESP.java:385)
@@ -448,6 +442,9 @@ object ModuleItemNametag : ClientModule("ItemNametag", ModuleCategories.RENDER) 
     private const val ICON_LEFT_PAD = 6.0F                 // f5 = f + 6 (ItemESP.java:267)
     private const val ICON_SIZE = 16.0F                    // f6 (ItemESP.java:269)
     private const val OUTLINE_RATIO = 2.2F                 // f2 = f1 * 2.2 (BoxEspRenderer.java:149)
+
+    /** Imported SystemDLC body atlas (Latin `b` / Cyrillic `bb`), the source's primary body weight. */
+    private val TEXT_FAMILY = SystemFont.Family.B
 
     private val COLOR_CODE = Regex("§.")
 
