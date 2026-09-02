@@ -88,7 +88,7 @@ import kotlin.math.sign
  *    Undelayed, this class answered target motion in the very tick it happened — only the velocity
  *    filter's ~1 tick of group delay separated it from instant tracking, a phase no hand produces.
  *    The observation is now read [reaction] ticks late and thrown forward along the target's
- *    recent angular velocity, which is what buys the hitrate back — [ShardAngleSmooth] measured
+ *    recent angular velocity, which is what buys the hitrate back — the since-removed ShardAngleSmooth measured
  *    the delay+lead pair at 72.3 % on target against 64.4 % for the delay alone at the same
  *    k = −3 phase. The defaults here are INFERRED from that sweep, not re-simulated for this
  *    class's dynamics — measure before trusting them.
@@ -226,7 +226,7 @@ class MultipointAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Multipoint
     // The recorded player LAGS the target by ~3 ticks and never leads it. The delay puts the
     // observation where a human's is; the lead is the prediction a hand runs on top of it (a
     // person who could not extrapolate could never hit anything moving), and it pays the delay
-    // back in hitrate. Defaults INFERRED from ShardAngleSmooth's measured sweep — see class doc.
+    // back in hitrate. Defaults INFERRED from the since-removed ShardAngleSmooth's measured sweep — see class doc.
 
     /** Ticks of delay on the observed target position. */
     private val reaction by int("Reaction", 1, 0..MAX_REACTION, "ticks")
@@ -310,7 +310,7 @@ class MultipointAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Multipoint
 
         // The hand aims at the target as it was [reaction] ticks ago, thrown forward along the
         // target's recent angular velocity. The deadzone gate below runs on the OBSERVED (delayed,
-        // un-led) error, mirroring ShardAngleSmooth: prediction moves only the amplitude, never
+        // un-led) error, mirroring the since-removed ShardAngleSmooth: prediction moves only the amplitude, never
         // the rest structure the stillness statistics were tuned on.
         val observed = if (converging) targetRotation else delayedTarget(targetRotation)
         val aimAt = if (converging) observed else leadTarget(observed)

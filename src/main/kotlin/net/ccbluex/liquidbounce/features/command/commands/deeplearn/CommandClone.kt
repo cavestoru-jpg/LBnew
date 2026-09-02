@@ -747,18 +747,21 @@ object CommandClone : Command.Factory {
      * The Temperature the Clone smoother is set to right now, which is what the client will be
      * running at. Its own default only if the smoother is somehow not built yet.
      */
-    private fun liveTemperature(): Float = smoothers()
-        .filterIsInstance<CloneAngleSmooth>()
-        .firstOrNull()
-        ?.temperature
-        ?: DEFAULT_TEMPERATURE
+    private fun liveTemperature(): Float = liveClone()?.temperature ?: DEFAULT_TEMPERATURE
 
     /** The NoiseCorrelation the Clone smoother is set to right now — the same live-generator logic. */
-    private fun liveNoiseCorrelation(): Float = smoothers()
-        .filterIsInstance<CloneAngleSmooth>()
-        .firstOrNull()
-        ?.noiseCorrelation
-        ?: 0f
+    private fun liveNoiseCorrelation(): Float = liveClone()?.noiseCorrelation ?: 0f
+
+    /**
+     * The clone smoother the client is actually running. Clone and CloneVrock are both a
+     * [CloneAngleSmooth] with their own Temperature, so the *selected* one has to be read — taking
+     * whichever the menu lists first scored a CloneVrock session at the sampled Clone's setting.
+     * Falls back to the first registered one when neither is selected, so a report is still
+     * possible from outside combat.
+     */
+    private fun liveClone(): CloneAngleSmooth? =
+        (KillAuraRotationsValueGroup.activeAngleSmooth as? CloneAngleSmooth)
+            ?: smoothers().filterIsInstance<CloneAngleSmooth>().firstOrNull()
 
     private const val DEFAULT_TEMPERATURE = 1f
 

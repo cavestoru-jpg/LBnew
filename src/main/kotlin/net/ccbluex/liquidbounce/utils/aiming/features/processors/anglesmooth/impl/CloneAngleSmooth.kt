@@ -64,9 +64,13 @@ import kotlin.math.hypot
  *   which is precisely the kind of signature the model exists to avoid — and the player's own
  *   misses and pauses are already in the sampled distribution.
  */
-class CloneAngleSmooth(
-    parent: ModeValueGroup<*>
-) : AngleSmooth("Clone", parent, arrayListOf("AI", "Minarai")) {
+open class CloneAngleSmooth(
+    parent: ModeValueGroup<*>,
+    name: String = "Clone",
+    aliases: List<String> = arrayListOf("AI", "Minarai"),
+    defaultTemperature: Float = 1f,
+    defaultDriveClicks: Boolean = true
+) : AngleSmooth(name, parent, aliases) {
 
     private val modelChoice = modes<CloneModels.ModelChoice>("Model", 0) { group ->
         CloneModels.register(group)
@@ -80,7 +84,7 @@ class CloneAngleSmooth(
      * Readable from outside so `.clone eval` can score the clone at the setting it is actually
      * being run at instead of at one nobody selected.
      */
-    val temperature by float("Temperature", 1f, 0f..1.5f)
+    val temperature by float("Temperature", defaultTemperature, 0f..1.5f)
 
     /**
      * Temporal correlation of the sampled noise, 0 to 0.9. Default 0.
@@ -107,7 +111,7 @@ class CloneAngleSmooth(
      * bot-shaped no matter how good the aim is. That pairing is one of the easiest things for a
      * classifier to check, which is why this defaults on.
      */
-    private val driveClicks by boolean("DriveClicks", true)
+    private val driveClicks by boolean("DriveClicks", defaultDriveClicks)
 
     /**
      * Which point the model is told to measure its error against.

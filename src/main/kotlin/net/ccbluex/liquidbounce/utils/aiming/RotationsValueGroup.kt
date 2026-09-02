@@ -29,14 +29,15 @@ import net.ccbluex.liquidbounce.utils.aiming.features.processors.ShortStopRotati
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.AngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.AccelerationAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.CloneAngleSmooth
+import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.CloneVrockAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.InterpolationAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.IntpolAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.GrimSnapAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.LinearAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.MultipointAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.NaturalAngleSmooth
-import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.ShardAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.SigmoidAngleSmooth
+import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.SlothAngleSmooth
 import net.ccbluex.liquidbounce.utils.client.RestrictedSingleUseAction
 import net.minecraft.world.entity.Entity
 
@@ -67,10 +68,12 @@ open class RotationsValueGroup(
             // Available to every module, not just combat: the profile is about how the turn is
             // shaped in time, which has nothing to do with there being a target.
             GrimSnapAngleSmooth(it),
-            // Same reasoning — its target-aware parts (visuomotor lag, deadzone, attention) simply
-            // switch off without an entity and it falls back to a convergent throw schedule.
-            ShardAngleSmooth(it),
-            if (combatSpecific) CloneAngleSmooth(it) else null
+            // Volon "Sloth" spring port (replaced Shard, 2026-09-02). Without an entity it is a
+            // plain linear grid-truncated return, so it is safe for non-combat callers too.
+            SlothAngleSmooth(it),
+            if (combatSpecific) CloneAngleSmooth(it) else null,
+            // The same clone run at its mean instead of sampled — see CloneVrockAngleSmooth.
+            if (combatSpecific) CloneVrockAngleSmooth(it) else null
         ).toTypedArray()
     }
 

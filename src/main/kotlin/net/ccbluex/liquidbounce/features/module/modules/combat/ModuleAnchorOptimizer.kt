@@ -19,7 +19,9 @@
 package net.ccbluex.liquidbounce.features.module.modules.combat
 
 import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
+import net.ccbluex.liquidbounce.event.events.PacketEvent
 import net.ccbluex.liquidbounce.event.events.RotationUpdateEvent
+import net.ccbluex.liquidbounce.event.events.TransferOrigin
 import net.ccbluex.liquidbounce.event.events.WorldRenderEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.ClientModule
@@ -39,18 +41,15 @@ import net.ccbluex.liquidbounce.utils.combat.autoanchor.AnchorAimSearch
 import net.ccbluex.liquidbounce.utils.combat.autoanchor.RotationConvergenceTracker
 import net.ccbluex.liquidbounce.utils.client.SilentHotbar
 import net.ccbluex.liquidbounce.utils.client.chat
-import net.ccbluex.liquidbounce.utils.combat.shouldBeAttacked
-import net.ccbluex.liquidbounce.utils.entity.getDamageFromExplosion
 import net.ccbluex.liquidbounce.utils.inventory.Slots
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.ccbluex.liquidbounce.utils.world.respawnAnchorWorks
 import net.minecraft.client.multiplayer.ClientLevel
 import net.minecraft.core.BlockPos
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket
+import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket
 import net.minecraft.world.InteractionHand
 import net.minecraft.world.InteractionResult
-import net.minecraft.world.entity.Entity
-import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.item.BlockItem
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.Items
@@ -62,19 +61,16 @@ import net.minecraft.world.phys.AABB
 import net.minecraft.world.phys.BlockHitResult
 import net.minecraft.world.phys.HitResult
 import net.minecraft.world.phys.Vec3
-import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.min
 
 /**
  * AnchorOptimizer module
  *
- * Fully automatic respawn-anchor detonation: finds an already-placed anchor in reach, charges it
- * with glowstone if it is empty, and detonates it on the next tick.
- *
- * By default ([ignoreDamage]) it does not care what the explosion achieves — no minimum damage, no
- * target needed at all — only that it does not blow US up ([antiSuicide], [maxSelfDamage]). Turn
- * that off to make it a damage-driven combat module that only fires on a real target.
+ * Fully automatic respawn-anchor detonation: finds an anchor WE placed within reach, charges it
+ * with glowstone if it is empty, and detonates it on the next tick. There is no damage model at
+ * all: what the explosion achieves, and what it does to us, is the player's business — the module
+ * only makes the charge/detonate cycle as fast and as clean as vanilla allows.
  *
  * **Why "optimizer":** vanilla `RespawnAnchorBlock.explode` always explodes with power `5.0F`,
  * regardless of the charge level — so a second, third or fourth glowstone adds exactly zero damage.
@@ -89,7 +85,7 @@ import kotlin.math.min
  * here goes through the main hand. Two vanilla branches defeat it, and both are gated against:
  * respawn fuel in the OFFHAND on a still-chargeable anchor returns `PASS` instead
  * ([blockedByOffhandFuel]), and sneaking with a non-empty hand skips the block interaction
- * altogether ([canRun]).
+ * altogether ([pauseReason]).
  *
  * **Speed.** The whole cycle costs one interaction per tick, which is the vanilla ceiling:
  * - anchor already charged → 1 tick (detonate)
@@ -131,21 +127,25 @@ import kotlin.math.min
  * detonated with, so a full cycle costs one SetCarriedItem per direction and nothing extra — and
  * zero swaps at all when the anchor is already charged and the main hand holds no glowstone.
  *
- * **Freshness.** With [freshOnly] on (the default) the module only engages an anchor it watched
- * APPEAR, within [maxAge]. The ledger is a per-tick rebuild of the scan volume: a position can only
- * be stamped fresh when it sat inside the PREVIOUS tick's volume *without* an anchor on it, so
- * walking up to an anchor that was already standing there never looks like a placement, and a
- * re-placement on a spot whose anchor just blew up does. The scan keeps running on paused ticks
- * (a mid-pause placement ages from its real tick, not from the end of the pause) and the ledger
- * is dropped wholesale on a world change (same coordinates, different dimension). Freshness gates
- * only the ACQUISITION — once a glowstone has been spent ([committedAnchor]) the cycle always
- * finishes; the commitment survives pauses and ends only when the anchor block is gone.
+ * **Ownership.** With [ownOnly] on (the default) the module only engages anchors WE placed. That is
+ * not a heuristic over the world any more (the previous "appeared inside the scan volume" ledger
+ * could not tell our placement from anyone else's and depended on the scan volume covering the
+ * placement reach): every outgoing `ServerboundUseItemOnPacket` is inspected on the way out. Vanilla
+ * sends it from inside `startPrediction`, AFTER `performUseItemOn` ran, so the predicted anchor is
+ * already in the world and — on the last anchor of a stack — the hand is already empty. A packet
+ * sent with a respawn anchor (or nothing) in that hand whose clicked cell or the cell behind the
+ * clicked face now holds an anchor that was NOT standing there at this tick's head is our placement,
+ * stamped with its time. Anchors placed by our own other modules go through the same packet and
+ * count too. Eligibility lasts [maxAge] and the entry dies with the block (broken, exploded, or the
+ * server refusing the placement and reverting the prediction), so a later foreign anchor on the
+ * same spot never inherits it; the ledger is dropped on a world change. Ownership gates only the
+ * ACQUISITION — once a glowstone has been spent ([committedAnchor]) the cycle always finishes; the
+ * commitment survives pauses and ends only when the anchor block is gone.
+ *
+ * Among several eligible anchors the nearest one wins.
  */
 @Suppress("TooManyFunctions", "MagicNumber", "ReturnCount")
 object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.COMBAT) {
-
-    /** Vanilla `RespawnAnchorBlock.explode`: power 5, charge-independent. */
-    private const val ANCHOR_POWER = 5f
 
     /** Vanilla `RespawnAnchorBlock.canBeCharged` stops here. */
     private const val MAX_ANCHOR_CHARGES = 4
@@ -153,44 +153,22 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
     /** Same settle threshold AutoAnchor2 uses for the DuplicateRotPlace gate. */
     private const val ROTATION_SETTLE_THRESHOLD = 1.7f
 
-    /** First-seen stamp for an anchor that entered the scan volume already built. */
-    private const val ALREADY_THERE = Long.MIN_VALUE
-
-    /** Score for an anchor accepted with no target to measure it against (see [ignoreDamage]). */
-    private const val NO_TARGET_SCORE = 0f
-
-    // ── Reach / targeting ────────────────────────────────────────────────────
+    // ── Reach ────────────────────────────────────────────────────────────────
 
     private val range by float("Range", 4.5f, 1.0f..6.0f)
-    private val targetRange by float("TargetRange", 10.0f, 3.0f..16.0f)
-
-    // ── Damage model ─────────────────────────────────────────────────────────
-
-    /**
-     * Drops the output requirement entirely: [minDamage] stops being checked AND a fresh anchor is
-     * detonated even with no valid target anywhere near it.
-     *
-     * This never relaxes the SELF-damage side — [antiSuicide] and [maxSelfDamage] still hold, so the
-     * module can refuse to blow itself up but will happily detonate an anchor that hits nobody.
-     */
-    private val ignoreDamage by boolean("IgnoreDamage", true)
-
-    private val minDamage by float("MinDamage", 6.0f, 0.0f..36.0f)
-    private val maxSelfDamage by float("MaxSelfDamage", 8.0f, 0.0f..36.0f)
-    private val antiSuicide by boolean("AntiSuicide", true)
 
     /** Charge an empty anchor with glowstone. Off: only anchors that already carry a charge. */
     private val recharge by boolean("Recharge", true)
 
-    // ── Freshness ────────────────────────────────────────────────────────────
+    // ── Ownership ────────────────────────────────────────────────────────────
 
     /**
-     * Only act on an anchor that was seen APPEARING, never on one that was already standing there.
-     * Off turns the module into a plain "detonate whatever is in reach".
+     * Only act on an anchor we placed ourselves (see the class KDoc for how a placement is
+     * recognised). Off turns the module into a plain "detonate whatever is in reach".
      */
-    private val freshOnly by boolean("FreshOnly", true)
+    private val ownOnly by boolean("OwnOnly", true)
 
-    /** How long an anchor counts as freshly placed after it appeared. */
+    /** How long after placing it an anchor of ours is still engaged. */
     private val maxAge by int("MaxAge", 2000, 250..10000, "ms")
 
     /**
@@ -210,20 +188,22 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         val health by float("Health", 0.0f, 0.0f..36.0f)
     }
 
-    // ── Render ───────────────────────────────────────────────────────────────
+    // ── Render / debug ───────────────────────────────────────────────────────
 
     /**
      * Chat-prints the gate that stopped the sequence, throttled to once a second.
      *
      * There are about ten places this module can bail out of silently, and from the outside they all
-     * look identical: nothing happens. Without this, "it does not swap" cannot be told apart from
-     * "it never found an anchor" or "it never got past the raytrace".
+     * look identical: nothing happens. Every rejection names its gate here, so "it does not swap"
+     * can be told apart from "not our anchor", "paused: KillAura holds a target" or "the raytrace
+     * does not land yet".
      */
     private val debug by boolean("Debug", false)
 
     private var lastDebugMs = 0L
 
-    private fun debug(message: String) {
+    /** The message is built lazily: with Debug off this costs a boolean check and nothing else. */
+    private inline fun debug(message: () -> String) {
         if (!debug) {
             return
         }
@@ -232,7 +212,7 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
             return
         }
         lastDebugMs = now
-        chat("§8[AnchorOptimizer] §7$message", this)
+        chat("§8[AnchorOptimizer] §7${message()}", this)
     }
 
     private val highlight by boolean("Highlight", true)
@@ -275,22 +255,25 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
     private val rotationTracker = RotationConvergenceTracker()
 
     /**
-     * When each anchor position was first observed to HOLD an anchor, keyed by [BlockPos.asLong].
-     * A timestamp of [ALREADY_THERE] marks a position that entered the scan volume already built —
-     * we cannot know when it was placed, so it never counts as fresh.
-     *
-     * Rebuilt against the scan volume every tick: entries outside it are dropped, which both bounds
-     * the map and keeps the "was it here last tick?" test exact. A position can only be stamped
-     * fresh when it sat inside the PREVIOUS volume without an anchor on it, so walking up to an old
-     * anchor can never look like a placement.
+     * Anchors WE placed: [BlockPos.asLong] → placement time (ms). Written by [placementHandler],
+     * pruned every tick by [findBestAnchor] once the block is no longer an anchor.
      */
-    private val anchorFirstSeen = HashMap<Long, Long>()
-    private var previousScanCenter: BlockPos? = null
-    private var previousScanRadius = 0
-    private var previousScanWorld: ClientLevel? = null
+    private val ownAnchors = HashMap<Long, Long>()
 
     /**
-     * Anchor we already spent a glowstone on. Freshness gates ACQUIRING a target, never finishing
+     * Every anchor position inside the scan volume at this tick's HEAD, i.e. before any click of
+     * this tick could have placed one. [placementHandler] uses it to tell a placement (the cell was
+     * empty at the head, holds an anchor now) from a click on an anchor that already stood there.
+     */
+    private val anchorsAtTickHead = HashSet<Long>()
+    private var ledgerWorld: ClientLevel? = null
+
+    /** Why the last scan found nothing, for [debug]; only filled while Debug is on. */
+    private val lastRejections = ArrayList<String>()
+    private var lastInRange = 0
+
+    /**
+     * Anchor we already spent a glowstone on. Ownership gates ACQUIRING a target, never finishing
      * one — otherwise a short [maxAge] could leave a charged anchor sitting there undetonated.
      */
     private var committedAnchor: BlockPos? = null
@@ -302,12 +285,11 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         clock = 0
         nextActionTick = Int.MIN_VALUE
         lastSwapTick = Int.MIN_VALUE
-        // Everything standing around at enable time is "already there", never freshly placed: with
-        // no previous scan volume recorded, the first scan stamps all of it [ALREADY_THERE].
-        anchorFirstSeen.clear()
-        previousScanCenter = null
-        previousScanRadius = 0
-        previousScanWorld = null
+        // Only placements made from now on are ours: the packet hook is not running while the
+        // module is off, so anything standing around at enable time is unknown, never ours.
+        ownAnchors.clear()
+        anchorsAtTickHead.clear()
+        ledgerWorld = null
         super.onEnabled()
     }
 
@@ -323,12 +305,71 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         }
         pendingSwapBack = null
         slotBeforeCharge = -1
-        anchorFirstSeen.clear()
-        previousScanCenter = null
-        previousScanWorld = null
+        ownAnchors.clear()
+        anchorsAtTickHead.clear()
+        ledgerWorld = null
         resetSequence()
         committedAnchor = null
         super.onDisabled()
+    }
+
+    // ── Ownership ledger ─────────────────────────────────────────────────────
+
+    /**
+     * Records our own anchor placements from the packet that carries them.
+     *
+     * Outgoing [PacketEvent]s fire synchronously on the sending thread, and vanilla sends this
+     * packet from inside `startPrediction` after `performUseItemOn` has already run: the predicted
+     * anchor is in the world, and the hand is either still the anchor stack or — for the last anchor
+     * of it — already empty. Any other item in that hand means this click could not have placed an
+     * anchor. The cell behind the clicked face is the normal placement; the clicked cell itself is
+     * the placement when the click replaced a replaceable block (grass, snow, water). Either counts
+     * only when no anchor stood there at this tick's head ([anchorsAtTickHead]), which is what
+     * separates a placement from a charge/detonate click on an existing anchor.
+     */
+    @Suppress("unused")
+    private val placementHandler = handler<PacketEvent> { event ->
+        if (event.origin != TransferOrigin.OUTGOING) return@handler
+        val packet = event.packet as? ServerboundUseItemOnPacket ?: return@handler
+        if (mc.player == null || mc.level == null) return@handler
+
+        val held = player.getItemInHand(packet.hand)
+        if (!held.`is`(Items.RESPAWN_ANCHOR) && !held.isEmpty) return@handler
+
+        val hit = packet.hitResult
+        val now = System.currentTimeMillis()
+        for (candidate in arrayOf(hit.blockPos.relative(hit.direction), hit.blockPos)) {
+            val key = candidate.asLong()
+            if (key in anchorsAtTickHead) continue
+            if (world.getBlockState(candidate).block !== Blocks.RESPAWN_ANCHOR) continue
+            ownAnchors[key] = now
+            debug { "own anchor placed at ${candidate.toShortString()}" }
+            return@handler
+        }
+    }
+
+    /**
+     * A dimension change reuses coordinates: a stamp carried across worlds would let an anchor that
+     * was always standing in the OTHER world pass as ours.
+     */
+    private fun resetLedgerIfWorldChanged() {
+        if (ledgerWorld !== world) {
+            ownAnchors.clear()
+            anchorsAtTickHead.clear()
+            ledgerWorld = world
+        }
+    }
+
+    /** Drops every owned position whose block is no longer an anchor (exploded, broken, reverted). */
+    private fun pruneOwnAnchors() {
+        if (ownAnchors.isEmpty()) return
+        val iterator = ownAnchors.keys.iterator()
+        while (iterator.hasNext()) {
+            val pos = BlockPos.of(iterator.next())
+            if (world.getBlockState(pos).block !== Blocks.RESPAWN_ANCHOR) {
+                iterator.remove()
+            }
+        }
     }
 
     // ── Tick: aim submission (runs before RotationManager.update) ────────────
@@ -342,20 +383,20 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
 
         // A committed anchor whose block is gone (detonated by us or anyone else, or broken) is
         // finished business — without this the commitment could dangle forever and exempt a
-        // future, unrelated anchor on the same spot from the freshness gate.
+        // future, unrelated anchor on the same spot from the ownership gate.
         committedAnchor?.let { pos ->
             if (world.getBlockState(pos).block !== Blocks.RESPAWN_ANCHOR) {
                 committedAnchor = null
             }
         }
 
-        val runnable = canRun()
-        // The scan runs on paused ticks too: the freshness ledger keeps stamping first-seen
-        // times while we cannot act, so an anchor placed mid-pause ages from its real placement
-        // tick instead of from the end of the pause.
+        val pause = pauseReason()
+        val runnable = pause == null
+        // The scan runs on paused ticks too: the tick-head snapshot the placement hook relies on
+        // must exist every tick, and owned entries keep being pruned while we cannot act.
         val anchor = findBestAnchor(score = runnable)
         if (anchor == null) {
-            debug(if (runnable) "no usable anchor (${anchorsInRange()} in range)" else "paused: canRun() false")
+            debug { if (pause != null) "paused: $pause" else scanSummary() }
             releaseSequence()
             flushRestoreIfOwed()
             return@handler
@@ -379,7 +420,7 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         }
 
         if (clock < nextActionTick) {
-            debug("waiting ${nextActionTick - clock}t before the next action")
+            debug { "waiting ${nextActionTick - clock}t before the next action" }
             flushRestoreIfOwed()
             return@handler
         }
@@ -472,7 +513,8 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
             releaseSequence()
             return
         }
-        // Grim FarPlace: the clicked block must stay inside block-interaction range.
+        // Vanilla's own server-side leniency check (reach + 1.0). The Grim FarPlace clamp is the
+        // scan's `blockInteractionRange - 0.05`, applied in [rejectReason] on the same tick.
         if (!player.isWithinBlockInteractionRange(anchor, 1.0)) {
             return
         }
@@ -482,7 +524,7 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         // order could leave a spoofed flying on the wire with no interaction and no restore behind
         // it (the gate samples tick-head deltas, so it never depends on the spoof).
         if (!rotationTracker.isDuplicateRotPlaceSafe(ROTATION_SETTLE_THRESHOLD)) {
-            debug("waiting for the rotation to settle (DuplicateRotPlace gate)")
+            debug { "waiting for the rotation to settle (DuplicateRotPlace gate)" }
             return
         }
 
@@ -493,7 +535,7 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         // Grim RotationPlace / PositionPlace: the ray of the rotation the SERVER holds has to land
         // on the anchor. A half-converged aim or a wall in the way just skips this tick.
         val hitResult = readyHit(anchor) ?: run {
-            debug("raytrace: server rotation does not hit the anchor yet")
+            debug { "raytrace: server rotation does not hit the anchor yet" }
             if (spoofed) restoreRotationOnWire()
             return
         }
@@ -521,7 +563,7 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         }
 
         val glowstoneSlot = Slots.Hotbar.findSlot(Items.GLOWSTONE)?.hotbarIndex ?: run {
-            debug("no glowstone in the hotbar")
+            debug { "no glowstone in the hotbar" }
             releaseSequence()
             return
         }
@@ -532,7 +574,7 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
             slotBeforeCharge = pendingSwapBack ?: player.inventory.selectedSlot
         }
         if (!swapTo(glowstoneSlot) || player.mainHandItem.item !== Items.GLOWSTONE) {
-            debug("swap to glowstone slot $glowstoneSlot blocked (one swap per tick)")
+            debug { "swap to glowstone slot $glowstoneSlot blocked (one swap per tick)" }
             return
         }
 
@@ -545,14 +587,14 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
     /** Detonation step: click the charged anchor with anything that is not respawn fuel. */
     private fun detonateAnchor(hitResult: BlockHitResult) {
         val slot = findDetonationSlot() ?: run {
-            debug("no non-fuel detonation slot in the hotbar")
+            debug { "no non-fuel detonation slot in the hotbar" }
             releaseSequence()
             return
         }
 
         // Guard against a stale inventory read: glowstone in hand would recharge, not detonate.
         if (!swapTo(slot) || isRespawnFuel(player.mainHandItem)) {
-            debug("swap to detonation slot $slot blocked")
+            debug { "swap to detonation slot $slot blocked" }
             return
         }
 
@@ -599,39 +641,13 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
     // ── Anchor search ────────────────────────────────────────────────────────
 
     /**
-     * Best anchor in reach, scored by the damage it deals to the best target. The scan itself is
-     * only block-state lookups; the expensive vanilla exposure raycast runs solely for positions
-     * that actually hold an anchor.
+     * Nearest eligible anchor in reach, or null. The scan itself is only block-state lookups; the
+     * aim-point raycasts run solely for positions that actually hold an anchor and pass the cheap
+     * gates. Also rebuilds [anchorsAtTickHead] and prunes [ownAnchors] — every tick, paused or not.
      */
-    /**
-     * Raw count of anchor blocks in reach, ignoring every gate.
-     *
-     * Separating "there is no anchor at all" from "there is one but something rejected it" is the
-     * first fork in any diagnosis here, and the scan itself cannot report it — it returns a single
-     * winner and says nothing about what it threw away.
-     */
-    private fun anchorsInRange(): Int {
-        val eyePos = player.eyePosition
-        val maxDist = min(range.toDouble(), player.blockInteractionRange() - 0.05)
-        val r = ceil(maxDist).toInt()
-        val center = BlockPos.containing(eyePos)
-
-        var count = 0
-        for (x in -r..r) {
-            for (y in -r..r) {
-                for (z in -r..r) {
-                    val pos = center.offset(x, y, z)
-                    if (world.getBlockState(pos).block !== Blocks.RESPAWN_ANCHOR) continue
-                    if (AABB(pos).distanceToSqr(eyePos) > maxDist * maxDist) continue
-                    count++
-                }
-            }
-        }
-        return count
-    }
-
     private fun findBestAnchor(score: Boolean): BlockPos? {
         resetLedgerIfWorldChanged()
+        pruneOwnAnchors()
 
         val eyePos = player.eyePosition
         val maxDist = min(range.toDouble(), player.blockInteractionRange() - 0.05)
@@ -641,103 +657,82 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         val now = System.currentTimeMillis()
 
         val canCharge = recharge && Slots.Hotbar.findSlot(Items.GLOWSTONE) != null
-
-        // Rebuilt from scratch so a position that stops being an anchor drops out: a NEW anchor
-        // later placed on the same spot has to count as fresh again.
-        val seenThisTick = HashMap<Long, Long>()
+        lastRejections.clear()
+        lastInRange = 0
+        anchorsAtTickHead.clear()
 
         var best: BlockPos? = null
-        var bestDamage = Float.NEGATIVE_INFINITY
+        var bestDistanceSq = Double.MAX_VALUE
 
         // betweenClosed reuses one MutableBlockPos — every escaping use needs immutable().
         for (pos in BlockPos.betweenClosed(center.offset(-r, -r, -r), center.offset(r, r, r))) {
             val state = world.getBlockState(pos)
             if (state.block !== Blocks.RESPAWN_ANCHOR) continue
+            anchorsAtTickHead.add(pos.asLong())
 
-            val firstSeen = firstSeenStamp(pos, now)
-            seenThisTick[pos.asLong()] = firstSeen
-
-            if (!score) continue
-            val damage = scoreAnchor(
-                pos = pos,
-                state = state,
-                eyePos = eyePos,
-                maxDistSq = maxDistSq,
-                canCharge = canCharge,
-                firstSeen = firstSeen,
-                now = now
-            ) ?: continue
-            if (damage > bestDamage) {
-                bestDamage = damage
+            val distanceSq = eligibleDistanceSq(pos, state, eyePos, maxDistSq, score, canCharge, now)
+            if (distanceSq != null && distanceSq < bestDistanceSq) {
+                bestDistanceSq = distanceSq
                 best = pos.immutable()
             }
         }
-
-        anchorFirstSeen.clear()
-        anchorFirstSeen.putAll(seenThisTick)
-        previousScanCenter = center
-        previousScanRadius = r
 
         return best
     }
 
     /**
-     * A dimension change reuses coordinates: a stamp or scan volume carried across worlds would
-     * let an anchor that was always standing in the OTHER world pass as freshly placed.
+     * Squared eye distance of the anchor at [pos] when it is in range and passes every gate, else
+     * null. Counts in-range anchors and, with Debug on, records why one was rejected.
      */
-    private fun resetLedgerIfWorldChanged() {
-        if (previousScanWorld !== world) {
-            anchorFirstSeen.clear()
-            previousScanCenter = null
-            previousScanWorld = world
-        }
-    }
-
-    /**
-     * When the anchor at [pos] appeared: a stamp carried over from an earlier tick, [now] for a
-     * genuine placement, or [ALREADY_THERE] when we simply have not been watching that spot.
-     */
-    private fun firstSeenStamp(pos: BlockPos, now: Long): Long {
-        anchorFirstSeen[pos.asLong()]?.let { return it }
-        return if (wasInPreviousScan(pos)) now else ALREADY_THERE
-    }
-
-    /**
-     * Whether [pos] sat inside the previous tick's scan volume. Only then does its absence from the
-     * ledger prove the anchor was placed just now, rather than us having walked up to an old one.
-     */
-    private fun wasInPreviousScan(pos: BlockPos): Boolean {
-        val center = previousScanCenter ?: return false
-        return abs(pos.x - center.x) <= previousScanRadius &&
-            abs(pos.y - center.y) <= previousScanRadius &&
-            abs(pos.z - center.z) <= previousScanRadius
-    }
-
-    /** Null when the anchor at [pos] fails a gate. */
     @Suppress("LongParameterList")
-    private fun scoreAnchor(
+    private fun eligibleDistanceSq(
         pos: BlockPos,
         state: BlockState,
         eyePos: Vec3,
         maxDistSq: Double,
+        score: Boolean,
         canCharge: Boolean,
-        firstSeen: Long,
         now: Long
-    ): Float? {
-        if (AABB(pos).distanceToSqr(eyePos) > maxDistSq) return null
-        if (blockedByOffhandFuel(state)) return null
+    ): Double? {
+        val distanceSq = AABB(pos).distanceToSqr(eyePos)
+        if (distanceSq > maxDistSq) return null
+        lastInRange++
+        if (!score) return null
 
-        val stale = firstSeen == ALREADY_THERE || now - firstSeen > maxAge
-        if (freshOnly && stale && pos != committedAnchor) return null
+        val reason = rejectReason(pos, state, canCharge, now) ?: return distanceSq
+        if (debug) lastRejections.add("${pos.toShortString()}: $reason")
+        return null
+    }
+
+    /** Debug line for a scan that found nothing usable. */
+    private fun scanSummary(): String {
+        if (lastInRange == 0) return "no anchor in range"
+        if (lastRejections.isEmpty()) return "$lastInRange anchor(s) in range, all rejected"
+        return "$lastInRange anchor(s) in range, rejected: ${lastRejections.joinToString("; ")}"
+    }
+
+    /** Null when the in-range anchor at [pos] is usable; otherwise the gate that rejects it. */
+    private fun rejectReason(pos: BlockPos, state: BlockState, canCharge: Boolean, now: Long): String? {
+        if (blockedByOffhandFuel(state)) return "respawn fuel in the offhand blocks the detonation click"
+
+        if (ownOnly && pos != committedAnchor) {
+            val placedAt = ownAnchors[pos.asLong()] ?: return "not placed by us"
+            val age = now - placedAt
+            if (age > maxAge) return "ours, but placed ${age} ms ago (MaxAge $maxAge)"
+        }
 
         // An empty anchor is only worth it when we can actually charge it.
-        if (state.getValue(RespawnAnchorBlock.CHARGE) <= 0 && !canCharge) return null
+        if (state.getValue(RespawnAnchorBlock.CHARGE) <= 0 && !canCharge) {
+            return if (recharge) "uncharged and no glowstone in the hotbar" else "uncharged and Recharge is off"
+        }
 
         // An anchor no ray from the eye can land on cannot be clicked; letting it win the ranking
         // would park the aim on it while the raytrace gate skips forever, ignoring usable anchors.
-        if (AnchorAimSearch.findClearAimPointOrNull(pos, 1.0f) == null) return null
+        if (AnchorAimSearch.findClearAimPointOrNull(pos, 1.0f) == null) {
+            return "no face of it raycasts cleanly from the eye"
+        }
 
-        return evaluateAnchor(pos)
+        return null
     }
 
     /**
@@ -757,64 +752,6 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
     private fun blockedByOffhandFuel(state: BlockState): Boolean =
         isRespawnFuel(player.offhandItem) &&
             state.getValue(RespawnAnchorBlock.CHARGE) < MAX_ANCHOR_CHARGES
-
-    /**
-     * Score for the anchor at [pos] — the damage it would deal to the best eligible target — or null
-     * when it is rejected.
-     *
-     * With [ignoreDamage] on, a missing target is not a rejection: the anchor still scores (as 0,
-     * since there is nothing to rank by) and gets detonated. The self-damage gates always apply,
-     * including on that path — [ignoreDamage] relaxes what the explosion has to ACHIEVE, never what
-     * it is allowed to do to us.
-     */
-    private fun evaluateAnchor(pos: BlockPos): Float? {
-        val explosionPos = Vec3.atCenterOf(pos)
-        // Vanilla removes the anchor block before exploding, so it must not occlude its own rays.
-        val exclude = listOf(pos)
-
-        val selfDamage = player.getDamageFromExplosion(
-            pos = explosionPos, power = ANCHOR_POWER, exclude = exclude
-        )
-        if (antiSuicide && selfDamage >= totalHealth(player)) return null
-
-        var best: Float? = null
-        for (entity in world.entitiesForRendering()) {
-            val damage = evaluateTarget(entity, explosionPos, exclude, selfDamage) ?: continue
-            if (best == null || damage > best) {
-                best = damage
-            }
-        }
-        if (best != null) return best
-
-        if (!ignoreDamage) return null
-        return NO_TARGET_SCORE.takeIf { selfDamage <= maxSelfDamage }
-    }
-
-    /** Damage [entity] would take, or null when it is no target of ours or the trade is rejected. */
-    private fun evaluateTarget(
-        entity: Entity,
-        explosionPos: Vec3,
-        exclude: List<BlockPos>,
-        selfDamage: Float
-    ): Float? {
-        if (entity === player || entity !is LivingEntity) return null
-        if (!entity.shouldBeAttacked()) return null
-        if (player.distanceTo(entity) > targetRange) return null
-
-        val damage = entity.getDamageFromExplosion(
-            pos = explosionPos, power = ANCHOR_POWER, exclude = exclude
-        )
-
-        // A lethal hit is always worth taking (AntiSuicide above already had its say).
-        if (damage >= totalHealth(entity)) return damage
-
-        if (selfDamage > maxSelfDamage) return null
-        // [ignoreDamage] drops the output requirement, but the score stays the real damage so
-        // several anchors in reach still rank against each other properly.
-        return damage.takeIf { ignoreDamage || damage >= minDamage }
-    }
-
-    private fun totalHealth(entity: LivingEntity): Float = entity.health + entity.absorptionAmount
 
     // ── Aim / raytrace ───────────────────────────────────────────────────────
 
@@ -919,38 +856,47 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
 
     // ── Gates ────────────────────────────────────────────────────────────────
 
-    private fun canRun(): Boolean {
-        if (mc.player == null || mc.level == null) return false
+    private fun canRun(): Boolean = pauseReason() == null
+
+    /** Null when the module may act this tick; otherwise the gate holding it, for [debug]. */
+    private fun pauseReason(): String? {
+        if (mc.player == null || mc.level == null) return "no world"
         // No vanilla client interacts with a screen open.
-        if (mc.screen != null) return false
+        if (mc.screen != null) return "a screen is open"
         // No vanilla client clicks a block mid item-use either, and Grim MultiActionsE flags the
         // swing outright while an item is in use (an offhand use bypasses even its slot
         // comparison). A hard gate, not a Pause option — packet-pattern rule, not a preference.
-        if (player.isUsingItem) return false
+        if (player.isUsingItem) return "an item is in use"
         // `ServerPlayerGameMode.useItemOn` skips the block interaction entirely while sneaking with
         // a non-empty hand and falls through to `stack.useOn` — neither the charge nor the
         // detonation would land, so acting here would only put dead packets on the wire.
         if (player.isSecondaryUseActive() &&
             !(player.mainHandItem.isEmpty && player.offhandItem.isEmpty)
         ) {
-            return false
+            return "sneaking with an item in hand (the server skips the block interaction)"
         }
         // Grim MultiActionsG: actions from a vehicle.
-        if (player.vehicle != null) return false
+        if (player.vehicle != null) return "in a vehicle"
         // Grim MultiActionsF: a block click and an entity attack inside one tick window flag
         // whichever arrives second. KillAura acts on the same tick head, so yield fully while it
         // holds a live target (the same rule the crystal module follows).
-        if (ModuleKillAura.running && ModuleKillAura.targetTracker.target != null) return false
+        if (ModuleKillAura.running && ModuleKillAura.targetTracker.target != null) return "KillAura holds a target"
         // Another module is enforcing a silent hotbar slot: MixinMultiPlayerGameMode makes every
         // carried-item announcement report THAT slot, so our real-slot swap would never reach the
         // wire and the server would resolve the click with an item we never chose. Stand down.
-        if (SilentHotbar.isSlotModified()) return false
+        if (SilentHotbar.isSlotModified()) return "another module holds a silent hotbar slot"
         // Where the anchor works it sets spawn instead of exploding — nothing to optimize.
-        if (world.respawnAnchorWorks) return false
+        if (world.respawnAnchorWorks) return "respawn anchors work in this dimension (they set spawn, not explode)"
 
-        if (!Pause.enabled) return true
-        if (Pause.onMine && interaction.isDestroying) return false
-        return Pause.health <= 0.0f || totalHealth(player) >= Pause.health
+        return pauseGroupReason()
+    }
+
+    /** The user-configurable pauses ([Pause]); null when none applies. */
+    private fun pauseGroupReason(): String? {
+        if (!Pause.enabled) return null
+        if (Pause.onMine && interaction.isDestroying) return "Pause.OnMine: a block is being mined"
+        if (Pause.health > 0.0f && player.health + player.absorptionAmount < Pause.health) return "Pause.Health"
+        return null
     }
 
     // ── Sequence bookkeeping ─────────────────────────────────────────────────

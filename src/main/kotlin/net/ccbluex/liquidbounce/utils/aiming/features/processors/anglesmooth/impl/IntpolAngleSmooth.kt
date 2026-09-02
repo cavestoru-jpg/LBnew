@@ -85,7 +85,7 @@ import kotlin.math.sqrt
  *  - **First-guide fixes, mirrored from [MultipointAngleSmooth]** (2026-08-26): a visuomotor
  *    delay line + interception lead ([reaction] / [lead] / [leadWindow]) — undelayed, this mode
  *    answered target motion in the very tick it happened, the "нулевая реакция" tell; the lead
- *    pays the delay back in hitrate (ShardAngleSmooth measured the pair at 72.3 % on target vs
+ *    pays the delay back in hitrate (the since-removed ShardAngleSmooth measured the pair at 72.3 % on target vs
  *    64.4 % for the delay alone) — and a reaction freeze on wide aim-point jumps
  *    ([turnThreshold] / [turnReactTicks], refractory-guarded, never on first acquisition, so
  *    KillAura's schedule is not surprised on the opening hit). Defaults INFERRED from that

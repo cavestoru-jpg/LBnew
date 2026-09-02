@@ -217,8 +217,8 @@ CLAIM to be verified, not a result.
   turn-reaction freeze on ≥`TurnThreshold` aim-point jumps — both OFF on the
   converging path. HONEST SCOPE
   (in the KDoc): heuristic-anticheat mode, off the GCD grid, statistics not
-  fitted to a recording — for Grim/Shard-class targets Shard/Multipoint/Clone
-  remain the answer. Invariant: on `entity == null` every feature is off and the
+  fitted to a recording — for Grim/Shard-class targets Multipoint/Clone
+  remain the answer (the Shard smoother itself was removed 2026-09-02, see Sloth). Invariant: on `entity == null` every feature is off and the
   hand-back converges monotonically with a minimum step (release depends on it).
   Registered in `RotationsValueGroup` after Acceleration.
 - `utils/aiming/features/processors/anglesmooth/impl/MultipointAngleSmooth.kt` —
@@ -259,7 +259,7 @@ CLAIM to be verified, not a result.
   2026-08-26 additions (behavioural audit vs the same recording): visuomotor
   delay line + interception lead (`Reaction`/`Lead`/`LeadWindow` — the player
   lags the target by ~3 ticks and never leads; defaults INFERRED from
-  ShardAngleSmooth's measured delay+lead sweep, not re-simulated), `Deadzone`
+  the since-removed ShardAngleSmooth's measured delay+lead sweep, not re-simulated), `Deadzone`
   (stop short of the exact anchor instead of parking on it to within a count),
   turn-reaction freeze on ≥`TurnThreshold` aim-point jumps (with a refractory,
   never on first acquisition), and a smooth soft-cap on the intent tail
@@ -275,6 +275,26 @@ CLAIM to be verified, not a result.
   on hitbox-hit only because its clamp could not overshoot, so it parked on the
   target — which is exactly the tell being removed, and it showed up
   independently in all three statistics.
+- `anglesmooth/impl/SlothAngleSmooth.kt` — "Sloth", port of the Volon/InjectClient aura
+  rotation (`SlothRotation.java` + the `AntiCheatEvasion`/`RotationStorage`/`GCDUtil` bits it
+  runs through; source zip `C:\Users\caves\Downloads\InjectClientReady.zip`). REPLACED
+  `ShardAngleSmooth` in `RotationsValueGroup` (2026-09-02, user's request; Shard file deleted).
+  Mechanism: a damped spring per axis (`v += diff·k − v·d`, velocity-capped) → second
+  exponential smoother → standing four-sine wobble added as an OFFSET, aim = box centre +
+  2-tick velocity lead + small random in-box offset re-rolled at random; reaction hold of
+  12–230 ms on a new target; W held / closing on the target halves stiffness and speed cap.
+  LOAD-BEARING: the original runs at a fixed 240 Hz from the render hook
+  (`MinecraftClientMixin.render`, `EventGameUpdate`), NOT per tick — every constant is per
+  1/240 s, so the port runs `SUBSTEPS = 12` sub-steps inside each tick. Do not "simplify" it to
+  one spring step per tick; the dynamics change completely. Grid: per sub-step TRUNCATING snap
+  onto `RotationUtil.gcd` (the original's `% gcd`, then its fixed-0.15° `GCDUtil` rounding),
+  `isNormalized = true`, `suppressesPostProcessors`, `derivesTargetFromEntity`. Deliberately
+  NOT ported (documented in the KDoc): the post-hit pitch flick (dead code — `Aura.attack()`
+  calls the WhiteRise/Sloth `onAttack` hooks swapped), the gliding speed ladder (unreachable
+  branch), the ElytraTarget prediction. Invariant: with `entity == null` it is a linear
+  `ReturnSpeed` return, grid-truncated with a guaranteed one-count step — keep the hand-back
+  monotone. HONEST SCOPE: heuristic, nothing fitted to a recording, no visuomotor delay, leads
+  the target — a heuristic-anticheat mode, not a Shard/Grim-AI answer.
 - `deeplearn/clone/` + `misc/clonerecorder/ModuleCloneRecorder.kt` +
   `anglesmooth/impl/CloneAngleSmooth.kt` — recurrent per-player aim clone (schema/data v5).
   **v5 is intentionally incompatible with earlier recordings and models.** Recorder invariants:
@@ -292,6 +312,16 @@ CLAIM to be verified, not a result.
   and must never save non-finite or partially calibrated weights. Eval must reproduce the one-tick
   pending action/click pair, seed both Kotlin and DJL RNGs, and keep discriminator windows
   non-overlapping.
+- `anglesmooth/impl/CloneVrockAngleSmooth.kt` — "CloneVrock": a `CloneAngleSmooth` subclass whose
+  only difference is its defaults (Temperature 0 = deterministic mean of the learned mixture,
+  DriveClicks on). Same model files, same session, same one-tick action buffer, same GCD grid.
+  It exists to trade the sampled Clone's detectability for hit rate the way the Rockstar
+  "neuro" aim assist does (one deterministic delta per tick, no sampling). `CloneAngleSmooth`
+  is `open` and takes its name/aliases/defaults as constructor parameters for this — add
+  variants that way, never by copying the class, so every `is CloneAngleSmooth` gate in KillAura
+  (forced NORMAL timing, model-driven clicks, fake-swing-on-miss) covers them automatically.
+  `CommandClone.liveClone()` reads the *selected* clone variant for `.clone eval`; scoring while
+  CloneVrock is active reports the deterministic policy, not the sampled one.
 
 ## Project
 
@@ -315,7 +345,19 @@ support `&&`; chain with `;` or `if ($?) { ... }`.
 
 - **Toolchain: JDK 25** (`gradle/libs.versions.toml` → `jdk = "25"`,
   toolchain pinned). If Gradle picks up a wrong PATH java, point
-  `JAVA_HOME` at a JDK 25 explicitly.
+  `JAVA_HOME` at a JDK 25 explicitly. PATH java is 21; a JDK 25 lives at
+  `C:\Users\caves\.jdks\jdk-25.0.4.1+1` (verified 2026-09-02):
+  `$env:JAVA_HOME = "C:\Users\caves\.jdks\jdk-25.0.4.1+1"; .\gradlew.bat ...`
+- **This checkout has no `.git` (2026-09-02):** `build` fails on
+  `generateGitProperties` ("No Git repository found"). The user's decision is
+  to skip it: always add `-x generateGitProperties`. Working command:
+  `.\gradlew.bat build -x detekt -x test -x generateGitProperties --console=plain`
+- **Node for the theme:** Node 24 (`C:\Program Files\nodejs`, installed
+  2026-09-02) builds `src-theme` fine (vite 6.4.2 needs `^18 || ^20 || >=22`).
+  A shell started before the install has a stale PATH — prepend it by hand:
+  `$env:Path = "C:\Program Files\nodejs;" + $env:Path`. Only if node is truly
+  unavailable, `-x bundleTheme` still yields a jar with the previously bundled
+  theme zip from `src-theme/resources/resources/liquidbounce/themes/`.
 - **Fast compile check (no resources, no jar):**
   `.\gradlew.bat compileKotlin --console=plain`
 - **Produce the deployable jar:**
@@ -587,6 +629,14 @@ $z.Dispose()
   vehicles (MultiActionsG). The OnTick rotation timing is documented NOT-for-Grim (TickTimer
   counts flyings per CLIENT_TICK_END on 1.21.2+ — non-experimental, setback on first violation;
   Timer books +100 ms balance per use; the 1.17 duplicate-position exemption is gone for 1.21+).
+  2026-09-02: the damage model (MinDamage/MaxSelfDamage/AntiSuicide/TargetRange/IgnoreDamage)
+  was REMOVED on the user's decision — it rejected nearly every anchor in reach. "Own anchor"
+  (`OwnOnly`, replaces `FreshOnly`) is now exact: the outgoing `ServerboundUseItemOnPacket` sent
+  with a respawn anchor (or, on the last one of a stack, an empty hand — vanilla sends the packet
+  AFTER `performUseItemOn` predicted the block) is matched against a per-tick-head snapshot of
+  anchor positions (`anchorsAtTickHead`); a cell that holds an anchor now but did not at the head is
+  ours, stamped with its time, pruned when the block goes. Do NOT bring back the scan-volume
+  freshness heuristic. Every rejection/pause names its gate in `Debug` — keep that when adding gates.
 - A port is NOT done when it merely compiles. Checklist:
   1. Read the ORIGINAL source fully; port semantics, not shape. Event mapping:
      echo `EventStartAttack.Pre` (pre-handleKeybinds click) -> raw GLFW press
