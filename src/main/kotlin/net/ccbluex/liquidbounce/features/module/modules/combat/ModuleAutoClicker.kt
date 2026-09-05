@@ -31,13 +31,19 @@ import net.ccbluex.liquidbounce.event.waitTicks
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.ModuleCriticals.CriticalsSelectionMode
+import net.ccbluex.liquidbounce.utils.block.SwingMode
 import net.ccbluex.liquidbounce.utils.clicking.Clicker
 import net.ccbluex.liquidbounce.utils.collection.blockSortedSetOf
 import net.ccbluex.liquidbounce.utils.collection.itemSortedSetOf
+import net.ccbluex.liquidbounce.utils.combat.WallHitBypass
+import net.ccbluex.liquidbounce.utils.combat.attackEntity
+import net.ccbluex.liquidbounce.utils.combat.isHitBehindWall
 import net.ccbluex.liquidbounce.utils.combat.shouldBeAttacked
+import net.ccbluex.liquidbounce.utils.entity.rotation
 import net.ccbluex.liquidbounce.utils.input.InputTracker.isPressedOnAny
 import net.ccbluex.liquidbounce.utils.item.WeaponType
 import net.ccbluex.liquidbounce.utils.kotlin.matchesAny
+import net.ccbluex.liquidbounce.utils.raytracing.findEntityInCrosshair
 import net.minecraft.client.KeyMapping
 import net.minecraft.core.registries.BuiltInRegistries
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket
@@ -70,6 +76,43 @@ object ModuleAutoClicker : ClientModule("AutoClicker", ModuleCategories.COMBAT, 
         private val weapon by multiEnumChoice("Weapon", enumSetOf(WeaponType.ANY), canBeNone = false)
         private val criticalsSelectionMode by enumChoice("Criticals", CriticalsSelectionMode.SMART)
         private val delayPostStopUse by int("DelayPostStopUse", 0, 0..20, "ticks")
+
+        /**
+         * Hits a target that sits on the crosshair line but behind a block. Vanilla's crosshair
+         * stops at the block, so the target is found by a block-ignoring trace along the player's
+         * own rotation within [range], and the strike goes out through [bypass]. A target the
+         * vanilla crosshair already reaches is left to the normal key click.
+         */
+        object ThroughWalls : ToggleableValueGroup(AttackButton, "ThroughWalls", false) {
+            private val range by float("Range", 3f, 0.5f..6f, "blocks")
+            val bypass = tree(WallHitBypass(this, enabled = true))
+
+            /**
+             * The entity to hit through the wall this tick, or null when there is none — also
+             * null when the objective is blocks, or the traced entity is in plain sight.
+             */
+            fun findTarget(): Entity? {
+                if (!enabled) {
+                    return null
+                }
+
+                val accepts: (Entity) -> Boolean = when (objectiveType) {
+                    ObjectiveType.ENEMY, ObjectiveType.ANY -> { entity -> entity.shouldBeAttacked() }
+                    ObjectiveType.ENTITY -> { entity -> entity is LivingEntity }
+                    ObjectiveType.BLOCK -> return null
+                }
+
+                val hit = findEntityInCrosshair(range.toDouble(), player.rotation) { entity ->
+                    entity != player && !entity.isSpectator && accepts(entity)
+                } ?: return null
+
+                return hit.entity.takeIf { isHitBehindWall(hit.location) }
+            }
+        }
+
+        init {
+            tree(ThroughWalls)
+        }
 
         private enum class ObjectiveType(override val tag: String) : Tagged {
             ENEMY("Enemy"),
@@ -213,7 +256,14 @@ object ModuleAutoClicker : ClientModule("AutoClicker", ModuleCategories.COMBAT, 
     @Suppress("unused")
     private val tickHandler = tickHandler {
         AttackButton.run {
-            if (!enabled || !attack || !isWeaponSelected() || !isOnObjective()) {
+            if (!enabled || !attack || !isWeaponSelected()) {
+                return@run
+            }
+
+            // A wall target replaces the crosshair objective: the vanilla crosshair is sitting
+            // on the block in front of the target, so `isOnObjective` would never pass for it.
+            val wallTarget = AttackButton.ThroughWalls.findTarget()
+            if (wallTarget == null && !isOnObjective()) {
                 return@run
             }
 
@@ -227,10 +277,11 @@ object ModuleAutoClicker : ClientModule("AutoClicker", ModuleCategories.COMBAT, 
             }
 
             val crosshairTarget = mc.hitResult
-            if (crosshairTarget is EntityHitResult) {
-                ModuleAutoWeapon.onTarget(crosshairTarget.entity)
+            val attackedEntity = wallTarget ?: (crosshairTarget as? EntityHitResult)?.entity
+            if (attackedEntity != null) {
+                ModuleAutoWeapon.onTarget(attackedEntity)
 
-                if (!isCriticalHit(crosshairTarget.entity)) {
+                if (!isCriticalHit(attackedEntity)) {
                     return@run
                 }
             }
@@ -244,7 +295,15 @@ object ModuleAutoClicker : ClientModule("AutoClicker", ModuleCategories.COMBAT, 
             }
 
             clicker.click {
-                KeyMapping.click(mc.options.keyAttack.key)
+                if (wallTarget != null) {
+                    // The key click would only swing at the block, so the hit goes on the wire
+                    // directly, aimed with the rotation the player actually has.
+                    AttackButton.ThroughWalls.bypass.attack(wallTarget, player.rotation) {
+                        attackEntity(wallTarget, SwingMode.DO_NOT_HIDE)
+                    }
+                } else {
+                    KeyMapping.click(mc.options.keyAttack.key)
+                }
                 true
             }
         }

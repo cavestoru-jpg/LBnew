@@ -70,7 +70,9 @@ import net.ccbluex.liquidbounce.utils.aiming.utils.raytraceBox
 import net.ccbluex.liquidbounce.utils.aiming.utils.raytraceFanning
 import net.ccbluex.liquidbounce.utils.block.SwingMode
 import net.ccbluex.liquidbounce.utils.combat.CombatManager
+import net.ccbluex.liquidbounce.utils.combat.WallHitBypass
 import net.ccbluex.liquidbounce.utils.combat.attackEntity
+import net.ccbluex.liquidbounce.utils.combat.isHitBehindWall
 import net.ccbluex.liquidbounce.utils.combat.shouldBeAttacked
 import net.ccbluex.liquidbounce.utils.entity.rotation
 import net.ccbluex.liquidbounce.utils.entity.squaredBoxedDistanceTo
@@ -118,6 +120,12 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
     internal val raycast by enumChoice("Raycast", TRACE_ALL)
     internal val criticalsSelectionMode by enumChoice("Criticals", CriticalsSelectionMode.SMART)
     private val keepSprint by boolean("KeepSprint", true)
+
+    /**
+     * Disguises strikes whose hit point sits behind a block (only reachable because of
+     * [KillAuraRange.interactionThroughWallsRange]). Hits with line of sight are never touched.
+     */
+    private val wallBypass = tree(WallHitBypass(this))
 
     // Inventory Handling
     internal val ignoreOpenInventory by boolean("IgnoreOpenInventory", true)
@@ -423,6 +431,11 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
         val isInRange = isWithinAttackRange(attackHitResult?.location, reachSlot)
         debugParameter("Is In Range") { isInRange }
 
+        // A through-wall hit is one whose hit point has no line of sight from our eyes; only
+        // those get the bypass wrapper, a plain visible strike stays a plain attack packet.
+        val behindWall = attackHitResult?.location?.let(::isHitBehindWall) == true
+        debugParameter("Behind Wall") { behindWall }
+
         if (!isInRange) {
             swingCloneMiss(target)
             handleOutOfRange(target)
@@ -450,7 +463,13 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
 
                 KillAuraSpearReach.engage(reachSlot)
 
-                attackEntity(target, SwingMode.DO_NOT_HIDE, keepSprint)
+                if (behindWall) {
+                    wallBypass.attack(target, rotation) {
+                        attackEntity(target, SwingMode.DO_NOT_HIDE, keepSprint)
+                    }
+                } else {
+                    attackEntity(target, SwingMode.DO_NOT_HIDE, keepSprint)
+                }
                 KillAuraSprint.postAttack()
 
                 range.update()
