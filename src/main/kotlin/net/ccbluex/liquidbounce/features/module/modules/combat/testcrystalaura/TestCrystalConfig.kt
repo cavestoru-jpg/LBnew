@@ -138,8 +138,22 @@ class PlaceSettings : ValueGroup("Place") {
     /** Ticks the switched slot stays selected before swapping back. */
     val swapBack by int("SwapBack", 0, 0..20, "ticks")
 
-    /** Allow a placement in the same tick as a break. */
-    val sameTick by boolean("SameTick", true)
+    /**
+     * Allow a placement in the SAME tick as a break (attack first, the order vanilla's click loops produce,
+     * `Minecraft.java:2050-2056`).
+     *
+     * Default OFF, and it has to stay off against Grim. A block interaction and an entity interaction inside one
+     * tick window are exactly what `MultiActionsF` looks for ("Interacting with a block and an entity in the same
+     * tick", `MultiActionsF.java:21`; the attack sets `entity` at `:60`, the placement sets `block` at `:43`, both
+     * are cleared only on a tick packet at `:74`), and the resulting `attack -> use item` with no `INTERACT_ENTITY`
+     * between them is `PacketOrderJ` ("Sent use item after attacking without the expected interaction packet",
+     * `PacketOrderJ.java:12, 24`). The window closes on the movement packet, or on `CLIENT_TICK_END` when the tick
+     * sent no movement (`GrimProcessor.java:80-91`) - and our clicks always precede both, so the pair lands inside
+     * one window every single time.
+     *
+     * On servers without those checks it roughly doubles the rate; it is the module's one deliberate multi-action.
+     */
+    val sameTick by boolean("SameTick", false)
 }
 
 /**
@@ -168,8 +182,32 @@ class BreakSettings : ValueGroup("Break") {
 }
 
 /**
- * Rotation settings: snap or smooth aiming, grid alignment, how long the aim is held, movement correction,
- * the smooth-mode speed envelope, the return speed and the reset threshold.
+ * Speed envelope of [RotationMode.SMOOTH]: how fast the aim turns towards a look point, how fast it hands the view
+ * back to the player, and when the hand-back counts as finished. All of it is dead weight in [RotationMode.SNAP],
+ * which is why it sits in its own node.
+ */
+class SmoothRotationSettings : ValueGroup("Smooth") {
+
+    /** Upper turn speed per tick. */
+    val maxSpeed by float("MaxSpeed", 60f, 1f..180f, "°")
+
+    /** Lower turn speed per tick. */
+    val minSpeed by float("MinSpeed", 15f, 1f..180f, "°")
+
+    /** Fraction of the remaining angle covered per tick. */
+    val accel by float("Accel", 0.6f, 0.05f..1f)
+
+    /** Turn speed per tick when returning to the player's own look direction. */
+    val returnSpeed by float("ReturnSpeed", 30f, 1f..180f, "°")
+
+    /** Angle below which the aim counts as reset to the player's own look direction. */
+    val resetThreshold by float("ResetThreshold", 1f, 0.1f..5f, "°")
+}
+
+/**
+ * Rotation settings: what the aim does ([mode], [grid]), how it behaves on the wire ([movementCorrection],
+ * [holdTicks]), and - one node deeper - the [RotationMode.SMOOTH] speed envelope ([smooth]). The smooth values are
+ * re-exposed as read-only accessors so callers do not care where they are registered.
  */
 class RotationSettings : ValueGroup("Rotation") {
 
@@ -185,20 +223,23 @@ class RotationSettings : ValueGroup("Rotation") {
     /** Movement correction applied while the aim is overridden. */
     val movementCorrection by enumChoice("MovementCorrection", MovementCorrection.SILENT)
 
-    /** Upper turn speed per tick in [RotationMode.SMOOTH]. */
-    val maxSpeed by float("MaxSpeed", 60f, 1f..180f, "°")
+    /** The [RotationMode.SMOOTH] speed envelope. */
+    val smooth = tree(SmoothRotationSettings())
 
-    /** Lower turn speed per tick in [RotationMode.SMOOTH]. */
-    val minSpeed by float("MinSpeed", 15f, 1f..180f, "°")
+    val maxSpeed: Float
+        get() = smooth.maxSpeed
 
-    /** Fraction of the remaining angle covered per tick in [RotationMode.SMOOTH]. */
-    val accel by float("Accel", 0.6f, 0.05f..1f)
+    val minSpeed: Float
+        get() = smooth.minSpeed
 
-    /** Turn speed per tick when returning to the player's own look direction. */
-    val returnSpeed by float("ReturnSpeed", 30f, 1f..180f, "°")
+    val accel: Float
+        get() = smooth.accel
 
-    /** Angle below which the aim counts as reset to the player's own look direction. */
-    val resetThreshold by float("ResetThreshold", 1f, 0.1f..5f, "°")
+    val returnSpeed: Float
+        get() = smooth.returnSpeed
+
+    val resetThreshold: Float
+        get() = smooth.resetThreshold
 }
 
 /**
@@ -215,15 +256,77 @@ class BasePlaceSettings(parent: EventListener) : ToggleableValueGroup(parent, "B
     val range by float("Range", 4.5f, 1f..5.5f)
 }
 
-/** Render settings: toggle for the plan overlay and its fill and outline colours. */
+/**
+ * Render settings of the "Detonation" overlay: which of its parts are drawn and in which colours.
+ *
+ * The parts are independent - the boxes are the plan, the ring is the target's kill zone, the shockwave is the
+ * history of our own attacks and the text is the numbers behind the decision.
+ *
+ * Every part is animated (`render/AuraAnim.kt`); [animationSpeed] scales all of it at once.
+ */
 class RenderSettings : ValueGroup("Render") {
 
     /** Draw the planned placement, base and attack boxes. */
     val box by boolean("Box", true)
 
-    /** Face colour of the placement box; the base box uses it at half alpha. */
+    /** Face colour of the placement box; the base box uses it at half alpha, the beam fades out from it. */
     val fillColor by color("Fill", Color4b(0, 255, 0, 40))
 
-    /** Outline colour of all boxes. */
+    /** Outline colour of the placement and base boxes. */
     val outlineColor by color("Outline", Color4b(0, 255, 0, 180))
+
+    /**
+     * Draw the blast ring on the ground at the target's feet: a band at the kill-zone radius, i.e. the largest
+     * distance at which a fully exposed crystal would still deal at least [PlaceSettings.minDamage] to this target.
+     * Nothing is drawn when even a point-blank crystal misses that threshold.
+     */
+    val blastRing by boolean("BlastRing", true)
+
+    /**
+     * Cut the blast ring into one arc per crystal the target still survives
+     * (`ceil((health + absorption) / damage)`, at most 12). A single remaining crystal makes the whole ring pulse.
+     */
+    val killSegments by boolean("KillSegments", true)
+
+    /** Fill the sector of the ring in which the target's raised shield eats our crystals entirely. */
+    val shieldWedge by boolean("ShieldWedge", true)
+
+    /** Expanding ground ripple at every crystal whose attack packet really went out. */
+    val shockwave by boolean("Shockwave", true)
+
+    /**
+     * Extra flourish on every ripple: a ring of short vertical ticks orbiting the wave, lifted from the
+     * competitor client's target ESP (`rockstar-client-src/src/main/java/rockstar/client/TargetEspModule.java:
+     * 186-200` — points at `sin/cos(toRadians(angle + t * 0.3)) * radius * scale`, height `0.1 + f * |sin(angle)|`).
+     * Off by default; the plain ripple is the quieter read.
+     */
+    val orbit by boolean("Orbit", false)
+
+    /** Target damage and self damage of the planned placement, drawn over its block. */
+    val damageText by boolean("DamageText", true)
+
+    /** Vertical fading column over the block the next crystal will occupy. */
+    val beam by boolean("Beam", true)
+
+    /** Ring colour when one crystal barely scratches the target. */
+    val ringCold by color("RingCold", Color4b(80, 170, 255, 170))
+
+    /** Ring colour when one crystal nearly empties the target's health and absorption. */
+    val ringHot by color("RingHot", Color4b(255, 90, 60, 200))
+
+    /** Fill colour of the shield wedge, the arc in which our damage is fully blocked. */
+    val shieldColor by color("ShieldColor", Color4b(255, 210, 60, 110))
+
+    /** Colour of the expanding attack ripples. */
+    val shockwaveColor by color("ShockwaveColor", Color4b(255, 255, 255, 180))
+
+    /** Outline colour of the crystal that will be attacked, and of a placement that kills outright. */
+    val attackColor by color("AttackColor", Color4b(255, 80, 80, 200))
+
+    /**
+     * Divides the duration of EVERY tween of the overlay (`AuraAnim.speed`): `2.0` makes the whole overlay settle
+     * in half the time, `0.5` doubles it. It is applied when a tween is read, so moving this while an animation is
+     * running takes effect on that animation too.
+     */
+    val animationSpeed by float("AnimationSpeed", 1f, 0.25f..3f, "x")
 }

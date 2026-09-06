@@ -20,6 +20,7 @@
 package net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura
 
 import net.ccbluex.liquidbounce.event.events.InputHandleEvent
+import net.ccbluex.liquidbounce.event.events.OverlayRenderEvent
 import net.ccbluex.liquidbounce.event.events.PacketEvent
 import net.ccbluex.liquidbounce.event.events.RotationUpdateEvent
 import net.ccbluex.liquidbounce.event.events.TransferOrigin
@@ -33,20 +34,28 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.a
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.base.BasePlaceSearch
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.base.BasePlan
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.calc.DamageCalculator
+import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.calc.ExplosionMath
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.debug.AuraDebug
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.exec.ActionExecutor
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.exec.TickPlan
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.exec.TickPlanner
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.net.PacketIntake
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.render.AuraRenderer
+import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.render.AuraTargetRenderer
+import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.render.AuraVisuals
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.scan.BreakCandidate
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.scan.BreakSearch
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.scan.PlaceCandidate
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.scan.PlaceSearch
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.state.CrystalLedger
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.world.WorldView
+import net.ccbluex.liquidbounce.render.FontFace
+import net.ccbluex.liquidbounce.render.FontManager
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.client.Chronometer
+import net.ccbluex.liquidbounce.utils.client.notification
+import net.ccbluex.liquidbounce.event.events.NotificationEvent
+import net.ccbluex.liquidbounce.utils.client.FloatValueProvider
 import net.ccbluex.liquidbounce.utils.client.SilentHotbar
 import net.ccbluex.liquidbounce.utils.combat.TargetPriority
 import net.ccbluex.liquidbounce.utils.combat.TargetTracker
@@ -56,6 +65,7 @@ import net.ccbluex.liquidbounce.utils.inventory.Slots
 import net.minecraft.client.multiplayer.ClientLevel
 import net.minecraft.network.protocol.Packet
 import net.minecraft.network.protocol.game.ServerboundAttackPacket
+import net.minecraft.network.protocol.game.ServerboundInteractPacket
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket
 import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket
 import net.minecraft.network.protocol.game.ServerboundUseItemPacket
@@ -140,11 +150,16 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
     val rotation = tree(RotationSettings())
     val basePlace = tree(BasePlaceSettings(this))
 
-    /** Maximum distance of a tracked target (registered here, read by the tracker). */
-    private val targetRange = float("TargetRange", 10f, 1f..16f)
-    val targetTracker = tree(TargetTracker(TargetPriority.HEALTH, range = targetRange))
+    /**
+     * `Range` is registered INSIDE the tracker's own group through [FloatValueProvider]
+     * (`utils/client/RangedValueProvider.kt:58-70`), so every target setting sits under one "Target" node instead
+     * of leaving a loose slider on the module.
+     */
+    val targetTracker = tree(TargetTracker(TargetPriority.HEALTH, FloatValueProvider("Range", 10f, 1f..16f)))
 
     val render = tree(RenderSettings())
+
+    /** Chat cross-check of our damage model against vanilla's own code; diagnostics only, see `debug/AuraDebug`. */
     val debug by boolean("Debug", false)
 
     /** LookThrough filters for the pick rays (`PlaceSettings.lookThrough`). */
@@ -162,9 +177,21 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
     /** Client ticks since the last reset (the ledger's clock). */
     private var tick = 0
 
-    /** Plan of the current tick, consumed by [executeTick]; [shown] keeps the last plan for rendering. */
+    /**
+     * The face the "Detonation" damage text is drawn with, or `null` when it is unavailable - then `AuraRenderer`
+     * keeps its `SystemDraw` path. `SF Pro Rounded Bold` is `round.otf` of the competitor client
+     * (`rockstar-client-src/src/main/resources/assets/rockstar/fonts/round.otf`, `java.awt.Font.getName()` verified).
+     *
+     * The OTFs are baked by `FontManager.loadSfProFamily()` BEFORE `createGlyphManager()` (`LiquidBounce.kt:424-427`)
+     * because `availableFonts` is a startup snapshot: a face registered later is served another face's glyphs
+     * (`render/engine/font/FontGlyphPageManager.kt:100-114`), i.e. it would silently draw in the wrong typeface.
+     */
+    val damageFont: FontFace?
+        get() = FontManager.fontFace(DAMAGE_FONT_NAME)
+
+    /** Plan of the current tick, consumed by [executeTick]; [visuals] keeps the last plan's render state. */
     private var plan: TickPlan? = null
-    private var shown: TickPlan? = null
+    private var visuals: AuraVisuals? = null
     private var lastView: WorldView? = null
     private var breakSearch: BreakSearch? = null
     private var rayIgnore: (Entity) -> Boolean = ignoreNone
@@ -179,6 +206,18 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
     /** Foreign click packets seen in this tick, reset in PLAN and read in EXECUTE ([observeOutgoing]). */
     private var foreignUseSeen = false
     private var foreignDigSeen = false
+    private var foreignEntitySeen = false
+
+    /**
+     * Every outgoing packet of the current tick, in order, recorded only while `Debug` is on; entries the module
+     * itself sent are prefixed with `*`. Printed at the head of the next PLAN, so one line carries exactly one
+     * client tick - which is the unit Grim's tick-window checks reason in (`GrimProcessor.java:80-91`).
+     */
+    private val packetTrace = java.util.concurrent.ConcurrentLinkedQueue<String>()
+
+    /** True while [executeTick] runs, so [observeOutgoing] can tell the module's own packets from foreign ones. */
+    @Volatile
+    private var ownSend = false
 
     /**
      * Every `ServerboundAttackPacket` seen at the HEAD of `Connection.send` (`MixinConnection.java:52-54`), ours
@@ -230,13 +269,33 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
 
     @Suppress("unused")
     private val renderHandler = handler<WorldRenderEvent> { event ->
-        val current = shown
-        AuraRenderer.render(event, current?.placePos, current?.basePos, current?.attackBox, render)
+        AuraRenderer.render(event, visuals, render)
+    }
+
+    @Suppress("unused")
+    private val overlayRenderHandler = handler<OverlayRenderEvent> { event ->
+        AuraRenderer.renderOverlay(event, render)
     }
 
     override fun onEnabled() {
         resetState()
+        warnAboutSameTick()
         super.onEnabled()
+    }
+
+    /**
+     * `SameTick` is the module's one deliberate multi-action and it trips `MultiActionsF` / `PacketOrderJ` by
+     * construction (see its KDoc). Because module settings are PERSISTED, flipping the code default does not reach a
+     * config that already stores `true`, so the state is announced on every enable instead of silently flagging.
+     */
+    private fun warnAboutSameTick() {
+        if (!place.sameTick) return
+
+        notification(
+            "TestCrystalAura",
+            "SameTick is on: attack + place land in one tick (MultiActionsF / PacketOrderJ)",
+            NotificationEvent.Severity.ERROR
+        )
     }
 
     override fun onDisabled() {
@@ -255,8 +314,10 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
         // packets are dated one tick early and every timeout they touch is one tick short (`PacketIntake.drainInto`).
         ledger.onTickStart(tick, attackTimeout, pingTicks + PLACE_TIMEOUT_EXTRA)
         intake.drainInto(ledger, player.id)
+        tracePreviousTick()
         foreignUseSeen = false
         foreignDigSeen = false
+        foreignEntitySeen = false
 
         if (mc.screen != null || mc.overlay != null) {
             pauseForScreen()
@@ -267,14 +328,15 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
         lastView = view
         if (view.targets.isEmpty()) {
             plan = null
-            shown = null
+            visuals = null
             restoreNormalSlot()
             return
         }
 
         val ignore = rayIgnoreFor(place.lookThrough)
         rayIgnore = ignore
-        val searches = searchTick(view)
+        val canAttack = breakChrono.hasAtLeastElapsed(brk.delay.toLong())
+        val searches = searchTick(view, canAttack)
         val decided = planner.decide(
             view = view,
             ledger = ledger,
@@ -282,17 +344,45 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
             placeBest = searches.placeBest,
             basePlan = searches.basePlan,
             wire = searches.wire,
-            canAttack = breakChrono.hasAtLeastElapsed(brk.delay.toLong()),
+            canAttack = canAttack,
             canUse = placeChrono.hasAtLeastElapsed(place.delay.toLong()),
             crystalSlot = crystalSlot(),
             obsidianSlot = Slots.Hotbar.findSlot(Items.OBSIDIAN),
             rayIgnore = ignore,
         )
         plan = decided
-        shown = decided
+        visuals = buildVisuals(decided)
         selectSlot(decided)
         requestRotation(decided, searches.breakBest)
         debugPlan(decided)
+    }
+
+    /**
+     * The render snapshot of the decided plan, built once per PLAN tick and read by the render handlers between
+     * ticks. The placement wins over the attack (it is what the aura is aiming at), and the victim snapshot is the
+     * one the winning candidate was scored against - `placeState` for a placement, `breakState` for an attack
+     * (`world/WorldView.kt:66-71`).
+     *
+     * `AuraTargetRenderer.killZoneRadius` is a fixed 17-step arithmetic sweep, so it is evaluated here (once per
+     * tick) instead of per frame. It is a pure function of the victim snapshot and `MinDamage`: no world access, no
+     * rays, no effect on the plan.
+     */
+    private fun buildVisuals(plan: TickPlan): AuraVisuals {
+        val candidate = plan.place
+        val target = candidate?.target ?: plan.attack?.target
+        val state = if (candidate != null) candidate.target.placeState else plan.attack?.target?.breakState
+        val damage = candidate?.damage ?: plan.attack?.damage
+        return AuraVisuals(
+            target = target?.entity,
+            targetState = state,
+            killZoneRadius = if (state == null) 0f else AuraTargetRenderer.killZoneRadius(state, place.minDamage),
+            bestDamage = damage?.effective ?: 0f,
+            selfDamage = (candidate?.selfDamage ?: plan.attack?.selfDamage)?.effective ?: 0f,
+            lethal = state != null && damage != null && damage.isLethalFor(state),
+            placePos = plan.placePos,
+            basePos = plan.basePos,
+            attackBox = plan.attackBox,
+        )
     }
 
     /**
@@ -335,7 +425,7 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
      */
     private fun pauseForScreen() {
         plan = null
-        shown = null
+        visuals = null
         restoreNormalSlot()
         SilentHotbar.resetSlot(this)
     }
@@ -366,9 +456,18 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
      * counter to tell a real attack from one another module cancelled through `AttackEntityEvent`.
      */
     private fun observeOutgoing(packet: Packet<*>) {
+        if (debug) {
+            packetTrace += (if (ownSend) "*" else "") + packet.javaClass.simpleName
+                .removePrefix("Serverbound").removeSuffix("Packet")
+        }
+
         when (packet) {
             is ServerboundUseItemOnPacket, is ServerboundUseItemPacket -> foreignUseSeen = true
-            is ServerboundAttackPacket -> attackPackets++
+            is ServerboundAttackPacket -> {
+                attackPackets++
+                foreignEntitySeen = true
+            }
+            is ServerboundInteractPacket -> foreignEntitySeen = true
             is ServerboundPlayerActionPacket -> if (isDigAction(packet.action)) foreignDigSeen = true
             else -> {}
         }
@@ -400,21 +499,51 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
     }
 
     /** Runs the three searches; the column filter goes to the placement searches, the LookThrough filter to rays. */
-    private fun searchTick(view: WorldView): Searches {
+    private fun searchTick(view: WorldView, canAttack: Boolean): Searches {
         val calc = DamageCalculator(brk.iFrames == IFrameMode.RESPECT)
         val breaks = BreakSearch(view, calc, place, brk, ledger)
         breakSearch = breaks
         val breakBest = breaks.best()
-        val placeSearch = PlaceSearch(view, calc, place, ledger, columnIgnore)
+        val columns = placeColumnIgnore(breakBest, canAttack)
+        val placeSearch = PlaceSearch(view, calc, place, ledger, columns)
         val placeBest = placeSearch.best()
         val wire = AuraRotation.wire
         val basePlan = if (basePlace.running) {
             val slack = AuraRotation.slackDegrees(rotation)
-            BasePlaceSearch(view, placeSearch, basePlace, columnIgnore, wire, slack).best(placeBest)
+            BasePlaceSearch(view, placeSearch, basePlace, columns, wire, slack).best(placeBest)
         } else {
             null
         }
         return Searches(breakBest, placeBest, basePlan, wire)
+    }
+
+    /**
+     * Column filter for the PLACEMENT searches: [columnIgnore] plus the crystals that this tick's own attack is
+     * about to remove.
+     *
+     * Inside one tick the attack packet precedes the use packet (`Minecraft.handleKeybinds`,
+     * `Minecraft.java:2050-2056`), and the server removes the crystal and runs its explosion while handling
+     * that attack (`EndCrystal.hurtServer`, `EndCrystal.java:88-99`) - which also removes every other crystal
+     * within the blast (`ServerExplosion.java:181-190`, again without exploding them). By the time the
+     * placement is handled the whole column is therefore free, exactly
+     * as [ActionExecutor] re-checks it after the attack has been marked.
+     *
+     * Without this the aura blocked its own best position for a full cycle: at PLAN time the crystal it was about to
+     * break still counted as an obstruction, so the search moved to the next-best block, and moved back once the
+     * removal was observed - the target visibly bounced between two blocks every crystal.
+     *
+     * Only applied when [canAttack] (the break delay is open); if the attack is then dropped anyway - its ray misses,
+     * or another module cancels it - the planner suppresses the use with it, and the executor's own column re-check
+     * (which reads the ledger, not this filter) refuses the placement rather than sending a doomed one.
+     */
+    private fun placeColumnIgnore(breakBest: BreakCandidate?, canAttack: Boolean): (Entity) -> Boolean {
+        val dying = breakBest?.crystal?.takeIf { canAttack } ?: return columnIgnore
+        val center = dying.position()
+
+        return { entity ->
+            columnIgnore(entity) ||
+                (entity is EndCrystal && ExplosionMath.distanceFraction(entity.position(), center) <= 1.0)
+        }
     }
 
     /**
@@ -511,9 +640,18 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
         // Vanilla emits all attacks, then all uses, then `continueAttack` (`Minecraft.java:2041-2073`), and we are
         // behind all of them. So an attack may not follow a foreign use or dig, and a use may not follow a dig.
         val allowAttack = !foreignUseSeen && !foreignDigSeen
-        val allowUse = !foreignDigSeen
+        // A block interaction must not follow an entity interaction inside one tick window either - that is
+        // MultiActionsF (`MultiActionsF.java:21, 43-74`) and PacketOrderJ (`PacketOrderJ.java:12, 24`), and the
+        // window is closed by our own move packet, which goes out AFTER the clicks. So a foreign attack this tick
+        // (KillAura, the player's own left click) blocks our placement exactly like a foreign dig does.
+        val allowUse = !foreignDigSeen && !foreignEntitySeen
         val attacksBefore = attackPackets
-        val report = executor.execute(current, view, ledger, breaks, rayIgnore, allowAttack, allowUse)
+        ownSend = true
+        val report = try {
+            executor.execute(current, view, ledger, breaks, rayIgnore, allowAttack, allowUse)
+        } finally {
+            ownSend = false
+        }
         // `attackEntity` silently sends nothing when another module cancels `AttackEntityEvent`
         // (`utils/combat/CombatExtensions.kt:255-258`), yet the report still claims the attack; only the packet
         // counter can tell. The ledger's own mark needs no undo - it self-heals through the attack timeout.
@@ -521,6 +659,7 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
         if (report.attacked && !cancelled) {
             breakChrono.reset()
             recordAttack()
+            recordShockwave(current)
         }
         if (report.placed || report.basePlaced) {
             placeChrono.reset()
@@ -530,9 +669,61 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
         }
     }
 
+    /**
+     * Dumps the previous tick's outgoing packets as one line, e.g. `packets: SetCarriedItem *Attack *Swing MovePlayer
+     * ClientTickEnd`. `*` marks the module's own sends. This is the ground truth for every tick-window check: Grim
+     * groups packets between tick packets, and on 1.21.2+ `CLIENT_TICK_END` only counts as one when the tick sent no
+     * movement, otherwise the movement packet is the delimiter (`GrimProcessor.java:80-91`).
+     */
+    private fun tracePreviousTick() {
+        if (packetTrace.isEmpty()) return
+
+        val names = ArrayList<String>(packetTrace.size)
+        while (true) {
+            names += packetTrace.poll() ?: break
+        }
+        if (!worthTracing(names)) return
+
+        val line = names.joinToString(separator = " ", prefix = "packets: ")
+        logger.info(line)
+        AuraDebug.log(this, debug) { line }
+    }
+
+    /**
+     * Only ticks that can actually trip a tick-window check are logged: one carrying at least two click packets, or
+     * one where a foreign click met one of ours. Everything else is the ordinary one-action tick and would drown the
+     * interesting lines.
+     */
+    private fun worthTracing(names: List<String>): Boolean {
+        var own = 0
+        var foreign = 0
+        for (name in names) {
+            if (!isClickName(name)) continue
+            if (name.startsWith("*")) own++ else foreign++
+        }
+        return own + foreign >= 2
+    }
+
+    private fun isClickName(name: String): Boolean {
+        val bare = name.removePrefix("*")
+        return bare == "Attack" || bare == "Interact" || bare == "UseItemOn" ||
+            bare == "UseItem" || bare == "PlayerAction"
+    }
+
     private fun recordAttack() {
         attackTicks[attackCursor] = tick
         attackCursor = (attackCursor + 1) % ATTACK_RING
+    }
+
+    /**
+     * Starts the render-side ripple at the crystal whose attack really went out: its live position, or the centre
+     * `ExplosionMath.crystalCenter` predicted for an IdPredict phantom (`exec/TickPlanner.kt:58`). Rendering only -
+     * nothing here is read back by the plan.
+     */
+    private fun recordShockwave(plan: TickPlan) {
+        if (!render.shockwave) return
+        val center = plan.attack?.crystal?.position() ?: plan.phantomAttack?.center ?: return
+        AuraRenderer.recordShockwave(center)
     }
 
     private fun recentAttacks(): Int {
@@ -553,7 +744,8 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
         ledger.reset()
         intake.reset()
         plan = null
-        shown = null
+        visuals = null
+        AuraRenderer.reset()
         lastView = null
         breakSearch = null
         rayIgnore = ignoreNone
@@ -589,4 +781,11 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
     private const val BREAK_PREDICT_FACTOR = 0.5
     private const val TAG_WINDOW_TICKS = 20
     private const val ATTACK_RING = 32
+
+    /**
+     * `java.awt.Font.getName()` of the SF Pro cut the damage text uses - the key
+     * `FontManager.queueFontFromStream` registers the face under (`render/FontManager.kt:172-177`:
+     * `FontFace(font.name, size, file = null)`). Baked by `FontManager.loadSfProFamily()`.
+     */
+    private const val DAMAGE_FONT_NAME = "SF Pro Rounded Bold"
 }
