@@ -32,6 +32,7 @@ import net.ccbluex.liquidbounce.event.tickHandler
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoWeapon
+import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoWeb
 import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.ModuleCriticals.CriticalsSelectionMode
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystal.ModuleAutoCrystal
 import net.ccbluex.liquidbounce.features.module.modules.combat.elytratarget.ModuleElytraTarget
@@ -725,6 +726,14 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
         target: Entity? = null,
         itemStack: ItemStack = player.mainHandItem,
     ): Boolean {
+        // AutoWeb has already spent this tick's interaction on a web in the target's own cell, and a
+        // block interaction paired with an entity interaction inside one tick window is Grim
+        // MultiActionsF / PacketOrderJ. It places at most two blocks per engagement and runs at the
+        // head of the tick, so this costs an attack on those ticks and hands the aim straight back.
+        if (ModuleAutoWeb.placedThisTick) {
+            return false
+        }
+
         if (!itemStack.isItemEnabled(world.enabledFeatures())) {
             return false
         }

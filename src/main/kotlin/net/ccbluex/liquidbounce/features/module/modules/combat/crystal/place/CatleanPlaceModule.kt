@@ -120,6 +120,22 @@ abstract class CatleanPlaceModule(
     protected abstract val blocks: List<Block>
 
     /**
+     * Priority the placement rotation is requested at.
+     *
+     * The default ties with KillAura and AutoCrystal, which is what every module here has always
+     * done — and it is why they yield to each other explicitly instead: at equal priority
+     * [net.ccbluex.liquidbounce.utils.client.RequestHandler] settles the tie by queue order, so
+     * "who is aiming" is not decided by anything a module can reason about.
+     *
+     * A subclass whose placement is a short, self-limiting burst can raise it instead. That is
+     * strictly better than a yield flag where it applies: the loser keeps its request alive at the
+     * lower priority, so the moment the burst stops requesting, the loser's plan is already on top
+     * and the aim never passes through a reset. Nothing needs to be told the burst is over.
+     */
+    protected open val placeRotationPriority: Priority
+        get() = Priority.IMPORTANT_FOR_USAGE_2
+
+    /**
      * Conditions under which the module stands down, all of them opt-in.
      *
      * They are settings rather than rules because each is a trade the user owns: pausing while
@@ -226,7 +242,7 @@ abstract class CatleanPlaceModule(
                 considerInventory = Pause.inventory,
                 movementCorrection = MovementCorrection.SILENT
             ),
-            Priority.IMPORTANT_FOR_USAGE_2,
+            placeRotationPriority,
             this
         )
 

@@ -26,6 +26,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.crystal.place.Cat
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystal.place.IgnoreMode
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura
 import net.ccbluex.liquidbounce.utils.combat.TargetSelector
+import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.minecraft.core.BlockPos
 import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.entity.player.Player
@@ -58,6 +59,30 @@ import net.minecraft.world.phys.AABB
  * CrystalAura use — rather than a second port of catlean's placer base class. It already carries
  * range and wall-range, the rotation modes, swing, cooldown, slot handling and the sneak/interact
  * handling, and it is wired into the rotation machinery this fork validates placements against.
+ *
+ * ## Sharing the aim with KillAura
+ *
+ * The web goes into the cell the target is standing in, so it is wanted at exactly the moment the
+ * aura is swinging at that target — and both need the aim. Left at the placer's default priority
+ * this is a tie with KillAura, settled by request order, so on most ticks the aura won, the
+ * placement's `serverRotation.angleTo(placement.rotation)` gate never opened and the web simply
+ * never went down.
+ *
+ * So the placement rotation is requested one step ABOVE the aura ([placeRotationPriority]). The
+ * handover needs nothing else, in either direction:
+ *
+ * - *to us*: [CatleanPlaceModule.placeOne] only asks for a rotation on a tick it has a real
+ *   placement, so the aura is outranked for exactly the ticks the web needs and not one more;
+ * - *back*: the request expires after a single tick, and KillAura never stopped asking at its own
+ *   priority — the tick our last request lapses, its plan is already the top of the queue. Telling
+ *   it to stand down instead would leave the tick in between with no request at all, which is the
+ *   one case where the aim visibly walks home mid-fight.
+ *
+ * What the aura is NOT allowed to do is attack on the tick the web goes down: a block interaction
+ * and an entity interaction inside one tick window are Grim `MultiActionsF` / `PacketOrderJ`. That
+ * is what [placedThisTick] is for — KillAura's `canAttackNow` reads it, and since every
+ * [RotationUpdateEvent] handler runs inside `RotationManager`'s FIRST_PRIORITY tick handler, ahead
+ * of the aura's own `GameTickEvent` handler, the flag is always set before it is read.
  */
 object ModuleAutoWeb : CatleanPlaceModule("AutoWeb", ModuleCategories.COMBAT) {
 
@@ -85,15 +110,34 @@ object ModuleAutoWeb : CatleanPlaceModule("AutoWeb", ModuleCategories.COMBAT) {
 
     override val blocks: List<Block> = listOf(Blocks.COBWEB)
 
+    /** One step above KillAura and AutoCrystal — see the note on sharing the aim in the class KDoc. */
+    override val placeRotationPriority: Priority
+        get() = Priority.IMPORTANT_FOR_USAGE_3
+
+    private var placedThisTickFlag = false
+
+    /**
+     * Whether a web went down THIS tick, for KillAura to keep its attack out of that tick window
+     * (Grim `MultiActionsF` / `PacketOrderJ`). Read after being written — see the class KDoc.
+     */
+    val placedThisTick: Boolean
+        get() = running && placedThisTickFlag
+
     @Suppress("unused")
     private val targetUpdater = handler<RotationUpdateEvent> {
-        val target = findTarget() ?: return@handler
+        placedThisTickFlag = false
 
         // Cobweb has no collision shape, so nothing standing in the cell can stop it going in —
         // which is the entire reason this module wants catlean's placer. Our own vetoes any
         // occupied position unconditionally, and the position we want is by definition occupied:
         // it is where the target is standing.
-        place(webPositions(target).toList(), ignore = IgnoreMode.NONE)
+        val positions = findTarget()?.let { webPositions(it).toList() } ?: emptyList()
+        placedThisTickFlag = place(positions, ignore = IgnoreMode.NONE)
+    }
+
+    override fun onDisabled() {
+        placedThisTickFlag = false
+        super.onDisabled()
     }
 
     /**
