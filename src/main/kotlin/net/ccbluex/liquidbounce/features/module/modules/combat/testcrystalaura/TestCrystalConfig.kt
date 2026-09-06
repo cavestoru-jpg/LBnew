@@ -154,6 +154,21 @@ class PlaceSettings : ValueGroup("Place") {
      * On servers without those checks it roughly doubles the rate; it is the module's one deliberate multi-action.
      */
     val sameTick by boolean("SameTick", false)
+
+    /**
+     * Only allow [sameTick] while the player is standing still, and drop back to one action per tick the moment
+     * they move.
+     *
+     * This is an EMPIRICAL mitigation, not a legalisation: the pair is just as illegal standing as moving - the
+     * window is one client tick either way, since our clicks precede both the movement packet and
+     * `CLIENT_TICK_END`. What changes is the rate. Standing, the aura runs far fewer cycles per second, so the
+     * violations stay under the alert threshold; moving, they pile up and the check reports. Playtesting on a Grim
+     * server produced exactly that split, which is why the mode exists.
+     *
+     * "Standing" is deliberately strict and asymmetric: any per-tick movement or sprinting disables it at once,
+     * and it takes [SAME_TICK_CALM_TICKS] calm ticks to come back, so a single step cannot flip it back and forth.
+     */
+    val sameTickSafe by boolean("SameTickSafe", true)
 }
 
 /**

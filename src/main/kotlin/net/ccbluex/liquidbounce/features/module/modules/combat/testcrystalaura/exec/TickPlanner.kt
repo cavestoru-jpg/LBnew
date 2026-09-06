@@ -153,7 +153,7 @@ class TickPlan(
  * ### Rules
  * - At most one attack and one use per tick, attack first (the vanilla click order of `Minecraft.handleKeybinds`,
  *   `Minecraft.java:2036-2066`: all attack clicks, then all use clicks).
- * - `canAttack` / `canUse` are the delay gates of the hub; `PlaceSettings.sameTick == false` means a tick with an
+ * - `canAttack` / `canUse` are the delay gates of the hub; `sameTick == false` means a tick with an
  *   attack has no use.
  * - The use is the crystal placement unless a base plan exists (its MinGain rule was applied by `BasePlaceSearch`);
  *   a base without an obsidian slot falls back to the placement. [SwitchMode.NONE]: the needed slot must already be
@@ -205,9 +205,11 @@ class TickPlanner(
 
     /**
      * Decides this tick. [breakBest] / [placeBest] / [basePlan] are the search results, [wire] the rotation on the
-     * wire, [canAttack] / [canUse] the delay gates, [crystalSlot] / [obsidianSlot] the slots holding the items (null
+     * wire, [canAttack] / [canUse] the delay gates, [sameTick] whether an attack and a use may share this tick (the
+     * hub resolves `SameTick` and its safe mode), [crystalSlot] / [obsidianSlot] the slots holding the items (null
      * when absent) and [rayIgnore] the LookThrough filter for the pick rays.
      */
+    @Suppress("LongParameterList")
     fun decide(
         view: WorldView,
         ledger: CrystalLedger,
@@ -217,6 +219,7 @@ class TickPlanner(
         wire: Rotation,
         canAttack: Boolean,
         canUse: Boolean,
+        sameTick: Boolean,
         crystalSlot: HotbarItemSlot?,
         obsidianSlot: HotbarItemSlot?,
         rayIgnore: (Entity) -> Boolean,
@@ -224,7 +227,7 @@ class TickPlanner(
         val attack = breakBest?.takeIf { canAttack }
         val phantom = if (canAttack && attack == null) phantomAttack(ledger) else null
         val hasAttack = attack != null || phantom != null
-        val useAllowed = canUse && (place.sameTick || !hasAttack)
+        val useAllowed = canUse && (sameTick || !hasAttack)
         val plannedBase = basePlan?.takeIf { useAllowed && usable(obsidianSlot) }
         val plannedPlace = placeBest?.takeIf {
             useAllowed && usable(crystalSlot) && !wastedByOwnBlast(view, ledger, it, attack?.crystal, phantom)

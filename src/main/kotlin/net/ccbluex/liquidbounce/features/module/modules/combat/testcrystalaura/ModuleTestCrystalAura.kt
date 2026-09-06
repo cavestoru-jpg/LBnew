@@ -177,6 +177,9 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
     /** Client ticks since the last reset (the ledger's clock). */
     private var tick = 0
 
+    /** Consecutive ticks the player has not moved, gating the `SameTick` safe mode ([sameTickAllowed]). */
+    private var calmTicks = 0
+
     /**
      * The face the "Detonation" damage text is drawn with, or `null` when it is unavailable - then `AuraRenderer`
      * keeps its `SystemDraw` path. `SF Pro Rounded Bold` is `round.otf` of the competitor client
@@ -346,6 +349,7 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
             wire = searches.wire,
             canAttack = canAttack,
             canUse = placeChrono.hasAtLeastElapsed(place.delay.toLong()),
+            sameTick = sameTickAllowed(),
             crystalSlot = crystalSlot(),
             obsidianSlot = Slots.Hotbar.findSlot(Items.OBSIDIAN),
             rayIgnore = ignore,
@@ -710,6 +714,36 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
             bare == "UseItem" || bare == "PlayerAction"
     }
 
+    /**
+     * Whether an attack and a use may share this tick: `SameTick`, narrowed by its safe mode to ticks in which the
+     * player is standing still ([PlaceSettings.sameTickSafe]).
+     *
+     * Movement is measured the way the client itself decides whether to send a position (`LocalPlayer.sendPosition`
+     * compares against the last SENT position with a `2.0E-4` threshold); here the per-tick delta against
+     * `Entity.lastPos` is enough. Sprinting counts as moving even when the delta is small, e.g. into a wall.
+     * Asymmetric on purpose: movement disables the mode instantly, and it only returns after
+     * [SAME_TICK_CALM_TICKS] calm ticks in a row.
+     *
+     * `Entity.lastPos` cannot be used here: `LivingEntity` has a private member of the same name, which shadows the
+     * client's extension, so the previous position is read straight off `xo`/`yo`/`zo` - allocation-free as well.
+     */
+    private fun sameTickAllowed(): Boolean {
+        if (!place.sameTick) return false
+        if (!place.sameTickSafe) return true
+
+        val moved = movedSquared() > STILL_EPSILON_SQ || player.isSprinting
+        calmTicks = if (moved) 0 else calmTicks + 1
+        return calmTicks >= SAME_TICK_CALM_TICKS
+    }
+
+    /** Squared distance the player moved during the last tick, without allocating a vector. */
+    private fun movedSquared(): Double {
+        val dx = player.x - player.xo
+        val dy = player.y - player.yo
+        val dz = player.z - player.zo
+        return dx * dx + dy * dy + dz * dz
+    }
+
     private fun recordAttack() {
         attackTicks[attackCursor] = tick
         attackCursor = (attackCursor + 1) % ATTACK_RING
@@ -750,6 +784,7 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
         breakSearch = null
         rayIgnore = ignoreNone
         tick = 0
+        calmTicks = 0
         attackTicks.fill(Int.MIN_VALUE)
         attackCursor = 0
         foreignUseSeen = false
@@ -780,6 +815,12 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
     private const val PLACE_PREDICT_FACTOR = 1.5
     private const val BREAK_PREDICT_FACTOR = 0.5
     private const val TAG_WINDOW_TICKS = 20
+
+    /** Squared per-tick movement below which the player counts as standing ([sameTickAllowed]). */
+    private const val STILL_EPSILON_SQ = 1.0E-6
+
+    /** Calm ticks required before the `SameTick` safe mode allows a shared tick again. */
+    private const val SAME_TICK_CALM_TICKS = 3
     private const val ATTACK_RING = 32
 
     /**
