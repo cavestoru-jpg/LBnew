@@ -137,6 +137,18 @@ CLAIM to be verified, not a result.
   `CrystalTickGuard` and `ModuleAutoBasePlace` (separate module that rides
   on the aura's own calc). The in-package KDocs carry the Grim reasoning —
   read them before touching anything here.
+- `combat/ModuleAutoWeb.kt` — catlean AutoWeb on the `CatleanPlaceModule` placer, webbing the
+  target's own cells. 2026-09-06, aim arbitration with KillAura: the placer's rotation priority
+  is `placeRotationPriority` (open, default `IMPORTANT_FOR_USAGE_2` = a TIE with KillAura and
+  AutoCrystal, which is why those two yield to each other by flag); AutoWeb overrides it to
+  `IMPORTANT_FOR_USAGE_3` so it simply outranks the aura for exactly the ticks it has a real
+  placement (`placeOne` only requests then, `ticksUntilReset = 1`). Do NOT convert this to a
+  KillAura-yields-flag: the aura must keep requesting at its own priority, so when our request
+  lapses its plan is already top of the queue and the aim never passes through a reset tick.
+  KillAura's `canAttackNow` reads `ModuleAutoWeb.placedThisTick` and skips the attack on a tick
+  a web went down (block + entity interaction in one window = MultiActionsF/PacketOrderJ); the
+  ordering is guaranteed because every `RotationUpdateEvent` handler runs inside RotationManager's
+  FIRST_PRIORITY `GameTickEvent` handler, ahead of the aura's own tick handler.
 - `combat/testcrystalaura/` — **TestCrystalAura**, an ORIGINAL crystal aura written from
   scratch (2026-09-06, user's request "с 0"); it deliberately shares no code and no design
   with `combat/crystal/` or `combat/crystalaura/`. Scope set by the user: maximum speed,
@@ -663,12 +675,22 @@ $z.Dispose()
   Timer books +100 ms balance per use; the 1.17 duplicate-position exemption is gone for 1.21+).
   2026-09-02: the damage model (MinDamage/MaxSelfDamage/AntiSuicide/TargetRange/IgnoreDamage)
   was REMOVED on the user's decision — it rejected nearly every anchor in reach. "Own anchor"
-  (`OwnOnly`, replaces `FreshOnly`) is now exact: the outgoing `ServerboundUseItemOnPacket` sent
-  with a respawn anchor (or, on the last one of a stack, an empty hand — vanilla sends the packet
-  AFTER `performUseItemOn` predicted the block) is matched against a per-tick-head snapshot of
-  anchor positions (`anchorsAtTickHead`); a cell that holds an anchor now but did not at the head is
-  ours, stamped with its time, pruned when the block goes. Do NOT bring back the scan-volume
-  freshness heuristic. Every rejection/pause names its gate in `Debug` — keep that when adding gates.
+  (`OwnOnly`, replaces `FreshOnly`) is decided from the WORLD, not from the packet: an anchor is
+  ours only when BOTH halves line up: our outgoing `ServerboundUseItemOnPacket` named the cell
+  (`pendingPlacements`, armed for `INTENT_WINDOW_TICKS`) AND the block is later seen STANDING where
+  none stood at the previous scan (`previousAnchors` + the previous scan volume, so walking up to an
+  old anchor never qualifies). Two dead ends, do not revisit either: claiming inside the packet
+  handler from the client's placement prediction needs the block to exist client-side at the instant
+  the packet leaves and did NOT work on at least one server; vouching for an appeared block with "a
+  respawn anchor is in hand" claims every anchor an OPPONENT places in reach (reported in game). The
+  older scan-volume-freshness heuristic is dead too. Details that matter: one click arms two
+  candidate cells (against-face and clicked) and confirming either retires the sibling; a click on
+  an existing anchor while NOT sneaking arms nothing (vanilla takes that click for charge/detonate);
+  an empty hand only counts via `heldAnchorAtTickHead`, the last anchor of a stack. The scan must
+  keep running on paused ticks (each scan is the next one's baseline). `AnyDimension` overrules the
+  server-supplied `RESPAWN_ANCHOR_WORKS` stand-down — first thing to try when the module is silent
+  on one server only. Every rejection/pause names its gate in `Debug`, and the two ownership
+  outcomes print unthrottled (`debugEvent`) — keep that when adding gates.
 - A port is NOT done when it merely compiles. Checklist:
   1. Read the ORIGINAL source fully; port semantics, not shape. Event mapping:
      echo `EventStartAttack.Pre` (pre-handleKeybinds click) -> raw GLFW press
