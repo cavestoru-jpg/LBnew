@@ -211,6 +211,28 @@ object FontManager {
         }
     }
 
+    /**
+     * Ensures the SF Pro faces bundled at /resources/liquidbounce/fonts/SFPro*.otf are loaded into [fontFaces].
+     *
+     * They MUST be queued before [createGlyphManager], like [loadInterFamily]: `availableFonts` is a snapshot taken
+     * when the manager is built, and [net.ccbluex.liquidbounce.render.engine.font.FontGlyphPageManager.getFont]
+     * serves a face registered afterwards with another face's glyphs - the text would silently render in the wrong
+     * typeface. Used by the TestCrystalAura damage overlay.
+     */
+    suspend fun loadSfProFamily() {
+        val files = listOf("SFProRounded-Bold.otf", "SFProDisplay-Medium.otf")
+        for (file in files) {
+            val resourcePath = "/resources/liquidbounce/fonts/$file"
+            runCatching {
+                val stream = javaClass.getResourceAsStream(resourcePath)
+                    ?: error("Resource not found: $resourcePath")
+                stream.use { queueFontFromStream(it, NATIVE_HUD_FONT_SIZE) }
+            }.onFailure { e ->
+                logger.warn("Failed to load $file from resources.", e)
+            }
+        }
+    }
+
     private suspend fun systemFont(name: String): FontFace {
         val fontFace = FontFace(name, DEFAULT_FONT_SIZE)
 
