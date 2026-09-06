@@ -137,6 +137,38 @@ CLAIM to be verified, not a result.
   `CrystalTickGuard` and `ModuleAutoBasePlace` (separate module that rides
   on the aura's own calc). The in-package KDocs carry the Grim reasoning —
   read them before touching anything here.
+- `combat/testcrystalaura/` — **TestCrystalAura**, an ORIGINAL crystal aura written from
+  scratch (2026-09-06, user's request "с 0"); it deliberately shares no code and no design
+  with `combat/crystal/` or `combat/crystalaura/`. Scope set by the user: maximum speed,
+  the ONLY throttles are `Place.Delay` / `Break.Delay` (ms, default 0 = act every tick that
+  passes the damage checks), Grim is explicitly out of scope, the single hard anticheat rule
+  is "no packet-order violations". Layout: `calc/` = the vanilla-exact damage model
+  (`ClipCore` replicates `BlockGetter.traverseBlocks`, `Exposure` replicates
+  `ServerExplosion.getSeenPercent`, `VictimPipeline` replicates
+  `Player.hurtServer`→`actuallyHurt`, `EnchantProtection` re-implements the server-only
+  `EnchantmentHelper.getDamageProtection`), `world/WorldView` = per-tick snapshot,
+  `scan/`+`base/` = branch-and-bound position search, `aim/` = a vanilla `LocalPlayer.pick`
+  replica plus the module's own smoother, `exec/` = tick planner + executor, `state/` = the
+  crystal ledger. Unit tests under `src/test/.../testcrystalaura/` check the raycast and the
+  exposure grid against vanilla's OWN code as the oracle (`FakeBlockGetter` runs the real
+  `BlockGetter.clip`).
+  Invariants, do NOT regress: PLAN runs on `RotationUpdateEvent` (tick head, so a rotation
+  requested there rides out in the SAME tick's move packet) and EXECUTE on `InputHandleEvent`
+  (vanilla's click position); every action is re-verified against `RotationManager.serverRotation`
+  immediately before the packet, never against the rotation planned this tick; at most one
+  attack and one use per tick, attack first; the slot switch is filed in PLAN so vanilla's
+  `gameMode.tick()` emits the single `SetCarriedItem` at its own position; the module stands
+  down for a tick when the PLAYER's own use/dig packet already went out (our clicks land after
+  vanilla's inside `handleKeybinds`, so appending an attack there would be an order vanilla
+  never produces); PLAN skips entirely while a screen is open (EXECUTE cannot run then);
+  state is reset by a `ClientLevel` identity check at the head of PLAN, because
+  `WorldChangeEvent` is `running`-gated and never reaches a module on disconnect/reconnect.
+  Known model limits (documented in the KDocs, not bugs to "fix"): a remote victim's
+  Resistance amplifier is NEVER synced to a client — hence the `AssumeResistance` setting;
+  absorption is unavailable for non-player mobs; `lastHurt` is the ledger's own estimate.
+  `Break.IdPredict` (default OFF) attacks a predicted entity id and can, in principle, earn a
+  `invalid_entity_attacked` kick — that is why it is opt-in and limited to the tick right
+  after the placement.
 - `combat/autocity/ModuleAutoCity.kt` — mio's "AutoMine"/Combatmine: picks
   WHICH block near the enemy to break (un-trap > burrow > surround > head >
   feet > ender chest) and feeds a packet-mining engine (SpeedMine default,
