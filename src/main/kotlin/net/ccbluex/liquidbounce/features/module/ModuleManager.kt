@@ -42,6 +42,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoWeb
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoClicker
 import net.ccbluex.liquidbounce.features.module.modules.combat.autocity.ModuleAutoCity
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystal.ModuleAutoBasePlace
+import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.ModuleTestCrystalAura
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystal.ModuleAutoCrystal
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoLeave
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoRod
@@ -560,6 +561,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             { ModuleAutoClicker },
             { ModuleAutoCrystal },
             { ModuleAutoBasePlace },
+            { ModuleTestCrystalAura },
             { ModuleAutoCity },
             { ModuleAutoTotem },
             { AutoMobHeal },
