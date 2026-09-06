@@ -87,7 +87,19 @@ object BrowserBackendManager : EventListener {
         RenderSystem.assertOnRenderThread()
 
         val browserBackend = backend ?: return
-        browserBackend.start()
+
+        // The browser is optional - the native ClickGUI and HUD do not need it - but its natives are the most
+        // fragile part of startup: JCEF loads unsigned DLLs, which Windows Smart App Control / WDAC and antivirus
+        // software block outright (`UnsatisfiedLinkError: ... An Application Control policy has blocked this file`).
+        // This runs inside a resource-reload task, so letting a Throwable out of here aborts the whole launch and
+        // the game exits before reaching the main menu. Degrade to "no browser" instead and keep the client usable.
+        val started = runCatching { browserBackend.start() }
+        started.onFailure { error ->
+            logger.error("Failed to initialize the browser; continuing without it.", error)
+            isBrowserDisabled = true
+            backend = null
+            return
+        }
 
         if (isBrowserAccelerationDisabled) {
             logger.warn("Environment variable 'LB_BROWSER_DISABLE_ACCELERATION' is set to 'true'.")
