@@ -54,6 +54,8 @@ import net.minecraft.client.gui.screens.inventory.ContainerScreen
 import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket
 import net.minecraft.network.protocol.game.ServerboundUseItemPacket
+import net.minecraft.util.Mth
+import net.minecraft.world.entity.Relative
 import net.minecraft.world.entity.Entity
 
 /**
@@ -342,7 +344,22 @@ object RotationManager : EventListener {
                 // We trust that we have sent a normalized rotation, if not, ... why?
                 Rotation(packet.yRot, packet.xRot, isNormalized = true)
             }
-            is ClientboundPlayerPositionPacket -> Rotation(packet.change.yRot, packet.change.xRot, isNormalized = true)
+            is ClientboundPlayerPositionPacket -> {
+                // The rotation fields of the packet are DELTAS whenever the matching Relative flag is set - vanilla
+                // adds the previous rotation back in PositionMoveRotation.calculateAbsolute (yRot/xRot at
+                // PositionMoveRotation.java:44-48, pitch clamped to +-90). Reading them as absolute made a routine
+                // relative setback (change = 0, relatives = {Y_ROT, X_ROT}) report a server rotation of (0, 0), which
+                // no later packet corrects because the client's own rotation never changed.
+                val relatives = packet.relatives
+                val baseYaw = if (Relative.Y_ROT in relatives) actualServerRotation.yaw else 0f
+                val basePitch = if (Relative.X_ROT in relatives) actualServerRotation.pitch else 0f
+
+                Rotation(
+                    baseYaw + packet.change.yRot,
+                    Mth.clamp(basePitch + packet.change.xRot, -90f, 90f),
+                    isNormalized = true
+                )
+            }
             is ServerboundUseItemPacket -> Rotation(packet.yRot, packet.xRot, isNormalized = true)
             else -> return@handler
         }
