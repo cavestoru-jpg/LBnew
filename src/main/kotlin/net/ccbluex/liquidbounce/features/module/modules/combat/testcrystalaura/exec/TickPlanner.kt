@@ -84,6 +84,14 @@ class TickPlan(
     val executableNow: Boolean
         get() = attackNow || useNow
 
+    /**
+     * The same plan with a different rotation request: used when a base is dropped for this tick in favour of a
+     * placement that already hits, but the aim for that base is still worth starting now (`TickPlanner.resolve`).
+     */
+    fun withLook(look: LookPoint?): TickPlan = TickPlan(
+        attack, phantomAttack, place, base, attackNow, useNow, look, slot, hand, placeHit
+    )
+
     val hasAttack: Boolean
         get() = attack != null || phantomAttack != null
 
@@ -218,29 +226,96 @@ class TickPlanner(
         val hasAttack = attack != null || phantom != null
         val useAllowed = canUse && (place.sameTick || !hasAttack)
         val plannedBase = basePlan?.takeIf { useAllowed && usable(obsidianSlot) }
-        val plannedPlace = placeBest?.takeIf { useAllowed && plannedBase == null && usable(crystalSlot) }
-        val slot = when {
-            plannedBase != null -> obsidianSlot
-            plannedPlace != null -> crystalSlot
-            else -> null
+        val plannedPlace = placeBest?.takeIf {
+            useAllowed && usable(crystalSlot) && !wastedByOwnBlast(view, ledger, it, attack?.crystal, phantom)
         }
-        return resolve(view, wire, Draft(attack, phantom, plannedPlace, plannedBase, slot), rayIgnore)
+        val slot = if (plannedBase != null) obsidianSlot else crystalSlot?.takeIf { plannedPlace != null }
+        val draft = Draft(attack, phantom, plannedPlace, plannedBase, slot)
+        return resolve(view, wire, draft, rayIgnore, crystalSlot)
     }
 
-    /** The decision table of the class KDoc. Recurses at most once (with the attack dropped). */
-    private fun resolve(view: WorldView, wire: Rotation, draft: Draft, rayIgnore: (Entity) -> Boolean): TickPlan {
+    /**
+     * The decision table of the class KDoc. Recurses at most twice: once with the attack dropped (no reachable aim
+     * for it), once with the base dropped.
+     *
+     * ### Why the base falls back to the direct placement
+     * A base wins the tick's single use by the MinGain rule, but it only pays off once it is actually clicked. When
+     * its click face cannot be aimed at right now, keeping it would spend the tick on nothing while a crystal
+     * placement that the current wire rotation already hits was ready - and with a base that stays unaimable (no
+     * reachable face at all) the crystal cycle would starve for good. So the base is dropped for this tick, the
+     * placement runs, and the base is re-proposed next tick with the rotation already on its way (the rotation
+     * requested in PLAN lands in this tick's move packet, i.e. AFTER the clicks - `Minecraft.java:1865, 1876`).
+     */
+    private fun resolve(
+        view: WorldView,
+        wire: Rotation,
+        draft: Draft,
+        rayIgnore: (Entity) -> Boolean,
+        crystalSlot: HotbarItemSlot?,
+    ): TickPlan {
         val eye = view.eye
         if (draft.hasAttack && !attackHits(eye, wire, draft, rayIgnore)) {
             val look = attackLook(eye, wire, draft, rayIgnore)
-                ?: return resolve(view, wire, draft.withoutAttack(), rayIgnore)
+                ?: return resolve(view, wire, draft.withoutAttack(), rayIgnore, crystalSlot)
             return plan(draft, attackNow = false, useNow = false, look = look, placeHit = null)
         }
 
         val useHit = useHit(eye, wire, draft, rayIgnore)
+        if (useHit == null && draft.base != null && draft.place != null && crystalSlot != null) {
+            val baseLook = useLook(eye, wire, draft, rayIgnore)
+            val fallback = resolve(view, wire, draft.withoutBase(crystalSlot), rayIgnore, crystalSlot)
+            if (fallback.useNow) {
+                return fallback.withLook(baseLook)
+            }
+        }
+
         val useNow = draft.hasUse && useHit != null
         val look = if (draft.hasUse && !useNow) useLook(eye, wire, draft, rayIgnore) else null
         return plan(draft, attackNow = draft.hasAttack, useNow = useNow, look = look, placeHit = useHit)
     }
+
+    /**
+     * True when a crystal placed at [candidate] would be thrown away by one of ours that is still waiting to be
+     * detonated.
+     *
+     * An explosion removes every crystal within the blast WITHOUT detonating it: `EndCrystal.hurtServer` only runs
+     * `level.explode` when the damage source is not `IS_EXPLOSION` (`EndCrystal.java:88-99`), and `ServerExplosion`
+     * hurts every entity inside `dist <= 1.0` (`ServerExplosion.java:181-190`). So while one of our crystals is in
+     * flight or standing unbroken, every further crystal placed inside its blast is simply lost - the aura would
+     * stack two or three crystals per detonation and pay for all of them.
+     *
+     * Not counted, because they are gone before the placement is handled (the attack packet precedes the use packet
+     * inside one tick): the crystal [detonating] this tick, the [phantom]'s pending placement, and anything the
+     * ledger already marks attacked or chain-removed. Own crystals out of [BreakSettings.range] are not counted
+     * either - we cannot detonate them, so waiting on them would stall the aura instead of protecting it.
+     */
+    private fun wastedByOwnBlast(
+        view: WorldView,
+        ledger: CrystalLedger,
+        candidate: PlaceCandidate,
+        detonating: EndCrystal?,
+        phantom: PhantomAttack?,
+    ): Boolean {
+        val pending = ledger.pendingPlacement()
+        if (pending != null && phantom == null &&
+            inBlast(ExplosionMath.crystalCenter(pending.above.below()), candidate.center)
+        ) {
+            return true
+        }
+
+        val reachSq = breakRange * breakRange
+        return view.crystals.any { crystal ->
+            crystal !== detonating &&
+                ledger.isOwn(crystal.id) &&
+                !ledger.isAttacked(crystal.id) &&
+                !ledger.isExpectedRemoved(crystal.id) &&
+                crystal.boundingBox.distanceToSqr(view.eye) < reachSq &&
+                inBlast(crystal.position(), candidate.center)
+        }
+    }
+
+    /** Both points inside one explosion radius, using the vanilla feet-distance cut-off. */
+    private fun inBlast(a: Vec3, b: Vec3): Boolean = ExplosionMath.distanceFraction(a, b) <= 1.0
 
     /**
      * IdPredict phantom for the newest pending placement, or null when disabled, nothing is pending, no id was
@@ -404,4 +479,7 @@ private class Draft(
         get() = place != null || base != null
 
     fun withoutAttack(): Draft = Draft(null, null, place, base, slot)
+
+    /** The same tick with the base dropped, so the direct placement it was shadowing can run instead. */
+    fun withoutBase(slot: HotbarItemSlot?): Draft = Draft(attack, phantom, place, null, slot)
 }

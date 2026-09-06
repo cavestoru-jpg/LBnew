@@ -38,6 +38,7 @@ import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
 import net.minecraft.util.Mth
 import net.minecraft.world.entity.Entity
+import net.minecraft.world.entity.boss.enderdragon.EndCrystal
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.Items
 import net.minecraft.world.level.block.Blocks
@@ -268,7 +269,7 @@ class BasePlaceSearch(
      * the `isPassengerOfSameVehicle` term is void for a null source) `&& Shapes.joinIsNotEmpty(shape,
      * Shapes.create(entity.getBoundingBox()), BooleanOp.AND)` (`Shapes.java:88-90, 156-176`; `BooleanOp.java:12`).
      * Deviation: entities satisfying [ignore] are treated as absent, like [WorldView.isColumnFree] does (crystals we
-     * attacked are gone on the server).
+     * attacked are gone on the server) - with one exception, see [obstructs].
      */
     private fun isUnobstructed(block: BlockPos): Boolean {
         val shape = OBSIDIAN_STATE.getCollisionShape(world, block, placementContext)
@@ -280,8 +281,17 @@ class BasePlaceSearch(
         return true
     }
 
+    /**
+     * An end crystal ALWAYS blocks the obsidian, even one this tick is about to detonate ([ignore] would otherwise
+     * hide it, `EndCrystal.blocksBuilding = true`, `EndCrystal.java:32`). Server-side such a placement does succeed -
+     * the attack precedes the use and the explosion runs first - but the obsidian would land in the very cell the
+     * crystal stood in, i.e. directly on top of the block the aura is cycling on. `WorldView.isPlaceable` needs the
+     * block above the obsidian to be AIR, so that turns a working spot into a dead one and walks the base upwards a
+     * block per crystal. Everything else follows the caller's filter.
+     */
     private fun obstructs(entity: Entity, shape: VoxelShape): Boolean {
-        if (entity.isRemoved || !entity.blocksBuilding || ignore(entity)) return false
+        if (entity.isRemoved || !entity.blocksBuilding) return false
+        if (entity !is EndCrystal && ignore(entity)) return false
         return Shapes.joinIsNotEmpty(shape, Shapes.create(entity.boundingBox), BooleanOp.AND)
     }
 
