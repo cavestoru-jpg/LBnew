@@ -53,8 +53,6 @@ import net.ccbluex.liquidbounce.render.FontFace
 import net.ccbluex.liquidbounce.render.FontManager
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.client.Chronometer
-import net.ccbluex.liquidbounce.utils.client.notification
-import net.ccbluex.liquidbounce.event.events.NotificationEvent
 import net.ccbluex.liquidbounce.utils.client.FloatValueProvider
 import net.ccbluex.liquidbounce.utils.client.SilentHotbar
 import net.ccbluex.liquidbounce.utils.combat.TargetPriority
@@ -282,23 +280,7 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
 
     override fun onEnabled() {
         resetState()
-        warnAboutSameTick()
         super.onEnabled()
-    }
-
-    /**
-     * `SameTick` is the module's one deliberate multi-action and it trips `MultiActionsF` / `PacketOrderJ` by
-     * construction (see its KDoc). Because module settings are PERSISTED, flipping the code default does not reach a
-     * config that already stores `true`, so the state is announced on every enable instead of silently flagging.
-     */
-    private fun warnAboutSameTick() {
-        if (!place.sameTick) return
-
-        notification(
-            "TestCrystalAura",
-            "SameTick is on: attack + place land in one tick (MultiActionsF / PacketOrderJ)",
-            NotificationEvent.Severity.ERROR
-        )
     }
 
     override fun onDisabled() {
