@@ -18,25 +18,20 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.render
 
+import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.calc.ExplosionMath
 import net.ccbluex.liquidbounce.event.events.OverlayRenderEvent
 import net.ccbluex.liquidbounce.event.events.WorldRenderEvent
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.ModuleTestCrystalAura
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.RenderSettings
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.calc.VictimState
-import net.ccbluex.liquidbounce.render.ClientRenderPipelines
 import net.ccbluex.liquidbounce.render.FULL_BOX
 import net.ccbluex.liquidbounce.render.WorldRenderEnvironment
-import net.ccbluex.liquidbounce.render.drawBox
-import net.ccbluex.liquidbounce.render.drawCircleOutline
-import net.ccbluex.liquidbounce.render.drawCustomMesh
-import net.ccbluex.liquidbounce.render.drawGradientSides
 import net.ccbluex.liquidbounce.render.engine.font.FontRenderer
 import net.ccbluex.liquidbounce.render.engine.font.system.SystemFont
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.engine.type.Vec3f
 import net.ccbluex.liquidbounce.render.gui.systemdlc.SystemDraw
 import net.ccbluex.liquidbounce.render.renderEnvironmentForWorld
-import net.ccbluex.liquidbounce.render.withPositionRelativeToCamera
 import net.ccbluex.liquidbounce.utils.render.WorldToScreen
 import net.minecraft.client.gui.GuiGraphicsExtractor
 import net.minecraft.core.BlockPos
@@ -74,9 +69,10 @@ class AuraVisuals(
 
 /**
  * World overlay of TestCrystalAura's current plan ("Detonation"): the block the next crystal will be placed on with
- * a fading beam over its column, the block an obsidian base will be placed at, the hitbox of the crystal that will
+ * the block an obsidian base will be placed at, the hitbox of the crystal that will
  * be attacked, the target's kill-zone ring ([AuraTargetRenderer]), the expanding shockwave of every attack we
- * actually sent, and the damage figures over the placement.
+ * actually sent, the forge burning where those attacks pile up ([AuraForge]), and the damage figures over the
+ * placement.
  *
  * Pure rendering, mirrors no vanilla logic. Block boxes follow the ModuleAirPlace idiom
  * (`ModuleAirPlace.kt:139-147`); the world-space attack box is anchored at its min corner so the vertex
@@ -86,11 +82,11 @@ class AuraVisuals(
  * ### Animation
  * Nothing in here pops. [render] first pushes this frame's snapshot into the tweens of [AuraAnim] ([update]) and
  * then draws whatever they currently show, so every element survives the snapshot going `null`: the boxes glide
- * from the old block to the new one instead of teleporting, the beam grows and retracts, the damage figures roll
+ * from the old block to the new one instead of teleporting, the damage figures roll
  * towards their new value, and everything fades rather than blinking. `RenderSettings.animationSpeed` is copied
  * into `AuraAnim.speed` once per frame and scales all of it.
  */
-@Suppress("TooManyFunctions")
+@Suppress("TooManyFunctions", "LargeClass")
 object AuraRenderer {
 
     /**
@@ -108,9 +104,6 @@ object AuraRenderer {
     private val placeBox = GlidingBlock()
     private val baseBox = GlidingBlock()
 
-    /** Beam height factor: grows past 1 and settles ([AuraEase.OUT_BACK]) when a placement is picked. */
-    private val beam = AuraAnim(BEAM_MS, 0f, AuraEase.OUT_BACK)
-
     /** The two damage figures as rolling counters, so the numbers ease to their new value instead of jumping. */
     private val damageAnim = AuraAnim(TEXT_ROLL_MS, 0f, AuraEase.OUT_CUBIC)
     private val selfDamageAnim = AuraAnim(TEXT_ROLL_MS, 0f, AuraEase.OUT_CUBIC)
@@ -124,6 +117,15 @@ object AuraRenderer {
     /** Resolved SF Pro renderer, cached because `FontFace.renderer` is a lazy that needs the glyph manager. */
     private var cachedRenderer: FontRenderer? = null
 
+    /**
+     * Endpoints of the orbit's vertical ticks, refilled in place every frame and handed to [drawSoftSegments] as
+     * one mesh - the crown must not allocate, it is rebuilt for every live ripple of every frame.
+     */
+    private val orbitSegments = FloatArray(ORBIT_POINTS * ORBIT_STRIDE)
+
+    /** Lifetime of one refraction dome; longer than the drawn ripple, which is a much smaller effect. */
+    private const val DOME_MS = 520L
+
     /** Starts one ripple at [center]; called by the module when an attack packet really went out. */
     fun recordShockwave(center: Vec3) {
         val now = System.currentTimeMillis()
@@ -131,6 +133,14 @@ object AuraRenderer {
         shockwaveStarts[shockwaveCursor] = now
         shockwaveCursor = (shockwaveCursor + 1) % SHOCKWAVE_RING
         lastAttackAt = now
+
+        // The same detonation also drives the screen-space dome. Its radius is the crystal's real blast radius,
+        // so the refraction covers exactly the volume the explosion damaged (`ExplosionMath.DOUBLE_RADIUS`).
+        AuraBlastDome.add(center, ExplosionMath.DOUBLE_RADIUS, DOME_MS)
+
+        // And the same detonation heats the forge at that block: one hit is a flicker, a sustained cycle pins the
+        // site at full heat (`render/AuraForge.kt`, `record`).
+        AuraForge.record(center)
     }
 
     /** Drops every live shockwave and every animation; called from the module's own reset. */
@@ -140,31 +150,114 @@ object AuraRenderer {
         lastAttackAt = 0L
         placeBox.reset()
         baseBox.reset()
-        beam.snap(0f)
         damageAnim.snap(0f)
         selfDamageAnim.snap(0f)
         textPop.snap(1f)
         textColor.snap(Color4b.WHITE)
         AuraTargetRenderer.reset()
+        AuraGlow.release()
+        AuraForge.release()
+        AuraBlastDome.release()
     }
 
-    /** Draws the planned boxes, the beam, the target ring and the live shockwaves. */
+    /**
+     * Draws the planned boxes, the target ring, the forge and the live shockwaves, then the two
+     * screen-space layers.
+     *
+     * The geometry is emitted TWICE when [RenderSettings.glow] is on: once straight onto the world target, and
+     * once into [AuraGlow]'s offscreen target, which blurs it and composites a soft halo underneath. Passing the
+     * same lambda to both is what keeps the halo registered with the shape - it is the Halo ESP's arrangement
+     * (`EspHaloMode.kt`), and the reason that mode is the one thing in the client that does not read as a decal.
+     *
+     * The two passes differ in exactly ONE number. `AuraGlow` builds its halo out of the colours it is handed, so
+     * a fill at the module's default alpha of 40/255, scaled down again by the Fresnel term, hands the blur a
+     * nearly black source and the halo has nothing to work with - which is why the glow could not be seen in game
+     * whatever `GlowStrength` was set to. The glow pass therefore uses a style whose
+     * [SoftStyle.alphaGain] is [RenderSettings.glowGain]; the world pass keeps `1` and draws at exactly the alpha
+     * the user chose. Hence the lambda takes the style rather than closing over it.
+     *
+     * [AuraBlastDome] and [AuraForge]'s plume run last and independently of any geometry: they displace the
+     * finished scene, so they have nothing to draw into the world pass.
+     */
     fun render(event: WorldRenderEvent, visuals: AuraVisuals?, settings: RenderSettings) {
         AuraAnim.speed = settings.animationSpeed
         val now = System.currentTimeMillis()
         update(visuals, settings, now)
 
+        val forge = forgeSettings(settings)
         val shockwaves = settings.shockwave && hasLiveShockwave(now)
-        if (!shockwaves && !hasPlanResidual() && !AuraTargetRenderer.hasResidual()) return
+        val forgeLit = forge.core && AuraForge.peakHeat(now) > 0f
+        val hasGeometry = shockwaves || forgeLit || hasPlanResidual() || AuraTargetRenderer.hasResidual()
 
-        renderEnvironmentForWorld(event.matrixStack) {
-            drawPlan(visuals, settings, now)
-            AuraTargetRenderer.draw(this, settings, event.partialTicks, now)
-            if (shockwaves) {
-                drawShockwaves(settings, now)
+        if (hasGeometry) {
+            val geometry: WorldRenderEnvironment.(SoftStyle) -> Unit = { style ->
+                drawPlan(visuals, settings, style, now)
+                AuraTargetRenderer.draw(this, settings, style, event.partialTicks, now)
+                AuraForge.draw(this, forge, style, now)
+                if (shockwaves) {
+                    drawShockwaves(settings, style, now)
+                }
+            }
+
+            val worldStyle = softStyle(settings, 1f)
+            renderEnvironmentForWorld(event.matrixStack) { geometry(worldStyle) }
+
+            if (settings.glow) {
+                val glowStyle = softStyle(settings, settings.glowGain)
+                AuraGlow.render(event, glowSettings(settings), hasGeometry = true) { geometry(glowStyle) }
             }
         }
+
+        if (settings.dome) {
+            AuraBlastDome.render(event, domeSettings(settings))
+        }
+        AuraForge.render(event, forge, now)
     }
+
+    /** The frame's glow parameters, read once so the halo cannot disagree with the geometry it wraps. */
+    private fun glowSettings(settings: RenderSettings) = GlowSettings(
+        radius = settings.glowRadius,
+        strength = settings.glowStrength,
+        falloff = settings.glowFalloff,
+        alpha = settings.glowAlpha,
+    )
+
+    /** The frame's refraction parameters for [AuraBlastDome]. */
+    private fun domeSettings(settings: RenderSettings) = DomeSettings(
+        strength = settings.domeStrength,
+        amplitude = settings.domeAmplitude,
+        ripples = settings.domeRipples,
+    )
+
+    /**
+     * The frame's forge parameters. `Forge` off takes the plume with it: the plume is the air over a pool that
+     * is not being drawn, and half the effect on its own reads as a bug rather than as a setting.
+     */
+    private fun forgeSettings(settings: RenderSettings) = ForgeSettings(
+        core = settings.forge,
+        haze = settings.forge && settings.forgeHaze,
+        strength = settings.forgeStrength,
+        radius = settings.forgeRadius,
+        cold = settings.forgeCold,
+        hot = settings.forgeHot,
+    )
+
+    /**
+     * The frame's [SoftStyle] at a given [alphaGain], built once per pass and threaded through every draw below,
+     * so the settings are read exactly once per frame and every element of the overlay is guaranteed to use the
+     * same look. Only the gain ever differs between the world pass and the glow pass - see [render].
+     */
+    private fun softStyle(settings: RenderSettings, alphaGain: Float) = SoftStyle(
+        enabled = settings.soft,
+        outlineWidth = settings.outlineWidth,
+        feather = settings.feather,
+        fresnelPower = settings.fresnel,
+        faceMin = settings.faceMin,
+        gradientTop = settings.gradient,
+        fadeStart = settings.fadeStart,
+        fadeEnd = settings.fadeEnd,
+        alphaGain = alphaGain,
+    )
 
     /**
      * Pushes this frame's snapshot into every tween; draws nothing. Called unconditionally from [render], so an
@@ -177,7 +270,6 @@ object AuraRenderer {
             textPop.target = 1f
         }
         baseBox.retarget(visuals?.basePos)
-        beam.target = if (visuals?.placePos != null && settings.beam) 1f else 0f
 
         if (visuals != null) {
             damageAnim.target = visuals.bestDamage
@@ -187,9 +279,8 @@ object AuraRenderer {
         AuraTargetRenderer.update(visuals, settings, nowMs)
     }
 
-    /** True while a box or the beam is still visible after the plan is gone. */
-    private fun hasPlanResidual(): Boolean =
-        placeBox.visible || baseBox.visible || beam.value > 0f
+    /** True while a box is still visible after the plan is gone. */
+    private fun hasPlanResidual(): Boolean = placeBox.visible || baseBox.visible
 
     /**
      * Damage figures over the planned placement: the effective damage to the target, coloured by profit, then the
@@ -219,63 +310,58 @@ object AuraRenderer {
         drawText(ctx, selfText, pen, top, size, SELF_TEXT_COLOR.fade(alpha))
     }
 
-    /** Placement / base / attack boxes and the placement beam, each behind its own toggle. */
-    private fun WorldRenderEnvironment.drawPlan(visuals: AuraVisuals?, settings: RenderSettings, nowMs: Long) {
+    /** Placement / base / attack boxes, behind the `Box` toggle. */
+    private fun WorldRenderEnvironment.drawPlan(
+        visuals: AuraVisuals?,
+        settings: RenderSettings,
+        style: SoftStyle,
+        nowMs: Long,
+    ) {
         if (settings.box) {
             val fill = settings.fillColor
-            drawGlidingBlock(placeBox, fill, settings.outlineColor)
-            drawGlidingBlock(baseBox, fill.alpha(fill.a / 2), settings.outlineColor)
-            visuals?.attackBox?.let { drawWorldBox(it, attackOutline(settings, nowMs)) }
-        }
-        if (settings.beam) {
-            drawBeam(settings.fillColor)
+            drawGlidingBlock(placeBox, fill, settings.outlineColor, style)
+            drawGlidingBlock(baseBox, fill.alpha(fill.a / 2), settings.outlineColor, style)
+            visuals?.attackBox?.let { drawWorldBox(it, attackOutline(settings, nowMs), style) }
         }
     }
 
     /**
      * One gliding full block: the drawn corner is the tween between the block we came from and the block we are
      * going to, the outline follows the fade, and the face alpha blooms once on arrival ([GlidingBlock.fillBoost]).
+     *
+     * Through [drawSoftBox], so the six faces are Fresnel-weighted and vertically graded and the 12 edges are
+     * feathered ribbons instead of one-pixel wires (`render/SoftGeometry.kt`, `drawSoftBox`).
      */
-    private fun WorldRenderEnvironment.drawGlidingBlock(block: GlidingBlock, fill: Color4b, outline: Color4b) {
+    private fun WorldRenderEnvironment.drawGlidingBlock(
+        block: GlidingBlock,
+        fill: Color4b,
+        outline: Color4b,
+        style: SoftStyle,
+    ) {
         val alpha = block.alpha.value
         if (alpha <= 0f) return
         // `Color4b.fade` can only DIM, and the arrival bloom has to be able to push the face past its configured
         // alpha, so the face channel is computed directly (`render/engine/type/Color4b.kt:170-176`).
         val face = (fill.a * alpha * block.fillBoost).toInt().coerceIn(0, MAX_CHANNEL)
-        withPositionRelativeToCamera(block.corner()) {
-            drawBox(
-                FULL_BOX,
-                faceColor = fill.with(a = face),
-                outlineColor = outline.fade(alpha.coerceIn(0f, 1f)),
-            )
-        }
+        drawSoftBox(
+            origin = block.corner(),
+            box = FULL_BOX,
+            fill = fill.with(a = face),
+            outline = outline.fade(alpha.coerceIn(0f, 1f)),
+            style = style,
+        )
     }
 
     /** Outline of a world-space [box], translated so its min corner is the local origin. */
-    private fun WorldRenderEnvironment.drawWorldBox(box: AABB, outline: Color4b) {
+    private fun WorldRenderEnvironment.drawWorldBox(box: AABB, outline: Color4b, style: SoftStyle) {
         val origin = Vec3(box.minX, box.minY, box.minZ)
-        withPositionRelativeToCamera(origin) {
-            drawBox(box.move(-origin.x, -origin.y, -origin.z), faceColor = null, outlineColor = outline)
-        }
-    }
-
-    /**
-     * A thin column fading out over the block the crystal will occupy ([BlockPos.above] of the clicked obsidian,
-     * `EndCrystalItem.useOn`, see `ExplosionMath.crystalCenter`), so the placement is findable from a distance. Its
-     * height grows out of the ground with an overshoot and retracts when the placement is released, and it rides
-     * the marker's glide.
-     */
-    private fun WorldRenderEnvironment.drawBeam(fill: Color4b) {
-        val height = BEAM_HEIGHT * beam.value
-        if (height <= 0.0) return
-        withPositionRelativeToCamera(placeBox.corner().add(0.0, 1.0, 0.0)) {
-            drawGradientSides(
-                height = height,
-                baseColor = fill,
-                topColor = fill.with(a = 0),
-                box = BEAM_BOX,
-            )
-        }
+        drawSoftBox(
+            origin = origin,
+            box = box.move(-origin.x, -origin.y, -origin.z),
+            fill = null,
+            outline = outline,
+            style = style,
+        )
     }
 
     /**
@@ -307,7 +393,7 @@ object AuraRenderer {
      * One ripple per live shockwave, plus the optional orbit. Finished slots are released here, so a paused game
      * never keeps a stale ripple.
      */
-    private fun WorldRenderEnvironment.drawShockwaves(settings: RenderSettings, now: Long) {
+    private fun WorldRenderEnvironment.drawShockwaves(settings: RenderSettings, style: SoftStyle, now: Long) {
         val color = settings.shockwaveColor
         for (index in shockwaveCenters.indices) {
             val center = shockwaveCenters[index] ?: continue
@@ -316,11 +402,9 @@ object AuraRenderer {
                 shockwaveCenters[index] = null
                 continue
             }
-            withPositionRelativeToCamera(center) {
-                drawRipple(color, age)
-                if (settings.orbit) {
-                    drawOrbit(color, age)
-                }
+            drawRipple(center, color, age, style)
+            if (settings.orbit) {
+                drawOrbit(center, color, age, style)
             }
         }
     }
@@ -329,17 +413,27 @@ object AuraRenderer {
      * Two concentric rings so the wave reads as having depth: the outer one eases out over the full
      * [SHOCKWAVE_MS] with an `(1 - t)^2` alpha (the original ripple), the inner one snaps out on
      * [AuraEase.OUT_BACK] over the much shorter [SHOCKWAVE_INNER_MS] and is gone before the outer is half-way.
+     *
+     * Both are [drawSoftOutlineRing]s: a world-space band that thins with distance and fades to nothing on both
+     * rims, rather than the constant two-pixel SDF stroke that made a four-block wave read as a wire circle.
      */
-    private fun WorldRenderEnvironment.drawRipple(color: Color4b, age: Float) {
+    private fun WorldRenderEnvironment.drawRipple(center: Vec3, color: Color4b, age: Float, style: SoftStyle) {
         val progress = age / SHOCKWAVE_MS
         val rest = 1f - progress
-        drawCircleOutline(SHOCKWAVE_RADIUS * AuraEase.OUT_CUBIC.ease(progress), color.fade(rest * rest))
+        drawSoftOutlineRing(
+            center,
+            SHOCKWAVE_RADIUS * AuraEase.OUT_CUBIC.ease(progress),
+            color.fade(rest * rest),
+            style,
+        )
 
         val innerProgress = age / SHOCKWAVE_INNER_MS
         if (innerProgress >= 1f) return
-        drawCircleOutline(
+        drawSoftOutlineRing(
+            center,
             SHOCKWAVE_RADIUS * SHOCKWAVE_INNER_SCALE * AuraEase.OUT_BACK.ease(innerProgress),
             color.fade((1f - innerProgress) * SHOCKWAVE_INNER_ALPHA),
+            style,
         )
     }
 
@@ -347,10 +441,11 @@ object AuraRenderer {
      * The competitor client's orbital flourish (`rockstar-client-src/src/main/java/rockstar/client/
      * TargetEspModule.java:186-200`): [ORBIT_POINTS] points every [ORBIT_STEP_DEG] degrees at
      * `(cos, sin)(angle + t * spin) * radius * scale`, each raised by `base + amplitude * |sin(angle)|`, so the ring
-     * looks like a crown that turns and shrinks as the wave decays. Drawn as ONE line mesh - two vertices per point,
-     * no allocation inside the loop.
+     * looks like a crown that turns and shrinks as the wave decays. The ticks go into the reusable
+     * [orbitSegments] buffer and out as ONE feathered-ribbon mesh ([drawSoftSegments]) - no allocation inside the
+     * loop, and no one-pixel wires left in the module.
      */
-    private fun WorldRenderEnvironment.drawOrbit(color: Color4b, age: Float) {
+    private fun WorldRenderEnvironment.drawOrbit(center: Vec3, color: Color4b, age: Float, style: SoftStyle) {
         val progress = age / SHOCKWAVE_MS
         val rest = 1f - progress
         val faded = color.fade(rest * rest * ORBIT_ALPHA)
@@ -358,18 +453,21 @@ object AuraRenderer {
 
         val radius = SHOCKWAVE_RADIUS * (ORBIT_SCALE - ORBIT_SHRINK * progress)
         val spin = progress * ORBIT_SPIN_DEG
-        val argb = faded.argb
-        drawCustomMesh(ClientRenderPipelines.Lines) { pose ->
-            for (step in 0 until ORBIT_POINTS) {
-                val degrees = step * ORBIT_STEP_DEG
-                val theta = (degrees + spin) * DEG_TO_RAD
-                val x = (cos(theta) * radius).toFloat()
-                val z = (sin(theta) * radius).toFloat()
-                val height = ORBIT_BASE_HEIGHT + ORBIT_HEIGHT * abs(sin(degrees * DEG_TO_RAD)).toFloat()
-                addVertex(pose, x, 0f, z).setColor(argb)
-                addVertex(pose, x, height, z).setColor(argb)
-            }
+        for (step in 0 until ORBIT_POINTS) {
+            val degrees = step * ORBIT_STEP_DEG
+            val theta = (degrees + spin) * DEG_TO_RAD
+            val x = (cos(theta) * radius).toFloat()
+            val z = (sin(theta) * radius).toFloat()
+            val height = ORBIT_BASE_HEIGHT + ORBIT_HEIGHT * abs(sin(degrees * DEG_TO_RAD)).toFloat()
+            val base = step * ORBIT_STRIDE
+            orbitSegments[base] = x
+            orbitSegments[base + 1] = 0f
+            orbitSegments[base + 2] = z
+            orbitSegments[base + 3] = x
+            orbitSegments[base + 4] = height
+            orbitSegments[base + 5] = z
         }
+        drawSoftSegments(center, orbitSegments, ORBIT_POINTS, faded, style, ORBIT_WIDTH_SCALE)
     }
 
     /**
@@ -542,14 +640,13 @@ object AuraRenderer {
     private const val ORBIT_HEIGHT = 0.45f
     private const val DEG_TO_RAD = PI / 180.0
 
+    /** Floats per orbit tick in [orbitSegments] (two endpoints), and how wide its ribbon is drawn. */
+    private const val ORBIT_STRIDE = 6
+    private const val ORBIT_WIDTH_SCALE = 0.75f
+
     /** Flash of the attacked crystal's outline: how long, and how far towards white it pulls. */
     private const val ATTACK_FLASH_MS = 180f
     private const val ATTACK_FLASH_MIX = 0.8f
-
-    /** Height of the placement beam and the middle-quarter footprint it is drawn on. */
-    private const val BEAM_HEIGHT = 2.0
-    private const val BEAM_INSET = 0.375
-    private val BEAM_BOX: AABB = FULL_BOX.deflate(BEAM_INSET, 0.0, BEAM_INSET)
 
     /** Damage text: anchored one and a bit blocks over the centre of the placement block. */
     private const val TEXT_HEIGHT = 1.6
@@ -562,7 +659,6 @@ object AuraRenderer {
     private const val GLIDE_MS = 200L
     private const val BLOOM_MS = 260L
     private const val FADE_MS = 180L
-    private const val BEAM_MS = 240L
     private const val TEXT_ROLL_MS = 180L
     private const val TEXT_POP_MS = 200L
     private const val TEXT_COLOR_MS = 220L

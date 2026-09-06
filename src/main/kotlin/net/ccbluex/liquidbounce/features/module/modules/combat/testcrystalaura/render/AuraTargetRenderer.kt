@@ -23,21 +23,15 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.c
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.calc.ExplosionMath
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.calc.VictimPipeline
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.calc.VictimState
-import net.ccbluex.liquidbounce.render.ClientRenderPipelines
 import net.ccbluex.liquidbounce.render.WorldRenderEnvironment
-import net.ccbluex.liquidbounce.render.drawCustomMesh
-import net.ccbluex.liquidbounce.render.drawGradientCircle
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
-import net.ccbluex.liquidbounce.render.withPositionRelativeToCamera
 import net.ccbluex.liquidbounce.utils.entity.interpolateCurrentPosition
 import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.phys.Vec3
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.ceil
-import kotlin.math.cos
 import kotlin.math.min
-import kotlin.math.sin
 
 /**
  * The "Detonation" ground mark: everything this object draws is anchored at the TARGET's feet and encodes state
@@ -266,7 +260,13 @@ object AuraTargetRenderer {
      * last feet we saw. [nowMs] is the wall clock shared with the shockwaves, [partialTicks] the frame's
      * `WorldRenderEvent.partialTicks`.
      */
-    fun draw(env: WorldRenderEnvironment, settings: RenderSettings, partialTicks: Float, nowMs: Long) {
+    fun draw(
+        env: WorldRenderEnvironment,
+        settings: RenderSettings,
+        style: SoftStyle,
+        partialTicks: Float,
+        nowMs: Long,
+    ) {
         val alpha = ringAlpha.value
         val radius = radiusAnim.value
         if (alpha <= 0f || radius <= 0f) return
@@ -274,13 +274,13 @@ object AuraTargetRenderer {
         val feet = target?.interpolateCurrentPosition(partialTicks) ?: lastFeet ?: return
         lastFeet = feet
         val edge = edgeColor.value
-        env.withPositionRelativeToCamera(feet) {
-            if (settings.blastRing) {
-                drawRing(radius, edge, alpha, nowMs)
-            }
-            if (settings.shieldWedge) {
-                drawShieldWedge(radius, settings.shieldColor, alpha, nowMs)
-            }
+        // The soft helpers anchor themselves at `feet`, so the shared `withPositionRelativeToCamera` wrapper is
+        // gone: each of them needs the camera in ITS own local frame to feather towards.
+        if (settings.blastRing) {
+            env.drawRing(feet, radius, edge, alpha, style, nowMs)
+        }
+        if (settings.shieldWedge) {
+            env.drawShieldWedge(feet, radius, settings.shieldColor, alpha, style, nowMs)
         }
     }
 
@@ -301,27 +301,39 @@ object AuraTargetRenderer {
      * The band, cross-faded between the layout we are leaving and the one we are moving to, and brightened towards
      * white while [consumeFlash] decays. Both layouts share the same [spin], so the arcs slide instead of jumping.
      */
-    private fun WorldRenderEnvironment.drawRing(radius: Float, edge: Color4b, alpha: Float, nowMs: Long) {
+    private fun WorldRenderEnvironment.drawRing(
+        feet: Vec3,
+        radius: Float,
+        edge: Color4b,
+        alpha: Float,
+        style: SoftStyle,
+        nowMs: Long,
+    ) {
         val flash = consumeFlash.value
         val hot = if (flash <= 0f) edge else edge.interpolateTo(Color4b.WHITE, (flash * FLASH_MIX).toDouble())
         val boost = 1f + flash * FLASH_ALPHA_GAIN
         val fade = segmentFade.value
 
         if (fade < 1f && previousSegments != segments) {
-            drawRingLayer(radius, hot, previousSegments, alpha * (1f - fade) * boost, nowMs)
+            drawRingLayer(feet, radius, hot, previousSegments, alpha * (1f - fade) * boost, style, nowMs)
         }
-        drawRingLayer(radius, hot, segments, alpha * fade * boost, nowMs)
+        drawRingLayer(feet, radius, hot, segments, alpha * fade * boost, style, nowMs)
     }
 
     /**
      * One arc layout: `segments <= 0` draws a closed gradient band, `1` draws it pulsing (the victim dies to the
      * next crystal), anything else draws that many rotating arcs separated by a small gap.
+     *
+     * All three go through the feathered helpers of `render/SoftGeometry.kt`, so the band no longer ends on a
+     * hard rim at [radius]: the fade zones eat inwards from both edges and the kill-zone radius stays exact.
      */
     private fun WorldRenderEnvironment.drawRingLayer(
+        feet: Vec3,
         radius: Float,
         edge: Color4b,
         count: Int,
         alpha: Float,
+        style: SoftStyle,
         nowMs: Long,
     ) {
         // `Color4b.fade` can only DIM (`render/engine/type/Color4b.kt:170-176`), while the consume flash has to be
@@ -331,12 +343,12 @@ object AuraTargetRenderer {
         val inner = (radius - BAND).coerceAtLeast(0f)
 
         if (count <= 0) {
-            drawGradientCircle(radius, inner, outer, outer.with(a = 0))
+            drawSoftRing(feet, radius, inner, outer, outer.with(a = 0), style)
             return
         }
         if (count == 1) {
             val pulsed = outer.fade(PULSE_BASE + PULSE_AMPLITUDE * pulse(nowMs, PULSE_PERIOD_MS))
-            drawGradientCircle(radius, inner, pulsed, pulsed.with(a = 0))
+            drawSoftRing(feet, radius, inner, pulsed, pulsed.with(a = 0), style)
             return
         }
 
@@ -345,7 +357,7 @@ object AuraTargetRenderer {
         val gap = min(GAP_RAD, step * MAX_GAP_FRACTION)
         for (index in 0 until count) {
             val from = spin + index * step
-            drawArcBand(radius, inner, from, from + step - gap, outer, fade)
+            drawSoftArc(feet, radius, inner, from, from + step - gap, outer, fade, style)
         }
     }
 
@@ -354,54 +366,29 @@ object AuraTargetRenderer {
      * fades in and out with [wedgeAlpha] and breathes on a [WEDGE_BREATHE_MS] sine, so a raised shield reads as a
      * live state rather than a static fill. The angles were captured in [updateWedge].
      */
-    private fun WorldRenderEnvironment.drawShieldWedge(radius: Float, color: Color4b, alpha: Float, nowMs: Long) {
+    private fun WorldRenderEnvironment.drawShieldWedge(
+        feet: Vec3,
+        radius: Float,
+        color: Color4b,
+        alpha: Float,
+        style: SoftStyle,
+        nowMs: Long,
+    ) {
         val breathe = WEDGE_BREATHE_BASE + WEDGE_BREATHE_AMP * pulse(nowMs, WEDGE_BREATHE_MS)
         val faded = color.fade((wedgeAlpha.value * alpha * breathe).coerceIn(0f, 1f))
         val outer = radius - BAND - SHIELD_GAP
         if (faded.isTransparent || outer <= 0f) return
 
-        drawArcBand(
+        drawSoftArc(
+            origin = feet,
             outerRadius = outer,
             innerRadius = (outer - SHIELD_BAND).coerceAtLeast(0f),
             fromRad = wedgeFacing - wedgeHalf,
             toRad = wedgeFacing + wedgeHalf,
             outerColor = faded,
             innerColor = faded.with(a = faded.a / SHIELD_INNER_DIVISOR),
+            style = style,
         )
-    }
-
-    /**
-     * One angular slice of the ring band, as a triangle strip of `outer`/`inner` vertex pairs stepped every
-     * [ARC_STEP_RAD] — the same emission order as the non-quad branch of `drawGradientCircle`
-     * (`RenderShortcuts.kt:475-485`).
-     *
-     * Every strip is its own draw: `VertexFormat.Mode.TRIANGLE_STRIP` has `connectedPrimitives = true`
-     * (`VertexFormat.java:199`), and `WorldRenderEnvironment.start` never batches such a pipeline
-     * (`render/Render3D.kt:256`, `:422-423`), so consecutive arcs cannot be welded into one strip.
-     */
-    private fun WorldRenderEnvironment.drawArcBand(
-        outerRadius: Float,
-        innerRadius: Float,
-        fromRad: Double,
-        toRad: Double,
-        outerColor: Color4b,
-        innerColor: Color4b,
-    ) {
-        val span = toRad - fromRad
-        if (outerRadius <= 0f || span <= 0.0) return
-
-        val steps = ceil(span / ARC_STEP_RAD).toInt().coerceAtLeast(1)
-        val outerArgb = outerColor.argb
-        val innerArgb = innerColor.argb
-        drawCustomMesh(ClientRenderPipelines.triangleStrip(true)) { matrix ->
-            for (index in 0..steps) {
-                val theta = fromRad + span * index / steps
-                val cosine = cos(theta).toFloat()
-                val sine = sin(theta).toFloat()
-                addVertex(matrix, cosine * outerRadius, 0f, sine * outerRadius).setColor(outerArgb)
-                addVertex(matrix, cosine * innerRadius, 0f, sine * innerRadius).setColor(innerArgb)
-            }
-        }
     }
 
     /** Bisection steps of [killZoneRadius]; 16 halvings of 12 blocks resolve the radius to ~0.2 mm. */
@@ -413,9 +400,11 @@ object AuraTargetRenderer {
     /** Upper bound of [segmentCount] — beyond a dozen crystals the arcs stop being countable. */
     private const val MAX_SEGMENTS = 12
 
-    /** Angular resolution of [drawArcBand]: one vertex pair every 2°. */
+    /**
+     * The arcs' angular resolution now lives with the geometry (`render/SoftGeometry.kt`, `arcSteps`), which
+     * scales it with the radius instead of spending a fixed 2° step on a ring of any size.
+     */
     private const val DEG_TO_RAD = PI / 180.0
-    private const val ARC_STEP_RAD = 2.0 * DEG_TO_RAD
     private const val TWO_PI = 2.0 * PI
 
     /** Gap between two kill segments, and its cap as a fraction of one segment's own span. */

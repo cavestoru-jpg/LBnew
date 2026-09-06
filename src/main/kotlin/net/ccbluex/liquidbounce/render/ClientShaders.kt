@@ -173,6 +173,35 @@ sealed class ClientShaders(val type: ShaderType) : ShaderSource {
         @JvmField
         val EspHalo = "esp_halo"("shaders/esphalo/halo.fsh")
 
+        /**
+         * TestCrystalAura soft glow composite: the sharp silhouette (texture0) over its blurred
+         * self (texture1), both produced by `testcrystalaura.render.AuraGlow`.
+         */
+        @JvmField
+        val AuraGlow = "aura_glow"("shaders/testcrystalaura/aura_glow.fsh")
+
+        /**
+         * Plain full-screen copy of the finished world. [AuraBlastDome] refracts the scene into
+         * the target it samples, which one pass cannot do, so it reads this snapshot instead.
+         */
+        @JvmField
+        val AuraSceneCopy = "aura_scene_copy"("shaders/testcrystalaura/scene_copy.fsh")
+
+        /**
+         * TestCrystalAura blast dome: a world-anchored hemisphere that refracts the scene along
+         * the screen-space gradient of its own silhouette field, occluded by the depth buffer.
+         */
+        @JvmField
+        val AuraBlastDome = "aura_blast_dome"("shaders/testcrystalaura/blast_dome.fsh")
+
+        /**
+         * TestCrystalAura forge haze: a world-anchored heat plume over the block the aura spams,
+         * refracting the scene the way hot air does. Driven by
+         * `testcrystalaura.render.AuraForge`.
+         */
+        @JvmField
+        val AuraForgeHaze = "aura_forge_haze"("shaders/testcrystalaura/forge_haze.fsh")
+
         @JvmField
         val BurnGlow = "burn_glow"("shaders/burninghands/burn_glow.fsh")
 

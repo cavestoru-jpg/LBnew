@@ -278,13 +278,18 @@ class BasePlaceSettings(parent: EventListener) : ToggleableValueGroup(parent, "B
  * history of our own attacks and the text is the numbers behind the decision.
  *
  * Every part is animated (`render/AuraAnim.kt`); [animationSpeed] scales all of it at once.
+ *
+ * HOW they are drawn is the second block of settings, from [soft] down: angle-weighted faces, graded fills,
+ * feathered outlines and a distance falloff, all of it plain geometry in `render/SoftGeometry.kt`. Those change
+ * only the look, never which elements exist, and [soft] switches the whole block back to the original flat boxes
+ * and one-pixel outlines.
  */
 class RenderSettings : ValueGroup("Render") {
 
     /** Draw the planned placement, base and attack boxes. */
     val box by boolean("Box", true)
 
-    /** Face colour of the placement box; the base box uses it at half alpha, the beam fades out from it. */
+    /** Face colour of the placement box; the base box uses it at half alpha. */
     val fillColor by color("Fill", Color4b(0, 255, 0, 40))
 
     /** Outline colour of the placement and base boxes. */
@@ -320,10 +325,7 @@ class RenderSettings : ValueGroup("Render") {
     /** Target damage and self damage of the planned placement, drawn over its block. */
     val damageText by boolean("DamageText", true)
 
-    /** Vertical fading column over the block the next crystal will occupy. */
-    val beam by boolean("Beam", true)
-
-    /** Ring colour when one crystal barely scratches the target. */
+        /** Ring colour when one crystal barely scratches the target. */
     val ringCold by color("RingCold", Color4b(80, 170, 255, 170))
 
     /** Ring colour when one crystal nearly empties the target's health and absorption. */
@@ -344,4 +346,134 @@ class RenderSettings : ValueGroup("Render") {
      * running takes effect on that animation too.
      */
     val animationSpeed by float("AnimationSpeed", 1f, 0.25f..3f, "x")
+
+    /**
+     * Draw the whole overlay through the soft geometry path (`render/SoftGeometry.kt`): angle-weighted faces,
+     * graded fills, feathered outlines and a distance falloff.
+     *
+     * Turning it OFF restores the original look exactly - flat one-tone box faces and one-pixel `Lines` outlines
+     * (`render/RenderShortcuts.kt:321-339`) - which is what every setting below stops affecting.
+     */
+    val soft by boolean("Soft", true)
+
+    /**
+     * Thickness of every outline in BLOCKS, not pixels: box edges, and the orbit's ticks at three quarters of it.
+     * A world-space width means a line keeps its weight as you walk towards it instead of staying a hairline.
+     */
+    val outlineWidth by float("OutlineWidth", 0.02f, 0.005f..0.08f)
+
+    /**
+     * How much of a band's half-width is spent fading out, `0..1`. `0` is a solid ribbon that still has a hard
+     * side; `1` is a pure triangular falloff with no solid centre; the default keeps a core with a soft shoulder.
+     * The same number softens the inner and outer rim of the blast ring, the kill arcs and the shield wedge.
+     */
+    val feather by float("Feather", 0.5f, 0f..1f)
+
+    /**
+     * Sharpness of the grazing-angle highlight on box faces. Raising it squeezes the bright rim against the
+     * silhouette, which reads as glassier and thinner; `0` switches the effect off and paints every face flat.
+     */
+    val fresnel by float("Fresnel", 1.4f, 0f..4f)
+
+    /**
+     * How much alpha a face keeps when you look STRAIGHT at it, `0..1`. This is the setting that decides whether
+     * a box looks like a solid volume (low: only the grazing faces glow) or like a sticker (`1`: uniform paint).
+     */
+    val faceMin by float("FaceMin", 0.15f, 0f..1f)
+
+    /**
+     * Alpha at the top edge of a face relative to its bottom edge. Below `1` the fill fades upwards so no face is
+     * one flat tone, `1` is a constant tone, and above `1` the gradient runs the other way and fades downwards.
+     */
+    val gradient by float("Gradient", 0.35f, 0f..2f)
+
+    /** Distance in blocks at which the overlay starts fading, so distant marks stop shouting. */
+    val fadeStart by float("FadeStart", 24f, 0f..128f)
+
+    /** Distance in blocks at which it has faded out completely; smoothstep in between, so nothing pops. */
+    val fadeEnd by float("FadeEnd", 64f, 0f..256f)
+
+    /**
+     * Soft additive halo around everything the module draws: the geometry is rendered a second time into an
+     * offscreen target, blurred and composited underneath itself. This is what the Halo ESP does, and the reason
+     * it is the only overlay in the client that reads as light rather than as a decal.
+     */
+    val glow by boolean("Glow", true)
+
+    /** Halo reach, 0..1 - drives how deep the blur pyramid goes and how wide it is upsampled. */
+    val glowRadius by float("GlowRadius", 0.55f, 0f..1f)
+
+    /** Halo brightness. Higher blows the rim out to white; 0 leaves the sharp geometry alone. */
+    val glowStrength by float("GlowStrength", 1.35f, 0f..4f)
+
+    /** Exponent on the blurred coverage: ~1 is air and haze, ~3 is a thin bright rim. */
+    val glowFalloff by float("GlowFalloff", 1.2f, 0.2f..4f)
+
+    /** Opacity of the whole halo layer; 0 skips the offscreen target entirely. */
+    val glowAlpha by float("GlowAlpha", 0.85f, 0f..1f)
+
+    /**
+     * Extra alpha the geometry is drawn with WHEN IT IS ROUTED INTO THE HALO, and only then.
+     *
+     * `AuraGlow` derives its halo from the colours of the geometry handed to it, exactly like the Halo ESP: the
+     * silhouette is blurred and composited back, so the halo is only ever as bright as what was drawn into it.
+     * That is a problem for this module specifically, because two of its own defaults conspire against it - the
+     * face colour [fillColor] is alpha 40 of 255, and [faceMin] then scales a face seen head-on down to another
+     * 15% of that. The blur therefore receives something very close to black and the halo has nothing to work
+     * with, which is why the glow was invisible in game no matter what [glowStrength] was set to.
+     *
+     * This multiplies the alpha of the glow pass ONLY (`SoftStyle.alphaGain`, applied in
+     * `render/SoftGeometry.kt` at the single place a colour's alpha is resolved): the world pass keeps drawing at
+     * exactly the alpha you chose, while the halo gets a source it can actually blur. Raising [fillColor]'s own
+     * alpha instead would work too, but it would also make the geometry itself heavier - which is the look the
+     * soft path exists to avoid.
+     */
+    val glowGain by float("GlowGain", 3f, 1f..8f, "x")
+
+    /**
+     * Screen-space shockwave: a world-anchored dome that REFRACTS the scene behind it instead of drawing a ring,
+     * occluded by real geometry through the depth buffer. Costs one full-screen pass per frame while a dome is
+     * live.
+     */
+    val dome by boolean("Dome", true)
+
+    /** Overall displacement multiplier; 0 leaves the scene untouched. */
+    val domeStrength by float("DomeStrength", 1f, 0f..3f)
+
+    /** Peak displacement of the refraction, in screen fractions. */
+    val domeAmplitude by float("DomeAmplitude", 0.026f, 0f..0.12f)
+
+    /** How many concentric waves fill the dome. */
+    val domeRipples by float("DomeRipples", 3f, 0.5f..8f)
+
+    /**
+     * The forge: the block the aura is spamming crystals on, drawn as something being worked rather than as a
+     * marker. Every detonation adds heat to that site, the heat decays over about a second, and everything the
+     * effect draws is scaled by it - so one crystal is a flicker and a sustained cycle lights the site up.
+     *
+     * This is the world-space half: an ADDITIVE pool on the ground, its feathered rim, three slowly turning
+     * spokes and a crown of rising embers (`render/AuraForge.kt`). Additive because it has to read at a glance
+     * whatever [fillColor] is set to, which by default is alpha 40.
+     */
+    val forge by boolean("Forge", true)
+
+    /**
+     * The screen-space half: a world-anchored heat plume over the site that displaces the scene the way hot air
+     * does, with a vertical channel split for hot glass (`shaders/testcrystalaura/forge_haze.fsh`, ported from
+     * the competitor's `heat_haze`). This is the expensive one - two full-screen passes per frame while any site
+     * is warm - so it has its own toggle; the pool above stays.
+     */
+    val forgeHaze by boolean("ForgeHaze", true)
+
+    /** Displacement and tint of the plume. `0` skips the passes entirely and leaves the pool on its own. */
+    val forgeStrength by float("ForgeStrength", 1f, 0f..3f)
+
+    /** Footprint of a site in blocks: the pool's radius, and the width of the plume before it spreads upwards. */
+    val forgeRadius by float("ForgeRadius", 2.5f, 0.5f..8f)
+
+    /** Colour of a site that has just been hit once. */
+    val forgeCold by color("ForgeCold", Color4b(80, 170, 255, 150))
+
+    /** Colour of a site under a sustained cycle; past that the ramp pulls towards white-hot. */
+    val forgeHot by color("ForgeHot", Color4b(255, 140, 40, 210))
 }

@@ -732,12 +732,15 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
     }
 
     /**
-     * Starts the render-side ripple at the crystal whose attack really went out: its live position, or the centre
-     * `ExplosionMath.crystalCenter` predicted for an IdPredict phantom (`exec/TickPlanner.kt:58`). Rendering only -
+     * Reports the detonation whose attack really went out - the crystal's live position, or the centre
+     * `ExplosionMath.crystalCenter` predicted for an IdPredict phantom (`exec/TickPlanner.kt:58`). Rendering only:
      * nothing here is read back by the plan.
+     *
+     * Deliberately NOT gated on `Render.Shockwave`. Three effects hang off this one event - the drawn ripple, the
+     * refraction dome and the forge's heat - and each owns its own toggle downstream; gating the report itself
+     * would silently switch off the other two with the ripple.
      */
     private fun recordShockwave(plan: TickPlan) {
-        if (!render.shockwave) return
         val center = plan.attack?.crystal?.position() ?: plan.phantomAttack?.center ?: return
         AuraRenderer.recordShockwave(center)
     }

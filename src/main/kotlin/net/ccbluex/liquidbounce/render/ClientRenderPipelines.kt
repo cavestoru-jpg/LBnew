@@ -676,6 +676,82 @@ object ClientRenderPipelines {
         withDepthStencilState(optional())
     }
 
+    /**
+     * TestCrystalAura soft glow composite.
+     *
+     * Premultiplied "over" (`dst = src.rgb + dst * (1 - src.a)`), the same blend the halo composite
+     * uses: the shader emits `vec4((sharp.rgb + glow) * alpha, sharp.a * alpha)`, so the blurred
+     * halo lands additively where alpha is 0 and the sharp silhouette blends normally where it is
+     * not. One pass, both behaviours, and nothing anywhere with a hard edge.
+     *
+     * @see net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.render.AuraGlow
+     */
+    @JvmField
+    val AuraGlow = newPipeline("testcrystalaura/aura_glow") {
+        screenQuadSnippet()
+        withFragmentShader(ClientShaders.Fragment.AuraGlow)
+        withSampler("texture0")
+        withSampler("texture1")
+        withUniformBuffer(ClientUniformDefine.AURA_GLOW)
+        withColorTargetState(ColorTargetState(BlendFunction.TRANSLUCENT_PREMULTIPLIED_ALPHA))
+        withDepthStencilState(optional())
+    }
+
+    /**
+     * Full-screen copy of the finished world into an offscreen target, so [AuraBlastDome] has
+     * something to refract while it writes into the main target. Replaces every pixel
+     * ([ColorTargetState.DEFAULT], no blend), so the destination never needs clearing.
+     */
+    @JvmField
+    val AuraSceneCopy = newPipeline("testcrystalaura/scene_copy") {
+        screenQuadSnippet()
+        withFragmentShader(ClientShaders.Fragment.AuraSceneCopy)
+        withSampler("InSampler")
+        withColorTargetState(ColorTargetState.DEFAULT)
+        withDepthStencilState(optional())
+    }
+
+    /**
+     * TestCrystalAura blast dome: a world-anchored refracting hemisphere.
+     *
+     * Reads the scene snapshot written by [AuraSceneCopy] plus the main target's depth attachment,
+     * and writes the displaced colour back over the main target premultiplied by its own coverage —
+     * at coverage 0 the sample it writes is the destination pixel itself, so the dome fades in and
+     * out without a border. Must be drawn through a colour-only render pass: the depth texture it
+     * samples is the very attachment the main target owns. Driven by
+     * `testcrystalaura.render.AuraBlastDome`.
+     */
+    @JvmField
+    val AuraBlastDome = newPipeline("testcrystalaura/blast_dome") {
+        screenQuadSnippet()
+        withFragmentShader(ClientShaders.Fragment.AuraBlastDome)
+        withSampler("SceneSampler")
+        withSampler("DepthSampler")
+        withUniformBuffer(ClientUniformDefine.AURA_DOME)
+        withColorTargetState(ColorTargetState(BlendFunction.TRANSLUCENT_PREMULTIPLIED_ALPHA))
+        withDepthStencilState(optional())
+    }
+
+    /**
+     * TestCrystalAura forge haze: the heat plume over the block the aura spams crystals on.
+     *
+     * The same arrangement as [AuraBlastDome] and for the same reasons — it reads the scene
+     * snapshot written by [AuraSceneCopy] plus the main target's depth attachment, writes the
+     * displaced colour back over the main target premultiplied by its own coverage, and must be
+     * drawn through a colour-only render pass because the depth texture it samples is the very
+     * attachment the main target owns. Driven by `testcrystalaura.render.AuraForge`.
+     */
+    @JvmField
+    val AuraForgeHaze = newPipeline("testcrystalaura/forge_haze") {
+        screenQuadSnippet()
+        withFragmentShader(ClientShaders.Fragment.AuraForgeHaze)
+        withSampler("SceneSampler")
+        withSampler("DepthSampler")
+        withUniformBuffer(ClientUniformDefine.AURA_FORGE)
+        withColorTargetState(ColorTargetState(BlendFunction.TRANSLUCENT_PREMULTIPLIED_ALPHA))
+        withDepthStencilState(optional())
+    }
+
     @JvmField
     val HawenOutline = newPipeline("hawen_outline") {
         screenQuadSnippet()
@@ -765,16 +841,31 @@ object ClientRenderPipelines {
     }
 
     /**
-     * Precompile
+     * Precompiles every registered pipeline.
+     *
+     * Called from the TAIL of `ShaderManager.apply` (`MixinShaderManager.java:31`), i.e. from inside a resource
+     * reload: a Throwable escaping here aborts the reload and the game exits before the main menu. One pipeline
+     * whose GLSL a particular driver refuses must not cost the whole client, so each is compiled on its own and a
+     * failure is logged and counted - that pipeline is simply unavailable, and the effect using it degrades the way
+     * it would on any other GPU-side failure.
      */
     fun precompile() {
         JCEF
         GUI
 
-        renderPipelines.fastIterator().forEach { (_, pipeline) ->
-            gpuDevice.precompilePipeline(pipeline, ClientShaders)
+        var failed = 0
+        renderPipelines.fastIterator().forEach { (id, pipeline) ->
+            runCatching { gpuDevice.precompilePipeline(pipeline, ClientShaders) }.onFailure { error ->
+                failed++
+                logger.error("Failed to compile render pipeline '$id'.", error)
+            }
         }
-        logger.info("Loaded ${renderPipelines.size} Render Pipelines.")
+
+        val loaded = renderPipelines.size - failed
+        logger.info("Loaded $loaded Render Pipelines.")
+        if (failed > 0) {
+            logger.warn("$failed Render Pipelines failed to compile; the effects using them are unavailable.")
+        }
     }
 
 }
