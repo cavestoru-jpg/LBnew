@@ -677,20 +677,27 @@ $z.Dispose()
   was REMOVED on the user's decision — it rejected nearly every anchor in reach. "Own anchor"
   (`OwnOnly`, replaces `FreshOnly`) is decided from the WORLD, not from the packet: an anchor is
   ours only when BOTH halves line up: our outgoing `ServerboundUseItemOnPacket` named the cell
-  (`pendingPlacements`, armed for `INTENT_WINDOW_TICKS`) AND the block is later seen STANDING where
-  none stood at the previous scan (`previousAnchors` + the previous scan volume, so walking up to an
-  old anchor never qualifies). Two dead ends, do not revisit either: claiming inside the packet
-  handler from the client's placement prediction needs the block to exist client-side at the instant
-  the packet leaves and did NOT work on at least one server; vouching for an appeared block with "a
-  respawn anchor is in hand" claims every anchor an OPPONENT places in reach (reported in game). The
-  older scan-volume-freshness heuristic is dead too. Details that matter: one click arms two
-  candidate cells (against-face and clicked) and confirming either retires the sibling; a click on
-  an existing anchor while NOT sneaking arms nothing (vanilla takes that click for charge/detonate);
-  an empty hand only counts via `heldAnchorAtTickHead`, the last anchor of a stack. The scan must
-  keep running on paused ticks (each scan is the next one's baseline). `AnyDimension` overrules the
-  server-supplied `RESPAWN_ANCHOR_WORKS` stand-down — first thing to try when the module is silent
-  on one server only. Every rejection/pause names its gate in `Debug`, and the two ownership
-  outcomes print unthrottled (`debugEvent`) — keep that when adding gates.
+  (`pendingPlacements`, armed for `INTENT_WINDOW_TICKS`) AND an anchor is later standing in that
+  cell (`claimPendingPlacements`). Pending cells are checked DIRECTLY, never through the anchor
+  scan — routing them through it tied a placement to the scan cube AND the previous tick's cube,
+  which silently dropped real placements (a step sideways between scans moves the cube out from
+  under a cell near the edge of reach; a lowered `Range` shrinks the cube below legal placing
+  distance) — reported in game as "still doesn't always detect my anchors". Three dead ends, do not
+  revisit any: (1) claiming inside the packet handler from the client's placement prediction needs
+  the block to exist client-side the instant the packet leaves and did NOT work on at least one
+  server; (2) vouching for an appeared block with "a respawn anchor is in hand" claims every anchor
+  an OPPONENT places in reach; (3) the original scan-volume freshness heuristic. Details that
+  matter: a click against a face arms two candidate cells (against-face and clicked) and confirming
+  either retires the sibling, while a sneak-click on an existing anchor's face arms only the cell in
+  front; a click on an existing anchor while NOT sneaking arms nothing (vanilla takes that click for
+  charge/detonate); an empty hand only counts via `heldAnchorAtTickHead`, the last anchor of a
+  stack; a claimed cell keeps its entry until the window expires, so a placement the server rejects
+  and then re-sends is claimed again. `pendingPlacements` is a `ConcurrentHashMap` because a
+  `PacketEvent` may fire off the main thread. `AnyDimension` overrules the server-supplied
+  `RESPAWN_ANCHOR_WORKS` stand-down — first thing to try when the module is silent on one server
+  only. `Debug` names every rejection/pause, and prints "armed …" (click seen) and "own anchor
+  confirmed …" unthrottled — that pair is what splits "the click never reached us" from "the block
+  never turned up", so keep it.
 - A port is NOT done when it merely compiles. Checklist:
   1. Read the ORIGINAL source fully; port semantics, not shape. Event mapping:
      echo `EventStartAttack.Pre` (pre-handleKeybinds click) -> raw GLFW press
