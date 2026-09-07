@@ -140,6 +140,7 @@ CLAIM to be verified, not a result.
   ordering is guaranteed because every `RotationUpdateEvent` handler runs inside RotationManager's
   FIRST_PRIORITY `GameTickEvent` handler, ahead of the aura's own tick handler.
 - `combat/crystalaura/` — **CrystalAura**, THE crystal aura of this client and an ORIGINAL module
+  (the doctrine it was built under has its own section below — read it before changing anything here)
   written from scratch (2026-09-06/07, user's request "с 0"). It shares no code and no design with
   the two modules it replaced (the catlean `combat/crystal/` AutoCrystal and the upstream
   `combat/crystalaura/`), both DELETED on 2026-09-07. Scope set by the user: maximum speed, the
@@ -386,6 +387,60 @@ CLAIM to be verified, not a result.
   (forced NORMAL timing, model-driven clicks, fake-swing-on-miss) covers them automatically.
   `CommandClone.liveClone()` reads the *selected* clone variant for `.clone eval`; scoring while
   CloneVrock is active reports the deterministic policy, not the sampled one.
+
+## CrystalAura: the doctrine it was built under
+
+Written 2026-09-06/07 from scratch at the user's request. These are not style preferences — every
+one of them was paid for by a bug this build actually had. Read them before changing the module.
+
+**1. The standard is what a perfect player would do.** The user's framing: a perfect player can
+place 30 crystals a second, but cannot send an incorrect packet. So there are no artificial
+delays — the ONLY throttles are `Place.Delay` and `Break.Delay`, both default 0 — and no
+self-imposed slowness that vanilla does not impose. Where the module deliberately does something
+a real client cannot, that is a NAMED opt-in setting, off by default, with the deviation spelled
+out in its KDoc (`ThroughBlocks`, `SameTick`, `IdPredict`; `IgnoreMissTime` is the one such
+setting that defaults ON, because `missTime` is a client-side input lockout no server reads).
+Do not add a hidden deviation. Do not add a delay to "be safe".
+
+**2. Vanilla is the specification, and it is READ, not remembered.** Every mechanic carries a
+`path:line` citation into the decompiled 26.1.2 sources, in the KDoc next to the code that
+depends on it. Never derive a mechanic from memory, from another client's implementation, or
+from what "everyone knows" about Minecraft. Several of this module's hardest bugs were
+mis-remembered mechanics, and several of its best decisions came from finding that the real code
+says the opposite of the folklore.
+
+**3. Vanilla is also the test oracle.** `FakeBlockGetter` implements `BlockGetter` so the tests
+compare `ClipCore` against the REAL `BlockGetter.clip`; the exposure cross-check calls the real
+`ServerExplosion.getSeenPercent`. Prefer a test that runs vanilla's own code over a test that
+asserts numbers a human typed. Where the oracle is another re-implementation rather than vanilla
+(the damage stages in `AuraDebug`), say so — a shared misconception passes silently.
+
+**4. Anticheat rules come from the checks' source, not from guesses.** Every rule in the KDocs
+names the check and its lines. This is how the module learned that Grim evaluates a rotation
+AFTER the flying packet (so aim and act can share a tick) and that it does NOT trace occlusion
+(so `ThroughBlocks` is legal). Both facts contradicted the cautious assumption that was in the
+code first, and both were worth a large speed-up.
+
+**5. Measure before you fix.** 2026-09-07 cost a whole investigation to a "the damage calc is
+broken" report: three plausible hypotheses in a row were wrong, and the answer came from one line
+of `Debug` output showing `arm=0` — the SERVER was hiding the victim's equipment; the formula was
+never at fault. The `Debug` line prints `arm` / `tgh` / `prot` / `res` for exactly this reason.
+Read the model's INPUT before suspecting its arithmetic.
+
+**6. Exactness over reach.** Never widen a tolerance to make an action land. Grim's `flagBuffer`
+answers a single post-flying miss by CANCELLING the next ten interactions, so an action that does
+not provably hit must send nothing and retry next tick. "Almost aimed" is worse than idle.
+
+**7. Ticks are the scarce resource.** At most one attack and one use per tick, attack first, and
+digging takes the whole tick (`PacketOrderI`). A plan that cannot execute costs exactly as much
+as a wrong one, which is why the searches verify that a target can be AIMED at before committing
+to it — a miner that locks onto an unreachable cell does not merely fail, it starves the aura.
+
+**8. Process: separate the writing from the judging.** Code was written by agents on disjoint
+files; correctness was checked by SEPARATE read-only audit agents, one concern each, told to cite
+`path:line` and to report "NOT FOUND" rather than guess. Those audits found defects the authoring
+pass was structurally unable to see. When an audit's conclusion contradicts the brief it was
+given, the audit usually wins — but verify its citations, because line numbers drift.
 
 ## Project
 
