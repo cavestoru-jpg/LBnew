@@ -29,7 +29,7 @@ import net.ccbluex.liquidbounce.event.events.WorldRenderEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
-import net.ccbluex.liquidbounce.features.module.modules.combat.crystal.ModuleAutoCrystal
+import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.ModuleCrystalAura
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleFreeCam
 import net.ccbluex.liquidbounce.render.drawBox
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
@@ -91,16 +91,13 @@ import kotlin.math.pow
  * - GRIM rebreak, including instant-async remining: incoming block updates are only enqueued
  *   by the packet handler (which may run on the netty thread) and remined from the tick
  *   handler on the main thread.
- * - AwaitAutoCrystal ([cev]): blocks hovering above the AutoCrystal target are not
+ * - AwaitCrystalAura ([cev]): blocks hovering above the crystal aura's target are not
  *   insta-remined, so they don't drop items into the fight.
- * - Hotbar arbitration: [ModuleAutoCrystal.bilateralLock] is held while a swapped slot is
- *   in flight (until the matching swap-back completes) so AutoCrystal stays off the hotbar.
- * - Cross-module dig arbitration with AutoCrystal (Grim WrongBreak / FastBreak /
- *   PacketOrderI / MultiActionsF): only ONE active dig pos exists across both modules
- *   ([activeDigPos] vs `ModuleAutoCrystal.diggingPos`), the FINISH→START >= 300 ms pacing
- *   is shared via each other's STOP timestamps, and with AutoCrystal's ExperimentalChecks
- *   on, dig sends are kept out of AutoCrystal's action tick-window by wall-clock
- *   timestamps (< 40 ms = same window; the two modules' handler order is undefined).
+ * - Cross-module dig arbitration goes through [MiningClaim] (Grim WrongBreak: only ONE
+ *   active dig pos may exist on the wire at a time). This module used to arbitrate against
+ *   the old AutoCrystal through a web of shared fields; it now takes the claim like every
+ *   other digger, so the aura, the navigation executor and PacketMine all see it and it
+ *   sees them.
  * - Slot switching through the vanilla carried-item tracker (`ensureHasSentCarriedItem`),
  *   so no duplicate SetCarriedItem packets are sent (Grim BadPacketsA).
  *
@@ -136,7 +133,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
     // Packet-mode behavior
     private val timing by enumChoice("Timing", Timing.SEQUENTIAL)
     private val rebreak by enumChoice("Rebreak", Rebreak.OFF)
-    private val awaitAutoCrystal by boolean("AwaitAutoCrystal", true)
+    private val awaitAutoCrystal by boolean("AwaitCrystalAura", true)
     private val instantAsync by boolean("InstantAsync", true)
     // NOTE (Grim): not for Grim servers. Sends multiple dig packets per tick-window by
     // design, and the instant STOP of the first block lands its full predicted dig time
@@ -159,7 +156,6 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
     private val swapTiming by enumChoice("SwapTiming", SwapTiming.ONCE)
     private val swapDelay by boolean("SwapDelay", false)
     private val durabilityThreshold by int("DurabilityThreshold", 4, 0..20)
-    private val autoCrystalIntegration by boolean("AutoCrystalIntegration", true)
 
     // Block replacement
     private val replace by boolean("Replace", false)
@@ -236,9 +232,14 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
      * flying/CLIENT_TICK_END). Timestamp-based because the two modules' handler order is
      * undefined — a flag cannot see the other module's same-tick actions.
      */
-    private fun autoCrystalBusy(): Boolean =
-        ModuleAutoCrystal.experimentalChecksActive &&
-            System.currentTimeMillis() - ModuleAutoCrystal.lastActionMs < 40L
+    /**
+     * The crystal aura sent a packet inside this tick window. `PacketOrderI` flags a dig that shares a tick with a
+     * place, use or attack (`checks/impl/packetorder/PacketOrderI.java:98-123, 195-210`), and the two modules'
+     * handler order is undefined, so the shared wall clock is what both can read (< 40 ms = same window).
+     */
+    private fun auraBusy(): Boolean =
+        ModuleCrystalAura.running &&
+            System.currentTimeMillis() - ModuleCrystalAura.lastActionMs < 40L
 
     /**
      * Local mirror of Grim's FastBreak balance (FastBreak.java, finish branch): dig faster
@@ -295,8 +296,6 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         lastBreakedBlock = null
         lastClickedBlock = null
         hotBarLock.set(false)
-        // Release the hotbar arbitration so AutoCrystal may swap again.
-        ModuleAutoCrystal.bilateralLock.set(false)
         swappedTool = null
         synchronized(scheduledLock) {
             scheduled.clear()
@@ -462,14 +461,12 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             // in Grim — the NCP_AIR tail and double-mine bypass this gate entirely, which is
             // exactly why they are marked Grim-incompatible.
             val now = System.currentTimeMillis()
-            // Grim WrongBreak (STABLE): only ONE active dig pos across both modules — while
-            // AutoCrystal digs its pos, a START here makes our pos the last START on the
-            // wire and AutoCrystal's STOP would mismatch it (and vice versa). Unconditional.
-            if (ModuleAutoCrystal.diggingPos != null) return
-            // Grim PacketOrderI / MultiActionsF (experimental): AutoCrystal's attack/place
-            // shares this tick-window — skip; the next click retries.
-            if (autoCrystalBusy()) return
-            if (now - maxOf(lastStopMs, ModuleAutoCrystal.lastMineStopMs) < 300L) return
+            // Grim WrongBreak (STABLE): only ONE active dig pos may be live on the wire, or
+            // the next STOP mismatches the last START. MiningClaim is where every digger in
+            // this client says so; a refused claim means somebody else is mid-dig and this
+            // START waits for the next click.
+            if (!MiningClaim.claim(this, pos)) return
+            if (now - lastStopMs < 300L) return
 
             // Grim FastBreak decays the balance by 0.9 on a START that lands >= 275 ms after
             // the last FINISH — mirror it so the module's budget estimate tracks Grim's.
@@ -526,9 +523,10 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             action.progress + (action.progress - action.prevProgress) * 2.5f >= 1f &&
             !world.isEmptyBlock(action.pos)
 
+    /** A block hovering above the crystal aura's victim: remining it would rain items into the fight. */
     private fun cev(bp: BlockPos): Boolean {
-        val target = ModuleAutoCrystal.target
-        return ModuleAutoCrystal.running && target != null && bp.y > target.y + 1
+        val target = ModuleCrystalAura.target
+        return ModuleCrystalAura.running && target != null && bp.y > target.y + 1
     }
 
     private fun stopMining(pos: BlockPos) {
@@ -641,8 +639,6 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                 // no duplicate packets go out (Grim BadPacketsA). Normal keeps the
                 // visible slot change above; Silent semantics stay as they are.
                 withInternalSwap { interaction.ensureHasSentCarriedItem() }
-                // AutoCrystal reads this to stay off the hotbar while we hold the swap.
-                ModuleAutoCrystal.bilateralLock.set(true)
             }
 
             is InventoryItemSlot -> {
@@ -664,8 +660,6 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                     from = sourceSlot,
                     to = HotbarItemSlot(player.inventory.selectedSlot),
                 ).performAction()
-                // AutoCrystal reads this to stay off the hotbar while we hold the swap.
-                ModuleAutoCrystal.bilateralLock.set(true)
             }
 
             else -> {}
@@ -691,8 +685,6 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             // See switchTo: vanilla-tracked sync only, no duplicate packets (BadPacketsA).
             withInternalSwap { interaction.ensureHasSentCarriedItem() }
         }
-        // Swap-back complete (delayed swap-backs included): release the hotbar.
-        ModuleAutoCrystal.bilateralLock.set(false)
     }
 
     private fun sequenced(supplier: (Int) -> ServerboundPlayerActionPacket) {
@@ -756,9 +748,9 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         // ensureHasSentCarriedItem inside useItemOn — a raw sendHeldItemChange here would
         // duplicate the slot (Grim BadPacketsA).
         val place = {
-            // Grim PacketOrderI / MultiActionsF (experimental): AutoCrystal's attack/place
+            // Grim PacketOrderI / MultiActionsF (experimental): the crystal aura's attack/place
             // shares this tick-window — retry the placement next tick instead.
-            if (autoCrystalBusy()) {
+            if (auraBusy()) {
                 schedule(1) { replaceBlock(pos) }
             } else {
                 SilentHotbar.selectSlotSilently(this, slotIdx, 2)
@@ -890,9 +882,6 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                         mine.switchBack(prevSlot)
                     }
                     // Same bookkeeping as a finished break (breakBlock), minus swap/STOP.
-                    if (mine.autoCrystalIntegration) {
-                        ModuleAutoCrystal.awaitingDrop[pos] = System.currentTimeMillis()
-                    }
                     mine.unconfirmedBreaks[pos] = System.currentTimeMillis()
                     mine.lastBreakTime = System.currentTimeMillis()
                     mine.lastBreakedBlock = pos
@@ -982,9 +971,9 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
 
         /** The scheduled [StartMode.STOP] STOP, one tick after the START. */
         private fun sendScheduledStop(startDirection: Direction) {
-            // Grim PacketOrderI / MultiActionsF (experimental): AutoCrystal's attack/place
+            // Grim PacketOrderI / MultiActionsF (experimental): the crystal aura's attack/place
             // shares this tick-window — retry next tick instead of dropping the STOP.
-            if (mine.autoCrystalBusy()) {
+            if (mine.auraBusy()) {
                 mine.schedule(1) { sendScheduledStop(startDirection) }
                 return
             }
@@ -1019,15 +1008,9 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         private fun shouldResend(now: Long): Boolean =
             progress == 0f && prevProgress == -1f && mine.mode == Mode.PACKET &&
                 now - lastResendAt > mine.retryDelay &&
-                // Grim WrongBreak (STABLE): one active dig pos across both modules — no
-                // re-START while AutoCrystal's dig is live.
-                ModuleAutoCrystal.diggingPos == null &&
                 // Grim FastBreak: even with RetryDelay = 0, a re-START waits >= 300 ms after
-                // the last STOP of EITHER module (shared FINISH->START pacing).
-                now - maxOf(mine.lastStopMs, ModuleAutoCrystal.lastMineStopMs) >= 300L &&
-                // Grim PacketOrderI / MultiActionsF (experimental): AutoCrystal's action is
-                // in this tick-window — the resend fires on a later tick instead.
-                !mine.autoCrystalBusy() &&
+                // the last STOP (FINISH->START pacing).
+                now - mine.lastStopMs >= 300L &&
                 !(mineBreaks > 0 && mine.rebreak == Rebreak.GRIM &&
                     (pos == mine.lastClickedBlock || mine.actions.size <= 1))
 
@@ -1147,9 +1130,9 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             (pos == mine.lastClickedBlock || mine.actions.size <= 1)
 
         private fun breakBlock(tool: ItemSlot, prevSlot: Int, dir: Direction) {
-            // Grim PacketOrderI / MultiActionsF (experimental): AutoCrystal's attack/place
+            // Grim PacketOrderI / MultiActionsF (experimental): the crystal aura's attack/place
             // shares this tick-window — defer the whole break; update() retries next tick.
-            if (mine.autoCrystalBusy()) return
+            if (mine.auraBusy()) return
 
             // Grim FastBreak (STABLE), finish branch of FastBreak.java: the server predicts
             // the dig time as ceil(1/damage) ticks (predictedMs = ceil(1/damage) * 50) and
@@ -1211,10 +1194,6 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                     )
                 }
                 mine.lastBlockActionMs = System.currentTimeMillis()
-            }
-
-            if (mine.autoCrystalIntegration) {
-                ModuleAutoCrystal.awaitingDrop[pos] = System.currentTimeMillis()
             }
 
             groundStates.clear()

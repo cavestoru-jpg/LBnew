@@ -29,7 +29,7 @@ import net.ccbluex.liquidbounce.event.events.TransferOrigin
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
-import net.ccbluex.liquidbounce.features.module.modules.combat.crystal.ModuleAutoCrystal
+import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.ModuleCrystalAura
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura
 import net.ccbluex.liquidbounce.features.module.modules.player.offhand.ModuleOffhand
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
@@ -256,7 +256,7 @@ object ModuleElytraTarget : ClientModule("ElytraTarget", ModuleCategories.COMBAT
 
         // The one case where KillAura holds a target and still files nothing: it yields to
         // AutoCrystal. Stepping back there would hand the wing to an aim pointed at a crystal.
-        if (ModuleAutoCrystal.isRotating) {
+        if (ModuleCrystalAura.isRotating) {
             return false
         }
 

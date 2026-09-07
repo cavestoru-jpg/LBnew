@@ -22,8 +22,8 @@ import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.events.RotationUpdateEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
-import net.ccbluex.liquidbounce.features.module.modules.combat.crystal.place.CatleanPlaceModule
-import net.ccbluex.liquidbounce.features.module.modules.combat.crystal.place.IgnoreMode
+import net.ccbluex.liquidbounce.features.module.modules.combat.placement.CatleanPlaceModule
+import net.ccbluex.liquidbounce.features.module.modules.combat.placement.IgnoreMode
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura
 import net.ccbluex.liquidbounce.utils.combat.TargetSelector
 import net.ccbluex.liquidbounce.utils.kotlin.Priority

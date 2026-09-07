@@ -24,7 +24,6 @@ import com.llamalad7.mixinextras.sugar.Local;
 import net.ccbluex.liquidbounce.common.ChunkUpdateFlag;
 import net.ccbluex.liquidbounce.event.EventManager;
 import net.ccbluex.liquidbounce.event.events.*;
-import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.trigger.triggers.*;
 import net.ccbluex.liquidbounce.features.module.modules.exploit.disabler.disablers.DisablerSpigotSpam;
 import net.ccbluex.liquidbounce.features.module.modules.misc.betterchat.ModuleBetterChat;
 import net.ccbluex.liquidbounce.features.module.modules.player.Limit;
@@ -78,36 +77,6 @@ public abstract class MixinClientPacketListener extends ClientCommonPacketListen
     @Inject(method = "handleChunkBlocksUpdate", at = @At("HEAD"))
     private void onChunkDeltaUpdateStart(ClientboundSectionBlocksUpdatePacket packet, CallbackInfo ci) {
         ChunkUpdateFlag.chunkDeltaUpdating = true;
-    }
-
-    @Inject(method = "handleTeleportEntity", at = @At("RETURN"))
-    private void hookOnEntityPosition(ClientboundTeleportEntityPacket packet, CallbackInfo ci) {
-        EntityMoveTrigger.INSTANCE.notify(packet);
-    }
-
-    @Inject(method = "handleBlockUpdate", at = @At("RETURN"))
-    private void hookOnBlockUpdate(ClientboundBlockUpdatePacket packet, CallbackInfo ci) {
-        BlockChangeTrigger.INSTANCE.notify(packet);
-    }
-
-    @Inject(method = "handleChunkBlocksUpdate", at = @At("RETURN"))
-    private void hookOnChunkDeltaUpdate(ClientboundSectionBlocksUpdatePacket packet, CallbackInfo ci) {
-        BlockChangeTrigger.INSTANCE.postChunkUpdateHandler(packet);
-    }
-
-    @Inject(method = "handleAddEntity", at = @At("RETURN"))
-    private void hookOnEntitySpawn(ClientboundAddEntityPacket packet, CallbackInfo ci) {
-        CrystalSpawnTrigger.INSTANCE.notify(packet);
-    }
-
-    @Inject(method = "handleSoundEntityEvent", at = @At("RETURN"))
-    private void hookOnPlaySoundFromEntity(ClientboundSoundEntityPacket packet, CallbackInfo ci) {
-        ExplodeSoundTrigger.INSTANCE.notify(packet);
-    }
-
-    @Inject(method = "handleRemoveEntities", at = @At("RETURN"))
-    private void hookOnEntitiesDestroy(ClientboundRemoveEntitiesPacket packet, CallbackInfo ci) {
-        CrystalDestroyTrigger.INSTANCE.notify(packet);
     }
 
     @Inject(method = "handleChunkBlocksUpdate", at = @At("RETURN"))

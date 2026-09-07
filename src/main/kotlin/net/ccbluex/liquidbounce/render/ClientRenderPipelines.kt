@@ -677,17 +677,17 @@ object ClientRenderPipelines {
     }
 
     /**
-     * TestCrystalAura soft glow composite.
+     * CrystalAura soft glow composite.
      *
      * Premultiplied "over" (`dst = src.rgb + dst * (1 - src.a)`), the same blend the halo composite
      * uses: the shader emits `vec4((sharp.rgb + glow) * alpha, sharp.a * alpha)`, so the blurred
      * halo lands additively where alpha is 0 and the sharp silhouette blends normally where it is
      * not. One pass, both behaviours, and nothing anywhere with a hard edge.
      *
-     * @see net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.render.AuraGlow
+     * @see net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.render.AuraGlow
      */
     @JvmField
-    val AuraGlow = newPipeline("testcrystalaura/aura_glow") {
+    val AuraGlow = newPipeline("crystalaura/aura_glow") {
         screenQuadSnippet()
         withFragmentShader(ClientShaders.Fragment.AuraGlow)
         withSampler("texture0")
@@ -703,7 +703,7 @@ object ClientRenderPipelines {
      * ([ColorTargetState.DEFAULT], no blend), so the destination never needs clearing.
      */
     @JvmField
-    val AuraSceneCopy = newPipeline("testcrystalaura/scene_copy") {
+    val AuraSceneCopy = newPipeline("crystalaura/scene_copy") {
         screenQuadSnippet()
         withFragmentShader(ClientShaders.Fragment.AuraSceneCopy)
         withSampler("InSampler")
@@ -712,17 +712,17 @@ object ClientRenderPipelines {
     }
 
     /**
-     * TestCrystalAura blast dome: a world-anchored refracting hemisphere.
+     * CrystalAura blast dome: a world-anchored refracting hemisphere.
      *
      * Reads the scene snapshot written by [AuraSceneCopy] plus the main target's depth attachment,
      * and writes the displaced colour back over the main target premultiplied by its own coverage —
      * at coverage 0 the sample it writes is the destination pixel itself, so the dome fades in and
      * out without a border. Must be drawn through a colour-only render pass: the depth texture it
      * samples is the very attachment the main target owns. Driven by
-     * `testcrystalaura.render.AuraBlastDome`.
+     * `crystalaura.render.AuraBlastDome`.
      */
     @JvmField
-    val AuraBlastDome = newPipeline("testcrystalaura/blast_dome") {
+    val AuraBlastDome = newPipeline("crystalaura/blast_dome") {
         screenQuadSnippet()
         withFragmentShader(ClientShaders.Fragment.AuraBlastDome)
         withSampler("SceneSampler")
@@ -733,16 +733,16 @@ object ClientRenderPipelines {
     }
 
     /**
-     * TestCrystalAura forge haze: the heat plume over the block the aura spams crystals on.
+     * CrystalAura forge haze: the heat plume over the block the aura spams crystals on.
      *
      * The same arrangement as [AuraBlastDome] and for the same reasons — it reads the scene
      * snapshot written by [AuraSceneCopy] plus the main target's depth attachment, writes the
      * displaced colour back over the main target premultiplied by its own coverage, and must be
      * drawn through a colour-only render pass because the depth texture it samples is the very
-     * attachment the main target owns. Driven by `testcrystalaura.render.AuraForge`.
+     * attachment the main target owns. Driven by `crystalaura.render.AuraForge`.
      */
     @JvmField
-    val AuraForgeHaze = newPipeline("testcrystalaura/forge_haze") {
+    val AuraForgeHaze = newPipeline("crystalaura/forge_haze") {
         screenQuadSnippet()
         withFragmentShader(ClientShaders.Fragment.AuraForgeHaze)
         withSampler("SceneSampler")

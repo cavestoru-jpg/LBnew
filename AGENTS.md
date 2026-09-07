@@ -127,20 +127,10 @@ CLAIM to be verified, not a result.
 
 ## Custom module map ("ours", not upstream)
 
-- `combat/crystal/` — CURRENT AutoCrystal (catlean port, `su.catlean.js`;
-  replaced the old OpenMio-based `combat/autocrystal/` wholesale). Hub =
-  `ModuleAutoCrystal.kt` with the AntiCheat profile system (`AntiCheatMode`:
-  GrimExperimental default / Grim / NCP / None — a per-server hardening
-  baseline that SpeedMine also reads for tick-window arbitration);
-  `calc/` = position scoring + vanilla-exact explosion model, `place/` =
-  catlean placer, plus `CrystalTracker` / `CrystalIdPredictor` /
-  `CrystalTickGuard` and `ModuleAutoBasePlace` (separate module that rides
-  on the aura's own calc). The in-package KDocs carry the Grim reasoning —
-  read them before touching anything here.
 - `combat/ModuleAutoWeb.kt` — catlean AutoWeb on the `CatleanPlaceModule` placer, webbing the
   target's own cells. 2026-09-06, aim arbitration with KillAura: the placer's rotation priority
-  is `placeRotationPriority` (open, default `IMPORTANT_FOR_USAGE_2` = a TIE with KillAura and
-  AutoCrystal, which is why those two yield to each other by flag); AutoWeb overrides it to
+  is `placeRotationPriority` (open, default `IMPORTANT_FOR_USAGE_2` = a TIE with KillAura, which is
+  why those two yield to each other by flag); AutoWeb overrides it to
   `IMPORTANT_FOR_USAGE_3` so it simply outranks the aura for exactly the ticks it has a real
   placement (`placeOne` only requests then, `ticksUntilReset = 1`). Do NOT convert this to a
   KillAura-yields-flag: the aura must keep requesting at its own priority, so when our request
@@ -149,38 +139,64 @@ CLAIM to be verified, not a result.
   a web went down (block + entity interaction in one window = MultiActionsF/PacketOrderJ); the
   ordering is guaranteed because every `RotationUpdateEvent` handler runs inside RotationManager's
   FIRST_PRIORITY `GameTickEvent` handler, ahead of the aura's own tick handler.
-- `combat/testcrystalaura/` — **TestCrystalAura**, an ORIGINAL crystal aura written from
-  scratch (2026-09-06, user's request "с 0"); it deliberately shares no code and no design
-  with `combat/crystal/` or `combat/crystalaura/`. Scope set by the user: maximum speed,
-  the ONLY throttles are `Place.Delay` / `Break.Delay` (ms, default 0 = act every tick that
-  passes the damage checks), Grim is explicitly out of scope, the single hard anticheat rule
-  is "no packet-order violations". Layout: `calc/` = the vanilla-exact damage model
-  (`ClipCore` replicates `BlockGetter.traverseBlocks`, `Exposure` replicates
-  `ServerExplosion.getSeenPercent`, `VictimPipeline` replicates
-  `Player.hurtServer`→`actuallyHurt`, `EnchantProtection` re-implements the server-only
-  `EnchantmentHelper.getDamageProtection`), `world/WorldView` = per-tick snapshot,
-  `scan/`+`base/` = branch-and-bound position search, `aim/` = a vanilla `LocalPlayer.pick`
-  replica plus the module's own smoother, `exec/` = tick planner + executor, `state/` = the
-  crystal ledger. Unit tests under `src/test/.../testcrystalaura/` check the raycast and the
-  exposure grid against vanilla's OWN code as the oracle (`FakeBlockGetter` runs the real
-  `BlockGetter.clip`).
-  Invariants, do NOT regress: PLAN runs on `RotationUpdateEvent` (tick head, so a rotation
-  requested there rides out in the SAME tick's move packet) and EXECUTE on `InputHandleEvent`
-  (vanilla's click position); every action is re-verified against `RotationManager.serverRotation`
-  immediately before the packet, never against the rotation planned this tick; at most one
-  attack and one use per tick, attack first; the slot switch is filed in PLAN so vanilla's
-  `gameMode.tick()` emits the single `SetCarriedItem` at its own position; the module stands
-  down for a tick when the PLAYER's own use/dig packet already went out (our clicks land after
-  vanilla's inside `handleKeybinds`, so appending an attack there would be an order vanilla
-  never produces); PLAN skips entirely while a screen is open (EXECUTE cannot run then);
-  state is reset by a `ClientLevel` identity check at the head of PLAN, because
-  `WorldChangeEvent` is `running`-gated and never reaches a module on disconnect/reconnect.
-  Known model limits (documented in the KDocs, not bugs to "fix"): a remote victim's
-  Resistance amplifier is NEVER synced to a client — hence the `AssumeResistance` setting;
-  absorption is unavailable for non-player mobs; `lastHurt` is the ledger's own estimate.
-  `Break.IdPredict` (default OFF) attacks a predicted entity id and can, in principle, earn a
-  `invalid_entity_attacked` kick — that is why it is opt-in and limited to the tick right
-  after the placement.
+- `combat/crystalaura/` — **CrystalAura**, THE crystal aura of this client and an ORIGINAL module
+  written from scratch (2026-09-06/07, user's request "с 0"). It shares no code and no design with
+  the two modules it replaced (the catlean `combat/crystal/` AutoCrystal and the upstream
+  `combat/crystalaura/`), both DELETED on 2026-09-07. Scope set by the user: maximum speed, the
+  ONLY throttles are `Place.Delay` / `Break.Delay` (ms, default 0 = act every tick that passes the
+  damage checks); the hard anticheat rule is "no packet-order violations".
+  Layout: `calc/` = the vanilla-exact damage model (`ClipCore` replicates
+  `BlockGetter.traverseBlocks`, `Exposure` replicates `ServerExplosion.getSeenPercent`,
+  `VictimPipeline` replicates `Player.hurtServer`, `EnchantProtection` re-implements the
+  server-only `EnchantmentHelper.getDamageProtection`), `world/WorldView` = per-tick snapshot,
+  `scan/`+`base/` = branch-and-bound position search, `mine/` = AutoMine, `aim/` = a vanilla
+  `LocalPlayer.pick` replica plus the module's own smoother, `exec/` = tick planner + executor,
+  `state/` = the crystal ledger, `render/` = the "Detonation" overlay. 110 unit tests under
+  `src/test/.../crystalaura/` check the raycast and the exposure grid against vanilla's OWN code as
+  the oracle (`FakeBlockGetter` runs the real `BlockGetter.clip`).
+
+  Invariants, do NOT regress:
+  - PLAN on `RotationUpdateEvent` (tick head), EXECUTE on `InputHandleEvent` (vanilla's click
+    position). PLAN owns the intent, EXECUTE owns the verdict.
+  - Every action is re-verified immediately before the packet against `AuraRotation.outgoing` —
+    the rotation THIS tick's movement packet will carry — and, failing that, against
+    `AuraRotation.wire`. Both are exact and both are Grim raytrace candidates; a rotation
+    requested in PLAN therefore serves the action of the SAME tick. This is what vanilla does
+    (`MouseHandler.turnPlayer` runs after the tick loop) and what Grim evaluates (interactions
+    are drained post-flying). Never widen a tolerance to make an action land: one post-flying
+    miss arms `RotationPlace`'s `flagBuffer`, which then CANCELS placements for 10 interactions.
+  - At most one attack and one use per tick, attack first. Digging is a THIRD mutually exclusive
+    class — `PacketOrderI` flags any place/use/attack/interact in a tick carrying any dig packet,
+    ABORT included — so a dig owns its whole tick.
+  - The slot switch is filed in PLAN so `gameMode.tick()` emits the single `SetCarriedItem` at its
+    own position, BEFORE the clicks. Moving it later forfeits Grim's same-tick rotation.
+  - The module stands down for a tick when the PLAYER's own use/dig/attack packet already went out.
+  - PLAN skips while a screen is open; state resets on a `ClientLevel` identity check at the head
+    of PLAN (`WorldChangeEvent` is `running`-gated and never fires on disconnect/reconnect).
+  - AutoMine drives vanilla's own progressive breaking (`doBreak` → `continueDestroyBlock`); never
+    `doBreak(immediate = true)` (two dig packets in one call). Aborts go through
+    `stopDestroyBlock()` (face `DOWN`, sequence 0 — `PositionBreakB`). Never retarget while the
+    client is still destroying: vanilla's own retarget path sends the ABORT with the NEW face.
+    `MiningClaim` arbitrates with every other digger.
+
+  Known model limits (documented in the KDocs, not bugs to "fix"): a remote victim's Resistance
+  amplifier is NEVER synced — hence `Place.AssumeResistance`. Absorption is unavailable for
+  non-player mobs. `lastHurt` is the ledger's own estimate.
+
+  Settings that exist because a SERVER lied, not because the model was wrong (learned the hard way
+  2026-09-07 — read the Debug line before suspecting a formula):
+  - `Place.AssumeArmor` (Off/Protection/Full) — servers that obfuscate equipment make
+    `getArmorValue()` read 0 and the enchantment list read as a DECOY. Substitutes our own values
+    (a replacement, not a floor: a fake Protection IV would survive a `max`).
+  - `Place.ThroughBlocks` (default OFF) — acts on occluded blocks. Neither the vanilla server nor
+    Grim traces the world between eye and target (`RotationPlace.didRayTraceHit` intercepts the
+    TARGET box only). The one action in this module a vanilla client cannot produce.
+  - `Break.IgnoreMissTime` (default ON) — vanilla's `missTime = 10` after a whiffed click froze
+    detonation for half a second. It is a client-side input lockout; no server or Grim rule reads it.
+  - `Break.IdPredict` (default OFF) — attacks a predicted entity id and can earn an
+    `invalid_entity_attacked` kick; opt-in, limited to the tick right after the placement.
+  The `Debug` toggle prints the victim's `arm` / `tgh` / `prot` / `res` as the model read them.
+  That line is the FIRST thing to look at when damage predictions look wrong.
 - `combat/autocity/ModuleAutoCity.kt` — mio's "AutoMine"/Combatmine: picks
   WHICH block near the enemy to break (un-trap > burrow > surround > head >
   feet > ender chest) and feeds a packet-mining engine (SpeedMine default,
@@ -190,8 +206,14 @@ CLAIM to be verified, not a result.
   see the AutoCity KDoc for the distinction).
 - `render/ModuleCrystalView.kt` — crystal model tweaks (size / yTranslate /
   spin / bounce; author ccetl), added with the crystal rework.
-- `world/speedmine/ModuleSpeedMine.kt` — HellHit SpeedMine port; cross-module
-  arbitration with AutoCrystal (invariants: Porting section).
+- `world/speedmine/ModuleSpeedMine.kt` — HellHit SpeedMine port. Cross-module dig arbitration
+  goes through `MiningClaim` (it takes the claim before its first START, since 2026-09-07); it
+  additionally defers its own packets while `ModuleCrystalAura.lastActionMs` says the aura acted
+  inside this tick window (`PacketOrderI`).
+- `combat/placement/` — the catlean block placer (`CatleanBlockPlacer`, `CatleanPlaceModule`,
+  `PlaceModes`) plus `CrystalTickGuard`, relocated out of the deleted `combat/crystal/` on
+  2026-09-07 because `ModuleAutoWeb` extends `CatleanPlaceModule`. Generic placement machinery,
+  no crystal coupling.
 - `misc/ModuleCrystalOptimizer.kt` — use-key crystal spammer (wyvern port),
   Raytrace/Rotate explode modes.
 - `misc/ModuleUnhook.kt` + `command/commands/client/CommandUnhook.kt` — "Unhook"
@@ -207,8 +229,6 @@ CLAIM to be verified, not a result.
   command calls it directly); ClickGUI stays reopenable (`running==true` always).
   Related to the client destruct/wipe feature but softer (in-memory vanish, no
   disk wipe).
-- `combat/crystalaura/` — upstream CrystalAura. DO NOT MODIFY (user's rule);
-  may be used as read-only reference/imports.
 - `render/esp/` + `render/hawenesp/` — shader ESP (hawen port), see the
   Shader ESP section.
 - `render/ModuleBurningHands.kt` + `render/burninghands/BurningHandsRenderer.kt` —
@@ -521,21 +541,21 @@ Modules growing past ~1000 lines should be split into a per-module package
 so multiple agents can edit different concerns in parallel without file
 conflicts. Two live patterns:
 
-**Class-based split** — see `modules/combat/crystal/`: hub object plus
-collaborating classes in subpackages (`calc/`, `place/`). Prefer it when
-the concerns carry real state of their own.
+**Class-based split** — see `modules/combat/crystalaura/`: hub object plus
+collaborating classes in subpackages (`calc/`, `scan/`, `aim/`, `exec/`, `mine/`,
+`state/`, `render/`). This is the pattern to copy; prefer it whenever the
+concerns carry real state of their own, which is almost always.
 
-**Extension-function split** (the original example, `combat/autocrystal/`,
-was since replaced by `combat/crystal/` — the recipe below still applies
-when all state must stay on one object):
+**Extension-function split** (both modules that used to demonstrate it were
+deleted on 2026-09-07; the recipe still applies when all state must stay on
+one object):
 
-- One hub file (`ModuleAutoCrystal.kt`): the `object` declaration, ALL
+- One hub file: the `object` declaration, ALL
   settings/value groups, public hooks, ALL state fields (single source of
   truth), event handlers, small shared helpers, KDoc documenting which file
   owns what.
-- Sibling files per concern (`AutoCrystalPlace.kt`, `AutoCrystalBreak.kt`,
-  `AutoCrystalDig.kt`, `AutoCrystalDamage.kt`, `AutoCrystalSwap.kt`): logic
-  as `internal fun ModuleAutoCrystal.<name>(...)` extension functions
+- Sibling files per concern (`<Module>Place.kt`, `<Module>Break.kt`, ...): logic
+  as `internal fun <ModuleObject>.<name>(...)` extension functions
   (Kotlin objects can't span files). Widen `private` → `internal` on
   settings/state the extensions touch; keep `private set` unless an
   extension must write the field.
@@ -570,7 +590,7 @@ when all state must stay on one object):
 - `PacketEvent` can fire on the NETTY thread (both directions): never touch
   the world or send game packets there — enqueue to a
   `ConcurrentLinkedQueue` and drain on the tick handler (pattern:
-  AutoCrystal `pendingSpawns`).
+  `crystalaura/net/PacketIntake`, drained at the head of the aura's PLAN step).
 - `GameTickEvent` fires at HEAD of `Minecraft.tick()`;
   `RotationManager.update()` runs on it with `FIRST_PRIORITY`, so a rotation
   requested in tick N reaches the wire in tick N+1's move packet. Anything
@@ -589,8 +609,8 @@ when all state must stay on one object):
   (pattern: SpeedMine `internalSwap`).
 - One Grim tick-window closes on flying/`CLIENT_TICK_END`: multiple module
   actions inside one tick-handler pass share one window — this is what the
-  per-tick mutexes and <40 ms timestamp gates in AutoCrystal/SpeedMine
-  protect. Relative handler order BETWEEN modules is undefined — use
+  per-tick mutexes and <40 ms timestamp gates between CrystalAura and SpeedMine
+  protect (`ModuleCrystalAura.lastActionMs`). Relative handler order BETWEEN modules is undefined — use
   timestamps, not per-tick flags, for cross-module window checks.
 - Sources are UTF-8 without BOM. Never round-trip ANY source file through
   PowerShell `Get-Content`/`Set-Content` (PS 5.1 re-encodes to ANSI and/or
@@ -616,30 +636,11 @@ $z.Dispose()
   are provided inline by the user (Yarn mappings). Newest: `C:\Users\caves\Music\OpenMio-main`
   (obfuscated Java, `field_XXXX`; setting defaults are encrypted in `libs/mio-loader.jar`
   and unrecoverable — choose your own).
-- **SUPERSEDED (2026-08):** the next two bullets describe the OLD OpenMio-based
-  `combat/autocrystal/` module, since replaced wholesale by the catlean-based
-  `combat/crystal/` (see the module map). The Grim reasoning below still names
-  the right checks, but the CURRENT invariants live in the new module's KDocs
-  (AntiCheat profiles, `experimentalChecksActive`, SpeedMine arbitration) —
-  treat those as authoritative.
-- (old) `ModuleAutoCrystal.kt` was a port of OpenMio's `AutoCrystalModule` (visuals kept from the
-  previous wyvern-based implementation). It was hardened against Grim by a dedicated audit —
-  do NOT regress these invariants: settled-rotation gates before every action (rotation
-  reaches the wire one move packet after `setRotationTarget`), `silentSwap` only via
-  `interaction.ensureHasSentCarriedItem()` (never raw `SetCarriedItem` — BadPacketsA),
-  attack reach clamped to 2.95 from the entity box (Reach), dig packets isolated at the
-  END of the tick handler (PacketOrderI), insta-break blocks get START only, never STOP
-  (AirLiquidBreak), swap-back deferred to next tick head (PacketOrderE), >=300 ms between
-  a dig STOP and the next START (FastBreak measures FINISH->START, both modes).
-- (old) `ModuleAutoCrystal` also had an `ExperimentalChecks` mode (for Grim servers with
-  `experimental-checks: true`; Grim reference clone: `C:\Users\caves\Music\lb+b\New folder\Grim`).
-  Its invariants, do NOT regress: `actedThisTick` one-action-per-tick mutex
-  (PacketOrderJ/MultiActionsF/MultiPlace/MultiInteractA), HitFactor force-off + no raw
-  id-attack fallback (BadPacketsW), DuplicateRotPlace tracked per outgoing look packet
-  (raw yaw delta, NO wrapDegrees — Grim uses `yaw - lastYaw`), dig STOP deferred when the
-  tick is busy or the aim was claimed by another action (MultiActionsF/RotationBreak),
-  full yield to KillAura while it has a live target (cross-module attacks share the Grim
-  tick-window), FarBreak box-distance clamp on undermine.
+- **DELETED (2026-09-07):** the OpenMio-based `combat/autocrystal/`, the catlean-based
+  `combat/crystal/` (AutoCrystal + AutoBasePlace) and the upstream `combat/crystalaura/` are all
+  GONE, replaced by the original `combat/crystalaura/` module in the map above. Their Grim notes
+  named the right checks, but nothing in this repo implements them any more — do not resurrect
+  the invariants from git history; the current module's KDocs are authoritative.
 - `ModuleSpeedMine.kt` is a port of HellHit's `SpeedMine.kt` (`C:\Users\caves\Downloads\SpeedMine.kt`),
   Grim-audited the same way. Invariants, do NOT regress: ABORT_DESTROY_BLOCK always
   `Direction.DOWN` with an `abortSent` per-action flag (vanilla never sends the real
@@ -649,11 +650,11 @@ $z.Dispose()
   is what makes factor > 1 sustainable); DAMAGE mode is a per-block micro-boost capped to
   never save a whole tick; replace places via RotationManager (RotationPlace/PacketOrderI);
   NCP_AIR and doubleMine are documented NOT-for-Grim (FastBreak/AirLiquidBreak/MultiBreak
-  are inherent to their design). Cross-module arbitration with AutoCrystal: single active
-  dig pos (`activeDigPos` vs `diggingPos` — WrongBreak), shared FINISH→START timestamps
-  (FastBreak), timestamp-based (<40 ms) window mutex in experimental mode (handler order
-  between modules is undefined — never use per-tick flags for this), AC swap-back flush
-  respects `bilateralLock`.
+  are inherent to their design). Cross-module arbitration (rewritten 2026-09-07 when AutoCrystal
+  was deleted): it takes the `MiningClaim` before its first START, so a single active dig pos is
+  enforced against EVERY digger in the client (WrongBreak), and it defers its own packets while
+  `ModuleCrystalAura.lastActionMs` puts the aura inside this tick window — a wall clock, because
+  handler order between modules is undefined and a per-tick flag cannot see it (PacketOrderI).
 - `ModuleAnchorOptimizer.kt` (+ shared `utils/combat/autoanchor/` helpers) — fully automatic
   respawn-anchor charge/detonate cycle, Grim-audited 2026-08-26 against the clone (swarm audit,
   checks quoted from source). Invariants, do NOT regress: everything (swap, place, swing, restore)

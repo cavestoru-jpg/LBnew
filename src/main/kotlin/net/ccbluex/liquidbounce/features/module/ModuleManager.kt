@@ -41,9 +41,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoCart
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoWeb
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoClicker
 import net.ccbluex.liquidbounce.features.module.modules.combat.autocity.ModuleAutoCity
-import net.ccbluex.liquidbounce.features.module.modules.combat.crystal.ModuleAutoBasePlace
-import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.ModuleTestCrystalAura
-import net.ccbluex.liquidbounce.features.module.modules.combat.crystal.ModuleAutoCrystal
+import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.ModuleCrystalAura
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoLeave
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoRod
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoShoot
@@ -70,7 +68,6 @@ import net.ccbluex.liquidbounce.features.module.modules.world.automobheal.AutoMo
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoarmor.ModuleAutoArmor
 import net.ccbluex.liquidbounce.features.module.modules.combat.backtrack.ModuleBacktrack
 import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.ModuleCriticals
-import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.ModuleCrystalAura
 import net.ccbluex.liquidbounce.features.module.modules.combat.elytratarget.ModuleElytraTarget
 import net.ccbluex.liquidbounce.features.module.modules.combat.spearelytratarget.ModuleSpearElytraTarget
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura
@@ -559,9 +556,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             { ModuleAutoBow },
             { ModuleAutoCart },
             { ModuleAutoClicker },
-            { ModuleAutoCrystal },
-            { ModuleAutoBasePlace },
-            { ModuleTestCrystalAura },
+            { ModuleCrystalAura },
             { ModuleAutoCity },
             { ModuleAutoTotem },
             { AutoMobHeal },
@@ -836,7 +831,6 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             { ModuleAutoFarm },
             { ModuleAutoAppleFarm },
             { ModuleAutoTool },
-            { ModuleCrystalAura },
             { ModuleFastBreak },
             { ModuleFastPlace },
             { ModuleFucker },

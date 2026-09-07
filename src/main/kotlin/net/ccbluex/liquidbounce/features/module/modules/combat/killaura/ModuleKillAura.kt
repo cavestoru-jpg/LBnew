@@ -34,7 +34,7 @@ import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoWeapon
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoWeb
 import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.ModuleCriticals.CriticalsSelectionMode
-import net.ccbluex.liquidbounce.features.module.modules.combat.crystal.ModuleAutoCrystal
+import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.ModuleCrystalAura
 import net.ccbluex.liquidbounce.features.module.modules.combat.elytratarget.ModuleElytraTarget
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.features.KillAuraSpearReach
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.KillAuraRotationsValueGroup.KillAuraRotationTiming.GRIM_SNAP
@@ -528,7 +528,7 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
         } else if (KillAuraFightBot.enabled) {
             KillAuraFightBot.updateTarget()
 
-            if (!ModuleAutoCrystal.isRotating) {
+            if (!ModuleCrystalAura.isRotating) {
                 RotationManager.setRotationTarget(
                     rotations.toRotationTarget(
                         KillAuraFightBot.getMovementRotation(),
@@ -588,7 +588,7 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
         }
 
         // Yield rotation control to AutoCrystal while it is actively aiming (higher priority)
-        if (!ModuleAutoCrystal.isRotating) {
+        if (!ModuleCrystalAura.isRotating) {
             RotationManager.setRotationTarget(
                 rotations.toRotationTarget(
                     rotation,

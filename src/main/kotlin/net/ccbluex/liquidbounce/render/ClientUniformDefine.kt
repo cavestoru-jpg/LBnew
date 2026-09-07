@@ -57,19 +57,19 @@ enum class ClientUniformDefine(val uboName: String, val size: Int) {
      */
     ESP_HALO("EspHaloData", std140Size { vec4 + vec4 + vec4 + vec4 + vec4 + vec4 + vec4 }),
     /**
-     * TestCrystalAura soft glow composite: one packed vector,
+     * CrystalAura soft glow composite: one packed vector,
      * (glowStrength, glowFalloff, alpha, interiorDamping).
-     * Keep in sync with `shaders/testcrystalaura/aura_glow.fsh`.
+     * Keep in sync with `shaders/crystalaura/aura_glow.fsh`.
      */
     AURA_GLOW("AuraGlowData", std140Size { vec4 }),
     /**
-     * TestCrystalAura blast dome: the inverted proj × modelView, a control vector
+     * CrystalAura blast dome: the inverted proj × modelView, a control vector
      * (domeCount, zZeroToOne, strength, unused), then four camera-relative dome vectors
      * (centre.xyz, radius) and four parameter vectors (fade, amplitude, ripples, radialBlur).
      *
      * The two runs of four are `vec4 domes[4]` / `vec4 domeParams[4]` in GLSL — a std140 array of
      * vec4 has a 16-byte stride, so four consecutive `vec4`s lay out identically. `MAX_DOMES` in
-     * `shaders/testcrystalaura/blast_dome.fsh` must stay at 4 to match.
+     * `shaders/crystalaura/blast_dome.fsh` must stay at 4 to match.
      */
     AURA_DOME(
         "AuraDomeData",
@@ -80,14 +80,14 @@ enum class ClientUniformDefine(val uboName: String, val size: Int) {
         },
     ),
     /**
-     * TestCrystalAura forge haze: the inverted proj × modelView, a control vector
+     * CrystalAura forge haze: the inverted proj × modelView, a control vector
      * (siteCount, zZeroToOne, strength, timeSeconds), a shape vector (aspect, radius, rise,
      * amplitude), the hot colour (rgb, tint amount), then four camera-relative site vectors
      * (centre.xyz, heat).
      *
      * The run of four is `vec4 sites[4]` in GLSL — a std140 array of vec4 has a 16-byte stride, so
      * four consecutive `vec4`s lay out identically. `MAX_SITES` in
-     * `shaders/testcrystalaura/forge_haze.fsh` must stay at 4 to match.
+     * `shaders/crystalaura/forge_haze.fsh` must stay at 4 to match.
      */
     AURA_FORGE(
         "AuraForgeData",

@@ -43,7 +43,6 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.util.FormattedCharSequence;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
-import net.ccbluex.liquidbounce.features.module.modules.combat.crystal.ModuleAutoCrystal;
 import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
 import net.minecraft.world.entity.item.FallingBlockEntity;
 import net.minecraft.world.phys.Vec3;
@@ -73,12 +72,6 @@ public abstract class MixinEntityRenderer<T extends Entity, S extends EntityRend
         }
 
         if (entity instanceof FallingBlockEntity && !ModuleAntiBlind.canRender(DoRender.FALLING_BLOCKS)) {
-            cir.setReturnValue(false);
-        }
-
-        // FakeCrystalRemove: a crystal we have already attacked is still on screen until the server
-        // confirms it, which hides what is behind it at the moment that matters most.
-        if (entity instanceof EndCrystal && ModuleAutoCrystal.INSTANCE.isHidden(entity.getId())) {
             cir.setReturnValue(false);
         }
     }

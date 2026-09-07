@@ -24,7 +24,7 @@ import net.ccbluex.liquidbounce.event.events.WorldChangeEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
-import net.ccbluex.liquidbounce.features.module.modules.combat.crystal.ModuleAutoCrystal
+import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.ModuleCrystalAura
 import net.ccbluex.liquidbounce.features.module.modules.world.packetmine.ModulePacketMine
 import net.ccbluex.liquidbounce.features.module.modules.world.speedmine.ModuleSpeedMine
 import net.ccbluex.liquidbounce.utils.combat.findEnemy
@@ -54,7 +54,7 @@ import net.minecraft.world.phys.Vec3
  *
  * A second copy of the dig-packet machinery would be a second thing to keep Grim-correct, and the fork
  * already has a careful one. Nuker and Fucker feed [ModulePacketMine] the same way for the same reason.
- * [ModuleSpeedMine] is the default engine because it is the one that arbitrates with [ModuleAutoCrystal]
+ * [ModuleSpeedMine] is the default engine because it is the one that arbitrates through [MiningClaim]
  * — running the two together is the whole point (mine the surround, drop the crystal in the hole).
  *
  * ### The targeters, by priority
@@ -194,7 +194,7 @@ object ModuleAutoCity : ClientModule("AutoCity", ModuleCategories.COMBAT) {
      * of exactly whoever the crystals are aimed at. Otherwise the nearest attackable player in range.
      */
     private fun selectEnemy(): Player? {
-        val fromAura = ModuleAutoCrystal.target?.takeIf { ModuleAutoCrystal.running }
+        val fromAura = (ModuleCrystalAura.target as? Player)?.takeIf { ModuleCrystalAura.running }
         val candidate = fromAura ?: nearestEnemy() ?: return null
 
         if (ignoreNaked && candidate.armorValue <= 0) {

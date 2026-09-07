@@ -217,7 +217,7 @@ object FontManager {
      * They MUST be queued before [createGlyphManager], like [loadInterFamily]: `availableFonts` is a snapshot taken
      * when the manager is built, and [net.ccbluex.liquidbounce.render.engine.font.FontGlyphPageManager.getFont]
      * serves a face registered afterwards with another face's glyphs - the text would silently render in the wrong
-     * typeface. Used by the TestCrystalAura damage overlay.
+     * typeface. Used by the CrystalAura damage overlay.
      */
     suspend fun loadSfProFamily() {
         val files = listOf("SFProRounded-Bold.otf", "SFProDisplay-Medium.otf")
