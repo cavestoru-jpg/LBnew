@@ -61,7 +61,7 @@ import net.minecraft.world.phys.AABB
 import net.minecraft.world.phys.BlockHitResult
 import net.minecraft.world.phys.HitResult
 import net.minecraft.world.phys.Vec3
-import kotlin.math.abs
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.ceil
 import kotlin.math.min
 
@@ -133,8 +133,7 @@ import kotlin.math.min
  *
  * - *our click*, from the outgoing `ServerboundUseItemOnPacket` — it names the cell the anchor would
  *   land in, and no packet of anyone else's ever reaches us ([placementHandler]);
- * - *the block*, from the world — the cell holds an anchor now and held none at the previous scan
- *   ([claimIfNewlyPlaced]).
+ * - *the block*, from the world — that cell is holding an anchor ([claimPendingPlacements]).
  *
  * Neither half is enough on its own, and each covers the other's blind spot. Claiming on the packet
  * alone (an earlier version did) needs the client's own placement prediction to have written the
@@ -143,10 +142,17 @@ import kotlin.math.min
  * update, leaves the handler looking at an empty cell and the anchor is never claimed at all.
  * Claiming on the block alone (a later version vouched for it with "a respawn anchor is in our
  * hand") hands us every anchor an OPPONENT sets down next to us while we hold ours. Splitting them
- * keeps the exactness of the packet without depending on WHEN the block turns up: the packet's cell
- * waits in [pendingPlacements] for up to [INTENT_WINDOW_TICKS], and the scan claims it whenever the
- * anchor materialises. A cell is only judged when it was inside the PREVIOUS scan volume too, so
- * walking up to an anchor that was always standing there can never look like a placement.
+ * keeps the exactness of the packet without depending on WHEN the block turns up: the cell waits in
+ * [pendingPlacements] for up to [INTENT_WINDOW_TICKS] and is claimed the moment an anchor is
+ * standing in it.
+ *
+ * The pending cells are checked DIRECTLY, not as part of the anchor scan, and that is a fix rather
+ * than a shortcut. Going through the scan meant a placement only counted while its cell sat inside
+ * the scan cube AND inside the previous tick's cube — so an anchor placed near the edge of reach was
+ * dropped whenever the player had moved a step since the last scan (routine in a fight), and one
+ * placed beyond a lowered [range] was never even looked at. Neither test was doing any work any
+ * more: they existed to tell a placement from walking up to an old anchor, which the packet already
+ * settles.
  *
  * A placement driven by a silent hotbar swap counts the same way — it is the same packet.
  *
@@ -294,41 +300,42 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
      * This counter only ever moves forward for as long as the module is enabled, so a schedule made
      * against it stays meaningful across all three.
      */
+    @Volatile
     private var clock = 0
 
     private val rotationTracker = RotationConvergenceTracker()
 
     /**
      * Anchors WE placed: [BlockPos.asLong] → the time the block was first seen standing there.
-     * Filled by [claimIfNewlyPlaced], pruned by [pruneOwnAnchors] once the block is gone.
+     * Filled by [claimPendingPlacements], pruned by [pruneOwnAnchors] once the block is gone.
      */
     private val ownAnchors = HashMap<Long, Long>()
 
-    /**
-     * Every anchor position inside the previous tick's scan volume, and the volume itself. An anchor
-     * missing from this set is one that APPEARED — which is the whole placement signal.
-     */
-    private var previousAnchors = HashSet<Long>()
-    private var previousCenter: BlockPos? = null
-    private var previousRadius = 0
     private var ledgerWorld: ClientLevel? = null
 
     /**
      * A cell one of our placement packets could have filled, waiting for the block to show up.
      *
-     * [sibling] is the other cell that same click could have filled — one packet arms two candidates
-     * and only one of them can be the placement, so confirming either retires both. Without that the
-     * loser would sit there for [INTENT_WINDOW_TICKS] ready to adopt whatever lands in it.
+     * [sibling] is the other cell that same click could have filled — a click against a face arms
+     * two candidates and only one of them can be the placement, so confirming either retires the
+     * other. Without that the loser would sit there for [INTENT_WINDOW_TICKS] ready to adopt
+     * whatever lands in it. Null when the click had only one possible cell.
      */
-    private class PendingPlace(val tick: Int, val sibling: Long)
+    private class PendingPlace(val tick: Int, val sibling: Long?)
 
-    /** Cells our own outgoing placement packets named: [BlockPos.asLong] → the click that named it. */
-    private val pendingPlacements = HashMap<Long, PendingPlace>()
+    /**
+     * Cells our own outgoing placement packets named: [BlockPos.asLong] → the click that named it.
+     *
+     * Concurrent because [placementHandler] writes it from whichever thread sent the packet while
+     * the tick handler reads and prunes it (AGENTS.md: a `PacketEvent` may fire off the main thread).
+     */
+    private val pendingPlacements = ConcurrentHashMap<Long, PendingPlace>()
 
     /**
      * Whether an anchor sat in either hand at this tick's head — read by [couldHavePlacedAnchor] to
      * recognise the placement that emptied the hand. Never a vouch on its own.
      */
+    @Volatile
     private var heldAnchorAtTickHead = false
 
     /** Why the last scan found nothing, for [debug]; only filled while Debug is on. */
@@ -379,7 +386,7 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
      * reach us, so this is the half of the ownership test that cannot be faked by another player.
      *
      * It only VOUCHES. Whether an anchor actually got placed is decided later, by the block showing
-     * up in [claimIfNewlyPlaced]: the packet leaves before any server confirmation, and on some
+     * up in [claimPendingPlacements]: the packet leaves before any server confirmation, and on some
      * servers before the block exists client-side at all, so reading the world here would miss
      * exactly the placements this is meant to catch.
      *
@@ -396,20 +403,35 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
 
         val hit = packet.hitResult
         // Clicking an existing anchor without sneaking never places: `RespawnAnchorBlock.useItemOn`
-        // takes the click for itself (charge, or TRY_WITH_EMPTY_HAND → detonate). Recording the cell
-        // in front of it anyway would leave a claim waiting there for whatever lands in it next.
+        // takes the click for itself (charge, or TRY_WITH_EMPTY_HAND → detonate). Recording anything
+        // for it would leave a claim waiting on a cell for whatever lands in it next.
         val clickedAnchor = world.getBlockState(hit.blockPos).block === Blocks.RESPAWN_ANCHOR
         if (clickedAnchor && !player.isSecondaryUseActive()) return@handler
 
         val against = hit.blockPos.relative(hit.direction).asLong()
+        if (clickedAnchor) {
+            // Sneaking against an existing anchor's face: the click cannot replace the anchor, so
+            // the cell in front of it is the only thing this placement can fill.
+            recordPending(against, sibling = null)
+            debugEvent("armed ${BlockPos.of(against).toShortString()} from our place packet")
+            return@handler
+        }
+
+        // Otherwise either cell can be it: the one behind the clicked face normally, the clicked one
+        // itself when the click replaced a replaceable block (grass, snow, water).
         val clicked = hit.blockPos.asLong()
         recordPending(against, sibling = clicked)
         recordPending(clicked, sibling = against)
+        // Splits the remaining failure space: no "armed" line means the click never reached us,
+        // "armed" without a later "confirmed" means the anchor never turned up in either cell.
+        debugEvent(
+            "armed ${BlockPos.of(against).toShortString()} / ${hit.blockPos.toShortString()}" +
+                " from our place packet"
+        )
     }
 
-    private fun recordPending(key: Long, sibling: Long) {
-        // An anchor that already stood there is a charge/detonate click, not a placement.
-        if (key in previousAnchors || key in ownAnchors) return
+    private fun recordPending(key: Long, sibling: Long?) {
+        if (key in ownAnchors) return
         pendingPlacements[key] = PendingPlace(clock, sibling)
     }
 
@@ -440,9 +462,6 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
     private fun clearLedger() {
         ownAnchors.clear()
         pendingPlacements.clear()
-        previousAnchors = HashSet()
-        previousCenter = null
-        previousRadius = 0
         heldAnchorAtTickHead = false
         ledgerWorld = null
     }
@@ -450,43 +469,53 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
     /** Drops every owned position whose block is no longer an anchor (exploded, broken, reverted). */
     private fun pruneOwnAnchors() {
         ownAnchors.keys.removeIf { world.getBlockState(BlockPos.of(it)).block !== Blocks.RESPAWN_ANCHOR }
-        pendingPlacements.values.removeIf { clock - it.tick > INTENT_WINDOW_TICKS }
     }
 
     /**
-     * Claims the anchor at [pos] when it just APPEARED and something vouches the placement was ours.
+     * Turns the cells our placement packets named into owned anchors, one tick after another, for as
+     * long as [INTENT_WINDOW_TICKS] allows.
      *
-     * Appearing is the signal: the cell holds an anchor now, held none at the previous scan, and was
-     * inside that scan's volume — without the last part, walking towards an anchor that was always
-     * standing there would look identical to someone placing one.
+     * Every pending cell is looked at directly rather than through the anchor scan. Going through
+     * the scan tied a placement to the scan cube and to the previous tick's cube, and both dropped
+     * real placements: a step sideways between two scans moves the cube out from under a cell near
+     * the edge of reach, and a lowered [range] shrinks the cube below the distance a placement can
+     * legally happen at. There is nothing to lose either — the two tests existed to separate a
+     * placement from walking up to an old anchor, and the packet already does that.
+     *
+     * A claimed cell keeps its entry until the window runs out: a placement the server first rejects
+     * and then confirms goes empty and full again, and the second appearance is the same placement.
+     * The sibling — the other cell the same click could have filled — is retired at once, since the
+     * click has now been accounted for.
      */
-    private fun claimIfNewlyPlaced(pos: BlockPos, key: Long, now: Long) {
-        if (key in ownAnchors || key in previousAnchors || !wasInPreviousVolume(pos)) {
+    private fun claimPendingPlacements(now: Long) {
+        if (pendingPlacements.isEmpty()) {
             return
         }
 
-        // Only a placement packet of OURS makes it ours. Vouching with "a respawn anchor was in our
-        // hand" was tried and is wrong: while we hold anchors it also vouches for every anchor an
-        // OPPONENT sets down inside our reach, which is what it did in practice.
-        val pending = pendingPlacements.remove(key) ?: run {
-            debugEvent("anchor appeared at ${pos.toShortString()}, but no place packet of ours named it")
-            return
+        val claimed = ArrayList<Long>(2)
+        val retired = ArrayList<Long>(2)
+
+        for ((key, pending) in pendingPlacements) {
+            if (clock - pending.tick > INTENT_WINDOW_TICKS) {
+                retired.add(key)
+                continue
+            }
+            if (key in ownAnchors) {
+                continue
+            }
+            if (world.getBlockState(BlockPos.of(key)).block !== Blocks.RESPAWN_ANCHOR) {
+                continue
+            }
+
+            claimed.add(key)
+            pending.sibling?.let(retired::add)
         }
-        pendingPlacements.remove(pending.sibling)
 
-        ownAnchors[key] = now
-        debugEvent("own anchor confirmed at ${pos.toShortString()}")
-    }
-
-    /**
-     * Whether [pos] sat inside the previous scan's volume. Only then does its absence from
-     * [previousAnchors] prove an anchor appeared, rather than us having walked into range of one.
-     */
-    private fun wasInPreviousVolume(pos: BlockPos): Boolean {
-        val center = previousCenter ?: return false
-        return abs(pos.x - center.x) <= previousRadius &&
-            abs(pos.y - center.y) <= previousRadius &&
-            abs(pos.z - center.z) <= previousRadius
+        retired.forEach(pendingPlacements::remove)
+        for (key in claimed) {
+            ownAnchors[key] = now
+            debugEvent("own anchor confirmed at ${BlockPos.of(key).toShortString()}")
+        }
     }
 
     // ── Tick: aim submission (runs before RotationManager.update) ────────────
@@ -776,18 +805,21 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         heldAnchorAtTickHead = player.mainHandItem.`is`(Items.RESPAWN_ANCHOR) ||
             player.offhandItem.`is`(Items.RESPAWN_ANCHOR)
 
+        val now = System.currentTimeMillis()
+        // Ownership is settled before the search, and independently of it: a cell we clicked has to
+        // be recognised whether or not this tick's scan cube happens to cover it.
+        claimPendingPlacements(now)
+
         val eyePos = player.eyePosition
         val maxDist = min(range.toDouble(), player.blockInteractionRange() - 0.05)
         val maxDistSq = maxDist * maxDist
         val r = ceil(maxDist).toInt()
         val center = BlockPos.containing(eyePos)
-        val now = System.currentTimeMillis()
 
         val canCharge = recharge && Slots.Hotbar.findSlot(Items.GLOWSTONE) != null
         lastRejections.clear()
         lastInRange = 0
 
-        val currentAnchors = HashSet<Long>()
         var best: BlockPos? = null
         var bestDistanceSq = Double.MAX_VALUE
 
@@ -796,22 +828,12 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
             val state = world.getBlockState(pos)
             if (state.block !== Blocks.RESPAWN_ANCHOR) continue
 
-            // Claimed before the range test: an anchor placed at the edge of the volume is still
-            // ours once we step towards it.
-            val key = pos.asLong()
-            claimIfNewlyPlaced(pos, key, now)
-            currentAnchors.add(key)
-
             val distanceSq = eligibleDistanceSq(pos, state, eyePos, maxDistSq, score, canCharge, now)
             if (distanceSq != null && distanceSq < bestDistanceSq) {
                 bestDistanceSq = distanceSq
                 best = pos.immutable()
             }
         }
-
-        previousAnchors = currentAnchors
-        previousCenter = center
-        previousRadius = r
 
         return best
     }
