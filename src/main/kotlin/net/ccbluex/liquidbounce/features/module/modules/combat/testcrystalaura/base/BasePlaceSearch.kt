@@ -114,7 +114,7 @@ data class BasePlan(
  *
  * Survivors are queued by bound and drained in descending bound by [refine], which stops as soon as the next bound
  * is below the BEST effective damage found so far — no later cell can reach or tie it — exactly like
- * `ExplosionRanker.refine` (PlaceSearch.kt:299-313), a non-strict test keeping exact ties alive for the [BY_RANK]
+ * `ExplosionRanker.refine` (PlaceSearch.kt:360-375), a non-strict test keeping exact ties alive for the [BY_RANK]
  * tie-breaks. Only a drained cell pays the expensive admissions ([admit]), again cheapest first: click faces
  * (neighbour within `settings.range`, not replaceable, not interactable unless sneaking; a bit set of `Direction`
  * ordinals) → entity obstruction ([isUnobstructed]) → [PlaceSearch.evaluate] (the rays). What survives is ordered
@@ -299,7 +299,7 @@ class BasePlaceSearch(
      * Drains [heap] in descending bound, admitting and scoring each cell with [admit] and keeping candidates at or
      * above [floor], until the next bound is below the BEST effective damage found so far: the bound is an upper
      * bound, so no later cell can reach or tie it. The test is non-strict, keeping exact ties alive for the [BY_RANK]
-     * tie-breaks — the cutoff logic of `ExplosionRanker.refine` (PlaceSearch.kt:299-313) verbatim.
+     * tie-breaks — the cutoff logic of `ExplosionRanker.refine` (PlaceSearch.kt:360-375) verbatim.
      *
      * Result: ordered by [BY_RANK] and cut to the [LOOK_CANDIDATES] cells that get the look point search, chosen
      * after the refinement, from the cells whose damage was actually evaluated. That group can hold fewer than

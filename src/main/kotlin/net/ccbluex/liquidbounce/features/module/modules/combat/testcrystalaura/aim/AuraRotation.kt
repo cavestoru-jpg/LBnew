@@ -191,7 +191,7 @@ class SmoothProcessor(private val settings: RotationSettings) : RotationProcesso
  * (RotationManager.kt:232). With `MovementCorrection.CHANGE_LOOK` the lifetime is forced to one tick
  * (RotationManager.kt:145-148), so [hold] has to be called every tick in that mode. The request is silently
  * dropped while `CombatManager.shouldPauseRotation` (RotationManager.kt:139-141, 279) and loses against a
- * higher priority - callers must read [wire] before acting, never assume the request landed.
+ * higher priority - callers must verify against [outgoing] before acting, never assume the request landed.
  *
  * `considerInventory = false`: with `true`, `isRotatingAllowed` (RotationManager.kt:158-170) skips the
  * whole update - the return path included - while a container screen is open, freezing whatever silent
@@ -256,6 +256,48 @@ object AuraRotation : MinecraftShortcuts {
      */
     val wire: Rotation
         get() = RotationManager.serverRotation
+
+    /**
+     * The rotation THIS tick's movement packet will carry: `RotationManager.currentRotation` once the manager's own
+     * `update()` has run (RotationManager.kt:92, 178-233), falling back to `player.rotation` while no silent
+     * rotation is active - exactly the fallback the `sendPosition` hooks apply
+     * (`hookSilentRotationYaw` / `hookSilentRotationPitch`, MixinLocalPlayer.java:354-374, which return the vanilla
+     * `getYRot()` / `getXRot()` for a null `currentRotation`).
+     *
+     * ### Why it is already known at EXECUTE time
+     * `RotationManager`'s `GameTickEvent` handler fires `RotationUpdateEvent` - the aura's PLAN - and calls
+     * `update()` immediately after, at `FIRST_PRIORITY` (RotationManager.kt:319-324). `GameTickEvent` is the HEAD of
+     * `Minecraft.tick` (MixinMinecraft.java:290-295), `InputHandleEvent` - the aura's EXECUTE - the RETURN of
+     * `handleKeybinds` (MixinMinecraft.java:332-334). So at EXECUTE this value is final and post-`normalize()`
+     * (RotationManager.kt:185-187): no guessing and no slack, it is bit-for-bit what `sendPosition` will send a few
+     * lines later in the same `Minecraft.tick()`.
+     *
+     * ### Why aiming an action with it is not more aggressive than vanilla
+     * `MouseHandler.handleAccumulatedMovement()` is the only caller of `turnPlayer`
+     * (`client/MouseHandler.java:334-336`) and runs in the render section (`client/Minecraft.java:1321`), AFTER the
+     * tick loop (`:1301`). Within one `Minecraft.tick()` the rotation is therefore constant: `pick(1.0F)`
+     * (`:1823`), the clicks inside `handleKeybinds` (`:1865`) and `sendPosition` all read the same value. A vanilla
+     * click is aimed with the rotation the SAME tick's movement packet carries, and that packet leaves after the
+     * click - so verifying against [wire] (the rotation already sent) was strictly more conservative than vanilla
+     * and cost one client tick per re-aim.
+     *
+     * ### Why Grim reads it the same way
+     * Placement, dig and attack checks are all deferred to the flying packet and re-evaluated with the NEW rotation:
+     * the queued places and breaks are drained at `CheckManagerListener.java:680-681`, after `player.yaw/pitch` were
+     * shifted; the placement check itself is `RotationPlace.onPostFlyingBlockPlace`, whose own comment at
+     * `scaffolding/RotationPlace.java:52` reads *"Use post flying because it has the correct rotation, and can't
+     * false easily."* The same-tick rotation is its FIRST raytrace candidate.
+     *
+     * Exactness is not optional here: `RotationPlace`'s `flagBuffer` is asymmetric - one post-flying MISS arms the
+     * pre-flying path, which CANCELS placements (`place.resync()`) for the next 10 interactions instead of merely
+     * flagging them. An action may therefore only be sent in the same tick when the ray provably hits with this
+     * exact value; never with a widened tolerance. The fallback is simply to wait for the next tick, where [wire]
+     * has caught up.
+     *
+     * Use [wire], not this, for anything that reasons about what the server ALREADY has.
+     */
+    val outgoing: Rotation
+        get() = RotationManager.currentRotation ?: player.rotation
 
     /** Allowed deviation of a look point from the exact aim, in degrees: 0.9*gcd (Dither) or 0.5*gcd (Exact). */
     fun slackDegrees(settings: RotationSettings): Float {

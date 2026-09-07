@@ -19,6 +19,7 @@
 
 package net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura
 
+import net.ccbluex.liquidbounce.event.events.CancelBlockBreakingEvent
 import net.ccbluex.liquidbounce.event.events.InputHandleEvent
 import net.ccbluex.liquidbounce.event.events.OverlayRenderEvent
 import net.ccbluex.liquidbounce.event.events.PacketEvent
@@ -39,6 +40,10 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.d
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.exec.ActionExecutor
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.exec.TickPlan
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.exec.TickPlanner
+import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.mine.MineJob
+import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.mine.MinePlan
+import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.mine.MineSearch
+import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.mine.MineTarget
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.net.PacketIntake
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.render.AuraRenderer
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.render.AuraTargetRenderer
@@ -81,10 +86,12 @@ import java.util.Locale
  * One PLAN step per client tick and one EXECUTE step per client tick, at the two positions vanilla itself decides
  * and clicks:
  * - PLAN at tick HEAD (`RotationUpdateEvent`, fired by `RotationManager`'s `GameTickEvent` handler right before
- *   `RotationManager.update()`, `RotationManager.kt:317-322`; `GameTickEvent` is the HEAD of `Minecraft.tick`,
+ *   `RotationManager.update()`, `RotationManager.kt:319-324`; `GameTickEvent` is the HEAD of `Minecraft.tick`,
  *   `MixinMinecraft.java:291`): drain the packets queued by the netty thread into the [CrystalLedger], capture
- *   a [WorldView], run `BreakSearch` / `PlaceSearch` / `BasePlaceSearch`, let the [TickPlanner] decide against the
- *   rotation on the wire, switch the hotbar slot when a use runs this tick, and file the rotation request.
+ *   a [WorldView], run `BreakSearch` / `PlaceSearch` / `BasePlaceSearch`, let the [TickPlanner] pick the candidates
+ *   and the look point against the rotation on the wire, switch the hotbar slot for a use offered this tick, and
+ *   file the rotation request - which `RotationManager.update()`, called right after `RotationUpdateEvent`
+ *   (`RotationManager.kt:319-324`), turns into this tick's outgoing rotation.
  * - EXECUTE at the RETURN of `Minecraft.handleKeybinds` (`InputHandleEvent`, `MixinMinecraft.java:333`), where
  *   vanilla has just processed the player's own clicks (`Minecraft.java:2050-2056`): the [ActionExecutor]
  *   re-verifies and sends. Between the two, `gameMode.tick()` has emitted
@@ -95,9 +102,12 @@ import java.util.Locale
  *   (`EventHookRegistry`: descending priority), so a slot selected in PLAN is never reset in the same tick.
  * - After EXECUTE the tick continues with `level.tickEntities()` → `LocalPlayer.tick` → ONE movement packet
  *   carrying the rotation `RotationManager.update()` computed in PLAN, then `ServerboundClientTickEndPacket`
- *   (`Minecraft.java:1823-1927`). Actions are therefore always judged against the rotation the server already has
- *   (`RotationManager.actualServerRotation`, "the wire"); a rotation requested in PLAN reaches the server one tick
- *   before the action that needs it.
+ *   (`Minecraft.java:1823-1927`). Actions are therefore judged against `AuraRotation.outgoing` - the rotation that
+ *   very movement packet will carry, already final at EXECUTE - and a rotation requested in PLAN serves the action
+ *   of the SAME tick. This is what vanilla does (one rotation per `Minecraft.tick()`, the movement packet sent
+ *   after the click, `client/MouseHandler.java:334-336` + `client/Minecraft.java:1301, 1321, 1823, 1865`) and what
+ *   Grim evaluates (interactions deferred to the flying packet, `CheckManagerListener.java:680-681`,
+ *   `scaffolding/RotationPlace.java:52`). [AuraRotation.wire] stays the reference for what the server ALREADY has.
  *
  * ### Packet sequences produced (one tick each; `[SCI]` SetCarriedItem, `[ATK]` Attack, `[SW]` Swing,
  * `[UIO]` UseItemOn, `[UI]` UseItem, `[MOVE]` MovePlayer, `[TE]` ClientTickEnd; `m` / `o` = main / off hand)
@@ -113,8 +123,14 @@ import java.util.Locale
  * - base placement (obsidian):         `[SCI]?[UIO][SW][MOVE][TE]`
  * - silent swap back:                  `[SCI back][MOVE][TE]` on the first tick without a use (SwapBack = 0), sent
  *                                      by `gameMode.tick()` after `SilentHotbar` expired the selection
- * - the rotation request lands in the `[MOVE]` of the PLAN tick; every placement / attack that needed it is sent in
- *   the following tick, so no tick carries a rotation change and an action that depends on it.
+ * - a re-aim + its action share one tick: `[SCI]?[UIO][SW][MOVE(new rot)][TE]`. The click precedes the `[MOVE]` that
+ *   carries the rotation it was aimed with, exactly as in vanilla; the `[SCI]` stays ahead of the click because
+ *   `gameMode.tick()` emits it, and it must - a `HELD_ITEM_CHANGE` between the click and the flying packet would
+ *   make Grim drain its queue early with `hasLook = false` (`PacketPlayerDigging.java:109`,
+ *   `GrimPlayer.java:444-445`).
+ * - when the exact ray misses the outgoing rotation (Dither noise), NOTHING is sent that tick and the next one
+ *   retries with the rotation by then on the wire - the module's behaviour before the reaction fix, kept as the
+ *   fallback.
  *
  * ### Manual swing (recorded decision)
  * When the client-side `EndCrystalItem.useOn` fails only because a crystal we attacked this tick (or expect to be
@@ -172,6 +188,14 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
     private val planner = TickPlanner(place, brk, rotation, basePlace)
     private val executor = ActionExecutor(place, brk, basePlace)
 
+    /**
+     * The AutoMine job (`mine/MineJob.kt`): it is consulted in PLAN BEFORE the aura's own plan is filed, and a
+     * tick it answers carries a dig packet and therefore nothing else - no attack, no use, and the rotation and
+     * the hotbar slot belong to it (`PacketOrderI.java:81-96, :98-123, :134-149, :195-210`,
+     * `MultiActionsF.java:78-92`).
+     */
+    private val miner = MineJob(basePlace.mine, place)
+
     /** Client ticks since the last reset (the ledger's clock). */
     private var tick = 0
 
@@ -192,6 +216,9 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
 
     /** Plan of the current tick, consumed by [executeTick]; [visuals] keeps the last plan's render state. */
     private var plan: TickPlan? = null
+
+    /** Dig of the current tick, consumed by [executeTick]. Non-null exactly when [plan] is null and mining owns it. */
+    private var minePlan: MinePlan? = null
     private var visuals: AuraVisuals? = null
     private var lastView: WorldView? = null
     private var breakSearch: BreakSearch? = null
@@ -268,6 +295,18 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
         executeTick()
     }
 
+    /**
+     * Keeps vanilla from tearing our dig down between two of its own swings: the last statement of
+     * `handleKeybinds` is `continueAttack(...)` (`net/minecraft/client/Minecraft.java:2073`) and, whenever the
+     * attack key is not held on a block, that ends in `gameMode.stopDestroyBlock()` (`:1666-1668`) - which fires
+     * `CancelBlockBreakingEvent` at its HEAD (`MixinMultiPlayerGameMode.java:85-93`). Same shape as
+     * `ModuleAutoMine.kt:306-308`. The job clears the flag around its own abort, so that one goes through.
+     */
+    @Suppress("unused")
+    private val cancelBreakingHandler = handler<CancelBlockBreakingEvent> { event ->
+        if (miner.cancelsBreaking) event.cancelEvent()
+    }
+
     @Suppress("unused")
     private val renderHandler = handler<WorldRenderEvent> { event ->
         AuraRenderer.render(event, visuals, render)
@@ -313,6 +352,8 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
         lastView = view
         if (view.targets.isEmpty()) {
             plan = null
+            minePlan = null
+            miner.reset()
             visuals = null
             restoreNormalSlot()
             return
@@ -326,7 +367,7 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
             view = view,
             ledger = ledger,
             breakBest = searches.breakBest,
-            placeBest = searches.placeBest,
+            placeCandidates = searches.placeCandidates,
             basePlan = searches.basePlan,
             wire = searches.wire,
             canAttack = canAttack,
@@ -336,11 +377,97 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
             obsidianSlot = Slots.Hotbar.findSlot(Items.OBSIDIAN),
             rayIgnore = ignore,
         )
-        plan = decided
+        val mine = mineTick(view, searches, decided, ignore)
+        plan = if (mine == null) decided else null
+        minePlan = mine
         visuals = buildVisuals(decided)
-        selectSlot(decided)
-        requestRotation(decided, searches.breakBest)
-        debugPlan(decided)
+        if (mine == null) {
+            selectSlot(decided)
+            requestRotation(decided, searches.breakBest)
+        } else {
+            selectMineSlot(mine.slot)
+            requestMineRotation(mine)
+        }
+        debugPlan(decided, mine)
+    }
+
+    /**
+     * Consults the AutoMine job. A new target is only searched for when nothing is running AND the aura offered
+     * nothing this tick - digging must never displace an action that is ready now - and the job itself refuses to
+     * start against an offer as well (the job re-checks it itself).
+     *
+     * The search's MinGain floor is the best placement available WITHOUT digging: the head of the placement
+     * ranking, or, when `BasePlace` found a plan this tick, whichever of that plan's candidate and the direct one
+     * is better ([bestWithoutMining]) - the reference `MineSearch.best` documents.
+     */
+    private fun mineTick(
+        view: WorldView,
+        searches: Searches,
+        decided: TickPlan,
+        ignore: (Entity) -> Boolean,
+    ): MinePlan? {
+        if (!basePlace.mine.running) {
+            if (miner.active) miner.reset()
+            return null
+        }
+        val target = if (miner.active || decided.attempting) null else mineTarget(view, searches)
+        return miner.plan(view, target, decided.attempting, AuraRotation.slackDegrees(rotation), ignore)
+    }
+
+    private fun mineTarget(view: WorldView, searches: Searches): MineTarget? = MineSearch(
+        view = view,
+        placeSearch = searches.placeSearch,
+        settings = basePlace.mine,
+        baseSettings = basePlace,
+        wire = searches.wire,
+        rayIgnore = rayIgnore,
+        slackDeg = AuraRotation.slackDegrees(rotation),
+        throughBlocks = place.throughBlocks,
+    ).best(bestWithoutMining(searches))
+
+    /** The best placement this tick offers without breaking anything: the base plan's candidate or the direct one. */
+    private fun bestWithoutMining(searches: Searches): PlaceCandidate? {
+        val direct = searches.placeBest
+        val base = searches.basePlan?.candidate ?: return direct
+
+        return if (direct != null && direct.damage.effective >= base.damage.effective) direct else base
+    }
+
+    /**
+     * Brings the mining tool into the hand at the tick HEAD, so `gameMode.tick()` emits its `SetCarriedItem` before
+     * the dig - which `continueDestroyBlock` would otherwise emit itself, from its own `ensureHasSentCarriedItem()`
+     * (`MultiPlayerGameMode.java:224`), i.e. still ahead of the `START` but not at the vanilla position.
+     * [SwitchMode.NONE] and creative hand out no slot at all (`MineJob.toolFor`) and the dig runs with whatever is
+     * held. The silent selection is renewed every tick of the dig and expires [TOOL_HOLD_TICKS] ticks after the
+     * job stops asking.
+     */
+    private fun selectMineSlot(slot: HotbarItemSlot?) {
+        val index = slot?.hotbarIndex
+        if (index == null) {
+            restoreNormalSlot()
+            return
+        }
+
+        when (basePlace.mine.tool) {
+            SwitchMode.SILENT -> SilentHotbar.selectSlotSilently(this, index, TOOL_HOLD_TICKS)
+            SwitchMode.NORMAL -> normalSwitch(index)
+            SwitchMode.NONE -> restoreNormalSlot()
+        }
+    }
+
+    /**
+     * The dig's rotation request, filed exactly where the aura files its own ([requestRotation]) so that THIS
+     * tick's movement packet carries it - which is the rotation `RotationBreak` raytraces the block from
+     * (`checks/impl/breaking/RotationBreak.java:56-75`). The victim the mined base was scored against is passed as
+     * the reset-detection entity, so a `SMOOTH` step towards the cell is not restarted every tick.
+     */
+    private fun requestMineRotation(mine: MinePlan) {
+        val look = mine.look
+        if (look != null) {
+            AuraRotation.request(this, look.rotation, mine.entity, rotation)
+        } else {
+            AuraRotation.hold(this, rotation)
+        }
     }
 
     /**
@@ -384,6 +511,7 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
         breakPredictTicks = breakPredictTicks(pingTicks),
         latencyTicks = pingTicks,
         assumeResistance = place.assumeResistance - 1,
+        assumeArmor = place.assumeArmor,
     )
 
     /**
@@ -411,6 +539,8 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
      */
     private fun pauseForScreen() {
         plan = null
+        minePlan = null
+        miner.reset()
         visuals = null
         restoreNormalSlot()
         SilentHotbar.resetSlot(this)
@@ -447,13 +577,17 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
                 .removePrefix("Serverbound").removeSuffix("Packet")
         }
 
+        // Counted for OURS as well - [executeTick] brackets `ActionExecutor.execute` with it to tell a real attack
+        // from one another module cancelled through `AttackEntityEvent`.
+        if (packet is ServerboundAttackPacket) attackPackets++
+        // Our own sends are not foreign clicks. The aura never needed the filter (it reads the flags before it
+        // sends anything), but the AutoMine job emits dig packets from the same EXECUTE step and would otherwise
+        // set `foreignDigSeen` for the rest of the tick and suppress itself on the next one.
+        if (ownSend) return
+
         when (packet) {
             is ServerboundUseItemOnPacket, is ServerboundUseItemPacket -> foreignUseSeen = true
-            is ServerboundAttackPacket -> {
-                attackPackets++
-                foreignEntitySeen = true
-            }
-            is ServerboundInteractPacket -> foreignEntitySeen = true
+            is ServerboundAttackPacket, is ServerboundInteractPacket -> foreignEntitySeen = true
             is ServerboundPlayerActionPacket -> if (isDigAction(packet.action)) foreignDigSeen = true
             else -> {}
         }
@@ -484,15 +618,24 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
         PredictMode.FIXED -> place.predictTicks
     }
 
-    /** Runs the three searches; the column filter goes to the placement searches, the LookThrough filter to rays. */
+    /**
+     * Runs the three searches; the column filter goes to the placement searches, the LookThrough filter to rays.
+     *
+     * The placement search hands out its whole accepted ranking ([PlaceSearch.candidates]) so that the planner can
+     * demote past a candidate it cannot use. Only the PRIMARY one is pulled here - that is the cost the single
+     * `best()` had, and it is the candidate `BasePlaceSearch` needs: its MinGain floor is defined against the best
+     * placement DIRECTLY available, not against whatever the planner ends up settling for. The tail stays lazy and
+     * is walked by `TickPlanner.decide` alone.
+     */
     private fun searchTick(view: WorldView, canAttack: Boolean): Searches {
         val calc = DamageCalculator(brk.iFrames == IFrameMode.RESPECT)
         val breaks = BreakSearch(view, calc, place, brk, ledger)
         breakSearch = breaks
         val breakBest = breaks.best()
         val columns = placeColumnIgnore(breakBest, canAttack)
-        val placeSearch = PlaceSearch(view, calc, place, ledger, columns)
-        val placeBest = placeSearch.best()
+        val placeSearch = PlaceSearch(view, calc, place, ledger, columns, brk.range)
+        val places = placeSearch.candidates().iterator()
+        val placeBest = if (places.hasNext()) places.next() else null
         val wire = AuraRotation.wire
         val basePlan = if (basePlace.running) {
             val slack = AuraRotation.slackDegrees(rotation)
@@ -500,7 +643,12 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
         } else {
             null
         }
-        return Searches(breakBest, placeBest, basePlan, wire)
+        val candidates = if (placeBest == null) {
+            emptySequence()
+        } else {
+            sequenceOf(placeBest) + places.asSequence()
+        }
+        return Searches(breakBest, candidates, basePlan, wire, placeSearch, placeBest)
     }
 
     /**
@@ -533,12 +681,18 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
     }
 
     /**
-     * Brings the item of a use that runs THIS tick into the hand now, so `gameMode.tick()` emits the single
+     * Brings the item of a use that is OFFERED this tick into the hand now, so `gameMode.tick()` emits the single
      * `SetCarriedItem` at its vanilla position (class KDoc). The offhand needs no switch. When no use is planned
      * any more, a [SwitchMode.NORMAL] switch is handed back ([restoreNormalSlot]).
+     *
+     * It keys on the ATTEMPT, not on the hit: the hit is decided at `InputHandleEvent`, long after `gameMode.tick()`
+     * had its only chance to emit the slot change. Waiting for the verdict would put the `SetCarriedItem` behind the
+     * click, and a `HELD_ITEM_CHANGE` between an interaction and the flying packet makes Grim drain its queue early
+     * with `hasLook = false` (`PacketPlayerDigging.java:109`, `GrimPlayer.java:444-445`) - i.e. it would forfeit the
+     * same-tick rotation. A missed attempt costs one `SetCarriedItem` and nothing else.
      */
     private fun selectSlot(plan: TickPlan) {
-        if (!plan.useNow) {
+        if (!plan.useAttempt) {
             restoreNormalSlot()
             return
         }
@@ -596,19 +750,25 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
     /**
      * Requests the plan's look point (with the victim as the reset-detection entity, see `AuraRotation`), or keeps
      * the current wire rotation alive while a cycle is in progress, or lets the rotation return otherwise.
+     *
+     * The request is filed BEFORE `RotationManager.update()` runs - the manager fires `RotationUpdateEvent` and
+     * calls `update()` back to back (`RotationManager.kt:319-324`) - so it is this tick's movement packet that
+     * carries it, and `AuraRotation.outgoing` already holds it when EXECUTE verifies the plan's attempts.
      */
     private fun requestRotation(plan: TickPlan, breakBest: BreakCandidate?) {
         val look = plan.look
         if (look != null) {
             val entity = plan.place?.target?.entity ?: plan.attack?.target?.entity
             AuraRotation.request(this, look.rotation, entity, rotation)
-        } else if (plan.executableNow || ledger.pendingPlacement() != null || breakBest != null) {
+        } else if (plan.attempting || ledger.pendingPlacement() != null || breakBest != null) {
             AuraRotation.hold(this, rotation)
         }
     }
 
-    private fun debugPlan(plan: TickPlan) {
-        AuraDebug.log(this, debug) { plan.describe() }
+    private fun debugPlan(plan: TickPlan, mine: MinePlan?) {
+        AuraDebug.log(this, debug) {
+            if (mine == null) plan.describe() else miner.describe() + " " + mine.move.name + " | " + plan.describe()
+        }
         if (!debug) return
 
         plan.attack?.let { AuraDebug.crossCheck(this, true, it.center, it.target, it.damage, forBreak = true) }
@@ -617,11 +777,18 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
 
     /** The EXECUTE step (class KDoc); a plan is executed at most once. */
     private fun executeTick() {
+        val mine = minePlan
+        minePlan = null
+        if (mine != null) {
+            executeMine(mine)
+            return
+        }
+
         val current = plan ?: return
         plan = null
         val view = lastView
         val breaks = breakSearch
-        if (!current.executableNow || view == null || breaks == null) return
+        if (!current.attempting || view == null || breaks == null) return
 
         // Vanilla emits all attacks, then all uses, then `continueAttack` (`Minecraft.java:2041-2073`), and we are
         // behind all of them. So an attack may not follow a foreign use or dig, and a use may not follow a dig.
@@ -653,6 +820,31 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
         AuraDebug.log(this, debug) {
             if (cancelled) "$report | attack cancelled by another module (AttackEntityEvent)" else report.toString()
         }
+    }
+
+    /**
+     * The EXECUTE step of a tick the AutoMine job owns: one `doBreak` on the current cell, or the
+     * `stopDestroyBlock()` that ends the job. Bracketed with [ownSend] so [observeOutgoing] does not read our own
+     * dig back as a foreign one.
+     *
+     * A dig packet may not join a tick another click already used, in either order: `PacketOrderI` flags an attack,
+     * an entity interact or a release-use that follows ANY dig packet (`PacketOrderI.java:81-96`, `:134-149`,
+     * `:195-210`) and a placement or `USE_ITEM` that follows a finished, cancelled or non-instant started one
+     * (`:98-123`), while `MultiActionsF` sets its block channel on `START_DIGGING` / `FINISHED_DIGGING`
+     * (`MultiActionsF.java:78-92`) so the reverse order flags symmetrically. Since `InputHandleEvent` fires at the
+     * RETURN of `handleKeybinds`, any foreign click of this tick is already on the wire - so a foreign use, dig or
+     * entity interaction closes the gate for the whole tick.
+     */
+    private fun executeMine(mine: MinePlan) {
+        val view = lastView ?: return
+        val allowDig = !foreignUseSeen && !foreignDigSeen && !foreignEntitySeen
+        ownSend = true
+        val report = try {
+            miner.execute(mine, view, rayIgnore, allowDig, foreignDigSeen)
+        } finally {
+            ownSend = false
+        }
+        AuraDebug.log(this, debug) { report }
     }
 
     /**
@@ -762,7 +954,9 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
         restoreNormalSlot()
         ledger.reset()
         intake.reset()
+        miner.reset()
         plan = null
+        minePlan = null
         visuals = null
         AuraRenderer.reset()
         lastView = null
@@ -774,6 +968,7 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
         attackCursor = 0
         foreignUseSeen = false
         foreignDigSeen = false
+        foreignEntitySeen = false
         breakChrono.reset(0)
         placeChrono.reset(0)
         AuraRotation.reset()
@@ -786,12 +981,21 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
         LookThrough.ALL -> ignoreAll
     }
 
-    /** Results of one tick's searches plus the wire rotation they were made against. */
+    /**
+     * Results of one tick's searches plus the wire rotation they were made against.
+     *
+     * [placeCandidates] is the accepted placement ranking, best first, with only its head materialised; it may be
+     * iterated once and only `TickPlanner.decide` does so.
+     */
     private class Searches(
         val breakBest: BreakCandidate?,
-        val placeBest: PlaceCandidate?,
+        val placeCandidates: Sequence<PlaceCandidate>,
         val basePlan: BasePlan?,
         val wire: Rotation,
+        /** The tick's placement search, re-used by `MineSearch` for its `evaluate` / `upperBound` calls. */
+        val placeSearch: PlaceSearch,
+        /** The head of [placeCandidates], already materialised; the MinGain reference of both mined searches. */
+        val placeBest: PlaceCandidate?,
     )
 
     private const val MS_PER_TICK = 50.0
@@ -806,6 +1010,17 @@ object ModuleTestCrystalAura : ClientModule("TestCrystalAura", ModuleCategories.
 
     /** Calm ticks required before the `SameTick` safe mode allows a shared tick again. */
     private const val SAME_TICK_CALM_TICKS = 3
+
+    /**
+     * Ticks a silently selected MINING tool survives without being renewed ([selectMineSlot]).
+     *
+     * The job renews it in every PLAN of the dig, and `SilentHotbar`'s expiry handler runs at priority 1001,
+     * before `RotationManager`'s 1000 (`EventHookRegistry`: descending priority), so a slot selected in PLAN is
+     * never dropped in the same tick. Two ticks is therefore only the grace after the job stops asking - long
+     * enough that a single skipped PLAN (a screen, a level guard) does not put the wrong item into the hand
+     * mid-dig, short enough that the hand comes back immediately afterwards.
+     */
+    private const val TOOL_HOLD_TICKS = 2
     private const val ATTACK_RING = 32
 
     /**

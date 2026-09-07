@@ -120,6 +120,7 @@ object LookPoints {
         ignore: (Entity) -> Boolean,
         slackDeg: Float,
         budget: Int,
+        throughBlocks: Boolean = false,
     ): LookPoint? {
         val box = AABB(pos)
         val faces = visibleFaces(box, eye)
@@ -128,7 +129,10 @@ object LookPoints {
         val left = Budget(budget)
         val candidates = blockCandidates(box, faces, Viewer(eye, wire), UP_FIRST_BY_ANGLE)
         val hitsBlock = MemoTest(left) { rotation ->
-            RayTests.hitsBlock(eye = eye, rotation = rotation, pos = pos, range = placeRange, ignore = ignore)
+            RayTests.hitsBlock(
+                eye = eye, rotation = rotation, pos = pos,
+                range = placeRange, ignore = ignore, throughBlocks = throughBlocks,
+            )
         }
         val plain = search(candidates, left, slackDeg, hitsBlock) ?: return null
         if (attackCrystal == null) {
@@ -167,6 +171,7 @@ object LookPoints {
         ignore: (Entity) -> Boolean,
         slackDeg: Float,
         budget: Int,
+        throughBlocks: Boolean = false,
     ): LookPoint? {
         val box = AABB(pos)
         if (!isOutside(box, face, eye)) return null
@@ -174,8 +179,10 @@ object LookPoints {
         val left = Budget(budget)
         val candidates = blockCandidates(box, listOf(face), Viewer(eye, wire), BY_ANGLE)
         val hitsFace = MemoTest(left) { rotation ->
-            RayTests.hitsBlock(eye = eye, rotation = rotation, pos = pos, range = range, ignore = ignore)
-                ?.takeIf { it.direction == face }
+            RayTests.hitsBlock(
+                eye = eye, rotation = rotation, pos = pos,
+                range = range, ignore = ignore, throughBlocks = throughBlocks,
+            )?.takeIf { it.direction == face }
         }
         return search(candidates, left, slackDeg, hitsFace)?.toLookPoint(pos, servesAttack = false)
     }

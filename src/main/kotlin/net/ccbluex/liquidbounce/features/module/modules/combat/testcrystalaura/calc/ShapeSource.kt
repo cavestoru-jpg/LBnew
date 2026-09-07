@@ -90,3 +90,44 @@ class OverrideShapeSource(
     override fun collisionShape(x: Int, y: Int, z: Int): VoxelShape =
         if (x == this.x && y == this.y && z == this.z) shape else base.collisionShape(x, y, z)
 }
+
+/**
+ * Same as [base] except that the cell `cells[i]` reports `shapes[i]`, the FIRST match winning.
+ *
+ * The mined variant of [OverrideShapeSource]: `MineSearch` scores a base that does not exist yet AND whose pocket is
+ * not dug yet, so the exposure rays have to see the world as it WILL be — the future obsidian at the base cell as
+ * the full cube `Shapes.block()` (`net/minecraft/world/phys/shapes/Shapes.java:40-42`) and every cell the dig
+ * removes as `Shapes.empty()` (`Shapes.java:36-38`). Air is what a finished dig really leaves:
+ * `MultiPlayerGameMode.destroyBlock` writes `fluidState.createLegacyBlock()`
+ * (`net/minecraft/client/multiplayer/MultiPlayerGameMode.java:117-147`), server-side `Level.removeBlock` does the
+ * same (`net/minecraft/world/level/Level.java:271-275`), and for an empty fluid that block is
+ * `Blocks.AIR.defaultBlockState()` (`net/minecraft/world/level/material/EmptyFluid.java:56-59`) — `MineSearch`
+ * refuses to dig any cell whose fluid is non-empty, so the "empty" override is never a lie.
+ *
+ * The base cell is expected FIRST, because a plan may both dig its base cell and put the obsidian there; first
+ * match wins, so the cube beats the emptiness.
+ *
+ * Cells are keyed by [BlockPos.asLong] and scanned linearly. With the two or three cells of one plan that is a
+ * handful of `long` compares and NO allocation per query, which is what matters: the rays ask for a shape thousands
+ * of times per tick. A map would allocate a boxed key or hash on every one of them.
+ */
+class MultiOverrideShapeSource(
+    private val base: ShapeSource,
+    private val cells: LongArray,
+    private val shapes: Array<VoxelShape>,
+) : ShapeSource {
+
+    init {
+        require(cells.size == shapes.size) {
+            "cells (${cells.size}) and shapes (${shapes.size}) must have the same size"
+        }
+    }
+
+    override fun collisionShape(x: Int, y: Int, z: Int): VoxelShape {
+        val key = BlockPos.asLong(x, y, z)
+        for (index in cells.indices) {
+            if (cells[index] == key) return shapes[index]
+        }
+        return base.collisionShape(x, y, z)
+    }
+}

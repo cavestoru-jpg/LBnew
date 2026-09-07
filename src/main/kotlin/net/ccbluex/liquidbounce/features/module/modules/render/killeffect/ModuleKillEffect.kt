@@ -30,6 +30,8 @@ import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.minecraft.network.protocol.game.ClientboundEntityEventPacket
 import net.minecraft.world.entity.EntityEvent
 import net.minecraft.world.entity.LivingEntity
+import net.minecraft.world.entity.boss.enderdragon.EndCrystal
+import net.minecraft.world.phys.AABB
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 
@@ -43,6 +45,23 @@ object ModuleKillEffect : ClientModule("KillEffect", ModuleCategories.RENDER) {
     /** Window (in ticks) during which a death after our attack still counts as our kill. */
     private const val ATTACK_TTL_TICKS = 130L
 
+    /**
+     * Window for a death credited to an end crystal we detonated ([creditBlast]).
+     *
+     * Much shorter than [ATTACK_TTL_TICKS] because the explosion is resolved while the server handles our attack
+     * packet — the victim is dead within one server tick of it, so anything later than about a second is somebody
+     * else's kill. It only has to survive the round trip of the attack plus the death packet.
+     */
+    private const val BLAST_TTL_TICKS = 30L
+
+    /**
+     * Feet-distance cut-off of the crystal explosion, `radius * 2.0` with the crystal's `radius = 6.0F`
+     * (`EndCrystal.hurtServer` → `Level.explode(..., 6.0F, ...)`, `EndCrystal.java:88-99`).
+     * `ServerExplosion.hurtEntities` skips every entity whose `distance / doubleRadius` exceeds `1.0`
+     * (`ServerExplosion.java:181-190`), so nothing outside this can have been killed by the blast.
+     */
+    private const val BLAST_RADIUS = 12.0
+
     internal val modes = choices(
         "Mode",
         KillEffectWaveMode,
@@ -51,8 +70,11 @@ object ModuleKillEffect : ClientModule("KillEffect", ModuleCategories.RENDER) {
 
     /**
      * Off = any death in range plays the effect, not only the ones we finished with our own hand.
-     * The last hit is often not a swing at all — a crystal, an anchor or an arrow never shows up in
-     * [attackedEntities] — so this is the switch to reach for when kills go unnoticed.
+     *
+     * The last hit is often not a swing at all. End crystals are handled ([creditBlast]), so a crystal kill —
+     * from a crystal aura or from the crosshair — now counts as ours with this on. An anchor or an arrow still
+     * does not: they leave no [AttackEntityEvent] at all, so this remains the switch to reach for when such
+     * kills go unnoticed.
      */
     private val onlyOwnKills by boolean("OnlyOwnKills", true)
     private val maximumDistance by float("MaximumDistance", 64f, 4f..256f, "blocks")
@@ -77,7 +99,46 @@ object ModuleKillEffect : ClientModule("KillEffect", ModuleCategories.RENDER) {
     @Suppress("unused")
     private val attackHandler = handler<AttackEntityEvent> { event ->
         val now = player.tickCount.toLong()
-        attackedEntities.put(event.entity.uuid, now + ATTACK_TTL_TICKS)
+        credit(event.entity.uuid, now + ATTACK_TTL_TICKS)
+
+        val crystal = event.entity as? EndCrystal
+        if (crystal != null) creditBlast(crystal, now)
+    }
+
+    /**
+     * Credits everything the crystal we just attacked can kill, so a crystal kill counts as ours under
+     * [onlyOwnKills].
+     *
+     * Attacking a crystal fires [AttackEntityEvent] with the CRYSTAL as `event.entity`, so the player the crystal
+     * is aimed at never entered [attackedEntities] and the effect only ever played with [onlyOwnKills] off — the
+     * gap this module's own documentation describes ("a crystal, an anchor or an arrow never shows up"). The same
+     * hole covers every crystal aura, the manual crystal PvP under the crosshair and anything else that detonates
+     * one, which is why the credit is attached to the attack itself rather than to any particular module.
+     *
+     * Any damage the crystal deals is dealt by the explosion it triggers (`EndCrystal.hurtServer` removes the
+     * crystal and calls `level.explode(..., 6.0F, ...)`, `EndCrystal.java:88-99`), and vanilla measures that blast
+     * from the victim's FEET against `radius * 2.0` (`ServerExplosion.java:181-190`) — hence
+     * [BLAST_RADIUS] and `position()` rather than a bounding-box distance.
+     *
+     * This over-credits: everything inside the radius is marked, not only what actually takes lethal damage. That
+     * is deliberate — the module would otherwise need the whole exposure and armour model to decide, while the
+     * effect plays only if the entity really dies, and only within [BLAST_TTL_TICKS]. An existing longer window is
+     * never shortened ([credit] keeps the later expiry).
+     */
+    private fun creditBlast(crystal: EndCrystal, now: Long) {
+        val center = crystal.position()
+        val bounds = AABB.ofSize(center, BLAST_RADIUS * 2, BLAST_RADIUS * 2, BLAST_RADIUS * 2)
+        val expireAt = now + BLAST_TTL_TICKS
+        for (victim in crystal.level().getEntitiesOfClass(LivingEntity::class.java, bounds)) {
+            if (victim !== player && victim.position().distanceTo(center) <= BLAST_RADIUS) {
+                credit(victim.uuid, expireAt)
+            }
+        }
+    }
+
+    /** Marks [uuid] as ours until [expireAt], never bringing an already later expiry forward. */
+    private fun credit(uuid: UUID, expireAt: Long) {
+        if (attackedEntities.getLong(uuid) < expireAt) attackedEntities.put(uuid, expireAt)
     }
 
     @Suppress("unused")

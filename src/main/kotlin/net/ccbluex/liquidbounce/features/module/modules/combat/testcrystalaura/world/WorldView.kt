@@ -20,6 +20,7 @@
 package net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.world
 
 import net.ccbluex.liquidbounce.features.module.MinecraftShortcuts
+import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.ArmorAssumption
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.calc.BlockReduction
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.calc.BlockingState
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.calc.EnchantProtection
@@ -107,6 +108,14 @@ class TargetEntry(
  *   authoritative for the local player (and for a mount we ride) and always `null` for everybody else — an
  *   over-estimate of 1.25× per level, up to "full damage predicted against a victim that takes zero" at
  *   Resistance V. [capture]'s `assumeResistance` fills that hole; see [VictimCapture.resistanceOf].
+ * - Armour and protection: both are read off the victim's equipment, which vanilla DOES sync
+ *   (`ClientboundSetEquipmentPacket`), so on a vanilla server both are exact. A server may nonetheless strip the
+ *   enchantment components from that packet — the common "enchantment obfuscation" — and then
+ *   [EnchantProtection.protectionPoints] reads every opponent as unenchanted while their armour points still look
+ *   right, which over-predicts the damage by up to the Protection cap. Such a server usually leaves a DECOY
+ *   enchantment on the stack so the item still glints, so the visible list is false rather than empty. A server
+ *   that hides the equipment outright also zeroes `getArmorValue()`. [capture]'s `assumeArmor` fills both holes by
+ *   substituting our own readings; see [ArmorAssumption] and [VictimCapture.protectionOf].
  * - Blocking: `isUsingItem()` is bit 1 of the synced `DATA_LIVING_ENTITY_FLAGS` (`LivingEntity.java:3349-3351`).
  *   `onSyncedDataUpdated` (`:3447-3463`) sets `useItem` from the used hand and `useItemRemaining =
  *   useItem.getUseDuration(this)` when the flag appears; `updatingUsingItem` (`:3357-3365`) → `updateUsingItem`
@@ -201,6 +210,7 @@ class WorldView(
             breakPredictTicks: Int,
             latencyTicks: Int,
             assumeResistance: Int,
+            assumeArmor: ArmorAssumption,
         ): WorldView {
             val level = world
             val victims = VictimCapture(
@@ -210,6 +220,7 @@ class WorldView(
                 breakPredictTicks = breakPredictTicks,
                 latencyTicks = latencyTicks,
                 assumeResistance = assumeResistance,
+                assumeArmor = assumeArmor,
             )
             val crystals = level.entitiesForRendering().filterIsInstance<EndCrystal>().filter { it.isAlive }
             return WorldView(
@@ -269,6 +280,7 @@ private class VictimCapture(
     private val breakPredictTicks: Int,
     private val latencyTicks: Int,
     private val assumeResistance: Int,
+    private val assumeArmor: ArmorAssumption,
 ) : MinecraftShortcuts {
 
     /** `DamageTypes.PLAYER_EXPLOSION` of this level's registry, see [EnchantProtection.playerExplosionType]. */
@@ -330,7 +342,7 @@ private class VictimCapture(
      * (`utils/entity/EntityExtensions.kt:898-909`) would prefer a BELOW_NAME objective score — an `Int` in
      * whatever scale the server picked (hearts, 0-100, 0-1000, ...) — which is unusable as the right-hand side
      * of `DamageResult.isLethalFor` (`VictimState.kt:134`) and of the lethal search bound
-     * (`PlaceSearch.kt:304`): a 0-100 scale disables the lethal branch outright, a hearts scale claims kills
+     * (`PlaceSearch.kt:380`): a 0-100 scale disables the lethal branch outright, a hearts scale claims kills
      * that are not there.
      */
     private fun victimOf(
@@ -344,10 +356,10 @@ private class VictimCapture(
         box = entity.getBoundingBoxAt(feet),
         isPlayer = entity is Player,
         skip = skip,
-        armor = entity.armorValue,
-        toughness = entity.getAttributeValue(Attributes.ARMOR_TOUGHNESS).toFloat(),
+        armor = armorOf(entity),
+        toughness = toughnessOf(entity),
         resistanceAmplifier = resistanceOf(entity),
-        protectionPoints = EnchantProtection.protectionPoints(entity, damageType),
+        protectionPoints = protectionOf(entity),
         absorption = entity.absorptionAmount,
         health = entity.getActualHealth(fromScoreboard = false),
         blocking = blockingOf(entity, feet),
@@ -370,6 +382,49 @@ private class VictimCapture(
         val actual = entity.getEffect(MobEffects.RESISTANCE)?.amplifier ?: -1
         return if (entity === player) actual else maxOf(actual, assumeResistance)
     }
+
+    /**
+     * `getArmorValue()` (`LivingEntity.java:1880` reads it for `getDamageAfterArmorAbsorb`), floored at ours when
+     * [ArmorAssumption.FULL] hides the victim's equipment. See [ArmorAssumption] for why the two channels are
+     * separate settings.
+     */
+    private fun armorOf(entity: LivingEntity): Int {
+        if (entity === player || assumeArmor != ArmorAssumption.FULL) return entity.armorValue
+        return player.armorValue
+    }
+
+    /** `getAttributeValue(ARMOR_TOUGHNESS)` (`LivingEntity.java:1881`), substituted like [armorOf]. */
+    private fun toughnessOf(entity: LivingEntity): Float {
+        val attribute = Attributes.ARMOR_TOUGHNESS
+        if (entity === player || assumeArmor != ArmorAssumption.FULL) {
+            return entity.getAttributeValue(attribute).toFloat()
+        }
+        return player.getAttributeValue(attribute).toFloat()
+    }
+
+    /**
+     * [EnchantProtection.protectionPoints] for the explosion damage type, SUBSTITUTED by ours for a remote victim
+     * unless [ArmorAssumption.OFF].
+     *
+     * This is the channel that breaks on an obfuscating server: the points are computed from the enchantment
+     * components of the victim's equipment stacks, so a server that rewrites them controls this number entirely.
+     *
+     * Substituted rather than maxed, which is the difference to [resistanceOf]. A hidden effect is genuinely
+     * absent from the client's view, so assuming a minimum for it can only ever correct an over-estimate. A
+     * rewritten enchantment list is not a missing reading but a false one: the usual obfuscation leaves a decoy
+     * enchantment on the stack so the item still glints, and that decoy may well be a Protection level nobody has.
+     * Treating it as a lower bound would let a fake Protection IV survive `max` and suppress the aura outright, so
+     * once this is on, the victim's own enchantments are not evidence and are dropped.
+     */
+    private fun protectionOf(entity: LivingEntity): Float {
+        if (entity === player || assumeArmor == ArmorAssumption.OFF) {
+            return EnchantProtection.protectionPoints(entity, damageType)
+        }
+        return selfProtection
+    }
+
+    /** Our own protection points, resolved once per capture — [protectionOf] needs them for every victim. */
+    private val selfProtection: Float by lazy { EnchantProtection.protectionPoints(player, damageType) }
 
     /**
      * `Player.hurtServer` guards for the local player (class KDoc): creative / spectator (`Player.java:1636-1652`),

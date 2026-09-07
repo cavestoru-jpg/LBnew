@@ -55,7 +55,7 @@ data class PlaceCandidate(
  * Finds the obsidian/bedrock block to place a crystal on right now. One instance per tick (it holds the tick's
  * [WorldView]); main thread only.
  *
- * ### Candidate cells ([best])
+ * ### Candidate cells ([candidates])
  * The integer cube of radius `settings.range + 1` around [WorldView.eye] (`Vec3.searchBlocksInCuboid`,
  * BlockExtensions.kt:194-202, which is `BlockPos.betweenClosed`, `net/minecraft/core/BlockPos.java:405-427`; the
  * iterator reuses one `MutableBlockPos`, so accepted cells are copied with `immutable()`). Nothing is allocated for a
@@ -70,6 +70,8 @@ data class PlaceCandidate(
  *   is [WorldView.isPlaceable] without re-reading the cell — two `getBlockState` calls per candidate instead of three.
  *   [evaluate], which starts from a bare position, still calls [WorldView.isPlaceable].
  * - no placement of ours is still pending for `pos.above()` ([CrystalLedger.isPending]).
+ * - the crystal that would stand there is within `BreakSettings.Range` of the eye ([crystalDistanceSq] against
+ *   [breakReachSq]) — a crystal we could never detonate is a wasted one that also blocks its own column.
  * - [WorldView.isColumnFree]: the entity box `(x, y, z, x + 1, y + 2, z + 1)` of `above` (`:34-39`) holds nothing but
  *   ignored entities. This is the only entity query per cell, so [ExplosionRanker] runs it only after a target's damage
  *   bound has passed.
@@ -80,7 +82,7 @@ data class PlaceCandidate(
  * rays) bounds [DamageCalculator.damage] from above (see its KDoc), which [ExplosionRanker] turns into a branch and
  * bound over all (cell, target) pairs.
  *
- * ### Acceptance and ordering (contract; [best] and [evaluate])
+ * ### Acceptance and ordering (contract; [candidates] and [evaluate])
  * Target: `damage.effective >= settings.minDamage`, or `settings.lethalOverride` and [DamageResult.isLethalFor] the
  * target's `placeState`. Self: `selfDamage.effective <= settings.maxSelfDamage`, and with `settings.antiSuicide`
  * `selfDamage.healthLoss + selfDamage.absorbed < view.self.health + view.self.absorption`. Ordering: higher target
@@ -90,7 +92,11 @@ data class PlaceCandidate(
  * - A candidate whose target damage is exactly `0` (victim outside the 12 blocks, skipped, or fully resisted) is never
  *   accepted, even with `MinDamage = 0`: vanilla would not hurt that victim at all.
  * - Self damage costs 45 rays, so at most [ExplosionRanker.MAX_FINALISTS] finalists are ever tried; when every one of
- *   them fails the self checks the result is null although a later finalist might have passed.
+ *   them fails the self checks the result is empty although a later finalist might have passed.
+ * - [candidates] is the whole accepted ranking and not just its head, so a caller that cannot use the best placement
+ *   (`TickPlanner`: its own blast would waste it, or no rotation reaches it this tick) can demote instead of idling.
+ *   Pulling the head costs what the old single-result search cost; each demotion costs one more 45-ray self-damage
+ *   evaluation and the chain is bounded by [ExplosionRanker.MAX_FINALISTS].
  */
 class PlaceSearch(
     private val view: WorldView,
@@ -98,6 +104,7 @@ class PlaceSearch(
     private val settings: PlaceSettings,
     private val ledger: CrystalLedger,
     private val ignore: (Entity) -> Boolean,
+    breakRange: Float,
 ) {
 
     /**
@@ -109,15 +116,45 @@ class PlaceSearch(
     /** [range] squared, the form both distance tests use ([blockDistanceSq] is squared as well). */
     private val rangeSq: Double = range.toDouble() * range
 
+    /**
+     * `BreakSettings.Range` squared: a cell whose crystal would stand outside it is refused outright, because we
+     * could never detonate that crystal.
+     *
+     * `Place.Range` (4.5) reaches farther than `Break.Range` (3.0) and nothing linked the two, so the band between
+     * them produced crystals that no `RayTests.hitsCrystal(range = breakRange)` can ever reach: the attack is
+     * dropped for good (`TickPlanner.resolve` drops an attack with no reachable aim), `wastedByOwnBlast` explicitly
+     * skips out-of-reach own crystals, and the crystal keeps occupying its column - the aura pays for a crystal that
+     * can do nothing and loses the block under it. Whether a cell qualifies is re-decided every tick, so stepping
+     * closer brings it straight back.
+     */
+    private val breakReachSq: Double = breakRange.toDouble() * breakRange
+
     /** Bound-only ranker (its queue is never used) shared by every [upperBound] call. */
     private val bounds by lazy { ranker(sourceOverride = null) }
 
-    /** Best obsidian/bedrock position to place a crystal on right now (uses `TargetEntry.placeState`), or null. */
-    fun best(): PlaceCandidate? {
+    /**
+     * Every placement this tick's ranker accepts, best first, evaluated ON DEMAND ([ExplosionRanker.ranked]).
+     *
+     * [collectCells] runs EAGERLY here, before anything is pulled. [ExplosionRanker] is single use - the cell loop
+     * fills its queue and the first pull drains it - so filling the queue from inside the lazy body would make the
+     * scan depend on whether the caller pulls at all, and a second iteration would find an empty queue instead of
+     * the same list. Filling first and keeping only the ranking lazy gives the sequence one honest shape: it may be
+     * iterated ONCE (`kotlin.sequences.sequence` throws `IllegalStateException` on a second iterator), its head
+     * costs exactly what [best] costs, and every further element costs one more 45-ray self-damage evaluation, at
+     * most [ExplosionRanker.MAX_FINALISTS] of them in total.
+     *
+     * `TickPlanner.decide` walks it to demote past a candidate that its own blast would waste or that no rotation
+     * can reach this tick; [best] stays the entry point for everything that means "the best placement available"
+     * (the MinGain floor of `BasePlaceSearch`).
+     */
+    fun candidates(): Sequence<PlaceCandidate> {
         val ranker = ranker(sourceOverride = null)
         collectCells(ranker)
-        return ranker.best()?.toCandidate()
+        return ranker.ranked().map { it.toCandidate() }
     }
+
+    /** Best obsidian/bedrock position to place a crystal on right now (uses `TargetEntry.placeState`), or null. */
+    fun best(): PlaceCandidate? = candidates().firstOrNull()
 
     /**
      * Evaluates one explicit [pos] with the acceptance rules of [best]: range, [WorldView.isPlaceable] (only when
@@ -158,6 +195,7 @@ class PlaceSearch(
             if (distSq >= rangeSq || !isBase(view.state(cell))) continue
             above.set(cell.x, cell.y + 1, cell.z)
             if (!view.state(above).isAir || ledger.isPending(above)) continue
+            if (crystalDistanceSq(cell.x, cell.y, cell.z, eye) >= breakReachSq) continue
             ranker.offer(cell.immutable(), ExplosionMath.crystalCenter(cell), distSq)
         }
     }
@@ -165,6 +203,7 @@ class PlaceSearch(
     /** The placeability rules except the range and the column (see the class KDoc); used by [evaluate]. */
     private fun admits(pos: BlockPos, requirePlaceable: Boolean): Boolean {
         if (requirePlaceable && !view.isPlaceable(pos)) return false
+        if (crystalDistanceSq(pos.x, pos.y, pos.z, view.eye) >= breakReachSq) return false
         return !ledger.isPending(pos.above())
     }
 
@@ -207,6 +246,18 @@ internal fun blockDistanceSq(x: Int, y: Int, z: Int, point: Vec3): Double {
     return Mth.lengthSquared(dx, dy, dz)
 }
 
+/**
+ * Squared distance from [point] to the hitbox of a crystal standing on the block ([x], [y], [z]) —
+ * `[x - 0.5, y + 1, z - 0.5] .. [x + 1.5, y + 3, z + 1.5]` ([ExplosionMath.crystalBox], `EndCrystal` is
+ * `sized(2.0F, 2.0F)`) — with the arithmetic of [blockDistanceSq] and without allocating the box.
+ */
+internal fun crystalDistanceSq(x: Int, y: Int, z: Int, point: Vec3): Double {
+    val dx = maxOf(x - 0.5 - point.x, point.x - (x + 1.5), 0.0)
+    val dy = maxOf(y + 1.0 - point.y, point.y - (y + 3.0), 0.0)
+    val dz = maxOf(z - 0.5 - point.z, point.z - (z + 1.5), 0.0)
+    return Mth.lengthSquared(dx, dy, dz)
+}
+
 /** An explosion centre paired with one target and its exposure-free damage bound; [key] names the source. */
 internal class Bound<K>(val key: K, val center: Vec3, val distSq: Double, val target: TargetEntry, val ub: Float)
 
@@ -225,22 +276,23 @@ internal class Ranked<K>(private val scored: Scored<K>, val selfDamage: DamageRe
 
 /**
  * Branch-and-bound ranking of explosion centres against the targets of a [WorldView], shared by [PlaceSearch]
- * (centres keyed by the base block) and [BreakSearch] (keyed by the crystal). Single use: [offer] queues, [best]
- * consumes the queue. [victimOf] selects the victim snapshot (`placeState` / `breakState`), [sourceOf] the shape source
- * of a target's exposure rays, [selfSource] the local player's, and [gate] is the expensive per-key admission test
- * (entity column) that runs at most once per key and only after a bound has passed.
+ * (centres keyed by the base block) and [BreakSearch] (keyed by the crystal). Single use: [offer] queues, the first
+ * pull of [ranked] (or of [best], its head) consumes the queue. [victimOf] selects the victim snapshot
+ * (`placeState` / `breakState`), [sourceOf] the shape source of a target's exposure rays, [selfSource] the local
+ * player's, and [gate] is the expensive per-key admission test (entity column) that runs at most once per key and
+ * only after a bound has passed.
  *
  * 1. [offer]: for every target `ub = calc.upperBound(center, victim)`; queued when `ub > 0` and `ub >= MinDamage` or
  *    (LethalOverride and `ub >= health + absorption` — the bound form of `DamageResult.isLethalFor`, because
  *    `healthLoss = max(effective - absorption, 0)`).
- * 2. [best] → refine: the queue is drained in descending `ub`; each entry is evaluated with rays
+ * 2. [refine]: the queue is drained in descending `ub`; each entry is evaluated with rays
  *    ([DamageCalculator.damage]) and kept when it passes the target acceptance. The drain stops as soon as the next
  *    `ub` is below the best `effective` found: no later entry can reach or tie it. (A strict test keeps exact ties
  *    alive so that the self-damage and distance tie-breaks of the contract still apply.)
- * 3. Self damage for the finalists in order (`effective` desc, then distance), at most [MAX_FINALISTS] of them; the
- *    loop ends once a finalist with strictly lower `effective` than an ALREADY ACCEPTED one comes up, so a finalist
- *    that fails the self checks never ends the search — the next one is tried. Result: the accepted finalist that is
- *    first by `effective` desc, `selfDamage.effective` asc, distance asc.
+ * 3. [ranked]: self damage for the finalists in order (`effective` desc, then distance), at most [MAX_FINALISTS] of
+ *    them, one tie group at a time and only as far as the consumer pulls. A finalist that fails the self checks
+ *    never ends the search — the next one is tried. Yielded: every accepted finalist, ordered by `effective` desc,
+ *    `selfDamage.effective` asc, distance asc; [best] is the first of them and pays for nothing beyond it.
  */
 internal class ExplosionRanker<K : Any>(
     private val view: WorldView,
@@ -282,19 +334,28 @@ internal class ExplosionRanker<K : Any>(
         return open
     }
 
-    /** Steps 2 and 3; null when nothing queued passes both acceptances. */
-    fun best(): Ranked<K>? {
-        var best: Ranked<K>? = null
-        for (scored in refine()) {
-            if (best != null && scored.damage.effective < best.damage.effective) break
-            val selfDamage = calc.damage(scored.bound.center, view.self, selfSource)
-            if (acceptsSelf(selfDamage)) {
-                val ranked = Ranked(scored, selfDamage)
-                if (best == null || BY_RANK.compare(ranked, best) < 0) best = ranked
-            }
-        }
-        return best
-    }
+    /**
+     * Steps 2 and 3, evaluated ON DEMAND: the accepted finalists in rank order, empty when nothing queued passes
+     * both acceptances. [refine] itself runs at the first pull and drains the queue, so the ranker is spent from
+     * then on and the sequence may be iterated only once.
+     *
+     * The unit of work is the TIE GROUP, the run of finalists with equal `damage.effective` - contiguous, because
+     * [BY_TARGET] sorts by that value first. Pulling an element evaluates the self damage of every finalist in its
+     * group, and of every fully rejected group before it, keeps those passing [acceptsSelf] and yields them in
+     * [BY_RANK] order; nothing beyond that group is touched until the consumer asks for more. That is precisely the
+     * walk the old single-result [best] made: it evaluated finalists until the first accepted one and then on to
+     * the end of THAT one's tie group, because [BY_RANK] may still re-order a tie by self damage and distance. So
+     * the head of this sequence is the value [best] returned, for the same `calc.damage` calls in the same order;
+     * see [rankFinalists].
+     */
+    fun ranked(): Sequence<Ranked<K>> = rankFinalists(
+        finalists = ::refine,
+        selfDamage = { center -> calc.damage(center, view.self, selfSource) },
+        acceptsSelf = ::acceptsSelf,
+    )
+
+    /** Steps 2 and 3 for one result: the first element of [ranked], null when nothing passes both acceptances. */
+    fun best(): Ranked<K>? = ranked().firstOrNull()
 
     private fun refine(): List<Scored<K>> {
         val finalists = ArrayList<Scored<K>>()
@@ -346,9 +407,72 @@ internal class ExplosionRanker<K : Any>(
 
         val BY_TARGET: Comparator<Scored<*>> =
             compareByDescending<Scored<*>> { it.damage.effective }.thenBy { it.bound.distSq }
-
-        val BY_RANK: Comparator<Ranked<*>> = compareByDescending<Ranked<*>> { it.damage.effective }
-            .thenBy { it.selfDamage.effective }
-            .thenBy { it.distSq }
     }
 }
+
+/**
+ * The rank-ordered walk over the finalists of an [ExplosionRanker], lazy one tie group at a time - all of
+ * [ExplosionRanker.ranked] except where the finalists and the self damage come from, so that the ordering contract
+ * can be exercised on a constructed ranking.
+ *
+ * [finalists] is a supplier and not a list because producing it drains the ranker's queue: it must run when the
+ * first element is pulled, not when the sequence is built (`PlaceSearch.candidates` builds the sequence one
+ * statement after filling that queue and hands it on unpulled). It must be sorted by [ExplosionRanker.BY_TARGET],
+ * `damage.effective` descending, which is what makes a tie group contiguous.
+ *
+ * Per group: [selfDamage] for every member, [acceptsSelf] as the filter, [BY_RANK] as the order. A group whose
+ * members all fail contributes nothing and the walk goes on - one unsafe candidate never ends the search, the rule
+ * the old `best()` implemented through its `best == null` guard and its `effective <` break.
+ */
+internal fun <K> rankFinalists(
+    finalists: () -> List<Scored<K>>,
+    selfDamage: (Vec3) -> DamageResult,
+    acceptsSelf: (DamageResult) -> Boolean,
+): Sequence<Ranked<K>> = sequence {
+    val sorted = finalists()
+    var from = 0
+    while (from < sorted.size) {
+        val to = tieEnd(sorted, from)
+        yieldAll(acceptedTie(sorted, from, to, selfDamage, acceptsSelf))
+        from = to
+    }
+}
+
+/**
+ * End (exclusive) of the run of equal `damage.effective` starting at [from]; never below `from + 1`. Exact float
+ * equality is the right test here and reproduces the `effective <` break of the old `best()` on a descending list:
+ * a finalist always has `effective > 0f` ([ExplosionRanker] accepts nothing else), so no NaN can reach this.
+ */
+private fun <K> tieEnd(finalists: List<Scored<K>>, from: Int): Int {
+    val effective = finalists[from].damage.effective
+    var to = from + 1
+    while (to < finalists.size && finalists[to].damage.effective == effective) {
+        to++
+    }
+    return to
+}
+
+/** Self damage for `finalists[from, to)`, the ones passing [acceptsSelf] in [BY_RANK] order (possibly empty). */
+private fun <K> acceptedTie(
+    finalists: List<Scored<K>>,
+    from: Int,
+    to: Int,
+    selfDamage: (Vec3) -> DamageResult,
+    acceptsSelf: (DamageResult) -> Boolean,
+): List<Ranked<K>> {
+    val accepted = ArrayList<Ranked<K>>(to - from)
+    for (index in from until to) {
+        val scored = finalists[index]
+        val self = selfDamage(scored.bound.center)
+        if (acceptsSelf(self)) {
+            accepted += Ranked(scored, self)
+        }
+    }
+    accepted.sortWith(BY_RANK)
+    return accepted
+}
+
+/** The contract order of two ACCEPTED candidates: target damage desc, then self damage asc, then distance asc. */
+private val BY_RANK: Comparator<Ranked<*>> = compareByDescending<Ranked<*>> { it.damage.effective }
+    .thenBy { it.selfDamage.effective }
+    .thenBy { it.distSq }

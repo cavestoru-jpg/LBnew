@@ -23,6 +23,7 @@ import net.ccbluex.liquidbounce.features.module.MinecraftShortcuts
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.BasePlaceSettings
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.BreakSettings
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.PlaceSettings
+import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.aim.AuraRotation
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.aim.RayTests
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.base.BasePlan
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.calc.ExplosionMath
@@ -30,7 +31,6 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.s
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.scan.PlaceCandidate
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.state.CrystalLedger
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.world.WorldView
-import net.ccbluex.liquidbounce.utils.aiming.RotationManager
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.block.SwingMode
 import net.ccbluex.liquidbounce.utils.block.canBeReplacedWith
@@ -63,8 +63,22 @@ data class ExecReport(val attacked: Boolean, val placed: Boolean, val basePlaced
  * `MixinMinecraft.hookHandleInputEvent`), i.e. after `gameMode.tick()` has sent the carried-item change and before
  * `LocalPlayer.tick` sends the movement packet (`Minecraft.java:1823-1927`). Attack first, then the use - the order
  * of `handleKeybinds` (`Minecraft.java:2050-2056`). Every step re-verifies its preconditions against the live world
- * and the rotation actually on the wire (`RotationManager.actualServerRotation`) and rejects with a reason instead
- * of acting.
+ * and against `AuraRotation.outgoing` and rejects with a reason instead of acting.
+ *
+ * ### The rotation every ray is traced against
+ * `AuraRotation.outgoing` is the rotation THIS tick's movement packet will carry: `RotationManager.update()` ran at
+ * the head of the tick, right after the `RotationUpdateEvent` the aura plans in (RotationManager.kt:319-324), so by
+ * the time `InputHandleEvent` fires the value is final and normalized. A rotation the plan requested a few hundred
+ * microseconds ago therefore already covers the click we are about to send - which is exactly the vanilla ordering
+ * (`MouseHandler.turnPlayer` runs in the render section, `client/Minecraft.java:1321`, AFTER the tick loop at
+ * `:1301`, so `pick(1.0F)` at `:1823`, the clicks at `:1865` and `sendPosition` all use one rotation) and the one
+ * Grim evaluates (queued places and breaks drained at `CheckManagerListener.java:680-681` with the NEW rotation;
+ * `scaffolding/RotationPlace.java:52`: "Use post flying because it has the correct rotation").
+ *
+ * This is where the plan's ATTEMPTS become actions: `TickPlanner` decides intent, the ray tests below decide the
+ * hit. They are exact - no tolerance is widened to make an attempt land, because a single post-flying miss arms
+ * `RotationPlace`'s `flagBuffer` and the pre-flying path it enables CANCELS placements for the next 10 interactions.
+ * A miss simply sends nothing; the next tick retries with the rotation by then on the wire.
  *
  * ### Foreign-click gates (`allowAttack` / `allowUse`)
  * [execute] attacks only when `allowAttack` is set and uses only when `allowUse` is; the hub clears them for the tick
@@ -120,10 +134,11 @@ data class ExecReport(val attacked: Boolean, val placed: Boolean, val basePlaced
  * wire carries what a real client sends (`[UIO main][UIO off]`, or `[UIO main][UI main][UIO off]` with an item in
  * the main hand). Allowed only when the main-hand item cannot consume the click ([mainHandConsumesUse]).
  * `interactBlockLikeVanilla` is deliberately not used: it calls `useItem` for an EMPTY main hand too, which vanilla
- * never does (`:1790`). The `ServerboundUseItemPacket` rotation is the wire rotation - the server snaps the player to
- * it (`ServerGamePacketListenerImpl.java:1382-1386`).
+ * never does (`:1790`). The `ServerboundUseItemPacket` carries the OUTGOING rotation - the server snaps the player
+ * to it (`ServerGamePacketListenerImpl.java:1382-1386`), and that is the rotation this tick's movement packet puts
+ * there anyway, so the two never disagree.
  *
- * The hit put on the wire is the one traced against the wire rotation HERE, not the planned one.
+ * The hit put on the wire is the one traced HERE against the outgoing rotation, not the planned one.
  *
  * ### The manual swing (design decision)
  * A crystal we attacked this tick (or expect to be chain-removed) still exists client-side; the client-side
@@ -156,6 +171,9 @@ class ActionExecutor(
      * the plan was made from (its block / entity queries read the live level), [rayIgnore] the LookThrough filter.
      * [allowAttack] / [allowUse] are the hub's foreign-click gates (class KDoc): a cleared gate skips its action -
      * the real AND the phantom attack for [allowAttack] - and reports it instead of sending anything.
+     *
+     * An attempt whose exact ray reaches neither rotation of [byAim] is reported as `attack ray misses` / `use ray
+     * misses` and nothing is sent; the hub leaves its delay chronometer untouched and the next tick tries again.
      */
     fun execute(
         plan: TickPlan,
@@ -168,12 +186,12 @@ class ActionExecutor(
     ): ExecReport {
         commonGate()?.let { return ExecReport(attacked = false, placed = false, basePlaced = false, reason = it) }
 
-        val wire = RotationManager.actualServerRotation
+        val aim = AuraRotation.outgoing
         var attackReason: String? = null
         var attackedCrystal: EndCrystal? = null
-        if (plan.attackNow) {
+        if (plan.attackAttempt) {
             attackReason = if (allowAttack) {
-                attack(plan, view, ledger, breakSearch, wire, rayIgnore)
+                attack(plan, view, ledger, breakSearch, aim, rayIgnore)
             } else {
                 ATTACK_BLOCKED
             }
@@ -181,20 +199,41 @@ class ActionExecutor(
                 attackedCrystal = plan.attack?.crystal
             }
         }
-        val attacked = plan.attackNow && attackReason == null
+        val attacked = plan.attackAttempt && attackReason == null
 
         val useReason = when {
-            !plan.useNow -> null
+            !plan.useAttempt -> null
             !allowUse -> USE_BLOCKED
-            else -> use(plan, view, ledger, wire, ignoreAlso(attackedCrystal, rayIgnore))
+            else -> use(plan, view, ledger, aim, ignoreAlso(attackedCrystal, rayIgnore))
         }
-        val used = plan.useNow && useReason == null
+        val used = plan.useAttempt && useReason == null
         return ExecReport(
             attacked = attacked,
             placed = used && plan.base == null,
             basePlaced = used && plan.base != null,
             reason = reason(attackReason, useReason),
         )
+    }
+
+    /**
+     * Runs [test] against [aim] - the rotation this tick's movement packet will carry - and, when that misses,
+     * against the rotation already on the wire.
+     *
+     * Both are EXACT rotations, and both are raytrace candidates of the post-flying check that actually decides:
+     * `(yawN, pitchN)` and `(yawN-1, pitchN-1)` (`scaffolding/RotationPlace.java:83-134`,
+     * `breaking/RotationBreak.java:99-112`, `combat/Reach.java:267-278`), and `didRayTraceHit` passes as soon as ANY
+     * candidate reaches the target. So nothing here is loosened: each attempt is the same exact ray test from a
+     * rotation the server is known to accept, and an action that reaches from neither is still refused.
+     *
+     * Why both rather than the outgoing one alone: that would drop an action whenever our rotation request lost to a
+     * higher-priority module, whenever a `RotationMode.SMOOTH` step is still in flight, and - with `SameTick` - on
+     * the tick where the turn towards the placement leaves the crystal the same tick's attack needs. All three are
+     * cases the old wire-only verification performed, so accepting both keeps this a strict superset of it.
+     */
+    private inline fun <T : Any> byAim(aim: Rotation, test: (Rotation) -> T?): T? {
+        test(aim)?.let { return it }
+        val wire = AuraRotation.wire
+        return if (wire == aim) null else test(wire)
     }
 
     /** Gates shared by both actions (see the class KDoc), null when open. */
@@ -210,23 +249,23 @@ class ActionExecutor(
         view: WorldView,
         ledger: CrystalLedger,
         breakSearch: BreakSearch,
-        wire: Rotation,
+        aim: Rotation,
         rayIgnore: (Entity) -> Boolean,
     ): String? {
         attackGate()?.let { return it }
 
         val crystal = plan.attack?.crystal
         if (crystal != null) {
-            return attackCrystal(crystal, view, ledger, breakSearch, wire, rayIgnore)
+            return attackCrystal(crystal, view, ledger, breakSearch, aim, rayIgnore)
         }
 
         val phantom = plan.phantomAttack ?: return "nothing to attack"
-        return attackPhantom(phantom, view, ledger, breakSearch, wire, rayIgnore)
+        return attackPhantom(phantom, view, ledger, breakSearch, aim, rayIgnore)
     }
 
     /** `Minecraft.startAttack` gates (`Minecraft.java:1674, 1693-1702`), null when open; see [attackRangeGate]. */
     private fun attackGate(): String? {
-        if (mc.missTime > 0) return "miss time"
+        if (mc.missTime > 0 && !brk.ignoreMissTime) return "miss time"
 
         val held = player.getItemInHand(InteractionHand.MAIN_HAND)
         return when {
@@ -262,12 +301,13 @@ class ActionExecutor(
         view: WorldView,
         ledger: CrystalLedger,
         breakSearch: BreakSearch,
-        wire: Rotation,
+        aim: Rotation,
         rayIgnore: (Entity) -> Boolean,
     ): String? {
         if (!crystal.isAlive || world.getEntity(crystal.id) !== crystal) return "crystal gone"
         if (ledger.isAttacked(crystal.id)) return "crystal already attacked"
-        val hit = RayTests.hitsCrystal(view.eye, wire, crystal, breakRange, ignoreExcept(crystal, rayIgnore))
+        val ignoreOther = ignoreExcept(crystal, rayIgnore)
+        val hit = byAim(aim) { RayTests.hitsCrystal(view.eye, it, crystal, breakRange, ignoreOther) }
             ?: return "attack ray misses"
         attackRangeGate(hit.location)?.let { return it }
 
@@ -279,20 +319,20 @@ class ActionExecutor(
     /**
      * The IdPredict phantom attack (class KDoc, including the disconnect risk of a wrong id). The freshness of the
      * pending placement is decided by `TickPlanner.phantomAttack`; what is left here is the client-side proof that
-     * the id is still unused, that the id was not attacked yet, that the wire rotation reaches the predicted box and
-     * that the main-hand `ATTACK_RANGE` component (if any) accepts the point.
+     * the id is still unused, that the id was not attacked yet, that the outgoing rotation reaches the predicted box
+     * and that the main-hand `ATTACK_RANGE` component (if any) accepts the point.
      */
     private fun attackPhantom(
         phantom: PhantomAttack,
         view: WorldView,
         ledger: CrystalLedger,
         breakSearch: BreakSearch,
-        wire: Rotation,
+        aim: Rotation,
         rayIgnore: (Entity) -> Boolean,
     ): String? {
         if (world.getEntity(phantom.id) != null) return "predicted id already spawned"
         if (ledger.isAttacked(phantom.id)) return "phantom already attacked"
-        val point = RayTests.hitsPhantomBox(view.eye, wire, phantom.box, breakRange, rayIgnore)
+        val point = byAim(aim) { RayTests.hitsPhantomBox(view.eye, it, phantom.box, breakRange, rayIgnore) }
             ?: return "phantom ray misses"
         attackRangeGate(point)?.let { return it }
 
@@ -361,7 +401,7 @@ class ActionExecutor(
         plan: TickPlan,
         view: WorldView,
         ledger: CrystalLedger,
-        wire: Rotation,
+        aim: Rotation,
         ignore: (Entity) -> Boolean,
     ): String? {
         if (interaction.isDestroying) return "destroying a block"
@@ -372,8 +412,8 @@ class ActionExecutor(
         val gate = slotGate(slot, if (base != null) Items.OBSIDIAN else Items.END_CRYSTAL)
         return when {
             gate != null -> gate
-            base != null -> placeBase(base, view, wire, ignore)
-            place != null -> placeCrystal(place, slot, view, ledger, wire, ignore)
+            base != null -> placeBase(base, view, aim, ignore)
+            place != null -> placeCrystal(place, slot, view, ledger, aim, ignore)
             else -> "nothing to use"
         }
     }
@@ -397,16 +437,17 @@ class ActionExecutor(
         slot: HotbarItemSlot,
         view: WorldView,
         ledger: CrystalLedger,
-        wire: Rotation,
+        aim: Rotation,
         ignore: (Entity) -> Boolean,
     ): String? {
         val pos = candidate.pos
         val above = pos.above()
         crystalGate(pos, above, view, ledger)?.let { return it }
-        val hit = RayTests.hitsBlock(view.eye, wire, pos, placeRange, ignore) ?: return "use ray misses"
+        val hit = byAim(aim) { RayTests.hitsBlock(view.eye, it, pos, placeRange, ignore, place.throughBlocks) }
+            ?: return "use ray misses"
 
         val outcome = if (slot.isOffHand) {
-            useOnLikeVanilla(hit, wire)
+            useOnLikeVanilla(hit, aim)
         } else {
             StrictInteractionResult(
                 hand = InteractionHand.MAIN_HAND,
@@ -476,7 +517,7 @@ class ActionExecutor(
      * (`Items.java:1869-1871`) and does not override `use`, so `Item.use` falls through to `PASS`
      * (`Item.java:188-211`).
      */
-    private fun useOnLikeVanilla(hit: BlockHitResult, wire: Rotation): StrictInteractionResult? {
+    private fun useOnLikeVanilla(hit: BlockHitResult, aim: Rotation): StrictInteractionResult? {
         for (hand in InteractionHand.entries) {
             val held = player.getItemInHand(hand)
             if (!held.isItemEnabled(world.enabledFeatures())) return null
@@ -487,7 +528,7 @@ class ActionExecutor(
             }
             if (held.isEmpty) continue
 
-            val used = useItem(hand, wire.yRot, wire.xRot, SwingMode.DO_NOT_HIDE)
+            val used = useItem(hand, aim.yRot, aim.xRot, SwingMode.DO_NOT_HIDE)
             if (used is InteractionResult.Success) {
                 return StrictInteractionResult(hand, StrictInteractionSource.USE_ITEM, used)
             }
@@ -517,17 +558,18 @@ class ActionExecutor(
     /**
      * Re-verifies the base the way `BasePlaceSearch` admitted it (`BlockPlaceContext.canPlace()` through the client
      * helper `canBeReplacedWith`, BlockExtensions.kt:464-478; air short-circuits), re-traces the click face against
-     * the wire and clicks with the obsidian in the main hand.
+     * the outgoing rotation and clicks with the obsidian in the main hand.
      */
-    private fun placeBase(base: BasePlan, view: WorldView, wire: Rotation, ignore: (Entity) -> Boolean): String? {
+    private fun placeBase(base: BasePlan, view: WorldView, aim: Rotation, ignore: (Entity) -> Boolean): String? {
         val state = view.state(base.block)
         if (!state.isAir && !state.canBeReplacedWith(base.block, obsidianStack)) {
             return "base block no longer replaceable"
         }
         if (!world.worldBorder.isWithinBounds(base.clickPos)) return "outside the world border"
-        val hit = RayTests.hitsBlock(view.eye, wire, base.clickPos, baseRange, ignore)
-            ?.takeIf { it.direction == base.face }
-            ?: return "base ray misses"
+        val hit = byAim(aim) { rot ->
+            RayTests.hitsBlock(view.eye, rot, base.clickPos, baseRange, ignore, place.throughBlocks)
+                ?.takeIf { it.direction == base.face }
+        } ?: return "base ray misses"
 
         val result = interactBlock(hit, InteractionHand.MAIN_HAND, SwingMode.DO_NOT_HIDE)
         return if (result is InteractionResult.Success) null else "base not placed ($result)"

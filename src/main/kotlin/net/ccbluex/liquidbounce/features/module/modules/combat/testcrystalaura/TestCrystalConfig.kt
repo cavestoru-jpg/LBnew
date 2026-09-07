@@ -36,7 +36,24 @@ enum class RotationMode(override val tag: String) : Tagged {
  * [DITHER] allows most of a step, [EXACT] only half a step.
  */
 enum class GridMode(override val tag: String) : Tagged {
+
+    /**
+     * `Rotation.normalize()` rounds the delta onto the grid and dithers it by up to 0.4*gcd
+     * (`utils/aiming/data/Rotation.kt:107-128`), so the rotation that actually goes out is NOT bit-identical to the
+     * one the aura requested. The aura verifies every action against the rotation this tick's movement packet
+     * carries (`AuraRotation.outgoing`), exactly - so when the dither pushes the ray off the block the same-tick
+     * attempt simply falls back to the next tick, which is what the module did for every re-aim before.
+     * The anticheat-friendlier default: an exact grid is what Grim's AimProcessor keys on.
+     */
     DITHER("Dither"),
+
+    /**
+     * The requested delta is pre-quantised to whole gcd counts and marked `isNormalized`, which turns
+     * `normalize()` into a no-op (`utils/aiming/data/Rotation.kt:107-108`) - no dither is added. The rotation that
+     * leaves is therefore bit-identical to the requested one, and the aura's same-tick verification against
+     * `AuraRotation.outgoing` is deterministic: a re-aim and the placement or attack it enables land in the same
+     * client tick every time instead of only when the dither happens to stay on the block.
+     */
     EXACT("Exact")
 }
 
@@ -62,6 +79,48 @@ enum class LookThrough(override val tag: String) : Tagged {
 
     /** Every entity is ignored by the pick. */
     ALL("All")
+}
+
+/**
+ * What the damage model assumes about a remote victim's armour when the server hides part of it.
+ *
+ * A victim's armour reaches the client through two different channels, and a server can obfuscate them
+ * independently. The armour POINTS come from the equipment the server sends
+ * (`ClientboundSetEquipmentPacket`) plus `Attributes.ARMOR`, which is syncable
+ * (`net/minecraft/world/entity/ai/attributes/Attributes.java:10-13`). The PROTECTION enchantments are read off
+ * those same stacks by `EnchantProtection` — so a server that strips enchantment components from the equipment
+ * packet leaves the model believing every opponent is unenchanted, and the predicted damage comes out far too
+ * high.
+ *
+ * Every level here SUBSTITUTES the local player's own values for the victim's — it does not take the better of
+ * the two, which is where this differs from [PlaceSettings.assumeResistance].
+ *
+ * The reason is that the two holes are not the same kind of hole. A Resistance effect the client never receives
+ * is genuinely absent from its view, so assuming a minimum can only correct an over-estimate. A rewritten
+ * enchantment list is not a missing reading but a false one: the usual obfuscation leaves a decoy enchantment on
+ * the stack so the item still glints, and that decoy can be a Protection level the victim does not have. Treated
+ * as a lower bound, a fake Protection IV would survive the comparison and talk the aura out of placing at all.
+ * So once this is on, the victim's own enchantments stop counting as evidence.
+ *
+ * The trade-off is the honest one: on a server that does NOT obfuscate, an opponent in genuinely better gear than
+ * ours is then under-estimated. Leave it [OFF] there.
+ */
+enum class ArmorAssumption(override val tag: String) : Tagged {
+
+    /** Trust the client's reading, whatever it is. */
+    OFF("Off"),
+
+    /**
+     * Score the victim with OUR protection enchantments and leave their armour points alone. The right level for
+     * the common case: the server rewrites or hides enchantments but the armour pieces themselves are real.
+     */
+    PROTECTION("Protection"),
+
+    /**
+     * Also substitute our armour points and toughness. The right level when the server hides the equipment
+     * itself, which leaves `getArmorValue()` reading 0.
+     */
+    FULL("Full")
 }
 
 /** Whether the damage model honours the victim's vanilla invulnerability window (i-frames). */
@@ -122,6 +181,36 @@ class PlaceSettings : ValueGroup("Place") {
      * amplifier, and `max`es it against the real reading — see `WorldView`).
      */
     val assumeResistance by int("AssumeResistance", 0, 0..5)
+
+    /**
+     * Armour a remote victim is assumed to have when the server hides it; see [ArmorAssumption].
+     *
+     * Reach for this on servers that obfuscate enchantments: without it every opponent is scored as unenchanted,
+     * the predicted damage is far above the real one, and `MinDamage` lets through placements that do not deliver.
+     */
+    val assumeArmor by enumChoice("AssumeArmor", ArmorAssumption.OFF)
+
+    /**
+     * Act on blocks that other blocks hide: place and dig without a line of sight. Governs placements, the obsidian
+     * base and AutoMine alike.
+     *
+     * Nothing on the server side objects. `ServerGamePacketListenerImpl.handleUseItemOn` validates only
+     * `isWithinBlockInteractionRange(pos, 1.0)` and that the hit location sits within +-1.0000001 of the block
+     * centre per axis; `ServerPlayerGameMode.handleBlockBreakAction` validates range, the build limit, spawn
+     * protection, the world border and `blockActionRestricted`. Neither traces the world between the eye and the
+     * block. Grim does not either: `RotationPlace.didRayTraceHit`
+     * (`checks/impl/scaffolding/RotationPlace.java:83-134`) and its twin
+     * (`checks/impl/breaking/RotationBreak.java:77-126`) build a `SimpleCollisionBox` of the TARGET position alone
+     * and return true as soon as `ReachUtils.calculateIntercept` meets that one box - the requirement is to point
+     * at the block within `BLOCK_INTERACTION_RANGE`, not to see it.
+     *
+     * What it does cost, stated plainly: this is the one action in this module a vanilla client cannot produce.
+     * Its crosshair picks the FIRST block along the ray (`Entity.pick` with `ClipContext.Block.OUTLINE`), so a real
+     * player can never click an occluded one. Every packet stays well formed and every other rule still holds - the
+     * face is still one the eye is outside of, the range is still checked, the packet order is untouched - but the
+     * behaviour itself is not reproducible by hand. Hence opt-in and off by default.
+     */
+    val throughBlocks by boolean("ThroughBlocks", false)
 
     /** Which entities the placement pick ray may pass through. */
     val lookThrough by enumChoice("LookThrough", LookThrough.CRYSTALS)
@@ -194,6 +283,25 @@ class BreakSettings : ValueGroup("Break") {
 
     /** Ticks before an attacked but still present crystal is attacked again; 0 = derived from the ping. */
     val retryTicks by int("RetryTicks", 0, 0..40, "ticks")
+
+    /**
+     * Detonate even while vanilla's own attack lockout is running.
+     *
+     * `Minecraft.startAttack` sets `missTime = 10` whenever a left click resolves to `MISS` - which includes a click
+     * on an air block, through the deliberate `case BLOCK:` fall-through (`client/Minecraft.java:1710-1725`) - and
+     * `Minecraft.tick` decrements it once per tick, and only while no screen is open
+     * (`:1863-1869`). `Minecraft.startAttack` refuses to attack at all while it is positive (`:1674-1675`), and this
+     * module mirrored that refusal.
+     *
+     * The cost of mirroring it is severe in kitpvp: one whiffed click freezes detonation for half a second. It does
+     * NOT freeze placement, so the aura places a crystal it then cannot pop, and `TickPlanner.wastedByOwnBlast`
+     * suppresses every further placement inside that crystal's blast - the whole aura stalls on a single miss.
+     *
+     * `missTime` is a purely client-side input lockout: `ServerGamePacketListenerImpl.handleAttack` has no analogue
+     * of it, so an attack sent while it runs is an ordinary, correct packet, and no check reads it. Turning this off
+     * restores the vanilla-faithful behaviour at the cost of that stall.
+     */
+    val ignoreMissTime by boolean("IgnoreMissTime", true)
 }
 
 /**
@@ -261,6 +369,8 @@ class RotationSettings : ValueGroup("Rotation") {
  * Base placement (off by default): place an obsidian base first when a crystal on it would deal at least
  * [minGain] percent more damage than the best direct placement; [range] is the eye-to-hit-point limit for
  * placing the obsidian.
+ *
+ * [mine] is the same idea one step earlier: when the base cell is not free yet, break what is in the way first.
  */
 class BasePlaceSettings(parent: EventListener) : ToggleableValueGroup(parent, "BasePlace", false) {
 
@@ -269,6 +379,100 @@ class BasePlaceSettings(parent: EventListener) : ToggleableValueGroup(parent, "B
 
     /** Maximum distance from the eye to the hit point when placing the obsidian. */
     val range by float("Range", 4.5f, 1f..5.5f)
+
+    /** Mine the cells that stand between us and a better base. */
+    val mine = tree(MineSettings(this))
+}
+
+/**
+ * AutoMine (off by default): break the one or two blocks that stand between us and an obsidian base, so that a
+ * crystal can be placed where the terrain does not currently allow one.
+ *
+ * The two situations this exists for are the two the user named: an enemy standing on flat ground, where breaking
+ * the ground block next to them and dropping the obsidian into that hole puts the crystal at FOOT level, and an
+ * enemy underground, where the 1x1x1 pocket the crystal needs has to be carved out first.
+ *
+ * Why foot level is worth a dig: `ServerExplosion.hurtEntities` measures to the victim's FEET
+ * (`net/minecraft/world/level/ServerExplosion.java:182-183` → `Entity.distanceToSqr`, which uses `getY()`, the
+ * feet, while the eye position at `:184` only steers the knockback), so a crystal one block lower has a strictly
+ * SMALLER `distanceFraction` and therefore deals more. On flat ground the gain is far larger than that term alone
+ * suggests, because a base placed beside the enemy at their own level occludes its own crystal: the obsidian
+ * spans the block below the explosion centre and cuts the lowest rows of `getSeenPercent`'s sample grid. Measured
+ * for a victim at `(0.5, 64.0, 0.5)` with 20 armour / 8 toughness: base at `y-1` gives exposure ~1.0, raw 74.8,
+ * ~62.8 effective; base beside them at `y` gives exposure ~0.4, raw 21.1, ~8.6 effective.
+ *
+ * How many cells that is follows from `EndCrystalItem.useOn`
+ * (`net/minecraft/world/item/EndCrystalItem.java:22-57`) and from what an obsidian placement needs: the base cell
+ * must be replaceable by obsidian (or already be obsidian / bedrock, `EndCrystalItem.java:27`) and the cell above it
+ * must be TRUE AIR (`:30-32` through `LevelReader.isEmptyBlock` = `getBlockState(pos).isAir()`,
+ * `net/minecraft/world/level/LevelReader.java:85-87`). There is no block check above that, none on the horizontal
+ * neighbours and no test against the crystal's own `sized(2.0F, 2.0F)` hitbox, so a fully enclosed pocket works and
+ * two cells are always enough — hence the [maxBlocks] default of 2.
+ *
+ * Digging is slow and mutually exclusive with everything else the aura does (a tick that carries a dig packet
+ * carries nothing else — Grim's `PacketOrderI.java:98-123` and `MultiActionsF.java:79-91`), which is what [minGain]
+ * and [interrupt] exist to pay for.
+ */
+class MineSettings(parent: EventListener) : ToggleableValueGroup(parent, "AutoMine", false) {
+
+    /**
+     * How many cells may be cleared to open ONE base.
+     *
+     * 1 is the flat-ground case (break the ground block next to the enemy, the obsidian goes into the hole), 2 is
+     * the enclosed case (base cell and the cell above it are both solid). Nothing above 2 is ever needed for a
+     * crystal — the item checks exactly those two cells — so 3 only exists as headroom.
+     */
+    val maxBlocks by int("MaxBlocks", 2, 1..3)
+
+    /**
+     * How much better, in percent, the mined placement must be than the best placement available RIGHT NOW.
+     *
+     * The floor is `best.damage.effective * (1 + MinGain / 100)`, the shape `BasePlaceSettings.minGain` uses. It is
+     * higher than the base-place default because a dig costs whole ticks in which the aura can neither place nor
+     * attack, so a mined spot must be clearly worth waiting for and must never displace something we can do now.
+     */
+    val minGain by float("MinGain", 30f, 0f..200f, "%")
+
+    /**
+     * Maximum eye-to-hit-point distance for the DIG (not for the placement, which keeps
+     * [BasePlaceSettings.range]).
+     *
+     * The server-side bound is `Player.isWithinBlockInteractionRange`, and Grim's `FarBreak` measures eye to block
+     * AABB against `BLOCK_INTERACTION_RANGE`; the box distance used for the pre-cut is the lower bound of the real
+     * hit-point distance, so a value at or below the server's own limit is always safe.
+     */
+    val range by float("Range", 4.5f, 1f..5.5f)
+
+    /**
+     * How the mining tool is brought into the hand: server-side only ([SwitchMode.SILENT]), as a real hotbar
+     * change ([SwitchMode.NORMAL]) or not at all ([SwitchMode.NONE], dig with whatever is held).
+     *
+     * The tool decides the dig time — `Player.getDestroySpeed` reads the SELECTED hotbar slot
+     * (`net/minecraft/world/entity/player/Player.java:584-614`), and the wrong tool is a 3.33x penalty (the `30` vs
+     * `100` divisor of `BlockBehaviour.getDestroyProgress`,
+     * `net/minecraft/world/level/block/state/BlockBehaviour.java:356-364`), not a hard stop. The switch must be
+     * announced BEFORE the dig packet, which `MultiPlayerGameMode.continueDestroyBlock` does by itself
+     * (`net/minecraft/client/multiplayer/MultiPlayerGameMode.java:224`, `ensureHasSentCarriedItem()` first).
+     */
+    val tool by enumChoice("Tool", SwitchMode.SILENT)
+
+    /**
+     * Give up on a cell that is still not broken after this many ticks.
+     *
+     * A cell can simply be too slow to be worth it: obsidian with the wrong tool is about 167 ticks, and the aura
+     * would spend every one of them unable to attack or place. This is the hard ceiling; the real cost of a
+     * two-cell pocket is `dig + 300 ms + dig`, the `FINISHED_DIGGING` to `START_DIGGING` pacing Grim's `FastBreak`
+     * requires.
+     */
+    val maxTicks by int("MaxTicks", 40, 5..200, "ticks")
+
+    /**
+     * Abort the dig the moment the aura has a placement or an attack it can execute right now.
+     *
+     * Digging must never cost a crystal that was already available. With this off the job keeps its ticks until the
+     * cell is broken or [maxTicks] runs out.
+     */
+    val interrupt by boolean("Interrupt", true)
 }
 
 /**

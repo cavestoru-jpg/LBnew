@@ -31,6 +31,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.a
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.aim.RayTests
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.base.BasePlan
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.calc.ExplosionMath
+import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.calc.VictimState
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.scan.BreakCandidate
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.scan.PlaceCandidate
 import net.ccbluex.liquidbounce.features.module.modules.combat.testcrystalaura.state.CrystalLedger
@@ -59,38 +60,33 @@ data class PhantomAttack(val id: Int, val box: AABB, val center: Vec3)
 
 /**
  * What one client tick does: at most ONE attack ([attack] or [phantomAttack], never both) and at most ONE use
- * ([place] or [base], never both), attack first, plus the rotation to request for the next tick ([look]).
+ * ([place] or [base], never both), attack first, plus the rotation to request for this tick ([look]).
  *
- * [attackNow] / [useNow]: the action passes the ray tests against the rotation currently on the wire, so the
- * executor may perform it this tick (decision table in [TickPlanner]). An action that is planned but not executable
- * stays in the plan for rendering and debugging; it is what [look] aims at. [executableNow] is true when anything
- * runs this tick. [slot] / [hand]: hotbar slot and hand of the use. [placeHit]: the block hit of the use against the
- * wire when the use is executable, otherwise the hit the look point promises (`LookPoint.point` lies on
- * `LookPoint.face` of `LookPoint.blockPos`); informational, the executor re-traces the ray when it acts.
+ * [attackAttempt] / [useAttempt]: PLAN offers the action to the executor for THIS tick. Whether it actually hits is
+ * decided at EXECUTE against `AuraRotation.outgoing`, the rotation this tick's movement packet carries - PLAN owns
+ * the intent (what to attack, what to place, where to look), EXECUTE owns the verdict (decision table in
+ * [TickPlanner]). An action that is planned but not offered stays in the plan for rendering and debugging; it is
+ * what [look] aims at. [attempting] is true when anything is offered this tick. [slot] / [hand]: hotbar slot and
+ * hand of the use - the slot is brought into the hand for an offered use, because `gameMode.tick()` has to emit the
+ * `SetCarriedItem` BEFORE the clicks. [placeHit]: the block hit of the use against the wire when the wire already
+ * hits, otherwise the hit the look point promises (`LookPoint.point` lies on `LookPoint.face` of
+ * `LookPoint.blockPos`); informational only - the executor always re-traces the ray against the outgoing rotation.
  */
 class TickPlan(
     val attack: BreakCandidate?,
     val phantomAttack: PhantomAttack?,
     val place: PlaceCandidate?,
     val base: BasePlan?,
-    val attackNow: Boolean,
-    val useNow: Boolean,
+    val attackAttempt: Boolean,
+    val useAttempt: Boolean,
     val look: LookPoint?,
     val slot: HotbarItemSlot?,
     val hand: InteractionHand,
     val placeHit: BlockHitResult?,
 ) {
 
-    val executableNow: Boolean
-        get() = attackNow || useNow
-
-    /**
-     * The same plan with a different rotation request: used when a base is dropped for this tick in favour of a
-     * placement that already hits, but the aim for that base is still worth starting now (`TickPlanner.resolve`).
-     */
-    fun withLook(look: LookPoint?): TickPlan = TickPlan(
-        attack, phantomAttack, place, base, attackNow, useNow, look, slot, hand, placeHit
-    )
+    val attempting: Boolean
+        get() = attackAttempt || useAttempt
 
     val hasAttack: Boolean
         get() = attack != null || phantomAttack != null
@@ -110,7 +106,11 @@ class TickPlan(
     val attackBox: AABB?
         get() = attack?.crystal?.boundingBox ?: phantomAttack?.box
 
-    /** Compact one-liner: actions with positions and target / self damage, what executes now, the look angle. */
+    /**
+     * Compact one-liner: actions with positions and target / self damage, what is offered to the executor this tick
+     * (`try=AU`), and the look angle. What actually went out is the `ExecReport` the hub logs right after EXECUTE -
+     * `try=` is a plan-time field and the ray verdict is not taken yet when it is printed.
+     */
     fun describe(): String {
         val out = StringBuilder(DESCRIBE_CAPACITY)
         attack?.let {
@@ -121,18 +121,38 @@ class TickPlan(
         place?.let {
             separate(out).append("place ").append(pos(it.pos)).append(' ')
                 .append(fmt(it.damage.effective)).append('/').append(fmt(it.selfDamage.effective))
+            describeDefence(out, it.target.placeState)
         }
         base?.let {
             separate(out).append("base ").append(pos(it.block)).append(" via ").append(pos(it.clickPos))
                 .append('/').append(it.face.name).append(' ').append(fmt(it.candidate.damage.effective))
         }
         if (out.isEmpty()) out.append("idle")
-        out.append(" now=").append(if (attackNow) 'A' else '-').append(if (useNow) 'U' else '-')
+        out.append(" try=").append(if (attackAttempt) 'A' else '-').append(if (useAttempt) 'U' else '-')
         look?.let {
             out.append(" look=").append(fmt(it.angle)).append("deg")
             if (it.servesAttack) out.append("+atk")
         }
         return out.toString()
+    }
+
+    /**
+     * The victim's defence as the model read it: `arm` = `getArmorValue()`, `tgh` = `ARMOR_TOUGHNESS`,
+     * `prot` = the enchantment protection points `VictimPipeline.damageAfterMagicAbsorb` applies as
+     * `1 - clamp(prot, 0, 20) / 25`, and `res` the Resistance amplifier (`-1` = none).
+     *
+     * These four are what separates a predicted number from the damage actually taken, and three of them can be
+     * wrong without anything looking broken: `prot` is computed client-side by `EnchantProtection` because vanilla
+     * refuses to compute it off a `ServerLevel`, `res` is never synced for a remote victim at all, and a server may
+     * rewrite the enchantment components the first is read from. Printing them turns "the aura over-estimates" from
+     * a guess into a reading — a full-Protection-IV set is 16 points, a mixed set with Blast Protection IV on one
+     * piece reaches the 20-point cap, and `prot=0.0` on a visibly enchanted opponent is the bug, not the model.
+     */
+    private fun describeDefence(out: StringBuilder, victim: VictimState) {
+        out.append(" arm=").append(victim.armor)
+            .append('/').append(fmt(victim.toughness))
+            .append(" prot=").append(fmt(victim.protectionPoints))
+            .append(" res=").append(victim.resistanceAmplifier)
     }
 
     private fun separate(out: StringBuilder): StringBuilder = if (out.isEmpty()) out else out.append(' ')
@@ -147,8 +167,18 @@ class TickPlan(
 }
 
 /**
- * Turns this tick's search results into a [TickPlan]: which actions run now, which wait for a rotation, and the ONE
- * rotation to request. Pure decision logic over ray tests; no packets, no world mutation.
+ * Turns this tick's search results into a [TickPlan]: which actions are offered to the executor for THIS tick, which
+ * wait, and the ONE rotation to request. Pure decision logic over ray tests; no packets, no world mutation.
+ *
+ * ### PLAN decides intent, EXECUTE decides the hit
+ * The wire tests below choose the candidate and the look point; they no longer veto the action. A planned action is
+ * marked as an attempt ([TickPlan.attackAttempt] / [TickPlan.useAttempt]) and `ActionExecutor` re-traces its ray
+ * against `AuraRotation.outgoing` - the rotation THIS tick's movement packet carries, final and normalized by the
+ * time EXECUTE runs (see the `AuraRotation.outgoing` KDoc for the vanilla and Grim ordering that makes this legal).
+ * A rotation requested here therefore serves the action in the SAME tick instead of the next one; when the exact
+ * ray misses (the `GridMode.DITHER` noise pushed it off the point) the executor sends nothing and the next tick
+ * retries with the rotation by then on the wire - the previous behaviour, kept as the fallback. No tolerance is
+ * widened anywhere to make an attempt land.
  *
  * ### Rules
  * - At most one attack and one use per tick, attack first (the vanilla click order of `Minecraft.handleKeybinds`,
@@ -158,28 +188,42 @@ class TickPlan(
  * - The use is the crystal placement unless a base plan exists (its MinGain rule was applied by `BasePlaceSearch`);
  *   a base without an obsidian slot falls back to the placement. [SwitchMode.NONE]: the needed slot must already be
  *   the one the server holds (`SilentHotbar.serversideSlot`, or the offhand), else no use.
+ * - The placement is a DEMOTION CHAIN, not a single candidate: `PlaceSearch.candidates()` in rank order, walked
+ *   past everything [wastedByOwnBlast] refuses ([decide]) and everything no rotation reaches ([aimUse]). Before
+ *   that the tick simply did nothing in both cases and the next tick re-produced the same rejected block, which
+ *   stalled the aura for as long as the rejection lasted. The head of the chain is what the old single candidate
+ *   was, at the same cost; every demotion costs one more self-damage evaluation in the ranker.
  * - IdPredict ([BreakSettings.idPredict]): when the newest pending placement carries a predicted id, is at most
  *   [PENDING_MAX_AGE] ticks old, no spawn matched it yet and `level.getEntity(id)` is null, a [PhantomAttack]
  *   replaces the real attack - only when no real `BreakCandidate` exists and the id was not attacked already.
  *   Attacking a wrong id is a DISCONNECT, not a miss; see [phantomAttack].
  *
- * ### Wire tests (rotation currently on the wire = what the server has when the packets arrive)
+ * ### Wire tests (rotation currently on the wire = what the server has BEFORE this tick's movement packet)
  * attack: `RayTests.hitsCrystal` with the crystal itself never ignored; phantom: `RayTests.hitsPhantomBox`;
  * placement: `RayTests.hitsBlock` on the obsidian with this tick's attack crystal added to the ignore filter (the
  * attack packet precedes the use packet, so the server has removed that crystal when the use is handled);
- * base: `hitsBlock` on `clickPos` with `direction == face`.
+ * base: `hitsBlock` on `clickPos` with `direction == face`. Their job is to answer "is a re-aim needed", not
+ * "may the action run" - the latter is the executor's, against the outgoing rotation.
  *
  * ### Decision table (A = attack planned, U = use planned)
- * 1. A passes (or no A) and U passes (or no U): everything runs now, no look.
- * 2. A fails: nothing runs. Look = `LookPoints.forPlacement` with the attack crystal when a placement is planned and
- *    that point serves the attack, else `forCrystal` / `forPhantomBox`. A crystal that no sampled ray can reach
- *    (null look) is dropped for this tick and the use is decided alone - it can never deadlock the placement.
- *    The use is deliberately NOT executed while an attack is waiting: a crystal placed within 12 blocks of one that
- *    is attacked a tick later is chain-removed WITHOUT exploding (`EndCrystal.hurtServer`, `EndCrystal.java:95-99`:
- *    only a non-explosion damage source explodes), i.e. a wasted crystal.
- * 3. A passes, U fails: the attack runs now, the use waits; look = the use's point (`forPlacement` without an attack
- *    crystal, `forFace` for a base) so the placement follows one tick later. Executing the attack immediately is
- *    strictly earlier than waiting for a rotation that serves both.
+ * 1. A passes (or no A) and U passes (or no U): both are offered, no look; the aim is held ([TickPlan.look] null →
+ *    `AuraRotation.hold`), so the outgoing rotation equals the wire one and the executor's exact test reproduces
+ *    the verdict taken here.
+ * 2. A fails: the attack is offered anyway and the look is requested for it - with the request landing in THIS
+ *    tick's movement packet, the executor's ray against the outgoing rotation is the one that decides. Look =
+ *    `LookPoints.forPlacement` with the attack crystal when a placement is planned and that point serves the
+ *    attack, else `forCrystal` / `forPhantomBox`. A crystal that no sampled ray can reach (null look) is dropped
+ *    for this tick and the use is decided alone - it can never deadlock the placement.
+ *    The use is deliberately NOT offered while the attack is being re-aimed: should the attack's exact ray miss
+ *    while the use's hits, a crystal placed within 12 blocks of one that is attacked a tick later is chain-removed
+ *    WITHOUT exploding (`EndCrystal.hurtServer`, `EndCrystal.java:95-99`: only a non-explosion damage source
+ *    explodes), i.e. a wasted crystal.
+ * 3. A passes, U fails: both are offered and the look is the use's point (`forPlacement` without an attack crystal,
+ *    `forFace` for a base). This is the case the reaction fix is about - the placement no longer costs the tick the
+ *    re-aim takes. The price is that the tick is now aimed at the use: when the turn leaves the crystal the
+ *    executor drops the attack, and rule 2 re-proposes it next tick, one tick later than before. The trade exists
+ *    only with `SameTick` on, which is the only way A and U share a tick at all
+ *    ([PlaceSettings.sameTick], default off - without it `decide` never plans a use next to an attack).
  * The all-or-nothing form of rule 3 (wait for one rotation serving both) would deadlock whenever no single rotation
  * can pick both the crystal and the block (see rule 2), hence this refinement of the approved plan.
  *
@@ -203,18 +247,28 @@ class TickPlanner(
     private val baseRange: Double
         get() = base.range.toDouble()
 
+    /** `PlaceSettings.ThroughBlocks`: the block rays stop caring what stands between the eye and the target. */
+    private val throughBlocks: Boolean
+        get() = place.throughBlocks
+
     /**
-     * Decides this tick. [breakBest] / [placeBest] / [basePlan] are the search results, [wire] the rotation on the
-     * wire, [canAttack] / [canUse] the delay gates, [sameTick] whether an attack and a use may share this tick (the
-     * hub resolves `SameTick` and its safe mode), [crystalSlot] / [obsidianSlot] the slots holding the items (null
-     * when absent) and [rayIgnore] the LookThrough filter for the pick rays.
+     * Decides this tick. [breakBest] / [placeCandidates] / [basePlan] are the search results, [wire] the rotation on
+     * the wire, [canAttack] / [canUse] the delay gates, [sameTick] whether an attack and a use may share this tick
+     * (the hub resolves `SameTick` and its safe mode), [crystalSlot] / [obsidianSlot] the slots holding the items
+     * (null when absent) and [rayIgnore] the LookThrough filter for the pick rays.
+     *
+     * [placeCandidates] is `PlaceSearch.candidates()` in rank order and LAZY: its head has already been paid for
+     * (the search made it), each further element costs one 45-ray self-damage evaluation, and this method pulls
+     * exactly as far as it must - not at all when the tick cannot use a crystal anyway, one element in the common
+     * case, further ones only while [wastedByOwnBlast] keeps refusing. [resolve] carries the same iterator on for
+     * the look-point demotion, so a tick can never pull the chain twice.
      */
     @Suppress("LongParameterList")
     fun decide(
         view: WorldView,
         ledger: CrystalLedger,
         breakBest: BreakCandidate?,
-        placeBest: PlaceCandidate?,
+        placeCandidates: Sequence<PlaceCandidate>,
         basePlan: BasePlan?,
         wire: Rotation,
         canAttack: Boolean,
@@ -229,52 +283,109 @@ class TickPlanner(
         val hasAttack = attack != null || phantom != null
         val useAllowed = canUse && (sameTick || !hasAttack)
         val plannedBase = basePlan?.takeIf { useAllowed && usable(obsidianSlot) }
-        val plannedPlace = placeBest?.takeIf {
-            useAllowed && usable(crystalSlot) && !wastedByOwnBlast(view, ledger, it, attack?.crystal, phantom)
+        val places = if (useAllowed && usable(crystalSlot)) {
+            placeCandidates.filterNot { wastedByOwnBlast(view, ledger, it, attack?.crystal, phantom) }.iterator()
+        } else {
+            emptyList<PlaceCandidate>().iterator()
         }
+        val plannedPlace = places.nextOrNull()
         val slot = if (plannedBase != null) obsidianSlot else crystalSlot?.takeIf { plannedPlace != null }
         val draft = Draft(attack, phantom, plannedPlace, plannedBase, slot)
-        return resolve(view, wire, draft, rayIgnore, crystalSlot)
+        return resolve(view, wire, draft, rayIgnore, crystalSlot, places)
     }
 
     /**
-     * The decision table of the class KDoc. Recurses at most twice: once with the attack dropped (no reachable aim
-     * for it), once with the base dropped.
+     * The decision table of the class KDoc. Recurses at most once, with the attack dropped (no reachable aim for
+     * it); [places] is the placement demotion chain of [decide], handed on to [aimUse] and never restarted.
      *
      * ### Why the base falls back to the direct placement
      * A base wins the tick's single use by the MinGain rule, but it only pays off once it is actually clicked. When
-     * its click face cannot be aimed at right now, keeping it would spend the tick on nothing while a crystal
-     * placement that the current wire rotation already hits was ready - and with a base that stays unaimable (no
-     * reachable face at all) the crystal cycle would starve for good. So the base is dropped for this tick, the
-     * placement runs, and the base is re-proposed next tick with the rotation already on its way (the rotation
-     * requested in PLAN lands in this tick's move packet, i.e. AFTER the clicks - `Minecraft.java:1865, 1876`).
+     * its click face cannot be aimed at right now, keeping it would spend the tick's re-aim on a click that has to
+     * wait while a crystal placement the current wire rotation ALREADY hits was ready - and with a base that stays
+     * unaimable (no reachable face at all) the crystal cycle would starve for good. So the base is dropped for this
+     * tick, the placement takes the use, and the base is re-proposed next tick with its rotation already on the way.
+     *
+     * That fallback keys on the wire, not on the outgoing rotation, and it has to: PLAN runs before
+     * `RotationManager.update()` (RotationManager.kt:319-324), so the only rotation it can compare two candidates
+     * with is the one already sent. "Already hits" therefore stays "hits without a re-aim", exactly as before.
      */
+    @Suppress("LongParameterList")
     private fun resolve(
         view: WorldView,
         wire: Rotation,
         draft: Draft,
         rayIgnore: (Entity) -> Boolean,
         crystalSlot: HotbarItemSlot?,
+        places: Iterator<PlaceCandidate>,
     ): TickPlan {
         val eye = view.eye
         if (draft.hasAttack && !attackHits(eye, wire, draft, rayIgnore)) {
             val look = attackLook(eye, wire, draft, rayIgnore)
-                ?: return resolve(view, wire, draft.withoutAttack(), rayIgnore, crystalSlot)
-            return plan(draft, attackNow = false, useNow = false, look = look, placeHit = null)
+                ?: return resolve(view, wire, draft.withoutAttack(), rayIgnore, crystalSlot, places)
+            // Rule 2: the attack is offered and the executor decides it against the rotation this look produces.
+            // The use waits - see the chain-removal note in the class KDoc.
+            return plan(draft, attackAttempt = true, useAttempt = false, look = look, placeHit = null)
         }
 
         val useHit = useHit(eye, wire, draft, rayIgnore)
         if (useHit == null && draft.base != null && draft.place != null && crystalSlot != null) {
-            val baseLook = useLook(eye, wire, draft, rayIgnore)
-            val fallback = resolve(view, wire, draft.withoutBase(crystalSlot), rayIgnore, crystalSlot)
-            if (fallback.useNow) {
-                return fallback.withLook(baseLook)
+            val withoutBase = draft.withoutBase(crystalSlot)
+            val placeHit = useHit(eye, wire, withoutBase, rayIgnore)
+            if (placeHit != null) {
+                // The base's aim is still worth starting now, so it stays the look point of the tick.
+                val baseLook = useLook(eye, wire, draft, rayIgnore)
+                return plan(withoutBase, withoutBase.hasAttack, true, baseLook, placeHit)
             }
         }
 
-        val useNow = draft.hasUse && useHit != null
-        val look = if (draft.hasUse && !useNow) useLook(eye, wire, draft, rayIgnore) else null
-        return plan(draft, attackNow = draft.hasAttack, useNow = useNow, look = look, placeHit = useHit)
+        // Rules 1 and 3: both planned actions are offered; a use the wire does not reach yet gets the look point,
+        // and the executor decides it against the rotation that look produces - in THIS tick.
+        return if (!draft.hasUse || useHit != null) {
+            plan(draft, draft.hasAttack, draft.hasUse, look = null, placeHit = useHit)
+        } else {
+            aimUse(eye, wire, draft, rayIgnore, places)
+        }
+    }
+
+    /**
+     * Rule 3 for a use the wire does not reach yet: the look point search, with the CRYSTAL PLACEMENT demoted to the
+     * ranker's next candidate whenever no rotation reaches the current one.
+     *
+     * [useLook] returns null when no sampled ray on the block is both reachable and robust - the block is behind a
+     * wall, edge-on, or simply out of the rotation's way. That verdict does not change by itself: without a
+     * demotion the tick plans a use it cannot aim at, sends nothing, and the next tick's `PlaceSearch.best()`
+     * answers with the very same block, which is a stall for as long as the geometry lasts. Demoting spends the
+     * tick on the runner-up instead, and the wire test is redone for it first - the demoted block may already be
+     * hit, in which case the tick needs no re-aim at all.
+     *
+     * Bound: [MAX_PLACE_LOOKS] look point searches per tick, i.e. the primary candidate plus at most three
+     * demotions, each of them at most [BUDGET] rays. A base look is never demoted (there is one base plan, and
+     * `resolve` already falls back from an unaimable base to the direct placement).
+     */
+    private fun aimUse(
+        eye: Vec3,
+        wire: Rotation,
+        draft: Draft,
+        rayIgnore: (Entity) -> Boolean,
+        places: Iterator<PlaceCandidate>,
+    ): TickPlan {
+        var current = draft
+        var searches = 1
+        while (true) {
+            val look = useLook(eye, wire, current, rayIgnore)
+            if (look != null || current.base != null || searches >= MAX_PLACE_LOOKS) {
+                return plan(current, current.hasAttack, current.hasUse, look, placeHit = null)
+            }
+
+            val next = places.nextOrNull()
+                ?: return plan(current, current.hasAttack, current.hasUse, look = null, placeHit = null)
+            current = current.withPlace(next)
+            searches++
+            val hit = useHit(eye, wire, current, rayIgnore)
+            if (hit != null) {
+                return plan(current, current.hasAttack, current.hasUse, look = null, placeHit = hit)
+            }
+        }
     }
 
     /**
@@ -289,8 +400,10 @@ class TickPlanner(
      *
      * Not counted, because they are gone before the placement is handled (the attack packet precedes the use packet
      * inside one tick): the crystal [detonating] this tick, the [phantom]'s pending placement, and anything the
-     * ledger already marks attacked or chain-removed. Own crystals out of [BreakSettings.range] are not counted
-     * either - we cannot detonate them, so waiting on them would stall the aura instead of protecting it.
+     * ledger already marks attacked or chain-removed. Anything out of [BreakSettings.range] is not counted either -
+     * a standing crystal and the pending placement alike - because we cannot detonate it, so waiting on it would
+     * stall the aura instead of protecting it. The pending branch used to skip that range test, which froze every
+     * placement within 12 blocks for the whole pending window whenever one landed out of detonation reach.
      */
     private fun wastedByOwnBlast(
         view: WorldView,
@@ -299,14 +412,17 @@ class TickPlanner(
         detonating: EndCrystal?,
         phantom: PhantomAttack?,
     ): Boolean {
+        val reachSq = breakRange * breakRange
         val pending = ledger.pendingPlacement()
-        if (pending != null && phantom == null &&
-            inBlast(ExplosionMath.crystalCenter(pending.above.below()), candidate.center)
-        ) {
-            return true
+        if (pending != null && phantom == null) {
+            val obsidian = pending.above.below()
+            if (ExplosionMath.crystalBox(obsidian).distanceToSqr(view.eye) < reachSq &&
+                inBlast(ExplosionMath.crystalCenter(obsidian), candidate.center)
+            ) {
+                return true
+            }
         }
 
-        val reachSq = breakRange * breakRange
         return view.crystals.any { crystal ->
             crystal !== detonating &&
                 ledger.isOwn(crystal.id) &&
@@ -377,12 +493,12 @@ class TickPlanner(
         val ignore = ignoreAlso(draft.attack?.crystal, rayIgnore)
         val base = draft.base
         if (base != null) {
-            return RayTests.hitsBlock(eye, wire, base.clickPos, baseRange, ignore)
+            return RayTests.hitsBlock(eye, wire, base.clickPos, baseRange, ignore, throughBlocks)
                 ?.takeIf { it.direction == base.face }
         }
 
         val place = draft.place ?: return null
-        return RayTests.hitsBlock(eye, wire, place.pos, placeRange, ignore)
+        return RayTests.hitsBlock(eye, wire, place.pos, placeRange, ignore, throughBlocks)
     }
 
     /** Rule 2: a rotation that performs the attack, serving the placement as well when possible. */
@@ -413,17 +529,21 @@ class TickPlanner(
         val ignore = ignoreAlso(draft.attack?.crystal, rayIgnore)
         val base = draft.base
         if (base != null) {
-            return LookPoints.forFace(eye, wire, base.clickPos, base.face, baseRange, ignore, slack, BUDGET)
+            return LookPoints.forFace(
+                eye, wire, base.clickPos, base.face, baseRange, ignore, slack, BUDGET, throughBlocks
+            )
         }
 
         val place = draft.place ?: return null
-        return LookPoints.forPlacement(eye, wire, place.pos, placeRange, null, breakRange, ignore, slack, BUDGET)
+        return LookPoints.forPlacement(
+            eye, wire, place.pos, placeRange, null, breakRange, ignore, slack, BUDGET, throughBlocks
+        )
     }
 
     private fun plan(
         draft: Draft,
-        attackNow: Boolean,
-        useNow: Boolean,
+        attackAttempt: Boolean,
+        useAttempt: Boolean,
         look: LookPoint?,
         placeHit: BlockHitResult?,
     ): TickPlan = TickPlan(
@@ -431,8 +551,8 @@ class TickPlanner(
         phantomAttack = draft.phantom,
         place = draft.place,
         base = draft.base,
-        attackNow = attackNow,
-        useNow = useNow,
+        attackAttempt = attackAttempt,
+        useAttempt = useAttempt,
         look = look,
         slot = draft.slot,
         hand = draft.slot?.useHand ?: InteractionHand.MAIN_HAND,
@@ -459,6 +579,16 @@ class TickPlanner(
         const val BUDGET = 96
 
         /**
+         * How many placement look point searches one tick may spend ([aimUse]): the primary candidate plus at most
+         * three demotions, `4 * BUDGET` rays in the worst case. The demotion only ever runs when the wire misses
+         * AND the search found no reachable point, which is rare; the bound exists so that a pathological tick -
+         * a whole ranked list of blocks behind the same wall - cannot turn one tick into a full ray budget times
+         * `ExplosionRanker.MAX_FINALISTS`. Four is enough for the case it is meant for (the best cells clustered on
+         * one unreachable face of an obsidian pile, the next one a step around it) and cheap enough to never show.
+         */
+        const val MAX_PLACE_LOOKS = 4
+
+        /**
          * How many ticks old the pending placement of an IdPredict phantom may be ([phantomAttack]): 1, i.e. this
          * tick or the previous one - the window in which our own spawn packet can still be in flight.
          */
@@ -466,7 +596,7 @@ class TickPlanner(
     }
 }
 
-/** The actions under consideration before the wire tests decide what runs. */
+/** The actions under consideration before the wire tests decide what the tick aims at. */
 private class Draft(
     val attack: BreakCandidate?,
     val phantom: PhantomAttack?,
@@ -485,4 +615,10 @@ private class Draft(
 
     /** The same tick with the base dropped, so the direct placement it was shadowing can run instead. */
     fun withoutBase(slot: HotbarItemSlot?): Draft = Draft(attack, phantom, place, null, slot)
+
+    /** The same tick with the placement demoted to the ranker's next candidate ([TickPlanner.aimUse]). */
+    fun withPlace(place: PlaceCandidate): Draft = Draft(attack, phantom, place, base, slot)
 }
+
+/** The next element, or null when the chain is exhausted - `firstOrNull()` for an iterator we keep walking. */
+private fun <T> Iterator<T>.nextOrNull(): T? = if (hasNext()) next() else null

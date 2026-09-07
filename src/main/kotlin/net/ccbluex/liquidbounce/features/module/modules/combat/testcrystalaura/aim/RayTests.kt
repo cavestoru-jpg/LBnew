@@ -32,6 +32,7 @@ import net.minecraft.world.phys.BlockHitResult
 import net.minecraft.world.phys.EntityHitResult
 import net.minecraft.world.phys.HitResult
 import net.minecraft.world.phys.Vec3
+import net.minecraft.world.phys.shapes.CollisionContext
 import java.util.function.Predicate
 import kotlin.math.sqrt
 
@@ -154,9 +155,37 @@ object RayTests : MinecraftShortcuts {
         pos: BlockPos,
         range: Double,
         ignore: (Entity) -> Boolean,
+        throughBlocks: Boolean = false,
     ): BlockHitResult? {
+        if (throughBlocks) return clipTarget(eye, rotation, pos, range)
+
         val hit = pick(eye, rotation, range, range, ignore)
         return if (hit is BlockHitResult && hit.type == HitResult.Type.BLOCK && hit.blockPos == pos) hit else null
+    }
+
+    /**
+     * `PlaceSettings.ThroughBlocks`: the ray is clipped against [pos] ALONE, so nothing standing between the eye and
+     * that block can mask it.
+     *
+     * This is the same per-cell primitive the full pick is built from — `VoxelShape.clip(from, to, pos)`
+     * (`net/minecraft/world/phys/shapes/VoxelShape.java:159-179`, replicated in `calc/ClipCore.kt`) — applied to one
+     * cell instead of walking the whole segment, and on the same shape vanilla's pick would use there:
+     * `ClipContext.Block.OUTLINE` resolves to `state.getShape(level, pos, context)`
+     * (`net/minecraft/world/level/ClipContext.java:48-50`). An empty shape (air) yields null, and the range filter
+     * is the `location.closerThan(from, maxRange)` of [filterHitResult], so the only rule dropped is occlusion.
+     *
+     * The returned hit is the one that goes on the wire verbatim, and its `direction` is the face the ray entered
+     * through — necessarily a face the eye is outside of, which is what `PositionBreakA`
+     * (`checks/impl/breaking/PositionBreakA.java:51-59`) tests and what keeps the face id inside 0..5 for
+     * `InvalidBreak` (`:27`).
+     */
+    private fun clipTarget(eye: Vec3, rotation: Rotation, pos: BlockPos, range: Double): BlockHitResult? {
+        val shape = world.getBlockState(pos).getShape(world, pos, CollisionContext.of(player))
+        if (shape.isEmpty) return null
+
+        val to = endPoint(eye, direction(rotation), range)
+        val hit = shape.clip(eye, to, pos) ?: return null
+        return hit.takeIf { it.location.closerThan(eye, range) }
     }
 
     /**
