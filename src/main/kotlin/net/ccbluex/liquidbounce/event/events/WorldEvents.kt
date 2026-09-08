@@ -25,6 +25,7 @@ import net.ccbluex.liquidbounce.event.Event
 import net.minecraft.client.multiplayer.ClientLevel
 import net.minecraft.core.BlockPos
 import net.minecraft.network.protocol.game.ClientboundSectionBlocksUpdatePacket
+import net.minecraft.world.InteractionHand
 import net.minecraft.world.entity.Entity
 import net.minecraft.world.entity.EquipmentSlot
 import net.minecraft.world.entity.LivingEntity
@@ -48,6 +49,18 @@ class ChunkDeltaUpdateEvent(val packet: ClientboundSectionBlocksUpdatePacket) : 
 
 @Tag("blockChange")
 class BlockChangeEvent(val blockPos: BlockPos, val newState: BlockState) : Event()
+
+/**
+ * OUR client placing a block, taken from `BlockItem.place` itself.
+ *
+ * This is the placement, not a guess at one: [blockPos] is the cell vanilla computed
+ * ([net.minecraft.world.item.context.BlockPlaceContext.getClickedPos], which already resolves the
+ * "replaced the clicked block" case), and the event only fires for the local player's own
+ * client-side placement — so no packet parsing, no candidate cells, and nothing another player does
+ * can reach it. Fires on the client's prediction, i.e. before the server has confirmed anything.
+ */
+@Tag("clientBlockPlace")
+class ClientBlockPlaceEvent(val blockPos: BlockPos, val block: Block, val hand: InteractionHand) : Event()
 
 @Tag("blockShape")
 class BlockShapeEvent(var state: BlockState, var pos: BlockPos, var shape: VoxelShape) : Event()

@@ -46,6 +46,7 @@ import net.ccbluex.liquidbounce.event.events.ChunkLoadEvent
 import net.ccbluex.liquidbounce.event.events.ChunkUnloadEvent
 import net.ccbluex.liquidbounce.event.events.ClickGuiScaleChangeEvent
 import net.ccbluex.liquidbounce.event.events.ClickGuiValueChangeEvent
+import net.ccbluex.liquidbounce.event.events.ClientBlockPlaceEvent
 import net.ccbluex.liquidbounce.event.events.ClientChatErrorEvent
 import net.ccbluex.liquidbounce.event.events.ClientChatJwtTokenEvent
 import net.ccbluex.liquidbounce.event.events.ClientChatMessageEvent
@@ -184,6 +185,7 @@ internal val ALL_EVENT_CLASSES: Array<Class<out Event>> = arrayOf(
     UseCooldownEvent::class.java,
     BlockShapeEvent::class.java,
     BlockBreakingProgressEvent::class.java,
+    ClientBlockPlaceEvent::class.java,
     BlockVelocityMultiplierEvent::class.java,
     BlockSlipperinessMultiplierEvent::class.java,
     EntityMarginEvent::class.java,

@@ -95,6 +95,7 @@
     "minecraft.gui.widget.MixinAbstractSelectionList",
     "minecraft.gui.widget.MixinEditBox",
     "minecraft.item.MixinAttackRange",
+    "minecraft.item.MixinBlockItem",
     "minecraft.item.MixinItem",
     "minecraft.item.MixinItemCooldowns",
     "minecraft.item.MixinItemInHandRenderer",
