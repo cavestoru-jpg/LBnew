@@ -4381,11 +4381,11 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
 
         private const val CELL_GAP = 3f
 
-        /** Count plate: padding around the digits, corner radius and opacity over the icon. */
+        /** Count plate: the gap below the cell, the padding around the digits, the corner radius. */
+        private const val COUNT_GAP = 2f
         private const val PLATE_PAD_X = 1.6f
         private const val PLATE_PAD_Y = 1.2f
         private const val PLATE_RADIUS = 2f
-        private const val PLATE_ALPHA = 0xC8
 
         /** Inter's cap height as a share of the em — the visual height of a row of digits. */
         private const val DIGIT_CAP_FACTOR = 0.74f
@@ -4442,8 +4442,18 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
             val iconLocal = 16f * iconGuiScale / scale
             val cellSize = iconLocal + 1.5f
 
+            // The count sits on its own plate below the cell, so it never covers the item. The
+            // plate hugs the digits' cap band rather than the font's line box — digits carry no
+            // descender, and the line box would make the row noticeably taller than it reads.
+            val countPx = fontSize * 0.68f
+            val plateHeight = countPx * DIGIT_CAP_FACTOR + PLATE_PAD_Y * 2f
+            val plateTop = cellSize + COUNT_GAP
+            val plateBottom = plateTop + plateHeight
+
             val width = visible.size * cellSize + (visible.size - 1) * CELL_GAP
-            val height = cellSize
+            // The plate row is reserved whether or not a cell currently has a count, so the icons
+            // keep their place instead of jumping when a counter appears or empties out.
+            val height = plateBottom
 
             // Dragging with the mouse while a screen is open
             val screenWidth = mc.window.guiScaledWidth.toFloat()
@@ -4496,9 +4506,7 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
 
             ctx.pose().popMatrix()
 
-            // Icons at a whole device-pixel factor, snapped to the grid. They go in BEFORE the
-            // counts: the GUI render state puts each new element on the layer above whatever it
-            // overlaps, so of an icon and its digits, whichever is submitted last is drawn on top.
+            // Icons at a whole device-pixel factor, snapped to the grid
             val itemSizeGui = 16f * iconGuiScale
             for ((position, trackedIndex) in visible.withIndex()) {
                 val cellGuiX = x + position * (cellSize + CELL_GAP) * scale
@@ -4513,26 +4521,17 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
                 ctx.pose().popMatrix()
             }
 
-            // Counts: a dark pill centred on each icon's bottom edge, with the digits centred in
-            // it. The corner placement it replaces put white digits straight over the brightest
-            // part of an icon and let the cell's rounded corner eat into them; a plate carries
-            // them at any icon and the symmetry is what makes the row read as one strip.
+            // Counts: a pill under each cell, in the cell's own gradient, with the digits centred
+            // on it. It used to sit on the icon's bottom edge, where it hid the item it was
+            // counting; below the cell it covers nothing and the row still reads as one strip.
             //
-            // The plate is submitted after the icons and before the digits, because the render
-            // state stacks each element above whatever it overlaps: icon → plate → digits.
+            // The plate is submitted before the digits, because the render state stacks each
+            // element above whatever it overlaps.
             ctx.pose().pushMatrix()
             ctx.pose().translate(x, y)
             ctx.pose().scale(scale, scale)
 
-            val countPx = fontSize * 0.68f
-            val insetLocal = (cellSize - iconLocal) * 0.5f
-
-            // Digits carry no descender, so the plate hugs their cap band instead of the full
-            // line box — a line-box-tall plate would cover two thirds of the icon.
             val ascent = WatermarkFont.TEXT.ascent(countPx, density)
-            val plateHeight = countPx * DIGIT_CAP_FACTOR + PLATE_PAD_Y * 2f
-            val plateBottom = insetLocal + iconLocal
-            val plateTop = plateBottom - plateHeight
             val baseline = plateBottom - PLATE_PAD_Y
 
             // Measured once, reused by the text pass below
@@ -4556,7 +4555,6 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
             }
 
             if (texts.any { it != null }) {
-                val plateArgb = (PLATE_ALPHA shl 24) or (backgroundBottom.argb and 0xFFFFFF)
                 ctx.guiRenderState.addGuiElement(
                     WatermarkGuiElement(
                         RenderPipelines.GUI,
@@ -4565,6 +4563,11 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
                         ctx.scissorStack.peek(),
                         ctx.watermarkBounds(-1f, plateTop - 1f, width + 1f, plateBottom + 1f),
                     ) { pose ->
+                        // Same top→bottom gradient the cells carry, so the pill reads as a piece
+                        // of the same strip rather than a second, unrelated panel
+                        val plateAt = { vy: Float ->
+                            lerpArgb(cellTop, cellBottom, ((vy - plateTop) / plateHeight).coerceIn(0f, 1f))
+                        }
                         for (position in visible.indices) {
                             if (texts[position] == null) {
                                 continue
@@ -4575,12 +4578,12 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
                             val contour = buildContour(px0, plateTop, px1, plateBottom, radius, 0f)
                             val contourFeather = buildContour(px0, plateTop, px1, plateBottom, radius, feather)
                             emitFill(contour, (px0 + px1) * 0.5f, plateTop + plateHeight * 0.5f) { vx, vy ->
-                                addVertexWith2DPose(pose, vx, vy).setColor(plateArgb)
+                                addVertexWith2DPose(pose, vx, vy).setColor(plateAt(vy))
                             }
                             emitRing(
                                 contour, contourFeather,
-                                { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(plateArgb) },
-                                { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(plateArgb and 0xFFFFFF) },
+                                { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(plateAt(vy)) },
+                                { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(plateAt(vy) and 0xFFFFFF) },
                             )
                         }
                     }
