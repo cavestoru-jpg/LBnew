@@ -22,6 +22,7 @@ package net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.mine
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.BasePlaceSettings
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.MineSettings
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.aim.LookPoints
+import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.base.isReplaceInPlace
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.calc.ExplosionMath
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.calc.MultiOverrideShapeSource
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.scan.PlaceCandidate
@@ -44,6 +45,7 @@ import net.minecraft.world.level.BlockGetter
 import net.minecraft.world.level.block.Blocks
 import net.minecraft.world.level.block.FallingBlock
 import net.minecraft.world.level.block.state.BlockState
+import net.minecraft.world.phys.shapes.CollisionContext
 import net.minecraft.world.phys.shapes.Shapes
 import java.util.PriorityQueue
 import kotlin.math.sqrt
@@ -102,9 +104,10 @@ internal const val CLEAR_IMPOSSIBLE = -1
  *   `BrushableBlock` (`BrushableBlock.java:28`), not `FallingBlock`, and do NOT fall.
  * - **The block under our feet.** `player.getOnPos()` (`net/minecraft/world/entity/Entity.java:1002-1023`, the
  *   `mainSupportingBlockPos` when there is one) is never cleared.
- * - **No untouched neighbour to click.** The obsidian must be placed against a block Grim still believes is solid
- *   (`AirLiquidPlace`, cancel VL 0 — see [BaseClick]); a plan with no such neighbour in `BasePlace.Range` is
- *   dropped, not "fixed" later.
+ * - **No way in for the obsidian.** The obsidian must be placed against a block Grim still believes is solid
+ *   (`AirLiquidPlace`, cancel VL 0 — see [BaseClick]): an untouched neighbour in `BasePlace.Range`, or — when the
+ *   plan leaves the base cell standing and replaceable — the base cell itself, which vanilla's `replaceClicked`
+ *   branch puts the obsidian into. A plan with neither is dropped, not "fixed" later.
  *
  * ### Scoring and the gain rule
  * A survivor is scored with `placeSearch.evaluate(base, requirePlaceable = false, sourceOverride)` and a
@@ -175,6 +178,9 @@ class MineSearch(
 
     /** `player.isSecondaryUseActive()` (`net/minecraft/world/entity/player/Player.java:288-290`), read once. */
     private val sneaking = player.isSecondaryUseActive
+
+    /** `CollisionContext.of(player)` (`ClipContext.java:28-30`): the context the PICK resolves outlines with. */
+    private val pickContext: CollisionContext = CollisionContext.of(player)
 
     /** `Entity.getOnPos()` (`Entity.java:1002-1023`): the block we stand on, which no plan may take away. */
     private val standing: BlockPos = player.onPos
@@ -350,9 +356,19 @@ class MineSearch(
     }
 
     /**
-     * The first neighbour of [base] the obsidian can be clicked against that the plan does NOT break — the
-     * `AirLiquidPlace` rule of [BaseClick]. Only `Direction.UP` can name a cell of the plan, [base] not being its
-     * own neighbour; when the plan leaves that cell alone it is air and [isClickable] refuses it anyway.
+     * How the obsidian gets into [base], in vanilla's two forms and in that order — a PROOF of feasibility, never
+     * a click this module sends (see [BaseClick]).
+     *
+     * The relative form first: the first neighbour of [base] the obsidian can be clicked against that the plan does
+     * NOT break — the `AirLiquidPlace` rule of [BaseClick]. Only `Direction.UP` can name a cell of the plan, [base]
+     * not being its own neighbour; when the plan leaves that cell alone it is air and [isClickable] refuses it
+     * anyway.
+     *
+     * Then the replace-in-place form: [base] itself, when the plan does not clear it (so it is still standing when
+     * the obsidian goes in, and `clearMask` therefore already found it replaceable) and it can be clicked. Without
+     * it a base cell whose every neighbour is replaceable — a snow layer or a fire on open ground — would be judged
+     * unreachable and the whole dig plan dropped, although a player places obsidian into exactly such a cell by
+     * aiming straight at it.
      */
     private fun clickFor(base: BlockPos, mask: Int): BaseClick? {
         for (dir in Direction.entries) {
@@ -360,7 +376,19 @@ class MineSearch(
             neighbour.setWithOffset(base, dir)
             if (isClickable(neighbour)) return BaseClick(pos = neighbour.immutable(), face = dir.opposite)
         }
-        return null
+        if ((mask and CLEAR_BASE) != 0 || !isSelfClickable(base)) return null
+        return BaseClick(pos = base, face = null)
+    }
+
+    /**
+     * `BasePlaceSearch.isSelfClickable` for the mined variant: inside `BasePlace.Range` (the click lands on this
+     * cell) and [isReplaceInPlace], whose replaceability term is the same [isReplaceable] that [clearMask] read.
+     */
+    private fun isSelfClickable(pos: BlockPos): Boolean {
+        if (blockDistanceSq(pos.x, pos.y, pos.z, view.eye) >= clickRangeSq) return false
+
+        val state = view.state(pos)
+        return isReplaceInPlace(world, pos, state, isReplaceable(pos, state), pickContext, sneaking)
     }
 
     /**

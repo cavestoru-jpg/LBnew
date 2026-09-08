@@ -106,6 +106,12 @@ object LookPoints {
      * LocalPlayer.java:1270), subject to the break range and to occluders, which the executor re-checks with
      * [forCrystal] next tick.
      *
+     * [sampleBox] overrides the box the candidates are sampled on; the ray test still names [pos] and the range is
+     * still the eye-to-hit-point distance. It exists for a block that does not fill its cell - `RayTests.pickBox`
+     * hands over the OUTLINE bounds, so a click on a one-layer snow or a fire aims at the thin slab that is really
+     * there rather than at the empty part of the cell above it. Null means `AABB(pos)`, which is what every full
+     * block wants and what every existing caller passes.
+     *
      * @return the look point - [LookPoint.point] and [LookPoint.face] are the `location` and `direction` of the centre
      * ray's `BlockHitResult` (BlockHitResult.java:52-54), `blockPos = pos` - or null when no face is visible, no
      * candidate hits the block, or the budget is spent before any does.
@@ -121,8 +127,9 @@ object LookPoints {
         slackDeg: Float,
         budget: Int,
         throughBlocks: Boolean = false,
+        sampleBox: AABB? = null,
     ): LookPoint? {
-        val box = AABB(pos)
+        val box = sampleBox ?: AABB(pos)
         val faces = visibleFaces(box, eye)
         if (faces.isEmpty()) return null
 

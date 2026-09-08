@@ -25,6 +25,7 @@ import net.minecraft.core.BlockPos
 import net.minecraft.core.registries.BuiltInRegistries
 import net.minecraft.world.level.block.Blocks
 import net.minecraft.world.level.block.SlabBlock
+import net.minecraft.world.level.block.SnowLayerBlock
 import net.minecraft.world.level.block.state.BlockState
 import net.minecraft.world.level.block.state.properties.BlockStateProperties
 import net.minecraft.world.level.block.state.properties.SlabType
@@ -110,6 +111,21 @@ class MineSearchTest {
         val mask = mask(scene(0 to air, 1 to stone))
         assertEquals(CLEAR_ABOVE, mask)
         assertEquals(1, Integer.bitCount(mask))
+    }
+
+    /**
+     * The replace-in-place case: a one-layer snow under a solid ceiling. The snow is replaceable
+     * (`SnowLayerBlock.canBeReplaced` answers `layers == 1` with obsidian in hand,
+     * `net/minecraft/world/level/block/SnowLayerBlock.java:118-126`), so [clearMask] leaves the base cell alone
+     * and only the ceiling goes — which is exactly the plan whose obsidian has to go in by clicking the snow
+     * ITSELF when no neighbour is clickable (`MineSearch.clickFor`, `BaseClick` with a null face).
+     */
+    @Test
+    fun `a snow layer under a solid cell clears the ceiling only`() {
+        val snow = Blocks.SNOW.defaultBlockState().setValue(SnowLayerBlock.LAYERS, 1)
+        val mask = mask(scene(0 to snow, 1 to stone))
+        assertEquals(CLEAR_ABOVE, mask)
+        assertEquals(0, mask and CLEAR_BASE, "the base cell must survive, or nothing is left to click")
     }
 
     /**

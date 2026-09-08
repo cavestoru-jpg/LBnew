@@ -684,7 +684,8 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
         val wire = AuraRotation.wire
         val basePlan = if (basePlace.running) {
             val slack = AuraRotation.slackDegrees(rotation)
-            BasePlaceSearch(view, placeSearch, basePlace, columns, wire, slack).best(placeBest)
+            BasePlaceSearch(view, placeSearch, basePlace, columns, wire, slack, place.throughBlocks)
+                .best(placeBest)
         } else {
             null
         }

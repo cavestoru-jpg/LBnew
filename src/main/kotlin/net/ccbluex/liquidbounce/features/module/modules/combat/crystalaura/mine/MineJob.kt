@@ -346,8 +346,9 @@ internal class MineFlow(private val clock: () -> Long = System::currentTimeMilli
  * ### What is NOT here
  * The obsidian that follows the dig is placed by the existing `BasePlaceSearch` path on a LATER tick (this job
  * owns every tick that carries a dig packet, so the placement cannot share one). It can never be clicked against
- * a cell we broke: `BasePlaceSearch.isClickable` refuses a replaceable neighbour and a broken cell is air, which
- * is exactly the block `AirLiquidPlace` resyncs a placement against at cancel VL 0
+ * a cell we broke: `BasePlaceSearch.isClickable` refuses a replaceable neighbour and a broken cell is air, and its
+ * replace-in-place form refuses air too (`isReplaceInPlace` wants a pickable shape) - which is exactly the block
+ * `AirLiquidPlace` resyncs a placement against at cancel VL 0
  * (`checks/impl/scaffolding/AirLiquidPlace.java:57-85`, `getDefaultCancelVL` `:87-90`; its only escape hatch,
  * `:67-78`, wants a modification younger than two ticks caused by `START_DIGGING` or a netty sync, i.e. an instant
  * break). `MineTarget.click` is the search's proof that such a neighbour will still exist; it is not re-clicked

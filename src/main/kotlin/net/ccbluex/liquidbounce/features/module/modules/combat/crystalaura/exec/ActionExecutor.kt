@@ -557,8 +557,14 @@ class ActionExecutor(
 
     /**
      * Re-verifies the base the way `BasePlaceSearch` admitted it (`BlockPlaceContext.canPlace()` through the client
-     * helper `canBeReplacedWith`, BlockExtensions.kt:464-478; air short-circuits), re-traces the click face against
-     * the outgoing rotation and clicks with the obsidian in the main hand.
+     * helper `canBeReplacedWith`, BlockExtensions.kt:464-478; air short-circuits), re-traces the click against the
+     * outgoing rotation and clicks with the obsidian in the main hand.
+     *
+     * The face is constrained only for the RELATIVE form. `BasePlan.face` is null for the replace-in-place form,
+     * where `replaceClicked` makes `BlockPlaceContext` put the obsidian into the clicked cell whatever the hit
+     * direction was (`net/minecraft/world/item/context/BlockPlaceContext.java:31-37, 54-61`) - so whatever
+     * direction the ray really produced goes on the wire, exactly as vanilla does. Same shape as
+     * `MineJob`'s own nullable-face click test.
      */
     private fun placeBase(base: BasePlan, view: WorldView, aim: Rotation, ignore: (Entity) -> Boolean): String? {
         val state = view.state(base.block)
@@ -568,7 +574,7 @@ class ActionExecutor(
         if (!world.worldBorder.isWithinBounds(base.clickPos)) return "outside the world border"
         val hit = byAim(aim) { rot ->
             RayTests.hitsBlock(view.eye, rot, base.clickPos, baseRange, ignore, place.throughBlocks)
-                ?.takeIf { it.direction == base.face }
+                ?.takeIf { base.face == null || it.direction == base.face }
         } ?: return "base ray misses"
 
         val result = interactBlock(hit, InteractionHand.MAIN_HAND, SwingMode.DO_NOT_HIDE)

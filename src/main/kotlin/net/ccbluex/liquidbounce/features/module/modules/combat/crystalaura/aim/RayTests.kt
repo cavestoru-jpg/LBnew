@@ -95,6 +95,7 @@ import kotlin.math.sqrt
  * 4. The unused vanilla local `float overlap = 1.0F` (`LocalPlayer.java:1267`) is dropped.
  * 5. `world` (`MinecraftShortcuts.world` = `mc.level`) replaces `cameraEntity.level()` — the same `ClientLevel`.
  */
+@Suppress("TooManyFunctions")
 object RayTests : MinecraftShortcuts {
 
     /**
@@ -161,6 +162,27 @@ object RayTests : MinecraftShortcuts {
 
         val hit = pick(eye, rotation, range, range, ignore)
         return if (hit is BlockHitResult && hit.type == HitResult.Type.BLOCK && hit.blockPos == pos) hit else null
+    }
+
+    /**
+     * The box the pick actually sees at [pos], in world coordinates, or null when nothing there can be picked.
+     *
+     * `ClipContext.Block.OUTLINE` resolves to `state.getShape(level, pos, context)`
+     * (`net/minecraft/world/level/ClipContext.java:48-50, 58`) with `CollisionContext.of(entity)`
+     * (`ClipContext.java:28-30`), so this is the same shape [hitsBlock] clips against; [VoxelShape.bounds]
+     * (`net/minecraft/world/phys/shapes/VoxelShape.java:60-72`) and `AABB.move(BlockPos)`
+     * (`net/minecraft/world/phys/AABB.java:221-223`) put it where the block stands. An EMPTY shape answers null -
+     * air has nothing to click, and `bounds()` would throw for it.
+     *
+     * This is what a look point search must sample when the block does not fill its cell. A one-layer snow is 2/16
+     * of a block tall (`SnowLayerBlock.java:31, 53-55`) and a fire 1/16 (`BaseFireBlock.java:30`,
+     * `Block.column(16.0, 0.0, 1.0)`), both a full 16x16 footprint glued to the BOTTOM of their cell. Sampling
+     * `AABB(pos)` for such a block yields points that lie ABOVE the shape, and a ray aimed at one of those need
+     * not terminate on the block at all; sampling these bounds aims at the slab that is really there.
+     */
+    fun pickBox(pos: BlockPos): AABB? {
+        val shape = world.getBlockState(pos).getShape(world, pos, CollisionContext.of(player))
+        return if (shape.isEmpty) null else shape.bounds().move(pos)
     }
 
     /**

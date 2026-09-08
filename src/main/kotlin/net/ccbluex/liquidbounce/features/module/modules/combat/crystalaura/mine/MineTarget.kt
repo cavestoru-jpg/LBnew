@@ -24,18 +24,29 @@ import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
 
 /**
- * Where the obsidian of a [MineTarget] goes in: click [face] of the neighbour [pos], `pos.relative(face)` being the
- * base cell — the same pair `BasePlan.clickPos` / `BasePlan.face` carries, produced by the same reading of
- * `BlockPlaceContext` (`net/minecraft/world/item/context/BlockPlaceContext.java:31-38, 54-61`: a non-replaceable
- * clicked block sends the obsidian to `hit.getBlockPos().relative(hit.getDirection())`).
+ * Where the obsidian of a [MineTarget] goes in — the same pair `BasePlan.clickPos` / `BasePlan.face` carries,
+ * produced by the same reading of `BlockPlaceContext`
+ * (`net/minecraft/world/item/context/BlockPlaceContext.java:31-38, 54-61`), and like it in BOTH of vanilla's forms:
+ *
+ * - [face] non-null: click that face of the NEIGHBOUR [pos], `pos.relative(face)` being the base cell — a
+ *   non-replaceable clicked block sends the obsidian to `hit.getBlockPos().relative(hit.getDirection())`.
+ * - [face] null: [pos] IS the base cell and the obsidian replaces what stands in it — `replaceClicked` makes
+ *   `getClickedPos()` answer the clicked position and the hit direction is read by nobody. This is the only form
+ *   available for a base cell every one of whose neighbours is itself replaceable (a snow layer or a fire on open
+ *   ground), and it exists here so such a cell is not wrongly judged unreachable.
  *
  * [pos] is guaranteed NOT to be one of the cells the plan breaks. That is the one hard rule the mined variant adds:
  * Grim's `AirLiquidPlace` resyncs a placement made against a block it believes is air, at cancel VL **0**
  * (`checks/impl/scaffolding/AirLiquidPlace.java:58-91`), and a block we just finished breaking IS air in Grim's
  * world. Its only escape hatch (`:67-78`) excuses a clicked position whose recorded modification is younger than
- * two ticks AND caused by `START_DIGGING` or a netty sync — an INSTANT break, which a multi-tick dig never is.
+ * two ticks AND caused by `START_DIGGING` or a netty sync — an INSTANT break, which a multi-tick dig never is. For
+ * the replace-in-place form that rule is what forbids it on a plan that clears the base cell: the cell would be
+ * air by the time the obsidian went in, so `MineSearch.clickFor` only offers it when `CLEAR_BASE` is not set.
+ *
+ * Nothing here is ever re-clicked. It is the search's PROOF that the obsidian has a way in; the placement itself
+ * runs on a later tick through `BasePlaceSearch`, which finds its own click target against the world as it is then.
  */
-data class BaseClick(val pos: BlockPos, val face: Direction)
+data class BaseClick(val pos: BlockPos, val face: Direction?)
 
 /**
  * The immutable plan for one mined base: break [cells], then a crystal standing on [base] is worth [candidate].

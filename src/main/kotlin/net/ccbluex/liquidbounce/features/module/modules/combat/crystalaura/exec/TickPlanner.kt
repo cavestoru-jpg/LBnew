@@ -124,8 +124,11 @@ class TickPlan(
             describeDefence(out, it.target.placeState)
         }
         base?.let {
+            // `face` is null for the replace-in-place form, where the obsidian goes into the clicked cell itself
+            // and the hit direction is read by nobody - printed as `in-place` so a trace says which form ran.
             separate(out).append("base ").append(pos(it.block)).append(" via ").append(pos(it.clickPos))
-                .append('/').append(it.face.name).append(' ').append(fmt(it.candidate.damage.effective))
+                .append('/').append(it.face?.name ?: "in-place")
+                .append(' ').append(fmt(it.candidate.damage.effective))
         }
         if (out.isEmpty()) out.append("idle")
         out.append(" try=").append(if (attackAttempt) 'A' else '-').append(if (useAttempt) 'U' else '-')
@@ -488,13 +491,19 @@ class TickPlanner(
         return RayTests.hitsPhantomBox(eye, wire, phantom.box, breakRange, rayIgnore) != null
     }
 
-    /** The wire hit of the planned use (base face or placement block), null when there is none or it misses. */
+    /**
+     * The wire hit of the planned use (base click or placement block), null when there is none or it misses.
+     *
+     * A base with a null `face` is the replace-in-place form: `BlockPlaceContext` ignores the hit direction once
+     * `replaceClicked` is true (`net/minecraft/world/item/context/BlockPlaceContext.java:31-37, 54-61`), so the
+     * face must NOT be constrained - the shape `MineJob` already uses for its own nullable-face click.
+     */
     private fun useHit(eye: Vec3, wire: Rotation, draft: Draft, rayIgnore: (Entity) -> Boolean): BlockHitResult? {
         val ignore = ignoreAlso(draft.attack?.crystal, rayIgnore)
         val base = draft.base
         if (base != null) {
             return RayTests.hitsBlock(eye, wire, base.clickPos, baseRange, ignore, throughBlocks)
-                ?.takeIf { it.direction == base.face }
+                ?.takeIf { base.face == null || it.direction == base.face }
         }
 
         val place = draft.place ?: return null
@@ -528,15 +537,39 @@ class TickPlanner(
         val slack = AuraRotation.slackDegrees(rotation)
         val ignore = ignoreAlso(draft.attack?.crystal, rayIgnore)
         val base = draft.base
-        if (base != null) {
-            return LookPoints.forFace(
-                eye, wire, base.clickPos, base.face, baseRange, ignore, slack, BUDGET, throughBlocks
-            )
-        }
+        if (base != null) return baseLook(eye, wire, base, ignore, slack)
 
         val place = draft.place ?: return null
         return LookPoints.forPlacement(
             eye, wire, place.pos, placeRange, null, breakRange, ignore, slack, BUDGET, throughBlocks
+        )
+    }
+
+    /**
+     * The base half of [useLook], in whichever of vanilla's two placement forms the plan carries.
+     *
+     * Relative form ([BasePlan.face] non-null): only that face of the neighbour will do, so `forFace`.
+     * Replace-in-place form (null): the obsidian goes into the clicked cell whatever direction comes back
+     * (`net/minecraft/world/item/context/BlockPlaceContext.java:31-37, 54-61`), so ANY visible face serves and
+     * `forPlacement` is the right search - sampled on `RayTests.pickBox`, the outline actually standing there,
+     * because a block that does not fill its cell would otherwise be aimed at through empty air.
+     */
+    private fun baseLook(
+        eye: Vec3,
+        wire: Rotation,
+        base: BasePlan,
+        ignore: (Entity) -> Boolean,
+        slack: Float,
+    ): LookPoint? {
+        val face = base.face
+        if (face != null) {
+            return LookPoints.forFace(eye, wire, base.clickPos, face, baseRange, ignore, slack, BUDGET, throughBlocks)
+        }
+
+        val box = RayTests.pickBox(base.clickPos) ?: return null
+        return LookPoints.forPlacement(
+            eye, wire, base.clickPos, baseRange, null, breakRange, ignore, slack, BUDGET, throughBlocks,
+            sampleBox = box,
         )
     }
 
