@@ -19,9 +19,8 @@
 package net.ccbluex.liquidbounce.features.module.modules.combat
 
 import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
-import net.ccbluex.liquidbounce.event.events.PacketEvent
+import net.ccbluex.liquidbounce.event.events.ClientBlockPlaceEvent
 import net.ccbluex.liquidbounce.event.events.RotationUpdateEvent
-import net.ccbluex.liquidbounce.event.events.TransferOrigin
 import net.ccbluex.liquidbounce.event.events.WorldRenderEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.ClientModule
@@ -31,6 +30,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.AnchorRotationsVa
 import net.ccbluex.liquidbounce.features.module.modules.combat.AnchorRotationsValueGroup.AnchorRotationTiming.ON_TICK
 import net.ccbluex.liquidbounce.features.module.modules.combat.AnchorRotationsValueGroup.AnchorRotationTiming.SNAP
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura
+import net.ccbluex.liquidbounce.features.module.modules.combat.testautoanchor.ModuleTestAutoAnchor
 import net.ccbluex.liquidbounce.render.drawBox
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.renderEnvironmentForWorld
@@ -46,8 +46,8 @@ import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.ccbluex.liquidbounce.utils.world.respawnAnchorWorks
 import net.minecraft.client.multiplayer.ClientLevel
 import net.minecraft.core.BlockPos
+import net.minecraft.core.component.DataComponents
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket
-import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket
 import net.minecraft.world.InteractionHand
 import net.minecraft.world.InteractionResult
 import net.minecraft.world.item.BlockItem
@@ -128,33 +128,39 @@ import kotlin.math.min
  * detonated with, so a full cycle costs one SetCarriedItem per direction and nothing extra — and
  * zero swaps at all when the anchor is already charged and the main hand holds no glowstone.
  *
- * **Ownership.** With [ownOnly] on (the default) the module only engages anchors WE placed, and that
- * takes both halves of the placement to line up:
+ * The one thing that outranks that thrift is a TOTEM: if the hotbar holds one, it is what the anchor
+ * is detonated with, because the detonating hand is the only hand this module chooses and vanilla
+ * reads the MAIN hand first when a killing blow lands ([isTotemDetonationSlot]). That costs at most
+ * one extra swap, and nothing at all when the restore slot is already the totem.
  *
- * - *our click*, from the outgoing `ServerboundUseItemOnPacket` — it names the cell the anchor would
- *   land in, and no packet of anyone else's ever reaches us ([placementHandler]);
- * - *the block*, from the world — that cell is holding an anchor ([claimPendingPlacements]).
+ * **Ownership.** With [ownOnly] on (the default) the module only engages anchors WE placed, and it
+ * is told so by the client itself: [ClientBlockPlaceEvent] fires from inside `BlockItem.place`, with
+ * the cell vanilla has just written ([placementHandler]). Nothing is derived and nothing is guessed
+ * — not which of two cells a clicked face resolves to, not whether the hand still holds an anchor
+ * after the prediction consumed the last one, not whether a click on an existing anchor was a
+ * placement or a detonation. The method ran for our player on our client, so the placement is ours,
+ * and its position is the position.
  *
- * Neither half is enough on its own, and each covers the other's blind spot. Claiming on the packet
- * alone (an earlier version did) needs the client's own placement prediction to have written the
- * block by the instant the packet leaves; that does not survive every server — one that rejects and
- * re-sends the placement, or any setup where the block only shows up on the server's own block
- * update, leaves the handler looking at an empty cell and the anchor is never claimed at all.
- * Claiming on the block alone (a later version vouched for it with "a respawn anchor is in our
- * hand") hands us every anchor an OPPONENT sets down next to us while we hold ours. Splitting them
- * keeps the exactness of the packet without depending on WHEN the block turns up: the cell waits in
- * [pendingPlacements] for up to [INTENT_WINDOW_TICKS] and is claimed the moment an anchor is
- * standing in it.
+ * That replaced three earlier attempts, each of which lost placements or claimed foreign ones, and
+ * none of which should come back: reading the outgoing `ServerboundUseItemOnPacket` and re-deriving
+ * the cell from the clicked face (two candidates, one wrong, plus a hand test that cannot see a
+ * consumed stack); claiming from the client's prediction inside that packet handler (needs the block
+ * to already exist the instant the packet leaves — it did not, on one server); and vouching for an
+ * anchor that merely APPEARED with "a respawn anchor is in our hand", which claims every anchor an
+ * opponent sets down in reach.
  *
- * The pending cells are checked DIRECTLY, not as part of the anchor scan, and that is a fix rather
- * than a shortcut. Going through the scan meant a placement only counted while its cell sat inside
- * the scan cube AND inside the previous tick's cube — so an anchor placed near the edge of reach was
- * dropped whenever the player had moved a step since the last scan (routine in a fight), and one
- * placed beyond a lowered [range] was never even looked at. Neither test was doing any work any
- * more: they existed to tell a placement from walking up to an old anchor, which the packet already
- * settles.
+ * The cell still waits in [pendingPlacements] for up to [INTENT_WINDOW_TICKS] instead of being
+ * owned outright, for one reason: the event fires on the client's PREDICTION. A server that rejects
+ * the placement reverts the block, and [pruneOwnAnchors] would drop the entry a tick later — so
+ * ownership is only taken once an anchor is actually standing in that cell, which also survives a
+ * placement that is rejected and then re-sent. Those cells are checked DIRECTLY rather than through
+ * the anchor scan: routing them through it tied a placement to the scan cube and to the previous
+ * tick's cube, and both dropped real placements — a step sideways between two scans moves the cube
+ * out from under a cell near the edge of reach, and a lowered [range] shrinks the cube below the
+ * distance a placement can legally happen at.
  *
- * A placement driven by a silent hotbar swap counts the same way — it is the same packet.
+ * A placement driven by a silent hotbar swap, or by one of our own modules, counts the same way —
+ * it is the same client-side placement.
  *
  * Eligibility lasts [maxAge] and the entry dies with the block (broken, exploded, or a rejected
  * placement reverting), so a later foreign anchor on the same spot never inherits it; the ledger is
@@ -179,6 +185,14 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
      * still be recognised as ours.
      */
     private const val INTENT_WINDOW_TICKS = 40
+
+    /**
+     * How long after another module's block interaction this one keeps standing down; four client ticks.
+     *
+     * The same value `ModuleTestAutoAnchor` uses for the symmetric gate, so neither module can sneak a click into
+     * a window the other still considers its own.
+     */
+    private const val FOREIGN_ACTION_WINDOW_MS = 200L
 
     // ── Reach ────────────────────────────────────────────────────────────────
 
@@ -280,6 +294,36 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
     private var aimPoint: Vec3? = null
     private var nextActionTick = Int.MIN_VALUE
 
+    /**
+     * Wall clock of the last block interaction this module actually sent, or `0` when it has sent nothing yet.
+     *
+     * Published for the mutual stand-down with `ModuleTestAutoAnchor`: two block interactions in one tick is
+     * Grim's `PacketOrderI`, and handler order between two modules is undefined, so a WALL CLOCK is the only
+     * reference either of them can agree on — the same reason `ModuleCrystalAura.lastActionMs` exists and the same
+     * reason `ModuleSpeedMine` reads that one. Milliseconds, not ticks.
+     */
+    @Volatile
+    var lastActionMs: Long = 0L
+        private set
+
+    /**
+     * Whether this module is steering the view towards an anchor right now, i.e. it has a target it is aiming at.
+     *
+     * This module spends several ticks converging on the anchor before it clicks
+     * (`AnchorRotationsValueGroup.snapTicks`), and those ticks carry no packet, so [lastActionMs] alone would let
+     * another module act in the middle of the approach and steal the aim.
+     *
+     * Nothing reads this any more, and that is deliberate rather than an oversight: what it protected against is
+     * now structural. This module requests at `IMPORTANT_FOR_PLAYER_LIFE` (40, see the rotation request below),
+     * strictly above `ModuleTestAutoAnchor`'s `IMPORTANT_FOR_USAGE_2` (30), so `RequestHandler` alone keeps the
+     * approach from being stolen. That module used to read this flag and stood
+     * down for as long as it was true, which - since it is true for as long as an anchor is in reach - was a
+     * permanent stand-down rather than an arbitration. The property is kept because it states this module's aim
+     * state exactly, and a future reader may want it; do not turn it back into a gate.
+     */
+    val isRotating: Boolean
+        get() = running && aimAnchor != null
+
     /** Slot held before the charge swap; doubles as the preferred detonation slot. */
     private var slotBeforeCharge = -1
 
@@ -313,30 +357,16 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
 
     private var ledgerWorld: ClientLevel? = null
 
-    /**
-     * A cell one of our placement packets could have filled, waiting for the block to show up.
-     *
-     * [sibling] is the other cell that same click could have filled — a click against a face arms
-     * two candidates and only one of them can be the placement, so confirming either retires the
-     * other. Without that the loser would sit there for [INTENT_WINDOW_TICKS] ready to adopt
-     * whatever lands in it. Null when the click had only one possible cell.
-     */
-    private class PendingPlace(val tick: Int, val sibling: Long?)
+    /** A cell we placed an anchor into, waiting for the block to actually be standing in it. */
+    private class PendingPlace(val tick: Int)
 
     /**
-     * Cells our own outgoing placement packets named: [BlockPos.asLong] → the click that named it.
+     * Cells our own client placed an anchor into: [BlockPos.asLong] → the tick it happened on.
      *
-     * Concurrent because [placementHandler] writes it from whichever thread sent the packet while
-     * the tick handler reads and prunes it (AGENTS.md: a `PacketEvent` may fire off the main thread).
+     * Concurrent because [placementHandler] runs wherever `BlockItem.place` was called from while
+     * the tick handler reads and prunes it.
      */
     private val pendingPlacements = ConcurrentHashMap<Long, PendingPlace>()
-
-    /**
-     * Whether an anchor sat in either hand at this tick's head — read by [couldHavePlacedAnchor] to
-     * recognise the placement that emptied the hand. Never a vouch on its own.
-     */
-    @Volatile
-    private var heldAnchorAtTickHead = false
 
     /** Why the last scan found nothing, for [debug]; only filled while Debug is on. */
     private val lastRejections = ArrayList<String>()
@@ -382,75 +412,38 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
     // ── Ownership ledger ─────────────────────────────────────────────────────
 
     /**
-     * Notes the cells an outgoing placement packet of OURS could have filled. Nobody else's packets
-     * reach us, so this is the half of the ownership test that cannot be faked by another player.
+     * Our own anchor placement, straight from `BlockItem.place` via [ClientBlockPlaceEvent].
      *
-     * It only VOUCHES. Whether an anchor actually got placed is decided later, by the block showing
-     * up in [claimPendingPlacements]: the packet leaves before any server confirmation, and on some
-     * servers before the block exists client-side at all, so reading the world here would miss
-     * exactly the placements this is meant to catch.
+     * There is nothing to infer here: vanilla has already decided the cell and written the block,
+     * the event only fires for the local player's own client-side placement, and no other player's
+     * actions can reach it. Everything the earlier versions needed — which of two candidate cells
+     * the block went into, whether the hand still held an anchor after the prediction consumed it,
+     * whether a click on an existing anchor was a placement or a detonation — is answered by the
+     * fact that this method ran at all.
      *
-     * Outgoing [PacketEvent]s fire synchronously on the sending thread. The cell behind the clicked
-     * face is the normal placement; the clicked cell itself is the placement when the click replaced
-     * a replaceable block (grass, snow, water). Both are recorded and the wrong one simply expires.
+     * The cell still goes through [pendingPlacements] rather than straight into [ownAnchors],
+     * because this fires on the client's PREDICTION: a server that rejects the placement reverts the
+     * block, and [pruneOwnAnchors] would drop the entry a tick later. Waiting for the anchor to be
+     * standing there survives a rejected-then-resent placement.
      */
     @Suppress("unused")
-    private val placementHandler = handler<PacketEvent> { event ->
-        if (event.origin != TransferOrigin.OUTGOING) return@handler
-        val packet = event.packet as? ServerboundUseItemOnPacket ?: return@handler
-        if (mc.player == null || mc.level == null) return@handler
-        if (!couldHavePlacedAnchor(packet.hand)) return@handler
-
-        val hit = packet.hitResult
-        // Clicking an existing anchor without sneaking never places: `RespawnAnchorBlock.useItemOn`
-        // takes the click for itself (charge, or TRY_WITH_EMPTY_HAND → detonate). Recording anything
-        // for it would leave a claim waiting on a cell for whatever lands in it next.
-        val clickedAnchor = world.getBlockState(hit.blockPos).block === Blocks.RESPAWN_ANCHOR
-        if (clickedAnchor && !player.isSecondaryUseActive()) return@handler
-
-        val against = hit.blockPos.relative(hit.direction).asLong()
-        if (clickedAnchor) {
-            // Sneaking against an existing anchor's face: the click cannot replace the anchor, so
-            // the cell in front of it is the only thing this placement can fill.
-            recordPending(against, sibling = null)
-            debugEvent("armed ${BlockPos.of(against).toShortString()} from our place packet")
+    private val placementHandler = handler<ClientBlockPlaceEvent> { event ->
+        if (event.block !== Blocks.RESPAWN_ANCHOR) {
             return@handler
         }
 
-        // Otherwise either cell can be it: the one behind the clicked face normally, the clicked one
-        // itself when the click replaced a replaceable block (grass, snow, water).
-        val clicked = hit.blockPos.asLong()
-        recordPending(against, sibling = clicked)
-        recordPending(clicked, sibling = against)
-        // Splits the remaining failure space: no "armed" line means the click never reached us,
-        // "armed" without a later "confirmed" means the anchor never turned up in either cell.
-        debugEvent(
-            "armed ${BlockPos.of(against).toShortString()} / ${hit.blockPos.toShortString()}" +
-                " from our place packet"
-        )
-    }
+        val key = event.blockPos.asLong()
+        if (key in ownAnchors) {
+            return@handler
+        }
 
-    private fun recordPending(key: Long, sibling: Long?) {
-        if (key in ownAnchors) return
-        pendingPlacements[key] = PendingPlace(clock, sibling)
+        pendingPlacements[key] = PendingPlace(clock)
+        debugEvent("we placed an anchor at ${event.blockPos.toShortString()}")
     }
 
     /**
-     * Whether the click that hand just sent could have placed an anchor.
-     *
-     * Holding one is the plain case. An EMPTY hand is the last anchor of a stack: the client's
-     * prediction consumes it before the packet is built, so the only trace left is that the hand
-     * held an anchor at the tick head ([heldAnchorAtTickHead]) — without that, every empty-handed
-     * click on a block would arm a claim.
-     */
-    private fun couldHavePlacedAnchor(hand: InteractionHand): Boolean {
-        val held = player.getItemInHand(hand)
-        return held.`is`(Items.RESPAWN_ANCHOR) || (held.isEmpty && heldAnchorAtTickHead)
-    }
-
-    /**
-     * A dimension change reuses coordinates: a stamp or a scan volume carried across worlds would
-     * let an anchor that was always standing in the OTHER world pass as freshly placed.
+     * A dimension change reuses coordinates: a stamp carried across worlds would let an anchor that
+     * was always standing in the OTHER world pass as freshly placed.
      */
     private fun resetLedgerIfWorldChanged() {
         if (ledgerWorld !== world) {
@@ -462,7 +455,6 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
     private fun clearLedger() {
         ownAnchors.clear()
         pendingPlacements.clear()
-        heldAnchorAtTickHead = false
         ledgerWorld = null
     }
 
@@ -472,20 +464,17 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
     }
 
     /**
-     * Turns the cells our placement packets named into owned anchors, one tick after another, for as
-     * long as [INTENT_WINDOW_TICKS] allows.
+     * Turns the cells we placed into owned anchors, for as long as [INTENT_WINDOW_TICKS] allows.
      *
      * Every pending cell is looked at directly rather than through the anchor scan. Going through
      * the scan tied a placement to the scan cube and to the previous tick's cube, and both dropped
      * real placements: a step sideways between two scans moves the cube out from under a cell near
      * the edge of reach, and a lowered [range] shrinks the cube below the distance a placement can
      * legally happen at. There is nothing to lose either — the two tests existed to separate a
-     * placement from walking up to an old anchor, and the packet already does that.
+     * placement from walking up to an old anchor, and [placementHandler] already does that.
      *
      * A claimed cell keeps its entry until the window runs out: a placement the server first rejects
      * and then confirms goes empty and full again, and the second appearance is the same placement.
-     * The sibling — the other cell the same click could have filled — is retired at once, since the
-     * click has now been accounted for.
      */
     private fun claimPendingPlacements(now: Long) {
         if (pendingPlacements.isEmpty()) {
@@ -508,7 +497,6 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
             }
 
             claimed.add(key)
-            pending.sibling?.let(retired::add)
         }
 
         retired.forEach(pendingPlacements::remove)
@@ -774,6 +762,9 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         // ATTEMPT rather than on the success is what keeps a rejected interaction from becoming a
         // once-per-tick packet loop.
         nextActionTick = clock + actionDelay.random().coerceAtLeast(1)
+        // Stamped on the ATTEMPT for the same reason the pacing is: `useItemOn` puts the packet on the wire inside
+        // `startPrediction` whatever the interaction returns, so the tick's one block interaction is spent here.
+        lastActionMs = System.currentTimeMillis()
 
         val result = interaction.useItemOn(player, InteractionHand.MAIN_HAND, hitResult)
         if (!result.consumesAction()) {
@@ -802,8 +793,6 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
     private fun findBestAnchor(score: Boolean): BlockPos? {
         resetLedgerIfWorldChanged()
         pruneOwnAnchors()
-        heldAnchorAtTickHead = player.mainHandItem.`is`(Items.RESPAWN_ANCHOR) ||
-            player.offhandItem.`is`(Items.RESPAWN_ANCHOR)
 
         val now = System.currentTimeMillis()
         // Ownership is settled before the search, and independently of it: a cell we clicked has to
@@ -964,6 +953,20 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
      */
     private fun findDetonationSlot(): Int? {
         val preferred = slotBeforeCharge
+        // A totem outranks even the free restore slot. The detonating hand is the one hand this module gets to
+        // choose, and `LivingEntity.checkTotemDeathProtection` walks `InteractionHand.values()` MAIN_HAND FIRST
+        // and keys on the DEATH_PROTECTION component, so a totem held for the click pops if our own blast kills
+        // us — `bad_respawn_point` is in no `bypasses_*` tag, `#bypasses_invulnerability` included, so the check
+        // is reached. Worst case it costs one extra SetCarriedItem; when the restore slot already holds a totem
+        // it costs nothing, which is why that slot is tested first.
+        if (preferred in 0..8 && isTotemDetonationSlot(preferred)) {
+            return preferred
+        }
+
+        for (i in 0..<9) {
+            if (isTotemDetonationSlot(i)) return i
+        }
+
         if (preferred in 0..8 && isDetonationSafe(player.inventory.getItem(preferred))) {
             return preferred
         }
@@ -984,6 +987,18 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
 
     private fun isDetonationSafe(stack: ItemStack): Boolean =
         !isRespawnFuel(stack) && stack.item !is BlockItem
+
+    /**
+     * A hotbar slot holding an item that both detonates safely and would save us from our own blast.
+     *
+     * The component, not the item id: a data pack or a server may hang `DEATH_PROTECTION` on anything, and that
+     * is exactly what vanilla tests (`LivingEntity.checkTotemDeathProtection`). [isDetonationSafe] is still
+     * applied on top, so a death-protecting item that would consume the click is passed over.
+     */
+    private fun isTotemDetonationSlot(slot: Int): Boolean {
+        val stack = player.inventory.getItem(slot)
+        return stack.has(DataComponents.DEATH_PROTECTION) && isDetonationSafe(stack)
+    }
 
     /** Vanilla `RespawnAnchorBlock.isRespawnFuel`. */
     private fun isRespawnFuel(stack: ItemStack): Boolean = stack.`is`(Items.GLOWSTONE)
@@ -1040,6 +1055,14 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         // whichever arrives second. KillAura acts on the same tick head, so yield fully while it
         // holds a live target (the same rule the crystal module follows).
         if (ModuleKillAura.running && ModuleKillAura.targetTracker.target != null) return "KillAura holds a target"
+        // The other half of the mutual stand-down with TestAutoAnchor (see [lastActionMs] / [isRotating] there):
+        // both modules want the tick's single `UseItemOn`, and `PacketOrderI` flags the second one.
+        if (ModuleTestAutoAnchor.running &&
+            (ModuleTestAutoAnchor.isRotating ||
+                System.currentTimeMillis() - ModuleTestAutoAnchor.lastActionMs < FOREIGN_ACTION_WINDOW_MS)
+        ) {
+            return "TestAutoAnchor owns the tick"
+        }
         // Another module is enforcing a silent hotbar slot: MixinMultiPlayerGameMode makes every
         // carried-item announcement report THAT slot, so our real-slot swap would never reach the
         // wire and the server would resolve the click with an item we never chose. Stand down.

@@ -732,28 +732,32 @@ $z.Dispose()
   2026-09-02: the damage model (MinDamage/MaxSelfDamage/AntiSuicide/TargetRange/IgnoreDamage)
   was REMOVED on the user's decision — it rejected nearly every anchor in reach. "Own anchor"
   (`OwnOnly`, replaces `FreshOnly`) is decided from the WORLD, not from the packet: an anchor is
-  ours only when BOTH halves line up: our outgoing `ServerboundUseItemOnPacket` named the cell
-  (`pendingPlacements`, armed for `INTENT_WINDOW_TICKS`) AND an anchor is later standing in that
-  cell (`claimPendingPlacements`). Pending cells are checked DIRECTLY, never through the anchor
-  scan — routing them through it tied a placement to the scan cube AND the previous tick's cube,
-  which silently dropped real placements (a step sideways between scans moves the cube out from
-  under a cell near the edge of reach; a lowered `Range` shrinks the cube below legal placing
-  distance) — reported in game as "still doesn't always detect my anchors". Three dead ends, do not
-  revisit any: (1) claiming inside the packet handler from the client's placement prediction needs
-  the block to exist client-side the instant the packet leaves and did NOT work on at least one
-  server; (2) vouching for an appeared block with "a respawn anchor is in hand" claims every anchor
-  an OPPONENT places in reach; (3) the original scan-volume freshness heuristic. Details that
-  matter: a click against a face arms two candidate cells (against-face and clicked) and confirming
-  either retires the sibling, while a sneak-click on an existing anchor's face arms only the cell in
-  front; a click on an existing anchor while NOT sneaking arms nothing (vanilla takes that click for
-  charge/detonate); an empty hand only counts via `heldAnchorAtTickHead`, the last anchor of a
-  stack; a claimed cell keeps its entry until the window expires, so a placement the server rejects
-  and then re-sends is claimed again. `pendingPlacements` is a `ConcurrentHashMap` because a
-  `PacketEvent` may fire off the main thread. `AnyDimension` overrules the server-supplied
-  `RESPAWN_ANCHOR_WORKS` stand-down — first thing to try when the module is silent on one server
-  only. `Debug` names every rejection/pause, and prints "armed …" (click seen) and "own anchor
-  confirmed …" unthrottled — that pair is what splits "the click never reached us" from "the block
-  never turned up", so keep it.
+  ours because the CLIENT said so: `MixinBlockItem` injects at the RETURN of
+  `BlockItem.place(BlockPlaceContext)` and fires `ClientBlockPlaceEvent(pos, block, hand)` for the
+  local player's own client-side placement, carrying `BlockPlaceContext.getClickedPos()` — the cell
+  vanilla actually wrote, with the "replaced the clicked block" case already resolved. Nothing is
+  derived from the packet any more. Verified in 26.1.2: `MultiPlayerGameMode.performUseItemOn` calls
+  `ItemStack.useOn` client-side, `BlockItem.useOn` builds a `BlockPlaceContext` and calls `place`,
+  and `Items.RESPAWN_ANCHOR` is a plain `BlockItem` (registered with `registerBlock`). The mixin
+  filters `isClientSide` (so singleplayer's integrated server does not double-report) and
+  `getPlayer() == mc.player`.
+  Four dead ends, do not revisit any: (1) re-deriving the cell from the outgoing
+  `ServerboundUseItemOnPacket`'s clicked face — two candidates, one wrong, plus a hand test that
+  cannot see a stack the prediction already consumed; (2) claiming inside that packet handler from
+  the client's prediction — needs the block to exist the instant the packet leaves, and did NOT work
+  on at least one server; (3) vouching for an anchor that merely APPEARED with "a respawn anchor is
+  in hand" — claims every anchor an OPPONENT places in reach; (4) the original scan-volume freshness
+  heuristic. Keep two properties of the current shape: the event's cell goes into
+  `pendingPlacements` (armed for `INTENT_WINDOW_TICKS`) rather than straight into `ownAnchors`,
+  because the event fires on the PREDICTION and `pruneOwnAnchors` would drop it if the server
+  reverts — waiting for the anchor to be standing there also survives a rejected-then-resent
+  placement; and pending cells are checked DIRECTLY, never through the anchor scan, since routing
+  them through it tied a placement to the scan cube and the previous tick's cube (a step sideways
+  drops a cell near the edge of reach, a lowered `Range` drops it outright).
+  `AnyDimension` overrules the server-supplied `RESPAWN_ANCHOR_WORKS` stand-down — first thing to
+  try when the module is silent on one server only. `Debug` names every rejection/pause, and prints
+  "we placed an anchor at …" and "own anchor confirmed at …" unthrottled — that pair splits "the
+  client never placed" from "the block never survived", so keep it.
 - A port is NOT done when it merely compiles. Checklist:
   1. Read the ORIGINAL source fully; port semantics, not shape. Event mapping:
      echo `EventStartAttack.Pre` (pre-handleKeybinds click) -> raw GLFW press
