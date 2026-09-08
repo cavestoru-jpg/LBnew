@@ -4404,6 +4404,8 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
             net.minecraft.world.item.Items.GOLDEN_APPLE,
             net.minecraft.world.item.Items.ENDER_PEARL,
             net.minecraft.world.item.Items.ARROW,
+            net.minecraft.world.item.Items.END_CRYSTAL,
+            net.minecraft.world.item.Items.RESPAWN_ANCHOR,
         )
 
         @Suppress("unused", "detekt:LongMethod")
