@@ -59,7 +59,7 @@ enum class ClientUniformDefine(val uboName: String, val size: Int) {
     /**
      * CrystalAura soft glow composite: one packed vector,
      * (glowStrength, glowFalloff, alpha, interiorDamping).
-     * Keep in sync with `shaders/crystalaura/aura_glow.fsh`.
+     * Keep in sync with `shaders/aura/aura_glow.fsh`.
      */
     AURA_GLOW("AuraGlowData", std140Size { vec4 }),
     /**
@@ -69,7 +69,7 @@ enum class ClientUniformDefine(val uboName: String, val size: Int) {
      *
      * The two runs of four are `vec4 domes[4]` / `vec4 domeParams[4]` in GLSL — a std140 array of
      * vec4 has a 16-byte stride, so four consecutive `vec4`s lay out identically. `MAX_DOMES` in
-     * `shaders/crystalaura/blast_dome.fsh` must stay at 4 to match.
+     * `shaders/aura/blast_dome.fsh` must stay at 4 to match.
      */
     AURA_DOME(
         "AuraDomeData",
@@ -87,7 +87,7 @@ enum class ClientUniformDefine(val uboName: String, val size: Int) {
      *
      * The run of four is `vec4 sites[4]` in GLSL — a std140 array of vec4 has a 16-byte stride, so
      * four consecutive `vec4`s lay out identically. `MAX_SITES` in
-     * `shaders/crystalaura/forge_haze.fsh` must stay at 4 to match.
+     * `shaders/aura/forge_haze.fsh` must stay at 4 to match.
      */
     AURA_FORGE(
         "AuraForgeData",

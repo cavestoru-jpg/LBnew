@@ -17,11 +17,12 @@
  * along with LiquidBounce. If not, see <https://www.gnu.org/licenses/>.
  */
 
-package net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.render
+package net.ccbluex.liquidbounce.features.module.modules.combat.aura.render
 
 /**
  * Every knob of the soft look in one place, so a call site reads as geometry and not as a parameter list. The
- * module's render settings map onto this one-to-one (`CrystalConfig.kt:348-392`).
+ * consuming module's render settings map onto this one-to-one (`CrystalConfig.kt:348-392` for CrystalAura,
+ * `AnchorConfig.kt` for TestAutoAnchor).
  *
  * @param enabled `false` restores the ORIGINAL hard-edged look: every entry point below falls straight through
  *   to the stock helper it replaced (`render/RenderShortcuts.kt:321-339` for boxes, `:456-486` for rings), so

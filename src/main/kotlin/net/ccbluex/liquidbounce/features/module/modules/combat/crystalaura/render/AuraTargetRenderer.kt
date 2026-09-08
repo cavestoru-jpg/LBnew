@@ -28,6 +28,13 @@ import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.utils.entity.interpolateCurrentPosition
 import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.phys.Vec3
+import net.ccbluex.liquidbounce.features.module.modules.combat.aura.render.AuraAnim
+import net.ccbluex.liquidbounce.features.module.modules.combat.aura.render.AuraAnimColor
+import net.ccbluex.liquidbounce.features.module.modules.combat.aura.render.AuraEase
+import net.ccbluex.liquidbounce.features.module.modules.combat.aura.render.SoftStyle
+import net.ccbluex.liquidbounce.features.module.modules.combat.aura.render.drawSoftArc
+import net.ccbluex.liquidbounce.features.module.modules.combat.aura.render.drawSoftRing
+import net.ccbluex.liquidbounce.features.module.modules.combat.aura.render.pulse
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.ceil

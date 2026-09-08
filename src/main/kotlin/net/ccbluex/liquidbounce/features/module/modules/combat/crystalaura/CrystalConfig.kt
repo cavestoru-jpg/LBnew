@@ -663,7 +663,7 @@ class RenderSettings : ValueGroup("Render") {
 
     /**
      * The screen-space half: a world-anchored heat plume over the site that displaces the scene the way hot air
-     * does, with a vertical channel split for hot glass (`shaders/crystalaura/forge_haze.fsh`, ported from
+     * does, with a vertical channel split for hot glass (`shaders/aura/forge_haze.fsh`, ported from
      * the competitor's `heat_haze`). This is the expensive one - two full-screen passes per frame while any site
      * is warm - so it has its own toggle; the pool above stays.
      */

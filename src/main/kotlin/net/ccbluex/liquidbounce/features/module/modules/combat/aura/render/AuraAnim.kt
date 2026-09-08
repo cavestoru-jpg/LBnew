@@ -16,7 +16,7 @@
  * You should have received a copy of the GNU General Public License
  * along with LiquidBounce. If not, see <https://www.gnu.org/licenses/>.
  */
-package net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.render
+package net.ccbluex.liquidbounce.features.module.modules.combat.aura.render
 
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import kotlin.math.PI
@@ -24,8 +24,7 @@ import kotlin.math.abs
 import kotlin.math.sin
 
 /**
- * A wall-clock tween of a single float, the private animation vocabulary of CrystalAura's "Detonation"
- * overlay.
+ * A wall-clock tween of a single float, the animation vocabulary shared by the combat auras' world overlays.
  *
  * Modelled on the competitor client's own animated float
  * (`rockstar-client-src/src/main/java/rockstar/client/IiiiIiIii_Class236.java:17-51`): the object is built from

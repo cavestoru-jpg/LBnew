@@ -22,6 +22,13 @@ package net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.rend
 import com.mojang.blaze3d.systems.RenderSystem
 import com.mojang.blaze3d.textures.FilterMode
 import net.ccbluex.liquidbounce.event.events.WorldRenderEvent
+import net.ccbluex.liquidbounce.features.module.modules.combat.aura.render.AuraBlastDome
+import net.ccbluex.liquidbounce.features.module.modules.combat.aura.render.SoftStyle
+import net.ccbluex.liquidbounce.features.module.modules.combat.aura.render.drawSoftArc
+import net.ccbluex.liquidbounce.features.module.modules.combat.aura.render.drawSoftOutlineRing
+import net.ccbluex.liquidbounce.features.module.modules.combat.aura.render.drawSoftRing
+import net.ccbluex.liquidbounce.features.module.modules.combat.aura.render.drawSoftSegments
+import net.ccbluex.liquidbounce.features.module.modules.combat.aura.render.pulse
 import net.ccbluex.liquidbounce.render.ClientRenderPipelines
 import net.ccbluex.liquidbounce.render.ClientUniformDefine
 import net.ccbluex.liquidbounce.render.WorldRenderEnvironment
@@ -46,7 +53,7 @@ import kotlin.math.sin
  *
  * @param core draw the world-space half: the additive pool on the ground, its rim, the turning spokes and the
  *   embers. Cheap - it is ordinary geometry through [drawSoftRing] and friends.
- * @param haze draw the screen-space half: the heat plume of `shaders/crystalaura/forge_haze.fsh`. Costs two
+ * @param haze draw the screen-space half: the heat plume of `shaders/aura/forge_haze.fsh`. Costs two
  *   full-screen passes per frame while any site is warm, which is why it has its own toggle.
  * @param strength global multiplier over the plume's displacement and its tint. `0` leaves the scene untouched
  *   and the pass is skipped entirely.
@@ -300,7 +307,7 @@ object AuraForge {
     }
 
     /**
-     * Fills `AuraForgeData`; the order here IS the block's order in `shaders/crystalaura/forge_haze.fsh`.
+     * Fills `AuraForgeData`; the order here IS the block's order in `shaders/aura/forge_haze.fsh`.
      *
      * The clock is wrapped at [TIME_WRAP_MS] rather than handed over raw: a float loses its sub-millisecond
      * resolution somewhere past an hour of uptime, and the noise would start to step. The wrap itself is a single

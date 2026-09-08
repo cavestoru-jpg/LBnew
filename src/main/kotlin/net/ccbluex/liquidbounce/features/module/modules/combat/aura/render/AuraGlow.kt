@@ -16,7 +16,7 @@
  * You should have received a copy of the GNU General Public License
  * along with LiquidBounce. If not, see <https://www.gnu.org/licenses/>.
  */
-package net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.render
+package net.ccbluex.liquidbounce.features.module.modules.combat.aura.render
 
 import com.mojang.blaze3d.pipeline.RenderTarget
 import com.mojang.blaze3d.systems.RenderSystem
@@ -57,13 +57,13 @@ data class GlowSettings(
 )
 
 /**
- * A soft glow layer any CrystalAura geometry can be routed through.
+ * A soft glow layer any aura geometry can be routed through.
  *
  * The caller draws whatever it likes inside [render]; the geometry lands in an offscreen
  * silhouette instead of the screen, is blurred through a dual-Kawase pyramid, and is composited
  * back as the sharp shape sitting on top of its own halo. Same three steps and the same GPU
  * resources as the Halo ESP (`EspHaloMode`) and the Shader ESP (`EspShaderMode`) — see
- * `shaders/crystalaura/aura_glow.fsh` for what the composite actually adds together.
+ * `shaders/aura/aura_glow.fsh` for what the composite actually adds together.
  *
  * ### Using it
  * ```
@@ -84,6 +84,15 @@ data class GlowSettings(
  * ### Failure
  * Anything the render thread could throw is caught once. After a failure the layer turns itself
  * off permanently for the session and frees its targets, rather than throwing every frame.
+ *
+ * ### One instance, every aura
+ * This lives in the shared `combat.aura.render` package rather than inside a module because it owns
+ * GPU resources: a full-screen render target (plus its UBO and samplers) that is allocated lazily and
+ * handed back when idle. A per-module copy would allocate a SECOND set, alive at the same time, for
+ * exactly the same picture. Nothing here holds per-module state - every call is driven entirely by its
+ * arguments - so one object serves CrystalAura and TestAutoAnchor at once. That is the opposite of the
+ * copy-don't-share rule the two modules' LOGIC follows, and deliberately so: the logic was copied to
+ * escape shared MUTABLE state, and there is none of that here.
  */
 object AuraGlow {
 
@@ -101,12 +110,12 @@ object AuraGlow {
      * which is most of what stops a stack of translucent shapes from reading flat.
      */
     private val silhouetteHolder = LazyRenderTargetHolder(
-        "LiquidBounce CrystalAura Glow Silhouette",
+        "LiquidBounce Aura Glow Silhouette",
         useDepth = true,
     )
 
     /** Dual-Kawase pyramid built from the silhouette; level 0 holds the finished blur. */
-    private val blurPyramid = KawaseBlurPyramid("LiquidBounce CrystalAura Glow Kawase")
+    private val blurPyramid = KawaseBlurPyramid("LiquidBounce Aura Glow Kawase")
 
     private val glowUbo by lazy(LazyThreadSafetyMode.NONE) {
         ClientUniformDefine.AURA_GLOW.createSingleBuffer()
@@ -156,7 +165,7 @@ object AuraGlow {
             blurAndComposite(settings, silhouette)
         }.onFailure { cause ->
             broken = true
-            logger.error("CrystalAura glow disabled after a render failure", cause)
+            logger.error("Aura glow disabled after a render failure", cause)
             release()
         }
     }
@@ -167,6 +176,9 @@ object AuraGlow {
      * [render] that has something to draw.
      */
     fun release() {
+        // Safe from ANY consumer, unlike `AuraBlastDome.release`: this frees GPU resources only, and the holders
+        // rebuild them on the next use, so a second aura mid-frame loses a target and not an effect. Nothing here
+        // is per-caller state, which is why no owner is taken.
         idleFrames = 0
         runCatching {
             silhouetteHolder.close()

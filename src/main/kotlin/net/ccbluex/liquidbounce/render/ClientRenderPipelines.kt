@@ -684,10 +684,10 @@ object ClientRenderPipelines {
      * halo lands additively where alpha is 0 and the sharp silhouette blends normally where it is
      * not. One pass, both behaviours, and nothing anywhere with a hard edge.
      *
-     * @see net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.render.AuraGlow
+     * @see net.ccbluex.liquidbounce.features.module.modules.combat.aura.render.AuraGlow
      */
     @JvmField
-    val AuraGlow = newPipeline("crystalaura/aura_glow") {
+    val AuraGlow = newPipeline("aura/aura_glow") {
         screenQuadSnippet()
         withFragmentShader(ClientShaders.Fragment.AuraGlow)
         withSampler("texture0")
@@ -703,7 +703,7 @@ object ClientRenderPipelines {
      * ([ColorTargetState.DEFAULT], no blend), so the destination never needs clearing.
      */
     @JvmField
-    val AuraSceneCopy = newPipeline("crystalaura/scene_copy") {
+    val AuraSceneCopy = newPipeline("aura/scene_copy") {
         screenQuadSnippet()
         withFragmentShader(ClientShaders.Fragment.AuraSceneCopy)
         withSampler("InSampler")
@@ -719,10 +719,10 @@ object ClientRenderPipelines {
      * at coverage 0 the sample it writes is the destination pixel itself, so the dome fades in and
      * out without a border. Must be drawn through a colour-only render pass: the depth texture it
      * samples is the very attachment the main target owns. Driven by
-     * `crystalaura.render.AuraBlastDome`.
+     * `aura.render.AuraBlastDome`.
      */
     @JvmField
-    val AuraBlastDome = newPipeline("crystalaura/blast_dome") {
+    val AuraBlastDome = newPipeline("aura/blast_dome") {
         screenQuadSnippet()
         withFragmentShader(ClientShaders.Fragment.AuraBlastDome)
         withSampler("SceneSampler")
@@ -739,10 +739,10 @@ object ClientRenderPipelines {
      * snapshot written by [AuraSceneCopy] plus the main target's depth attachment, writes the
      * displaced colour back over the main target premultiplied by its own coverage, and must be
      * drawn through a colour-only render pass because the depth texture it samples is the very
-     * attachment the main target owns. Driven by `crystalaura.render.AuraForge`.
+     * attachment the main target owns. Driven by `aura.render.AuraForge`.
      */
     @JvmField
-    val AuraForgeHaze = newPipeline("crystalaura/forge_haze") {
+    val AuraForgeHaze = newPipeline("aura/forge_haze") {
         screenQuadSnippet()
         withFragmentShader(ClientShaders.Fragment.AuraForgeHaze)
         withSampler("SceneSampler")

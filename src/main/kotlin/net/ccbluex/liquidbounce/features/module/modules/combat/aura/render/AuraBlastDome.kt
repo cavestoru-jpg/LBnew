@@ -16,7 +16,7 @@
  * You should have received a copy of the GNU General Public License
  * along with LiquidBounce. If not, see <https://www.gnu.org/licenses/>.
  */
-package net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.render
+package net.ccbluex.liquidbounce.features.module.modules.combat.aura.render
 
 import com.mojang.blaze3d.systems.RenderSystem
 import com.mojang.blaze3d.textures.FilterMode
@@ -64,13 +64,13 @@ data class DomeSettings(
  * A full-screen pass unprojects every pixel, intersects the view ray with a sphere at the
  * explosion centre, keeps the upper half, drops what the depth buffer says is in front of the
  * shell, and then samples the scene from a displaced place: the whole volume of the dome ripples
- * with concentric waves. See `shaders/crystalaura/blast_dome.fsh` for the maths and for why
+ * with concentric waves. See `shaders/aura/blast_dome.fsh` for the maths and for why
  * every one of the original's early `return`s became a smoothstep here.
  *
  * ### Using it
  * ```
  * // when a crystal we attacked actually blew up
- * AuraBlastDome.add(crystal.position(), maxRadius = 6f, durationMs = 700L)
+ * AuraBlastDome.add(this, crystal.position(), maxRadius = 6f, durationMs = 700L)
  *
  * // every frame, from the module's WorldRenderEvent handler
  * AuraBlastDome.render(event, DomeSettings(strength = settings.shockwaveStrength))
@@ -95,17 +95,27 @@ data class DomeSettings(
  * ### Failure
  * Anything the render thread could throw is caught once; after that the effect turns itself off
  * for the session and frees its target instead of throwing every frame.
+ *
+ * ### One instance, every aura
+ * This lives in the shared `combat.aura.render` package rather than inside a module because it owns
+ * GPU resources: a full-screen render target (plus its UBO and samplers) that is allocated lazily and
+ * handed back when idle. A per-module copy would allocate a SECOND set, alive at the same time, for
+ * exactly the same picture. Nothing here holds per-module state - every call is driven entirely by its
+ * arguments - so one object serves CrystalAura and TestAutoAnchor at once. That is the opposite of the
+ * copy-don't-share rule the two modules' LOGIC follows, and deliberately so: the logic was copied to
+ * escape shared MUTABLE state, and there is none of that here.
  */
 @Suppress("TooManyFunctions")
 object AuraBlastDome {
 
-    /** Must match `MAX_DOMES` in `shaders/crystalaura/blast_dome.fsh`. */
+    /** Must match `MAX_DOMES` in `shaders/aura/blast_dome.fsh`. */
     private const val MAX_DOMES = 4
 
     /** Idle frames tolerated before the scene snapshot is handed back. */
     private const val IDLE_FRAMES_BEFORE_RELEASE = 120
 
     private class Dome(
+        val owner: Any,
         val center: Vec3,
         val maxRadius: Float,
         val durationMs: Long,
@@ -120,7 +130,7 @@ object AuraBlastDome {
 
     /** Snapshot of the finished world; the dome pass refracts this, not the target it writes to. */
     private val sceneHolder = LazyRenderTargetHolder(
-        "LiquidBounce CrystalAura Dome Scene",
+        "LiquidBounce Aura Dome Scene",
         useDepth = false,
     )
 
@@ -155,8 +165,12 @@ object AuraBlastDome {
      *
      * Only [MAX_DOMES] domes are live at once; a new one past that drops the oldest. Ignored when
      * either bound is non-positive, so a caller need not sanity-check its own settings.
+     *
+     * [owner] tags the dome so that one aura shutting down does not wipe another's ([release]); pass any stable
+     * identity, normally the calling renderer object itself. The [MAX_DOMES] budget is deliberately GLOBAL - it is
+     * the shader's array size, not a per-caller allowance.
      */
-    fun add(center: Vec3, maxRadius: Float, durationMs: Long) {
+    fun add(owner: Any, center: Vec3, maxRadius: Float, durationMs: Long) {
         if (broken || maxRadius <= 0f || durationMs <= 0L) {
             return
         }
@@ -165,7 +179,7 @@ object AuraBlastDome {
             if (domes.size >= MAX_DOMES) {
                 domes.removeAt(0)
             }
-            domes.add(Dome(center, maxRadius, durationMs, System.currentTimeMillis()))
+            domes.add(Dome(owner, center, maxRadius, durationMs, System.currentTimeMillis()))
         }
     }
 
@@ -203,23 +217,33 @@ object AuraBlastDome {
             drawDomes(settings, now)
         }.onFailure { cause ->
             broken = true
-            logger.error("CrystalAura blast dome disabled after a render failure", cause)
-            release()
+            logger.error("Aura blast dome disabled after a render failure", cause)
+            // The effect is off for the whole session now, so nothing of anyone's is worth preserving.
+            release(owner = null)
         }
 
         frameDomes.clear()
     }
 
     /**
-     * Frees the scene snapshot. Call on world change and on disable; it is rebuilt on the next
-     * frame that has a dome to draw. Live domes are dropped as well — a dome belongs to the world
-     * it went off in.
+     * Drops [owner]'s live domes and, once nothing is left to draw at all, frees the scene snapshot. Call on
+     * world change and on disable; the target is rebuilt on the next frame that has a dome.
+     *
+     * A dome belongs to the world it went off in, which is why they are dropped rather than left to expire. The
+     * owner filter is what makes that safe now that two auras share this object: without it, one module going
+     * quiet would erase the other's blast mid-flight and hand back a render target it is still drawing into. Pass
+     * `null` to drop everything - that is the world-change case, where no dome survives regardless of owner.
      */
-    fun release() {
-        idleFrames = 0
-        synchronized(domes) {
-            domes.clear()
+    fun release(owner: Any?) {
+        val empty = synchronized(domes) {
+            if (owner == null) domes.clear() else domes.removeIf { it.owner === owner }
+            domes.isEmpty()
         }
+        if (!empty) {
+            return
+        }
+
+        idleFrames = 0
         frameDomes.clear()
         runCatching {
             sceneHolder.close()
@@ -249,7 +273,8 @@ object AuraBlastDome {
 
         idleFrames++
         if (idleFrames >= IDLE_FRAMES_BEFORE_RELEASE) {
-            release()
+            // Nothing has been drawn for a while, so there is nothing of anyone's to preserve.
+            release(owner = null)
         }
     }
 

@@ -175,32 +175,32 @@ sealed class ClientShaders(val type: ShaderType) : ShaderSource {
 
         /**
          * CrystalAura soft glow composite: the sharp silhouette (texture0) over its blurred
-         * self (texture1), both produced by `crystalaura.render.AuraGlow`.
+         * self (texture1), both produced by `aura.render.AuraGlow`.
          */
         @JvmField
-        val AuraGlow = "aura_glow"("shaders/crystalaura/aura_glow.fsh")
+        val AuraGlow = "aura_glow"("shaders/aura/aura_glow.fsh")
 
         /**
          * Plain full-screen copy of the finished world. [AuraBlastDome] refracts the scene into
          * the target it samples, which one pass cannot do, so it reads this snapshot instead.
          */
         @JvmField
-        val AuraSceneCopy = "aura_scene_copy"("shaders/crystalaura/scene_copy.fsh")
+        val AuraSceneCopy = "aura_scene_copy"("shaders/aura/scene_copy.fsh")
 
         /**
          * CrystalAura blast dome: a world-anchored hemisphere that refracts the scene along
          * the screen-space gradient of its own silhouette field, occluded by the depth buffer.
          */
         @JvmField
-        val AuraBlastDome = "aura_blast_dome"("shaders/crystalaura/blast_dome.fsh")
+        val AuraBlastDome = "aura_blast_dome"("shaders/aura/blast_dome.fsh")
 
         /**
          * CrystalAura forge haze: a world-anchored heat plume over the block the aura spams,
          * refracting the scene the way hot air does. Driven by
-         * `crystalaura.render.AuraForge`.
+         * `aura.render.AuraForge`.
          */
         @JvmField
-        val AuraForgeHaze = "aura_forge_haze"("shaders/crystalaura/forge_haze.fsh")
+        val AuraForgeHaze = "aura_forge_haze"("shaders/aura/forge_haze.fsh")
 
         @JvmField
         val BurnGlow = "burn_glow"("shaders/burninghands/burn_glow.fsh")

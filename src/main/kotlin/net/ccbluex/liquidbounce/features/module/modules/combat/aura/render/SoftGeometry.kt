@@ -19,7 +19,7 @@
 
 @file:Suppress("detekt:LongParameterList", "detekt:TooManyFunctions")
 
-package net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.render
+package net.ccbluex.liquidbounce.features.module.modules.combat.aura.render
 
 import com.mojang.blaze3d.vertex.PoseStack
 import com.mojang.blaze3d.vertex.VertexConsumer

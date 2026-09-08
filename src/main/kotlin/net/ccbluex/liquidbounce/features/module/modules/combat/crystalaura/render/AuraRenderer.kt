@@ -26,11 +26,8 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.Rende
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.calc.VictimState
 import net.ccbluex.liquidbounce.render.FULL_BOX
 import net.ccbluex.liquidbounce.render.WorldRenderEnvironment
-import net.ccbluex.liquidbounce.render.engine.font.FontRenderer
-import net.ccbluex.liquidbounce.render.engine.font.system.SystemFont
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.engine.type.Vec3f
-import net.ccbluex.liquidbounce.render.gui.systemdlc.SystemDraw
 import net.ccbluex.liquidbounce.render.renderEnvironmentForWorld
 import net.ccbluex.liquidbounce.utils.render.WorldToScreen
 import net.minecraft.client.gui.GuiGraphicsExtractor
@@ -38,7 +35,18 @@ import net.minecraft.core.BlockPos
 import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.phys.AABB
 import net.minecraft.world.phys.Vec3
-import java.util.Locale
+import net.ccbluex.liquidbounce.features.module.modules.combat.aura.render.AuraAnim
+import net.ccbluex.liquidbounce.features.module.modules.combat.aura.render.AuraAnimColor
+import net.ccbluex.liquidbounce.features.module.modules.combat.aura.render.AuraBlastDome
+import net.ccbluex.liquidbounce.features.module.modules.combat.aura.render.AuraText
+import net.ccbluex.liquidbounce.features.module.modules.combat.aura.render.AuraEase
+import net.ccbluex.liquidbounce.features.module.modules.combat.aura.render.AuraGlow
+import net.ccbluex.liquidbounce.features.module.modules.combat.aura.render.DomeSettings
+import net.ccbluex.liquidbounce.features.module.modules.combat.aura.render.GlowSettings
+import net.ccbluex.liquidbounce.features.module.modules.combat.aura.render.SoftStyle
+import net.ccbluex.liquidbounce.features.module.modules.combat.aura.render.drawSoftBox
+import net.ccbluex.liquidbounce.features.module.modules.combat.aura.render.drawSoftOutlineRing
+import net.ccbluex.liquidbounce.features.module.modules.combat.aura.render.drawSoftSegments
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -114,9 +122,6 @@ object AuraRenderer {
     /** Cold -> hot (or lethal) text colour, cross-faded like the ring's. */
     private val textColor = AuraAnimColor(TEXT_COLOR_MS, Color4b.WHITE, AuraEase.OUT_CUBIC)
 
-    /** Resolved SF Pro renderer, cached because `FontFace.renderer` is a lazy that needs the glyph manager. */
-    private var cachedRenderer: FontRenderer? = null
-
     /**
      * Endpoints of the orbit's vertical ticks, refilled in place every frame and handed to [drawSoftSegments] as
      * one mesh - the crown must not allocate, it is rebuilt for every live ripple of every frame.
@@ -136,7 +141,7 @@ object AuraRenderer {
 
         // The same detonation also drives the screen-space dome. Its radius is the crystal's real blast radius,
         // so the refraction covers exactly the volume the explosion damaged (`ExplosionMath.DOUBLE_RADIUS`).
-        AuraBlastDome.add(center, ExplosionMath.DOUBLE_RADIUS, DOME_MS)
+        AuraBlastDome.add(this, center, ExplosionMath.DOUBLE_RADIUS, DOME_MS)
 
         // And the same detonation heats the forge at that block: one hit is a flicker, a sustained cycle pins the
         // site at full heat (`render/AuraForge.kt`, `record`).
@@ -157,7 +162,7 @@ object AuraRenderer {
         AuraTargetRenderer.reset()
         AuraGlow.release()
         AuraForge.release()
-        AuraBlastDome.release()
+        AuraBlastDome.release(this)
     }
 
     /**
@@ -481,42 +486,14 @@ object AuraRenderer {
         return settings.ringCold.interpolateTo(settings.ringHot, ratio).with(a = MAX_CHANNEL)
     }
 
-    /**
-     * The SF Pro face the damage text prefers, or `null` while it is not usable - see
-     * `ModuleCrystalAura.damageFont`. `FontFace.renderer` is a lazy that builds a `FontRenderer` over
-     * `FontManager.glyphManager` (`render/FontFace.kt:56-58`), which throws while the glyph manager does not exist
-     * yet, so the resolution is guarded and cached.
-     */
-    private fun fontRenderer(): FontRenderer? {
-        val face = ModuleCrystalAura.damageFont ?: return null
-        cachedRenderer?.let { if (it.font === face) return it }
-        val renderer = runCatching { face.renderer }.getOrNull() ?: return null
-        cachedRenderer = renderer
-        return renderer
-    }
-
     /** Advanced width of [text] at pixel height [size], through whichever text path is active. */
-    private fun textWidth(text: String, size: Float): Float {
-        val renderer = fontRenderer() ?: return SystemDraw.textWidth(text, size, TEXT_FAMILY)
-        return renderer.getStringWidth(renderer.process(text)) * (size / renderer.height)
-    }
+    private fun textWidth(text: String, size: Float): Float =
+        AuraText.width(ModuleCrystalAura.damageFont, text, size)
 
-    /**
-     * Height of one line at pixel height [size]. The `FontRenderer` path is scaled by `size / renderer.height`, so
-     * its line box is exactly [size] tall; the SystemDLC atlas carries its own line height.
-     */
-    private fun textLineHeight(size: Float): Float =
-        if (fontRenderer() == null) SystemDraw.lineHeight(size, TEXT_FAMILY) else size
+    /** Height of one line at pixel height [size]; the two text paths measure differently, so both go through one. */
+    private fun textLineHeight(size: Float): Float = AuraText.lineHeight(ModuleCrystalAura.damageFont, size)
 
-    /**
-     * Draws [text] with its top-left at ([drawX], [drawY]) and returns the pen X after the last glyph.
-     *
-     * `FontRenderer` bakes one atlas per face and scales at draw time (`render/AbstractFontRenderer.kt:114-131`:
-     * `DrawParameters.scale` multiplies both metrics and geometry), so the pixel height is requested as
-     * `size / renderer.height`. Each `process` hands back the SAME recycled instance
-     * (`render/engine/font/processor/MinecraftTextProcessor.kt:31-53`), which is why every string is processed and
-     * consumed in one step instead of being measured up front and kept.
-     */
+    /** Draws [text] with its top-left at ([drawX], [drawY]) and returns the pen X after the last glyph. */
     private fun drawText(
         ctx: GuiGraphicsExtractor,
         text: String,
@@ -524,24 +501,9 @@ object AuraRenderer {
         drawY: Float,
         size: Float,
         color: Color4b,
-    ): Float {
-        val renderer = fontRenderer()
-            ?: return SystemDraw.text(ctx, text, drawX, drawY, size, color, TEXT_FAMILY)
+    ): Float = AuraText.draw(ModuleCrystalAura.damageFont, ctx, text, drawX, drawY, size, color)
 
-        val factor = size / renderer.height
-        val processed = renderer.process(text, color)
-        val width = renderer.getStringWidth(processed) * factor
-        with(ctx) {
-            renderer.draw(processed) {
-                x = drawX
-                y = drawY
-                scale = factor
-            }
-        }
-        return drawX + width
-    }
-
-    private fun format(value: Float): String = String.format(Locale.ROOT, "%.1f", value)
+    private fun format(value: Float): String = AuraText.format(value)
 
     /**
      * A full block whose DRAWN position is a tween: retargeting it records where it is right now and springs from
@@ -652,7 +614,6 @@ object AuraRenderer {
     private const val TEXT_HEIGHT = 1.6
     private const val TEXT_SIZE = 11.0f
     private const val SELF_SEPARATOR = " / "
-    private val TEXT_FAMILY = SystemFont.Family.B
     private val SELF_TEXT_COLOR = Color4b(190, 190, 190, 200)
 
     /** Tween lengths of the plan overlay, before `AuraAnim.speed`. */
