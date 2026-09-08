@@ -4380,7 +4380,15 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
     private object CountersHud : ToggleableValueGroup(this, "Counters", true) {
 
         private const val CELL_GAP = 3f
-        private const val COUNT_SHADOW_ARGB = 0xFF3F3F3F.toInt()
+
+        /** Count plate: padding around the digits, corner radius and opacity over the icon. */
+        private const val PLATE_PAD_X = 1.6f
+        private const val PLATE_PAD_Y = 1.2f
+        private const val PLATE_RADIUS = 2f
+        private const val PLATE_ALPHA = 0xC8
+
+        /** Inter's cap height as a share of the em — the visual height of a row of digits. */
+        private const val DIGIT_CAP_FACTOR = 0.74f
 
         private val corner by enumChoice("Corner", Corner.BOTTOM_RIGHT)
         private var offsetX by float("OffsetX", 6f, 0f..1000f)
@@ -4505,16 +4513,33 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
                 ctx.pose().popMatrix()
             }
 
-            // Counts (our font, aligned to each icon's bottom-right corner like a vanilla stack
-            // count, with the same one-device-pixel drop shadow the item badges use — white digits
-            // sit on top of a bright icon, and the shadow is what keeps them readable there)
+            // Counts: a dark pill centred on each icon's bottom edge, with the digits centred in
+            // it. The corner placement it replaces put white digits straight over the brightest
+            // part of an icon and let the cell's rounded corner eat into them; a plate carries
+            // them at any icon and the symmetry is what makes the row read as one strip.
+            //
+            // The plate is submitted after the icons and before the digits, because the render
+            // state stacks each element above whatever it overlaps: icon → plate → digits.
             ctx.pose().pushMatrix()
             ctx.pose().translate(x, y)
             ctx.pose().scale(scale, scale)
 
             val countPx = fontSize * 0.68f
             val insetLocal = (cellSize - iconLocal) * 0.5f
-            val shadowOffset = 1f / density
+
+            // Digits carry no descender, so the plate hugs their cap band instead of the full
+            // line box — a line-box-tall plate would cover two thirds of the icon.
+            val ascent = WatermarkFont.TEXT.ascent(countPx, density)
+            val plateHeight = countPx * DIGIT_CAP_FACTOR + PLATE_PAD_Y * 2f
+            val plateBottom = insetLocal + iconLocal
+            val plateTop = plateBottom - plateHeight
+            val baseline = plateBottom - PLATE_PAD_Y
+
+            // Measured once, reused by the text pass below
+            val texts = arrayOfNulls<String>(visible.size)
+            val textWidths = FloatArray(visible.size)
+            val plateLeft = FloatArray(visible.size)
+            val plateWidths = FloatArray(visible.size)
             for ((position, trackedIndex) in visible.withIndex()) {
                 val count = counts[trackedIndex]
                 if (count <= 0) {
@@ -4522,19 +4547,54 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
                 }
                 val text = count.toString()
                 val textWidth = WatermarkFont.TEXT.width(text, countPx, density)
-                val textHeight = WatermarkFont.TEXT.lineHeight(countPx, density)
-                val cellLeft = position * (cellSize + CELL_GAP)
-                val iconRight = cellLeft + insetLocal + iconLocal
-                val iconBottom = insetLocal + iconLocal
-                val textX = iconRight - textWidth
-                val textY = iconBottom - textHeight
+                // A single digit would leave a sliver of a plate — never narrower than it is tall
+                val plateWidth = maxOf(textWidth + PLATE_PAD_X * 2f, plateHeight)
+                texts[position] = text
+                textWidths[position] = textWidth
+                plateWidths[position] = plateWidth
+                plateLeft[position] = position * (cellSize + CELL_GAP) + (cellSize - plateWidth) * 0.5f
+            }
+
+            if (texts.any { it != null }) {
+                val plateArgb = (PLATE_ALPHA shl 24) or (backgroundBottom.argb and 0xFFFFFF)
+                ctx.guiRenderState.addGuiElement(
+                    WatermarkGuiElement(
+                        RenderPipelines.GUI,
+                        TextureSetup.noTexture(),
+                        Matrix3x2f(ctx.pose()),
+                        ctx.scissorStack.peek(),
+                        ctx.watermarkBounds(-1f, plateTop - 1f, width + 1f, plateBottom + 1f),
+                    ) { pose ->
+                        for (position in visible.indices) {
+                            if (texts[position] == null) {
+                                continue
+                            }
+                            val px0 = plateLeft[position]
+                            val px1 = px0 + plateWidths[position]
+                            val radius = minOf(PLATE_RADIUS, plateWidths[position] * 0.5f, plateHeight * 0.5f)
+                            val contour = buildContour(px0, plateTop, px1, plateBottom, radius, 0f)
+                            val contourFeather = buildContour(px0, plateTop, px1, plateBottom, radius, feather)
+                            emitFill(contour, (px0 + px1) * 0.5f, plateTop + plateHeight * 0.5f) { vx, vy ->
+                                addVertexWith2DPose(pose, vx, vy).setColor(plateArgb)
+                            }
+                            emitRing(
+                                contour, contourFeather,
+                                { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(plateArgb) },
+                                { vx, vy -> addVertexWith2DPose(pose, vx, vy).setColor(plateArgb and 0xFFFFFF) },
+                            )
+                        }
+                    }
+                )
+            }
+
+            for (position in visible.indices) {
+                val text = texts[position] ?: continue
                 WatermarkFont.TEXT.submit(
                     ctx, text,
-                    textX + shadowOffset,
-                    textY + shadowOffset,
+                    plateLeft[position] + (plateWidths[position] - textWidths[position]) * 0.5f,
+                    baseline - ascent,
                     countPx, density,
-                ) { COUNT_SHADOW_ARGB }
-                WatermarkFont.TEXT.submit(ctx, text, textX, textY, countPx, density) { -1 }
+                ) { -1 }
             }
 
             ctx.pose().popMatrix()
