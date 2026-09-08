@@ -39,6 +39,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAimbot
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoClicker
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoSwap
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura
+import net.ccbluex.liquidbounce.features.module.modules.misc.nameprotect.ModuleNameProtect
 import net.ccbluex.liquidbounce.features.module.modules.player.ModuleItemBind
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.gui.ItemImageAtlas
@@ -54,6 +55,8 @@ import net.minecraft.client.player.AbstractClientPlayer
 import net.minecraft.client.renderer.RenderPipelines
 import net.minecraft.client.renderer.texture.DynamicTexture
 import net.minecraft.resources.Identifier
+import net.minecraft.util.FormattedCharSequence
+import net.minecraft.util.StringDecomposer
 import net.minecraft.world.effect.MobEffectInstance
 import net.minecraft.world.entity.EquipmentSlot
 import net.minecraft.world.entity.LivingEntity
@@ -4377,6 +4380,7 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
     private object CountersHud : ToggleableValueGroup(this, "Counters", true) {
 
         private const val CELL_GAP = 3f
+        private const val COUNT_SHADOW_ARGB = 0xFF3F3F3F.toInt()
 
         private val corner by enumChoice("Corner", Corner.BOTTOM_RIGHT)
         private var offsetX by float("OffsetX", 6f, 0f..1000f)
@@ -4482,31 +4486,11 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
                 }
             )
 
-            // Counts (our font, aligned to each icon's bottom-right corner like a vanilla stack count)
-            val countPx = fontSize * 0.68f
-            val insetLocal = (cellSize - iconLocal) * 0.5f
-            for ((position, trackedIndex) in visible.withIndex()) {
-                val count = counts[trackedIndex]
-                if (count <= 0) {
-                    continue
-                }
-                val text = count.toString()
-                val textWidth = WatermarkFont.TEXT.width(text, countPx, density)
-                val textHeight = WatermarkFont.TEXT.lineHeight(countPx, density)
-                val cellLeft = position * (cellSize + CELL_GAP)
-                val iconRight = cellLeft + insetLocal + iconLocal
-                val iconBottom = insetLocal + iconLocal
-                WatermarkFont.TEXT.submit(
-                    ctx, text,
-                    iconRight - textWidth,
-                    iconBottom - textHeight,
-                    countPx, density,
-                ) { -1 }
-            }
-
             ctx.pose().popMatrix()
 
-            // Icons at a whole device-pixel factor, snapped to the grid
+            // Icons at a whole device-pixel factor, snapped to the grid. They go in BEFORE the
+            // counts: the GUI render state puts each new element on the layer above whatever it
+            // overlaps, so of an icon and its digits, whichever is submitted last is drawn on top.
             val itemSizeGui = 16f * iconGuiScale
             for ((position, trackedIndex) in visible.withIndex()) {
                 val cellGuiX = x + position * (cellSize + CELL_GAP) * scale
@@ -4520,6 +4504,40 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
                 ctx.item(TRACKED[trackedIndex].defaultInstance, 0, 0)
                 ctx.pose().popMatrix()
             }
+
+            // Counts (our font, aligned to each icon's bottom-right corner like a vanilla stack
+            // count, with the same one-device-pixel drop shadow the item badges use — white digits
+            // sit on top of a bright icon, and the shadow is what keeps them readable there)
+            ctx.pose().pushMatrix()
+            ctx.pose().translate(x, y)
+            ctx.pose().scale(scale, scale)
+
+            val countPx = fontSize * 0.68f
+            val insetLocal = (cellSize - iconLocal) * 0.5f
+            val shadowOffset = 1f / density
+            for ((position, trackedIndex) in visible.withIndex()) {
+                val count = counts[trackedIndex]
+                if (count <= 0) {
+                    continue
+                }
+                val text = count.toString()
+                val textWidth = WatermarkFont.TEXT.width(text, countPx, density)
+                val textHeight = WatermarkFont.TEXT.lineHeight(countPx, density)
+                val cellLeft = position * (cellSize + CELL_GAP)
+                val iconRight = cellLeft + insetLocal + iconLocal
+                val iconBottom = insetLocal + iconLocal
+                val textX = iconRight - textWidth
+                val textY = iconBottom - textHeight
+                WatermarkFont.TEXT.submit(
+                    ctx, text,
+                    textX + shadowOffset,
+                    textY + shadowOffset,
+                    countPx, density,
+                ) { COUNT_SHADOW_ARGB }
+                WatermarkFont.TEXT.submit(ctx, text, textX, textY, countPx, density) { -1 }
+            }
+
+            ctx.pose().popMatrix()
         }
     }
 
@@ -4999,60 +5017,37 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
         /** A styled text run: vanilla color codes from the server are preserved. */
         private class Run(val text: String, val argb: Int)
 
-        private fun flatten(component: net.minecraft.network.chat.Component): List<Run> {
-            val runs = ArrayList<Run>(4)
-            component.visit(
-                { style, text ->
-                    if (text.isNotEmpty()) {
-                        val rgb = style.color?.value ?: 0xFFFFFF
-                        runs += Run(text, 0xFF000000.toInt() or rgb)
-                    }
-                    java.util.Optional.empty<Unit>()
-                },
-                net.minecraft.network.chat.Style.EMPTY,
-            )
-            return parseLegacy(runs)
-        }
-
         /**
-         * Splits legacy "§x" color codes that servers embed as literal text into colored runs
-         * (otherwise '§' renders as a fallback '?' followed by the code character).
+         * Flattens a sidebar line into colored runs.
+         *
+         * The line goes through [StringDecomposer] first, so legacy "§x" codes that servers
+         * embed as literal text become real styles (otherwise '§' renders as a fallback '?'
+         * followed by the code character), and then through [ModuleNameProtect], which swaps
+         * the player's name for its replacement in its own colour. Vanilla gets that for free
+         * from the Font mixins; our glyph renderer never touches the vanilla font, so the
+         * sidebar has to ask for it explicitly.
          */
-        private fun parseLegacy(runs: List<Run>): List<Run> {
-            if (runs.none { '§' in it.text }) {
-                return runs
+        private fun flatten(component: net.minecraft.network.chat.Component): List<Run> {
+            val degenerated = FormattedCharSequence { sink ->
+                StringDecomposer.iterateFormatted(component, net.minecraft.network.chat.Style.EMPTY, sink)
             }
-            val out = ArrayList<Run>(runs.size + 4)
-            for (run in runs) {
-                var color = run.argb
-                val text = run.text
-                val builder = StringBuilder(text.length)
-                var i = 0
-                while (i < text.length) {
-                    val char = text[i]
-                    if (char == '§' && i + 1 < text.length) {
-                        if (builder.isNotEmpty()) {
-                            out += Run(builder.toString(), color)
-                            builder.setLength(0)
-                        }
-                        val formatting = net.minecraft.ChatFormatting.getByCode(text[i + 1])
-                        color = when {
-                            formatting == null -> color
-                            formatting == net.minecraft.ChatFormatting.RESET -> run.argb
-                            formatting.isColor -> 0xFF000000.toInt() or (formatting.color ?: 0xFFFFFF)
-                            else -> color // bold/italic/etc — keep the color, drop the code
-                        }
-                        i += 2
-                    } else {
-                        builder.append(char)
-                        i++
-                    }
+            val runs = ArrayList<Run>(4)
+            val builder = StringBuilder()
+            var argb = 0
+            ModuleNameProtect.wrap(degenerated).accept { _, style, codePoint ->
+                val color = 0xFF000000.toInt() or (style.color?.value ?: 0xFFFFFF)
+                if (color != argb && builder.isNotEmpty()) {
+                    runs += Run(builder.toString(), argb)
+                    builder.setLength(0)
                 }
-                if (builder.isNotEmpty()) {
-                    out += Run(builder.toString(), color)
-                }
+                argb = color
+                builder.appendCodePoint(codePoint)
+                true
             }
-            return out
+            if (builder.isNotEmpty()) {
+                runs += Run(builder.toString(), argb)
+            }
+            return runs
         }
 
         /**
