@@ -152,7 +152,11 @@ CLAIM to be verified, not a result.
   server-only `EnchantmentHelper.getDamageProtection`), `world/WorldView` = per-tick snapshot,
   `scan/`+`base/` = branch-and-bound position search, `mine/` = AutoMine, `aim/` = a vanilla
   `LocalPlayer.pick` replica plus the module's own smoother, `exec/` = tick planner + executor,
-  `state/` = the crystal ledger, `render/` = the "Detonation" overlay. 110 unit tests under
+  `state/` = the crystal ledger, `render/` = the "Detonation" overlay. The overlay's reusable half
+  (soft geometry, tweens, glow, blast dome, text) moved to `combat/aura/render/` on 2026-09-08 so
+  AutoAnchor could share it: those objects own full-screen render targets, and a per-module copy
+  would allocate a second set for the same picture. `AuraBlastDome.release` takes an OWNER for that
+  reason — without it one aura shutting down erases the other's live blast. 110 unit tests under
   `src/test/.../crystalaura/` check the raycast and the exposure grid against vanilla's OWN code as
   the oracle (`FakeBlockGetter` runs the real `BlockGetter.clip`).
 
@@ -198,6 +202,63 @@ CLAIM to be verified, not a result.
     `invalid_entity_attacked` kick; opt-in, limited to the tick right after the placement.
   The `Debug` toggle prints the victim's `arm` / `tgh` / `prot` / `res` as the model read them.
   That line is the FIRST thing to look at when damage predictions look wrong.
+- `combat/autoanchor/` — **AutoAnchor**, THE anchor aura of this client and an ORIGINAL module,
+  built to the CrystalAura doctrine below (read that section first). It shares no code and no design
+  with the two modules it replaced (`ModuleAutoAnchor`, `ModuleAutoAnchor2` and their
+  `AutoAnchorFinder` / `AutoAnchorInteractor` / `AnchorPlacementUtils` helpers), all DELETED on
+  2026-09-08 once this one was proven in game; they were never used as references. It shipped as
+  `TestAutoAnchor` and was renamed on the same day. `ModuleAnchorOptimizer` is a DIFFERENT feature
+  (charge/pop anchors we placed, no damage model) and stays.
+  Layout mirrors `combat/crystalaura/`: `calc/` = the damage model, `world/AnchorView` = per-tick
+  snapshot, `scan/` = branch-and-bound search, `aim/` = pick replica plus smoother, `seq/` =
+  `AnchorFlow` (pure, headless, unit-tested) plus `AnchorJob` (the client shell), `exec/` =
+  executor, `state/` = the ledger, `render/` = the overlay. 106 tests under
+  `src/test/.../autoanchor/`.
+
+  Vanilla facts it is built on, all read from the 26.1.2 sources — do NOT re-derive:
+  - Three interactions of the SAME class (place, charge, detonate are all `UseItemOn` on a block),
+    and `PacketOrderI` allows ONE per tick. So a cycle is up to three ticks and can NEVER be
+    batched. `AnchorFlow` enters at the first MISSING step, so a standing charged anchor is one
+    tick, not three.
+  - Power 5.0 (`doubleRadius` 10, peak raw 71) and the centre at `pos.getCenter()` — INSIDE the
+    anchor's own block. That geometry, not a toggle, is why faceplacing works here and cannot for
+    a crystal; the ranker reaches it by itself when the foot cell is unreachable.
+  - `RespawnAnchorBlock.explode` calls `level.removeBlock` BEFORE `level.explode`, so the
+    candidate cell is overridden to `Shapes.empty()` for the exposure rays — the mirror of the
+    crystal's `Shapes.block()` base override. Getting it backwards collapses the exposure to 0 for
+    every victim not directly above; this repo has made that mistake once already and
+    `AnchorRankingTest` now guards it.
+  - `bad_respawn_point` is in `#is_explosion` and in NO `bypasses_*` tag, so armour, shield,
+    i-frames, Resistance and both Protections apply exactly as for a crystal — the victim pipeline
+    is reused verbatim, with `isDirect = true` (the source carries no entity).
+  - The charge IS predicted client-side; the detonation is NOT (`useWithoutItem` returns `CONSUME`
+    and `ClientLevel.explode` is empty). The ledger is built around that asymmetry: a detonated
+    cell stays hidden until an explode packet, a vanished anchor, or a timeout accounts for it.
+  - Glowstone in the OFFHAND makes `useItemOn` return `PASS` and charges instead of detonating —
+    the module says so in `Debug` and stands down rather than looping.
+
+  Invariants, do NOT regress:
+  - Arbitration is split by KIND. The tick is yielded for 200 ms after another module's block
+    INTERACTION (wall clock — handler order between modules is undefined); the AIM is separated by
+    rotation PRIORITY, `IMPORTANT_FOR_USAGE_2` against CrystalAura's `_3` and AnchorOptimizer's
+    `IMPORTANT_FOR_PLAYER_LIFE`. Do not put another module's `isRotating` back into the stand-down:
+    that flag is true for as long as the module has a target, so reading it is a permanent silence,
+    not an arbitration — it made this module look dead for a whole session.
+  - Take the aim ONCE per cycle and hold it. `DuplicateRotPlace` arms only on a repeated yaw delta
+    above 2 degrees, so clicking one cell three ticks running is the SAFE shape and re-aiming
+    before every click is the dangerous one.
+  - The cycle is never re-scored mid-flight; "this is taking too long" is `Cycle.MaxTicks`' job.
+    There is deliberately no Interrupt setting — aborting after the charge burns a glowstone, and
+    an abandoned cycle leaves a standing charged anchor, which is worth MORE than it cost.
+  - The detonating hand prefers a TOTEM (on the `DEATH_PROTECTION` component, not the item id).
+    `checkTotemDeathProtection` reads the MAIN hand first and `bad_respawn_point` does not bypass
+    invulnerability, so the totem pops on our own blast. `ModuleAnchorOptimizer` does the same.
+  - `AnyDimension` overrides the `respawnAnchorWorks` stand-down — the first thing to try when the
+    module is silent on one server only.
+  The overlay's two ground rings (`render/AnchorDanger`) are a DIAGNOSTIC, not decoration: at
+  anchor range the self-damage gate binds far more often than the target one, so "it refuses
+  everything" is usually "you are standing inside the red ring". Read them before touching the
+  damage model.
 - `combat/autocity/ModuleAutoCity.kt` — mio's "AutoMine"/Combatmine: picks
   WHICH block near the enemy to break (un-trap > burrow > surround > head >
   feet > ender chest) and feeds a packet-mining engine (SpeedMine default,

@@ -35,14 +35,12 @@ import net.ccbluex.liquidbounce.event.sequenceHandler
 import net.ccbluex.liquidbounce.event.tickUntil
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAimbot
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAnchorOptimizer
-import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoAnchor
-import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoAnchor2
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoCart
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoWeb
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoClicker
 import net.ccbluex.liquidbounce.features.module.modules.combat.autocity.ModuleAutoCity
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.ModuleCrystalAura
-import net.ccbluex.liquidbounce.features.module.modules.combat.testautoanchor.ModuleTestAutoAnchor
+import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.ModuleAutoAnchor
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoLeave
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoRod
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoShoot
@@ -551,14 +549,12 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             // Combat
             { ModuleAimbot },
             { ModuleAnchorOptimizer },
-            { ModuleAutoAnchor },
-            { ModuleAutoAnchor2 },
             { ModuleAutoArmor },
             { ModuleAutoBow },
             { ModuleAutoCart },
             { ModuleAutoClicker },
             { ModuleCrystalAura },
-            { ModuleTestAutoAnchor },
+            { ModuleAutoAnchor },
             { ModuleAutoCity },
             { ModuleAutoTotem },
             { AutoMobHeal },

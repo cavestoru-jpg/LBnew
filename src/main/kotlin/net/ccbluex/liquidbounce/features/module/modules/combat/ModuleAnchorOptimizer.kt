@@ -30,7 +30,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.AnchorRotationsVa
 import net.ccbluex.liquidbounce.features.module.modules.combat.AnchorRotationsValueGroup.AnchorRotationTiming.ON_TICK
 import net.ccbluex.liquidbounce.features.module.modules.combat.AnchorRotationsValueGroup.AnchorRotationTiming.SNAP
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura
-import net.ccbluex.liquidbounce.features.module.modules.combat.testautoanchor.ModuleTestAutoAnchor
+import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.ModuleAutoAnchor
 import net.ccbluex.liquidbounce.render.drawBox
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.renderEnvironmentForWorld
@@ -189,7 +189,7 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
     /**
      * How long after another module's block interaction this one keeps standing down; four client ticks.
      *
-     * The same value `ModuleTestAutoAnchor` uses for the symmetric gate, so neither module can sneak a click into
+     * The same value `ModuleAutoAnchor` uses for the symmetric gate, so neither module can sneak a click into
      * a window the other still considers its own.
      */
     private const val FOREIGN_ACTION_WINDOW_MS = 200L
@@ -297,7 +297,7 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
     /**
      * Wall clock of the last block interaction this module actually sent, or `0` when it has sent nothing yet.
      *
-     * Published for the mutual stand-down with `ModuleTestAutoAnchor`: two block interactions in one tick is
+     * Published for the mutual stand-down with `ModuleAutoAnchor`: two block interactions in one tick is
      * Grim's `PacketOrderI`, and handler order between two modules is undefined, so a WALL CLOCK is the only
      * reference either of them can agree on — the same reason `ModuleCrystalAura.lastActionMs` exists and the same
      * reason `ModuleSpeedMine` reads that one. Milliseconds, not ticks.
@@ -315,7 +315,7 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
      *
      * Nothing reads this any more, and that is deliberate rather than an oversight: what it protected against is
      * now structural. This module requests at `IMPORTANT_FOR_PLAYER_LIFE` (40, see the rotation request below),
-     * strictly above `ModuleTestAutoAnchor`'s `IMPORTANT_FOR_USAGE_2` (30), so `RequestHandler` alone keeps the
+     * strictly above `ModuleAutoAnchor`'s `IMPORTANT_FOR_USAGE_2` (30), so `RequestHandler` alone keeps the
      * approach from being stolen. That module used to read this flag and stood
      * down for as long as it was true, which - since it is true for as long as an anchor is in reach - was a
      * permanent stand-down rather than an arbitration. The property is kept because it states this module's aim
@@ -1055,13 +1055,13 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         // whichever arrives second. KillAura acts on the same tick head, so yield fully while it
         // holds a live target (the same rule the crystal module follows).
         if (ModuleKillAura.running && ModuleKillAura.targetTracker.target != null) return "KillAura holds a target"
-        // The other half of the mutual stand-down with TestAutoAnchor (see [lastActionMs] / [isRotating] there):
+        // The other half of the mutual stand-down with AutoAnchor (see [lastActionMs] / [isRotating] there):
         // both modules want the tick's single `UseItemOn`, and `PacketOrderI` flags the second one.
-        if (ModuleTestAutoAnchor.running &&
-            (ModuleTestAutoAnchor.isRotating ||
-                System.currentTimeMillis() - ModuleTestAutoAnchor.lastActionMs < FOREIGN_ACTION_WINDOW_MS)
+        if (ModuleAutoAnchor.running &&
+            (ModuleAutoAnchor.isRotating ||
+                System.currentTimeMillis() - ModuleAutoAnchor.lastActionMs < FOREIGN_ACTION_WINDOW_MS)
         ) {
-            return "TestAutoAnchor owns the tick"
+            return "AutoAnchor owns the tick"
         }
         // Another module is enforcing a silent hotbar slot: MixinMultiPlayerGameMode makes every
         // carried-item announcement report THAT slot, so our real-slot swap would never reach the

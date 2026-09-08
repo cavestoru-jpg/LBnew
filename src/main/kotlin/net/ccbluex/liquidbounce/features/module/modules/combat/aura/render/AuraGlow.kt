@@ -90,7 +90,7 @@ data class GlowSettings(
  * GPU resources: a full-screen render target (plus its UBO and samplers) that is allocated lazily and
  * handed back when idle. A per-module copy would allocate a SECOND set, alive at the same time, for
  * exactly the same picture. Nothing here holds per-module state - every call is driven entirely by its
- * arguments - so one object serves CrystalAura and TestAutoAnchor at once. That is the opposite of the
+ * arguments - so one object serves CrystalAura and AutoAnchor at once. That is the opposite of the
  * copy-don't-share rule the two modules' LOGIC follows, and deliberately so: the logic was copied to
  * escape shared MUTABLE state, and there is none of that here.
  */
