@@ -81,8 +81,19 @@ object ModuleNametags : ClientModule("Nametags", ModuleCategories.RENDER) {
         yAxis = "Scale" axis 0.25f..4f,
     )
 
+    /**
+     * The face the tag text is drawn with: the CrystalAura damage face
+     * (`SF Pro Rounded Bold`, `SFProRounded-Bold.otf`, baked by `FontManager.loadSfProFamily()` before
+     * `createGlyphManager()`), falling back to the client default while it is unavailable - the OTF is
+     * only registered when that bake succeeded, and a missing face must not take the tags down with it.
+     *
+     * Everything the [NametagStyle.DEFAULT] plate lays out is expressed in `fontRenderer.height` units and
+     * scaled by [net.ccbluex.liquidbounce.render.AbstractFontRenderer.scaleToVanillaFont], so the swap keeps
+     * the tag at the same on-screen line height even though the two atlases are baked at different sizes.
+     * [NametagStyle.SYSTEM] does not read this - it draws through its own imported SystemDLC atlas.
+     */
     val fontRenderer
-        get() = FontManager.FONT_RENDERER
+        get() = FontManager.fontFace(NAMETAG_FONT_NAME)?.renderer ?: FontManager.FONT_RENDERER
 
     private val nametagPool = Pool(::NametagRenderState, NametagRenderState::reset)
 
@@ -171,5 +182,12 @@ object ModuleNametags : ClientModule("Nametags", ModuleCategories.RENDER) {
         previewNametag.update(entity, scale)
         with(context) { drawNametag(previewNametag, x, y) }
     }
+
+    /**
+     * `java.awt.Font.getName()` of the face the tags are drawn in - the key `FontManager.queueFontFromStream`
+     * registers it under (`render/FontManager.kt:172-177`: `FontFace(font.name, size, file = null)`).
+     * The same cut the CrystalAura damage text uses (`ModuleCrystalAura.DAMAGE_FONT_NAME`).
+     */
+    private const val NAMETAG_FONT_NAME = "SF Pro Rounded Bold"
 
 }
