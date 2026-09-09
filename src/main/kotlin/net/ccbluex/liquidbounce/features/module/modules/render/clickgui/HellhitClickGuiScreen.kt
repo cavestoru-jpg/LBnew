@@ -176,6 +176,13 @@ class HellhitClickGuiScreen :
         const val SET_ROW_H = 12f
         const val CHIP_LIMIT = 6
 
+        /** Curve editor: plot box height, readout line height, spline samples, point cap. */
+        const val CURVE_GRAPH_H = 46f
+        const val CURVE_READ_H = 9f
+        const val CURVE_SAMPLES = 36
+        const val CURVE_MAX_POINTS = 12
+        const val CURVE_HINT = "drag pts - click adds - rmb deletes"
+
         const val FONT_TITLE = 7.5f
         const val FONT_ROW = 7f
         const val FONT_CAP = 5.8f
@@ -638,6 +645,7 @@ class HellhitClickGuiScreen :
         openDropdowns.clear()
         dropdownProgress.clear()
         colorHsv.clear()
+        curveActivePoint.clear()
         groupProgress.clear()
         hoverProgress.clear()
         openPicker.clear()
@@ -1494,8 +1502,7 @@ class HellhitClickGuiScreen :
                 }
             }
 
-            is CurveValue ->
-                y = drawBadgeRow(ctx, value.name, "${value.get().size} points", false, x, y, w) {}
+            is CurveValue -> y = drawCurveRow(ctx, value, x, y, w)
 
             is MutableListValue<*, *> -> {
                 val count = (value.get() as? Collection<*>)?.size ?: 0
@@ -2319,6 +2326,323 @@ class HellhitClickGuiScreen :
                 else -> null
             }
         }.getOrNull()
+    }
+
+    // ------------------------------------------------------------------ *
+    // Curve editor
+    // ------------------------------------------------------------------ *
+
+    /**
+     * Per-curve control point the readout is showing: the one being dragged, or the one
+     * last touched once the drag ends. A missing entry falls back to the usage hint.
+     */
+    private val curveActivePoint = IdentityHashMap<CurveValue, Int>()
+
+    /**
+     * Panel-space geometry of one curve plot: the axis-value to pixel mapping and back.
+     * Built fresh every frame from the box the editor was laid out in, so a scrolled or
+     * dragged panel needs no invalidation.
+     */
+    private class CurvePlot(value: CurveValue, boxX: Float, boxY: Float, boxW: Float, boxH: Float) {
+        val x = boxX + 3f
+        val y = boxY + 3f
+        val w = (boxW - 6f).coerceAtLeast(1f)
+        val h = (boxH - 6f).coerceAtLeast(1f)
+
+        val xMin = value.xAxis.range.start
+        val xMax = value.xAxis.range.endInclusive
+        val yMin = value.yAxis.range.start
+        val yMax = value.yAxis.range.endInclusive
+        val xSpan = (xMax - xMin).takeIf { it > 0f } ?: 1f
+        val ySpan = (yMax - yMin).takeIf { it > 0f } ?: 1f
+
+        /** Smallest X distance kept between neighbouring points - see [drawCurveGraph]. */
+        val gap get() = xSpan * 0.02f
+
+        fun px(vx: Float) = x + ((vx - xMin) / xSpan).coerceIn(0f, 1f) * w
+        fun py(vy: Float) = y + h - ((vy - yMin) / ySpan).coerceIn(0f, 1f) * h
+        fun vx(px: Float) = (xMin + (px - x) / w * xSpan).coerceIn(xMin, xMax)
+        fun vy(py: Float) = (yMin + (y + h - py) / h * ySpan).coerceIn(yMin, yMax)
+    }
+
+    /**
+     * Curve setting: the "N pts" badge toggles an inline editor open, the same way the
+     * colour swatch toggles the HSV picker. Collapsed, the row is exactly what it was.
+     */
+    @Suppress("CognitiveComplexMethod")
+    private fun drawCurveRow(
+        ctx: GuiGraphicsExtractor?, value: CurveValue,
+        x: Float, y: Float, w: Float,
+    ): Float {
+        val h = SET_ROW_H
+        val open = value in openDropdowns
+        val t = easeInOutCubic(dropdownProgress[value] ?: 0f)
+
+        if (ctx != null && rowVisible(y, h)) {
+            val cy = y + h / 2f
+            drawTextCentered(
+                ctx, WatermarkFont.TEXT,
+                clipText(WatermarkFont.TEXT, value.name, FONT_SET, w * 0.55f), x + 1f, cy, FONT_SET, Palette.desc,
+            )
+            val label = "${value.get().size} pts"
+            val lw = textWidth(WatermarkFont.TEXT, label, FONT_CTRL)
+            val bw = lw + 7f
+            val bx = x + w - bw - 1f
+            val border = watchColor("crv:${System.identityHashCode(value)}", if (open) accent else Palette.hairline)
+            ctx.drawRoundedRect(bx, cy - 4.5f, bx + bw, cy + 4.5f, R_CTRL, Palette.well, border, 1f)
+            drawTextCentered(
+                ctx, WatermarkFont.TEXT, label, bx + 3.5f, cy, FONT_CTRL,
+                if (open) Palette.white else Palette.desc,
+            )
+            addHit(x, y, x + w, y + h) { button ->
+                if (button == 0) {
+                    if (!openDropdowns.add(value)) {
+                        openDropdowns.remove(value)
+                    }
+                    commitEdit()
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+
+        var yEnd = y + h
+        if (open || t > 0.001f) {
+            yEnd = drawCurveBody(ctx, value, x, y + h, w, t)
+        }
+        return yEnd
+    }
+
+    /** The expanding editor body: the plot, then a one-line readout of the touched point. */
+    private fun drawCurveBody(
+        ctx: GuiGraphicsExtractor?, value: CurveValue,
+        x: Float, yTop: Float, w: Float, t: Float,
+    ): Float {
+        val graphTop = yTop + SET_GAP
+        val readTop = graphTop + CURVE_GRAPH_H + 1f
+        val fullH = (readTop + CURVE_READ_H) - yTop
+        val shownH = fullH * t
+
+        if (ctx == null || shownH <= 1f) {
+            return yTop + shownH
+        }
+
+        val cx0 = floor(toRealX(x).toDouble())
+        val cy0 = floor(toRealY(yTop).toDouble())
+        val clip = ScreenRectangle(
+            cx0.toInt(), cy0.toInt(),
+            (ceil(toRealX(x + w).toDouble()) - cx0).toInt(),
+            (ceil(toRealY(yTop + shownH).toDouble()) - cy0).toInt().coerceAtLeast(1),
+        )
+        ctx.scissorStack.push(clip)
+        val prevClip = clipBottomForHits
+        clipBottomForHits = minOf(clipBottomForHits, yTop + shownH)
+        try {
+            val plot = CurvePlot(value, x, graphTop, w, CURVE_GRAPH_H)
+            drawCurveGraph(ctx, value, plot, x, graphTop, w, CURVE_GRAPH_H)
+            drawCurveReadout(ctx, value, plot, x, readTop, w)
+        } finally {
+            clipBottomForHits = prevClip
+            ctx.scissorStack.pop()
+        }
+        return yTop + shownH
+    }
+
+    /**
+     * The plot: grid, the sampled spline with a tinted area under it, and one handle per
+     * control point. Left-drag moves a handle, a left click on empty plot inserts a point
+     * there and grabs it, right click on a handle removes it - never below the two points
+     * a curve needs.
+     *
+     * Handles stay sorted by X: [CurveValue.transform] hands the list straight to
+     * CurveUtil.transformNormalized, which assumes it is sorted and free of duplicate X.
+     * So a drag is clamped into the gap between its neighbours instead of swapping past
+     * them, and an insert closer than that gap is refused.
+     */
+    @Suppress("LongParameterList", "CognitiveComplexMethod")
+    private fun drawCurveGraph(
+        ctx: GuiGraphicsExtractor, value: CurveValue, plot: CurvePlot,
+        x: Float, y: Float, w: Float, h: Float,
+    ) {
+        ctx.drawRoundedRect(x, y, x + w, y + h, R_CTRL, Palette.well, Palette.hairline, 1f)
+
+        for (i in 1..3) {
+            val gy = plot.y + plot.h * i / 4f
+            ctx.drawQuad(plot.x, gy, plot.x + plot.w, gy + 0.4f, Palette.hairline, null)
+            val gx = plot.x + plot.w * i / 4f
+            ctx.drawQuad(gx, plot.y, gx + 0.4f, plot.y + plot.h, Palette.hairline, null)
+        }
+
+        val points = value.get()
+        if (points.isEmpty()) {
+            return
+        }
+
+        drawCurveSpline(ctx, value, plot)
+
+        // the plot floor takes the click that inserts a point; handles are added after it
+        // so the reverse-ordered hit scan lets them win where the two overlap
+        addHit(plot.x - 2f, plot.y - 2f, plot.x + plot.w + 2f, plot.y + plot.h + 2f) { button ->
+            if (button == 0) {
+                val index = curveAddPoint(value, plot, plot.vx(mxNow), plot.vy(myNow))
+                if (index >= 0) {
+                    curveActivePoint[value] = index
+                    pointerDrag = { vmx, vmy -> curveDragPoint(value, index, plot, vmx, vmy) }
+                }
+                true
+            } else {
+                false
+            }
+        }
+
+        val active = curveActivePoint[value] ?: -1
+        for (index in points.indices) {
+            val point = points[index]
+            val hx = plot.px(point.x)
+            val hy = plot.py(point.y)
+            val hovered = isHover(mxNow, myNow, hx - 4f, hy - 4f, hx + 4f, hy + 4f)
+            val ring = if (hovered || index == active) Palette.white else Palette.textOff
+            ctx.drawCircle(hx, hy, if (hovered) 3.2f else 2.7f) { ring.argb }
+            ctx.drawCircle(hx, hy, 1.5f) { accent.argb }
+            addHit(hx - 4f, hy - 4f, hx + 4f, hy + 4f) { button ->
+                when (button) {
+                    0 -> {
+                        curveActivePoint[value] = index
+                        pointerDrag = { vmx, vmy -> curveDragPoint(value, index, plot, vmx, vmy) }
+                        true
+                    }
+                    1 -> {
+                        curveRemovePoint(value, index)
+                        true
+                    }
+                    else -> false
+                }
+            }
+        }
+    }
+
+    /** The spline itself: a tinted area down to the plot floor plus the accent stroke. */
+    private fun drawCurveSpline(ctx: GuiGraphicsExtractor, value: CurveValue, plot: CurvePlot) {
+        val samples = CURVE_SAMPLES
+        val ys = FloatArray(samples + 1)
+        for (i in 0..samples) {
+            ys[i] = plot.py(value.transform(plot.vx(plot.x + plot.w * i / samples)))
+        }
+
+        val fillArgb = accent.with(a = 34).argb
+        val lineArgb = accent.argb
+        val floorY = plot.y + plot.h
+        ctx.drawCustomElement(bounds = ctx.getBoundsXYWH(plot.x, plot.y, plot.w, plot.h)) { pose ->
+            for (i in 0 until samples) {
+                val x0 = plot.x + plot.w * i / samples
+                val x1 = plot.x + plot.w * (i + 1) / samples
+                addVertexWith2DPose(pose, x0, ys[i]).setColor(fillArgb)
+                addVertexWith2DPose(pose, x0, floorY).setColor(fillArgb)
+                addVertexWith2DPose(pose, x1, floorY).setColor(fillArgb)
+                addVertexWith2DPose(pose, x1, ys[i + 1]).setColor(fillArgb)
+            }
+            for (i in 0 until samples) {
+                val x0 = plot.x + plot.w * i / samples
+                val x1 = plot.x + plot.w * (i + 1) / samples
+                addVertexWith2DPose(pose, x0, ys[i] - 0.6f).setColor(lineArgb)
+                addVertexWith2DPose(pose, x0, ys[i] + 0.6f).setColor(lineArgb)
+                addVertexWith2DPose(pose, x1, ys[i + 1] + 0.6f).setColor(lineArgb)
+                addVertexWith2DPose(pose, x1, ys[i + 1] - 0.6f).setColor(lineArgb)
+            }
+        }
+    }
+
+    /** Axis label + value of the hovered (else last touched) point, or the usage hint. */
+    @Suppress("LongParameterList")
+    private fun drawCurveReadout(
+        ctx: GuiGraphicsExtractor, value: CurveValue, plot: CurvePlot,
+        x: Float, y: Float, w: Float,
+    ) {
+        val cy = y + CURVE_READ_H / 2f
+        val points = value.get()
+        val hovered = points.indexOfFirst { point ->
+            val hx = plot.px(point.x)
+            val hy = plot.py(point.y)
+            isHover(mxNow, myNow, hx - 4f, hy - 4f, hx + 4f, hy + 4f)
+        }
+        val point = points.getOrNull(if (hovered >= 0) hovered else curveActivePoint[value] ?: -1)
+
+        if (point == null) {
+            drawTextCentered(
+                ctx, WatermarkFont.TEXT, clipText(WatermarkFont.TEXT, CURVE_HINT, FONT_CAP, w - 2f),
+                x + 1f, cy, FONT_CAP, Palette.dim,
+            )
+            return
+        }
+
+        drawTextCentered(
+            ctx, WatermarkFont.TEXT,
+            clipText(WatermarkFont.TEXT, "${value.xAxis.label} ${fmtFloat(point.x)}", FONT_CTRL, w * 0.5f),
+            x + 1f, cy, FONT_CTRL, Palette.desc,
+        )
+        val right = clipText(WatermarkFont.TEXT, "${value.yAxis.label} ${fmtFloat(point.y)}", FONT_CTRL, w * 0.5f)
+        val rw = textWidth(WatermarkFont.TEXT, right, FONT_CTRL)
+        drawTextCentered(ctx, WatermarkFont.TEXT, right, x + w - rw - 1f, cy, FONT_CTRL, Palette.white)
+    }
+
+    /** Moves point [index] under the cursor, kept inside the axes and between its neighbours. */
+    private fun curveDragPoint(value: CurveValue, index: Int, plot: CurvePlot, vmx: Float, vmy: Float) {
+        val points = value.get()
+        val point = points.getOrNull(index) ?: return
+        val gap = plot.gap
+        val lo = points.getOrNull(index - 1)?.let { it.x + gap } ?: plot.xMin
+        val hi = points.getOrNull(index + 1)?.let { it.x - gap } ?: plot.xMax
+        val wanted = if (lo >= hi) (lo + hi) * 0.5f else plot.vx(vmx).coerceIn(lo, hi)
+        val nx = curveQuantize(wanted, plot.xSpan).coerceIn(plot.xMin, plot.xMax)
+        val ny = curveQuantize(plot.vy(vmy), plot.ySpan).coerceIn(plot.yMin, plot.yMax)
+        if (nx != point.x || ny != point.y) {
+            point.set(nx, ny)
+            curveChanged(value)
+        }
+    }
+
+    /** Inserts a point at the clicked spot, returning its index (or -1 if it did not fit). */
+    private fun curveAddPoint(value: CurveValue, plot: CurvePlot, vx: Float, vy: Float): Int {
+        val points = value.get()
+        if (points.size >= CURVE_MAX_POINTS || points.any { abs(it.x - vx) < plot.gap }) {
+            return -1
+        }
+        val at = points.indexOfFirst { it.x > vx }.let { if (it < 0) points.size else it }
+        points.add(
+            at,
+            Vector2f(
+                curveQuantize(vx, plot.xSpan).coerceIn(plot.xMin, plot.xMax),
+                curveQuantize(vy, plot.ySpan).coerceIn(plot.yMin, plot.yMax),
+            ),
+        )
+        curveChanged(value)
+        return at
+    }
+
+    /** Drops point [index]; a curve never falls below the two points the spline needs. */
+    private fun curveRemovePoint(value: CurveValue, index: Int) {
+        val points = value.get()
+        if (points.size <= 2 || index !in points.indices) {
+            return
+        }
+        points.removeAt(index)
+        curveActivePoint.remove(value)
+        curveChanged(value)
+    }
+
+    /** Drag steps land on a tenth of a unit on wide axes, a hundredth on narrow ones. */
+    private fun curveQuantize(v: Float, span: Float): Float =
+        if (span >= 10f) (v * 10f).roundToInt() / 10f else (v * 100f).roundToInt() / 100f
+
+    /**
+     * Fires the listeners for an IN-PLACE edit of the point list. [Value.set] short-circuits
+     * when the new value equals the old one, and the list just mutated IS the old one - so
+     * the apply-consumer overload (which skips that check and leaves the backing field alone)
+     * is what publishes the change, exactly as ListValue.deserializeFrom does.
+     */
+    private fun curveChanged(value: CurveValue) {
+        value.set(value.get()) { }
     }
 
     /**
