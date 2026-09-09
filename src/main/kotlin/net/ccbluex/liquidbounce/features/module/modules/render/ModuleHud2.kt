@@ -4467,9 +4467,14 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
             val plateTop = cellSize + COUNT_GAP
             val plateBottom = plateTop + plateHeight
 
+            // The element reserves room for every ENABLED cell and centres the ones that currently
+            // have a count inside it. That footprint only moves when a setting is toggled, so the
+            // row grows and shrinks around its own middle as items are used up and picked back up,
+            // instead of dragging one edge across the screen. The plate row is reserved the same
+            // way, so the icons hold their line as counters appear and empty out.
+            val enabledCount = TRACKED.count { it.enabled() }
+            val footprintWidth = enabledCount * cellSize + (enabledCount - 1) * CELL_GAP
             val width = visible.size * cellSize + (visible.size - 1) * CELL_GAP
-            // The plate row is reserved whether or not a cell currently has a count, so the icons
-            // keep their place instead of jumping when a counter appears or empties out.
             val height = plateBottom
 
             // Dragging with the mouse while a screen is open
@@ -4478,13 +4483,21 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
             if (dragging == DragTarget.COUNTERS && editMode()) {
                 val newX = mouseGuiX() - grabDX
                 val newY = mouseGuiY() - grabDY
-                offsetX = (if (corner.isRight) screenWidth - newX - width * scale else newX).coerceIn(0f, 1000f)
+                offsetX = (if (corner.isRight) {
+                    screenWidth - newX - footprintWidth * scale
+                } else {
+                    newX
+                }).coerceIn(0f, 1000f)
                 offsetY = (if (corner.isBottom) screenHeight - newY - height * scale else newY).coerceIn(0f, 1000f)
             }
 
-            val x = if (corner.isRight) screenWidth - offsetX - width * scale else offsetX
+            val footprintX = if (corner.isRight) screenWidth - offsetX - footprintWidth * scale else offsetX
             val y = if (corner.isBottom) screenHeight - offsetY - height * scale else offsetY
-            bounds.set(x, y, width * scale, height * scale)
+            bounds.set(footprintX, y, footprintWidth * scale, height * scale)
+
+            // Content origin: centred in the footprint. In edit mode every enabled cell shows, so
+            // the two coincide and the drag handle sits exactly on what is drawn.
+            val x = footprintX + (footprintWidth - width) * scale * 0.5f
 
             ctx.pose().pushMatrix()
             ctx.pose().translate(x, y)
