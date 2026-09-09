@@ -63,6 +63,7 @@ import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.entity.player.Player
 import net.minecraft.world.item.Item
 import net.minecraft.world.item.ItemStack
+import net.minecraft.world.item.Items
 import java.awt.image.BufferedImage
 import org.joml.Matrix3x2f
 import java.time.LocalTime
@@ -4398,14 +4399,27 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
 
         val bounds = PanelBounds()
 
+        private val showTotems by boolean("Totems", true)
+        private val showEnchantedApples by boolean("EnchantedApples", true)
+        private val showGoldenApples by boolean("GoldenApples", true)
+        private val showPearls by boolean("Pearls", true)
+        private val showArrows by boolean("Arrows", true)
+        private val showCrystals by boolean("Crystals", true)
+        private val showAnchors by boolean("Anchors", true)
+        private val showExperience by boolean("ExperienceBottles", true)
+
+        /** One tracked item: what to count, and the setting that shows or hides its cell. */
+        private class Counter(val item: Item, val enabled: () -> Boolean)
+
         private val TRACKED = listOf(
-            net.minecraft.world.item.Items.TOTEM_OF_UNDYING,
-            net.minecraft.world.item.Items.ENCHANTED_GOLDEN_APPLE,
-            net.minecraft.world.item.Items.GOLDEN_APPLE,
-            net.minecraft.world.item.Items.ENDER_PEARL,
-            net.minecraft.world.item.Items.ARROW,
-            net.minecraft.world.item.Items.END_CRYSTAL,
-            net.minecraft.world.item.Items.RESPAWN_ANCHOR,
+            Counter(Items.TOTEM_OF_UNDYING) { showTotems },
+            Counter(Items.ENCHANTED_GOLDEN_APPLE) { showEnchantedApples },
+            Counter(Items.GOLDEN_APPLE) { showGoldenApples },
+            Counter(Items.ENDER_PEARL) { showPearls },
+            Counter(Items.ARROW) { showArrows },
+            Counter(Items.END_CRYSTAL) { showCrystals },
+            Counter(Items.RESPAWN_ANCHOR) { showAnchors },
+            Counter(Items.EXPERIENCE_BOTTLE) { showExperience },
         )
 
         @Suppress("unused", "detekt:LongMethod")
@@ -4424,15 +4438,16 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
                 if (stack.isEmpty) {
                     continue
                 }
-                val index = TRACKED.indexOf(stack.item)
+                val index = TRACKED.indexOfFirst { it.item === stack.item }
                 if (index >= 0) {
                     counts[index] += stack.count
                 }
             }
 
-            // Visible entries; while a screen is open all cells show, so the panel is draggable
+            // Visible entries: a cell needs its own setting on, and then either a count or an open
+            // screen — while one is open every enabled cell shows, so the panel stays draggable
             val editing = editMode()
-            val visible = TRACKED.indices.filter { editing || counts[it] > 0 }
+            val visible = TRACKED.indices.filter { TRACKED[it].enabled() && (editing || counts[it] > 0) }
             if (visible.isEmpty()) {
                 return@handler
             }
@@ -4519,7 +4534,7 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
                 ctx.pose().pushMatrix()
                 ctx.pose().translate(gx, gy)
                 ctx.pose().scale(iconGuiScale, iconGuiScale)
-                ctx.item(TRACKED[trackedIndex].defaultInstance, 0, 0)
+                ctx.item(TRACKED[trackedIndex].item.defaultInstance, 0, 0)
                 ctx.pose().popMatrix()
             }
 
