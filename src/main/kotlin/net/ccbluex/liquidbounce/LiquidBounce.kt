@@ -87,6 +87,7 @@ import net.ccbluex.liquidbounce.utils.entity.RenderedEntities
 import net.ccbluex.liquidbounce.utils.input.InputTracker
 import net.ccbluex.liquidbounce.utils.inventory.EnderChestInventoryTracker
 import net.ccbluex.liquidbounce.utils.inventory.InventoryManager
+import net.ccbluex.liquidbounce.utils.inventory.OffhandSyncTracker
 import net.ccbluex.liquidbounce.utils.kotlin.EventPriorityConvention.FIRST_PRIORITY
 import net.ccbluex.liquidbounce.utils.kotlin.Minecraft
 import net.minecraft.resources.Identifier
@@ -278,6 +279,7 @@ object LiquidBounce : EventListener {
         PvpIntelTracker
         FriendManager
         InventoryManager
+        OffhandSyncTracker
         EnderChestInventoryTracker
         ActiveServerList
         ConfigSystem.root(ClientAccountManager)

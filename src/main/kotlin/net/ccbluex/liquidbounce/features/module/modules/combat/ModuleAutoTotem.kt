@@ -18,17 +18,21 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.combat
 
+import net.ccbluex.liquidbounce.additions.realSelectedSlot
+import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
 import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.events.ScheduleInventoryActionEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
+import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug.debugParameter
 import net.ccbluex.liquidbounce.utils.client.Chronometer
 import net.ccbluex.liquidbounce.utils.client.SilentHotbar
 import net.ccbluex.liquidbounce.utils.inventory.ArmorItemSlot
 import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
 import net.ccbluex.liquidbounce.utils.inventory.InventoryAction
 import net.ccbluex.liquidbounce.utils.inventory.ItemSlot
+import net.ccbluex.liquidbounce.utils.inventory.OffhandSyncTracker
 import net.ccbluex.liquidbounce.utils.inventory.PlayerInventoryConstraints
 import net.ccbluex.liquidbounce.utils.inventory.Slots
 import net.ccbluex.liquidbounce.utils.item.getEnchantmentCount
@@ -67,7 +71,21 @@ import kotlin.math.min
  * - Swap back (`check5`/`update11`): when danger is gone and health is above the threshold (or
  *   the firework rule kicks in), the displaced item is restored — the previous hotbar slot is
  *   re-selected, or the same SWAP click is repeated to return the item.
- * - Pacing: at least 400 ms between operations (`update14`).
+ * - Pacing: at least 400 ms between operations (`update14`), which fresh server truth about the
+ *   offhand is allowed to outrank (see below).
+ *
+ * ANTI-GHOST (`AntiGhost`, NOT in the original — an addition of this fork). An offhand swap is a
+ * container click, and a container click is predicted locally before it is sent, so the client can
+ * render a totem the server does not have and will not pop. [OffhandSyncTracker] carries the
+ * vanilla mechanics; this module reacts to it in three places:
+ * - the offhand stops counting as a held totem while the tracker reports a suspected silent drop
+ *   ([offhandGhosted]), which is the only case where re-clicking is the cure;
+ * - a correction/full resync for the player's menu bypasses the 400 ms pacing, so the repair swap
+ *   is not sitting out eight ticks after the truth arrives;
+ * - `Rescue` silently selects a hotbar totem while the offhand is unconfirmed and health is at the
+ *   threshold. A held-slot announce cannot desync, and MAIN_HAND is checked first for death
+ *   protection, so this is the one totem path a ghost cannot eat ([armRescue] cites both). `Park`
+ *   keeps a spare totem in a hotbar slot so the rescue always has one to select.
  *
  * OVERLAP: this fork also ships the upstream Offhand module (ModuleOffhand, Player category,
  * `player/offhand/ModuleOffhand.kt` — note its alias "AutoTotem"!), whose Totem mode manages
@@ -165,6 +183,33 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
     /** «HP c элитрой» — health threshold with an elytra (10.0, 0..20, step 0.5). */
     private val elytraHealth by float("ElytraHealth", 10f, 0f..20f, "HP")
 
+    /**
+     * «Анти-гост» — the ghost-totem guard. See [OffhandSyncTracker] for the vanilla mechanics; the
+     * short version is that a container click is predicted locally and a server that ignores it
+     * answers nothing, so a totem can be rendered in the offhand that will never pop.
+     *
+     * Not part of the SystemDLC original — an addition of this fork.
+     */
+    private object AntiGhost : ToggleableValueGroup(ModuleAutoTotem, "AntiGhost", true) {
+
+        /** Silently hold a hotbar totem server-side while the offhand cannot be trusted. */
+        val rescue by boolean("Rescue", true)
+
+        /** How long one rescue selection is enforced before it is re-evaluated. */
+        val rescueTicks by int("RescueTicks", 3, 1..20, "ticks")
+
+        /** Keep a spare totem in [parkSlot] so the rescue always has one to select. */
+        val park by boolean("Park", true)
+
+        /** Hotbar slot (1..9) the spare totem is parked in. */
+        val parkSlot by int("ParkSlot", 9, 1..9)
+
+    }
+
+    init {
+        tree(AntiGhost)
+    }
+
     private enum class Hand(override val tag: String) : Tagged {
         /** «Левая» — the offhand (rendered on the left with default settings). */
         LEFT("Left"),
@@ -204,6 +249,7 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
         swapBackHotbar = -1
         restoreHotbarSlot = -1
         pace.reset(0)
+        releaseRescue()
     }
 
     /**
@@ -219,11 +265,20 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
 
         unenchantedTotems = countUnenchantedTotems()
 
-        if (!pace.hasAtLeastElapsed(ACTION_DELAY_MS)) {
+        // The rescue runs ahead of the pacing gate on purpose: a held-slot announce is not a
+        // container click, spends no click budget and cannot be desynced away.
+        armRescue()
+
+        debugParameter("Totem Rescue") { SilentHotbar.isSlotModifiedBy(this) }
+        debugParameter("Totem Offhand Ghosted") { offhandGhosted() }
+
+        // Fresh server truth about the offhand outranks our own pacing: the correction that just
+        // landed may be exactly the ghost we were waiting for.
+        if (!OffhandSyncTracker.hadRecentServerTruth && !pace.hasAtLeastElapsed(ACTION_DELAY_MS)) {
             return@handler
         }
 
-        if (shouldEquip() && !holdingValidTotem()) {
+        if (shouldEquip() && !holdingValidTotem(ignoreRescue = true)) {
             val slot = findTotemSlot()
             if (slot != null) {
                 equip(event, slot)
@@ -233,7 +288,10 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
 
         if (swapBack && shouldSwapBack()) {
             performSwapBack(event)
+            return@handler
         }
+
+        parkSpareTotem(event)
     }
 
     // ------------------------------------------------------------------------------------------
@@ -369,33 +427,77 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
         }
     }
 
-    /** `check3` — either hand already holds a satisfying totem. */
-    private fun holdingValidTotem(): Boolean =
-        player.mainHandItem.isHeldTotemSatisfying() || player.offhandItem.isHeldTotemSatisfying()
+    /**
+     * `check3` — a totem the server would actually pop is held right now.
+     *
+     * Two deviations from the original, both about the ghost problem:
+     * - the offhand does not count while [offhandGhosted] — trusting the client there is exactly
+     *   the failure this guard exists for;
+     * - with [ignoreRescue] the module looks past its own [armRescue] selection.
+     *   `player.mainHandItem` follows `SilentHotbar.serversideSlot` (`MixinInventory.java:43-52`
+     *   redirects the `Inventory.selected` read inside `getSelectedItem`), so a rescue in progress
+     *   would otherwise talk the module out of ever repairing the offhand.
+     */
+    private fun holdingValidTotem(ignoreRescue: Boolean = false): Boolean {
+        val mainHand = if (ignoreRescue && SilentHotbar.isSlotModifiedBy(this)) {
+            HotbarItemSlot.mainHandSlots.getOrNull(player.inventory.realSelectedSlot)?.itemStack
+                ?: ItemStack.EMPTY
+        } else {
+            player.mainHandItem
+        }
+
+        if (mainHand.isHeldTotemSatisfying()) {
+            return true
+        }
+
+        if (offhandGhosted()) {
+            return false
+        }
+
+        return player.offhandItem.isHeldTotemSatisfying()
+    }
 
     /** `update12` — count of unenchanted totem stacks in slots 0..35. */
     private fun countUnenchantedTotems(): Int =
         searchOrder.count { it.itemStack.`is`(Items.TOTEM_OF_UNDYING) && it.itemStack.getEnchantmentCount() == 0 }
 
     /** SphereItems.getIntByBoolean2 — first plain totem, optionally unenchanted only. */
-    private fun findPlainTotemSlot(unenchantedOnly: Boolean): ItemSlot? =
-        searchOrder.findSlot { it.isPlainTotem() && (!unenchantedOnly || it.getEnchantmentCount() == 0) }
+    private fun findPlainTotemSlot(unenchantedOnly: Boolean, exclude: ItemSlot?): ItemSlot? =
+        searchOrder.find { slot ->
+            slot !== exclude && slot.itemStack.isPlainTotem() &&
+                (!unenchantedOnly || slot.itemStack.getEnchantmentCount() == 0)
+        }
 
     /**
      * `getInt2` + `getInt` — plain totems first (unenchanted before enchanted when the priority
      * is on, SphereItems.getIntByBoolean); a plain totem on cooldown re-routes to the
      * sacrificial-talisman search, which itself skips cooldown-blocked stacks.
      */
-    private fun findTotemSlot(): ItemSlot? {
-        var plain = findPlainTotemSlot(preferUnenchanted)
+    private fun findTotemSlot(exclude: ItemSlot?): ItemSlot? {
+        var plain = findPlainTotemSlot(preferUnenchanted, exclude)
         if (plain == null && preferUnenchanted) {
-            plain = findPlainTotemSlot(false)
+            plain = findPlainTotemSlot(false, exclude)
         }
         if (plain != null && !plain.itemStack.cooldownBlocked()) {
             return plain
         }
 
-        return searchOrder.findSlot { it.isSacrificialTotem() && !it.cooldownBlocked() }
+        return searchOrder.find { slot ->
+            slot !== exclude && slot.itemStack.isSacrificialTotem() && !slot.itemStack.cooldownBlocked()
+        }
+    }
+
+    /**
+     * The same search with the [AntiGhost] reserve held back: the parked totem is the last one this
+     * hands out, because it is what [armRescue] selects when the offhand cannot be trusted.
+     */
+    private fun findTotemSlot(): ItemSlot? {
+        val parked = parkedSlot()
+        if (parked != null) {
+            findTotemSlot(exclude = parked)?.let { return it }
+        }
+
+        return findTotemSlot(exclude = null)
     }
 
     // ------------------------------------------------------------------------------------------
@@ -482,6 +584,113 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
         )
         swapBackSlot = null
         swapBackHotbar = -1
+        pace.reset()
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // AntiGhost (mechanics and citations: OffhandSyncTracker)
+    // ------------------------------------------------------------------------------------------
+
+    /**
+     * The desync-proof totem.
+     *
+     * `handleSetCarriedItem` applies a hotbar selection unconditionally
+     * (`ServerGamePacketListenerImpl.java:1445-1452`): no container id, no state id, no local
+     * prediction, so it cannot ghost. And `checkTotemDeathProtection` walks
+     * `InteractionHand.values()`, which puts MAIN_HAND before OFF_HAND
+     * (`LivingEntity.java:1371-1379`). So while the offhand cannot be trusted, silently holding a
+     * hotbar totem server-side is a totem that WILL pop.
+     *
+     * The cost is deliberate and named: for [AntiGhost.rescueTicks] ticks the server sees the totem
+     * as our main-hand item, so an attack landed in that window carries the totem's damage instead
+     * of the weapon's, and modules that read `SilentHotbar.serversideSlot` (CrystalAura, AutoAnchor)
+     * see no usable item and stand down. That is why [rescueWarranted] is health-based rather than
+     * danger-based: [dangerNearby] is true almost permanently in crystal PvP, and arming on it would
+     * hold the hotbar selection hostage for the whole fight.
+     */
+    private fun armRescue() {
+        val slot = rescueSlot()
+        if (slot == null) {
+            releaseRescue()
+            return
+        }
+
+        SilentHotbar.selectSlotSilently(this, slot, AntiGhost.rescueTicks)
+        // Announce it now rather than waiting for MultiPlayerGameMode.tick's own call
+        // (`MultiPlayerGameMode.java:298` -> `:311-317`, redirected to the silent slot by
+        // `MixinMultiPlayerGameMode.hookCustomSelectedSlot`).
+        interaction.ensureHasSentCarriedItem()
+    }
+
+    /** Hands the hotbar selection back; a no-op while somebody else owns it. */
+    private fun releaseRescue() = SilentHotbar.resetSlot(this)
+
+    /** The hotbar totem the rescue selects: the parked reserve first, then any other. */
+    private fun rescueSlot(): HotbarItemSlot? {
+        if (!AntiGhost.enabled || !AntiGhost.rescue || hand != Hand.LEFT) {
+            return null
+        }
+
+        if (!OffhandSyncTracker.isUnconfirmed || !rescueWarranted()) {
+            return null
+        }
+
+        parkedSlot()?.takeIf { it.itemStack.isHeldTotemSatisfying() }?.let { return it }
+        return HotbarItemSlot.mainHandSlots.find { it.itemStack.isHeldTotemSatisfying() }
+    }
+
+    /** The narrow window the rescue is for — see [armRescue] for why it is not [dangerNearby]. */
+    private fun rescueWarranted(): Boolean = offhandGhosted() || healthBelowThreshold()
+
+    /**
+     * The client's offhand is known to be a lie: the click hit one of the three silent-drop
+     * branches of `handleContainerClick`, nothing will correct it, and a fresh click is the cure.
+     */
+    private fun offhandGhosted(): Boolean =
+        AntiGhost.enabled && hand == Hand.LEFT && OffhandSyncTracker.isSuspectedDrop
+
+    /**
+     * The hotbar slot the spare totem lives in, or `null` when parking is off. [findTotemSlot]
+     * holds it back so a single offhand swap cannot eat the reserve the rescue depends on.
+     */
+    private fun parkedSlot(): HotbarItemSlot? =
+        if (AntiGhost.enabled && AntiGhost.park && hand == Hand.LEFT) {
+            HotbarItemSlot.mainHandSlots.getOrNull(AntiGhost.parkSlot - 1)
+        } else {
+            null
+        }
+
+    /**
+     * Keeps one totem in [AntiGhost.parkSlot] so [rescueSlot] always has something to select.
+     * Deliberately conservative: it only ever fills a slot that is EMPTY (it never displaces what
+     * the user put there), it stands down as soon as any hotbar slot already holds a usable totem,
+     * it only pulls from the main inventory, and it runs only while nothing else is going on — so
+     * the reserve is built in calm and verified long before it is needed.
+     */
+    private fun parkSpareTotem(event: ScheduleInventoryActionEvent) {
+        val target = parkedSlot() ?: return
+        if (!target.itemStack.isEmpty || swapBackSlot != null || restoreHotbarSlot != -1) {
+            return
+        }
+
+        if (OffhandSyncTracker.isUnconfirmed || dangerNearby() || healthBelowThreshold()) {
+            return
+        }
+
+        // A usable totem already sits in the hotbar; the rescue can take that one, no click needed.
+        if (HotbarItemSlot.mainHandSlots.any { it.itemStack.isHeldTotemSatisfying() }) {
+            return
+        }
+
+        val source = Slots.Inventory.find { slot ->
+            val stack = slot.itemStack
+            (stack.isPlainTotem() || stack.isSacrificialTotem()) && !stack.cooldownBlocked()
+        } ?: return
+
+        event.schedule(
+            inventoryConstraints,
+            InventoryAction.Click.performSwap(from = source, to = target)
+        )
         pace.reset()
     }
 
