@@ -18,12 +18,14 @@
  */
 package net.ccbluex.liquidbounce.interfaces;
 
-import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.trigger.CrystalAuraTriggerer;
-
 /**
  * Addition to {@link net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket}
  *
- * Exclusively for {@link CrystalAuraTriggerer}.
+ * Upstream carried this for {@code CrystalAuraTriggerer}, which this fork's rewritten CrystalAura
+ * does not have — nothing outside {@code MixinClientboundRemoveEntitiesPacket} reads the flag any
+ * more. The doc link to that class is what broke the build: it imported a package this fork
+ * deleted, and only a clean compile noticed, because a warm {@code build/} left :compileJava
+ * UP-TO-DATE.
  */
 public interface ClientboundRemoveEntitiesPacketAddition {
 
