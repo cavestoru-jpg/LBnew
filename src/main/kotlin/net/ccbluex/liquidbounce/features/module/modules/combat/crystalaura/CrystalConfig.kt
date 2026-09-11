@@ -529,6 +529,28 @@ class RenderSettings : ValueGroup("Render") {
     /** Target damage and self damage of the planned placement, drawn over its block. */
     val damageText by boolean("DamageText", true)
 
+    /**
+     * Let VANILLA play its own explosion effect for crystal-sized blasts - the flash, the boom and the block
+     * debris. On by default, because turning it off hides something the server actually told the client.
+     *
+     * This is the one setting here that suppresses vanilla rather than adding to it. At the rate this module
+     * detonates, `ClientPacketListener.handleExplosion`
+     * (`net/minecraft/client/multiplayer/ClientPacketListener.java:1362-1380`) fires several times a second, and
+     * each one costs a full-screen `explosion_emitter` particle, a 4.0-volume sound and a debris burst through
+     * `ClientLevel.trackExplosionEffects` - together they white out the screen and drown every other cue in a
+     * fight.
+     *
+     * Only those three are dropped. `packet.playerKnockback()` is applied exactly as vanilla does: it is
+     * gameplay, not decoration, and dropping it would desync the player from the server.
+     *
+     * Scoped by RADIUS, not by ownership. `ClientboundExplodePacket` carries `radius` and an end crystal is
+     * always `ExplosionMath.POWER` (6.0), so a TNT blast at 4.0 and a respawn anchor at 5.0 keep their effects
+     * and only crystal-sized ones go quiet. The packet says nothing about what exploded or who did it, so
+     * another player's crystal is hidden too - which is the useful reading anyway, since their crystals blind
+     * you exactly as much as ours do.
+     */
+    val explosionEffect by boolean("ExplosionEffect", true)
+
         /** Ring colour when one crystal barely scratches the target. */
     val ringCold by color("RingCold", Color4b(80, 170, 255, 170))
 

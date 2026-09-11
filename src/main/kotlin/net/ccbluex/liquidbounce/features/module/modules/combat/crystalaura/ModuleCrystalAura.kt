@@ -79,6 +79,7 @@ import net.minecraft.world.entity.boss.enderdragon.EndCrystal
 import net.minecraft.world.item.Items
 import java.lang.ref.WeakReference
 import java.util.Locale
+import kotlin.math.abs
 
 /**
  * CrystalAura - places end crystals next to a target and attacks them, driven by an exact client-side replica
@@ -258,6 +259,40 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
     @Volatile
     var lastActionMs: Long = 0L
         private set
+
+    /**
+     * Whether this module is WORKING right now - not merely enabled, and not merely aiming.
+     *
+     * This is the signal the aura chain runs on (KillAura < AutoAnchor < CrystalAura). [isRotating] is the wrong
+     * one for it and was tried first: `requestRotation` holds the aim whenever `breakBest != null`, i.e. whenever
+     * any crystal worth breaking sits in range, which in a crystal fight is nearly always - so the modules below
+     * stood down for a module that was merely SWITCHED ON. The user's rule is the other one: while an aura works,
+     * the ones below wait; while it only stands there, they run.
+     *
+     * Two terms, both meaning "a cycle is in progress":
+     * - a packet went out less than [ACTING_MS] ago. The aura acts every tick or two while it has work, so the
+     *   window bridges the gaps inside one burst and expires a few ticks after the burst ends.
+     * - a placement of ours is still in flight ([CrystalLedger.pendingPlacement]) - the crystal has been placed
+     *   and not yet resolved, so the cycle is mid-air even on a tick that sends nothing.
+     */
+    val isActing: Boolean
+        get() = running &&
+            (System.currentTimeMillis() - lastActionMs < ACTING_MS || ledger.pendingPlacement() != null)
+
+    /**
+     * Whether vanilla's own explosion effect for a blast of [radius] should be dropped - the flash, the boom and
+     * the block debris of `ClientPacketListener.handleExplosion`, and nothing else
+     * (`RenderSettings.explosionEffect`, where the whole rationale lives).
+     *
+     * Read from `MixinClientPacketListener` on the packet thread's dispatch to the main thread, so it stays a
+     * pure function of two immutable reads and touches no module state.
+     *
+     * The radius test is what keeps the setting honest about its name: an end crystal always explodes at
+     * [ExplosionMath.POWER], so a TNT blast (4.0) or a respawn anchor (5.0) is never touched by a crystal aura's
+     * setting. Compared with a tolerance because the value is a float that has been through the wire.
+     */
+    fun hidesExplosionEffect(radius: Float): Boolean =
+        running && !render.explosionEffect && abs(radius - ExplosionMath.POWER) < EXPLOSION_RADIUS_EPSILON
 
     private var plan: TickPlan? = null
 
@@ -1086,4 +1121,10 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
      * `FontFace(font.name, size, file = null)`). Baked by `FontManager.loadSfProFamily()`.
      */
     private const val DAMAGE_FONT_NAME = "SF Pro Rounded Bold"
+
+    /** How long after a sent action the module still counts as working; see [isActing]. Five ticks. */
+    private const val ACTING_MS = 250L
+
+    /** A wire float never lands exactly on 6.0f; this is far tighter than the gap to the next power. */
+    private const val EXPLOSION_RADIUS_EPSILON = 1.0E-3f
 }

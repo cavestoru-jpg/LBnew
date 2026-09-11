@@ -19,11 +19,14 @@
 package net.ccbluex.liquidbounce.injection.mixins.minecraft.network;
 
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
+import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
 import com.llamalad7.mixinextras.sugar.Cancellable;
 import com.llamalad7.mixinextras.sugar.Local;
+import java.util.Optional;
 import net.ccbluex.liquidbounce.common.ChunkUpdateFlag;
 import net.ccbluex.liquidbounce.event.EventManager;
 import net.ccbluex.liquidbounce.event.events.*;
+import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.ModuleCrystalAura;
 import net.ccbluex.liquidbounce.features.module.modules.exploit.disabler.disablers.DisablerSpigotSpam;
 import net.ccbluex.liquidbounce.features.module.modules.misc.betterchat.ModuleBetterChat;
 import net.ccbluex.liquidbounce.features.module.modules.player.Limit;
@@ -35,15 +38,21 @@ import net.ccbluex.liquidbounce.utils.kotlin.Priority;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.LevelLoadingScreen;
 import net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl;
+import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.CommonListenerCookie;
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.core.particles.ParticleOptions;
 import net.minecraft.network.Connection;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.PacketUtils;
 import net.minecraft.network.protocol.game.*;
+import net.minecraft.sounds.SoundEvent;
+import net.minecraft.sounds.SoundSource;
 import net.minecraft.util.Mth;
+import net.minecraft.util.random.WeightedList;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.core.particles.ExplosionParticleInfo;
 import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.Nullable;
 import org.spongepowered.asm.mixin.Mixin;
@@ -54,8 +63,6 @@ import org.spongepowered.asm.mixin.injection.ModifyArgs;
 import org.spongepowered.asm.mixin.injection.ModifyVariable;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.invoke.arg.Args;
-
-import java.util.Optional;
 
 @Mixin(ClientPacketListener.class)
 public abstract class MixinClientPacketListener extends ClientCommonPacketListenerImpl {
@@ -134,6 +141,42 @@ public abstract class MixinClientPacketListener extends ClientCommonPacketListen
             this.minecraft.gui.resetTitleTimes();
         }
         ci.cancel();
+    }
+
+    /**
+     * CrystalAura's {@code Render.ExplosionEffect}: drop vanilla's own explosion FLASH, BOOM and DEBRIS for a
+     * crystal-sized blast, and nothing else.
+     * <p>
+     * {@code handleExplosion} does four things (ClientPacketListener.java:1362-1380): a 4.0-volume local sound,
+     * an {@code explosion_emitter} particle, a debris burst through {@code ClientLevel.trackExplosionEffects},
+     * and the player knockback. The first three are decoration and are wrapped away here; the knockback is
+     * gameplay and is deliberately left alone — dropping it would desync the player from the server, and the
+     * hook below already owns that value for AntiExploit.
+     * <p>
+     * Three separate conditions rather than one cancelling {@code @Inject} at HEAD, for exactly that reason: a
+     * HEAD cancel would take the knockback with it.
+     */
+    @WrapWithCondition(method = "handleExplosion", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/client/multiplayer/ClientLevel;playLocalSound(DDDLnet/minecraft/sounds/SoundEvent;Lnet/minecraft/sounds/SoundSource;FFZ)V"))
+    private boolean onExplosionSound(ClientLevel level, double x, double y, double z, SoundEvent sound,
+                                     SoundSource source, float volume, float pitch, boolean distanceDelay,
+                                     @Local(argsOnly = true) ClientboundExplodePacket packet) {
+        return !ModuleCrystalAura.INSTANCE.hidesExplosionEffect(packet.radius());
+    }
+
+    @WrapWithCondition(method = "handleExplosion", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/client/multiplayer/ClientLevel;addParticle(Lnet/minecraft/core/particles/ParticleOptions;DDDDDD)V"))
+    private boolean onExplosionParticle(ClientLevel level, ParticleOptions particle, double x, double y, double z,
+                                        double xd, double yd, double zd,
+                                        @Local(argsOnly = true) ClientboundExplodePacket packet) {
+        return !ModuleCrystalAura.INSTANCE.hidesExplosionEffect(packet.radius());
+    }
+
+    @WrapWithCondition(method = "handleExplosion", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/client/multiplayer/ClientLevel;trackExplosionEffects(Lnet/minecraft/world/phys/Vec3;FILnet/minecraft/util/random/WeightedList;)V"))
+    private boolean onExplosionDebris(ClientLevel level, Vec3 center, float radius, int blockCount,
+                                      WeightedList<ExplosionParticleInfo> blockParticles) {
+        return !ModuleCrystalAura.INSTANCE.hidesExplosionEffect(radius);
     }
 
     @SuppressWarnings("OptionalUsedAsFieldOrParameterType")
