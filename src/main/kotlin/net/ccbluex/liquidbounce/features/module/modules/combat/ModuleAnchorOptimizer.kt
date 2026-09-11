@@ -41,6 +41,7 @@ import net.ccbluex.liquidbounce.utils.combat.autoanchor.AnchorAimSearch
 import net.ccbluex.liquidbounce.utils.combat.autoanchor.RotationConvergenceTracker
 import net.ccbluex.liquidbounce.utils.client.SilentHotbar
 import net.ccbluex.liquidbounce.utils.client.chat
+import net.ccbluex.liquidbounce.utils.inventory.HandSwapGate
 import net.ccbluex.liquidbounce.utils.inventory.Slots
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.ccbluex.liquidbounce.utils.world.respawnAnchorWorks
@@ -665,6 +666,14 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
 
     private fun runAction(anchor: BlockPos) {
         if (!canRun() || activeAnchor != anchor) {
+            return
+        }
+
+        // A hand swap stands the whole step down for its window ([HandSwapGate]). Read HERE, at the head, and not
+        // down at the click: `swapTo` runs first, and a tick that swaps and then withholds the interaction is the
+        // stray held-item change this module goes out of its way never to send.
+        if (HandSwapGate.holdsUses) {
+            debug { "hand swap in flight" }
             return
         }
 

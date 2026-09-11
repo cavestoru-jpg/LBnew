@@ -60,6 +60,7 @@ import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug.debug
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug.debugParameter
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.renderEnvironmentForWorld
+import net.ccbluex.liquidbounce.utils.inventory.HandSwapGate
 import net.minecraft.world.InteractionHand
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
@@ -287,11 +288,18 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
         // ElytraTarget flies the player itself, so dropping sprint underneath it would fight it for
         // control — gated on isControlling, not running, because ElytraTarget counts as running the
         // moment it is enabled, including on foot.
-        val canAttack = if (ModuleElytraTarget.isControlling) {
+        val sprintAllowsAttack = if (ModuleElytraTarget.isControlling) {
             true
         } else {
             KillAuraSprint.update(canAttack = true)
         }
+
+        // A hand swap stands the aura's click down for its window ([HandSwapGate]): rotation, target and sprint
+        // keep running, only the attack waits. Read HERE and not at the packet - the blanket `AttackEntityEvent`
+        // veto would still let the clicker spend its click, the hit delay reset and `hasBlockedSinceAttack` on a
+        // swing that never left. Applied AFTER the sprint update so its state machine keeps seeing the input it
+        // has always been given from here.
+        val canAttack = sprintAllowsAttack && !HandSwapGate.holdsAttacks
 
         attackTarget(crosshairTarget, rotation, canAttack)
     }

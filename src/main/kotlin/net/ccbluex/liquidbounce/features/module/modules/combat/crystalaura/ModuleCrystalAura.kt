@@ -876,7 +876,9 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
 
         // Vanilla emits all attacks, then all uses, then `continueAttack` (`Minecraft.java:2041-2073`), and we are
         // behind all of them. So an attack may not follow a foreign use or dig, and a use may not follow a dig.
-        val allowAttack = !foreignUseSeen && !foreignDigSeen
+        // A hand swap stands the whole cycle down, the break included ([HandSwapGate]): the crystal we are about to
+        // hit is only worth a click while the hand that follows it up is the one the server has.
+        val allowAttack = !foreignUseSeen && !foreignDigSeen && !HandSwapGate.holdsAttacks
         // A block interaction must not follow an entity interaction inside one tick window either - that is
         // MultiActionsF (`MultiActionsF.java:21, 43-74`) and PacketOrderJ (`PacketOrderJ.java:12, 24`), and the
         // window is closed by our own move packet, which goes out AFTER the clicks. So a foreign attack this tick
@@ -928,7 +930,7 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
      */
     private fun executeMine(mine: MinePlan) {
         val view = lastView ?: return
-        val allowDig = !foreignUseSeen && !foreignDigSeen && !foreignEntitySeen
+        val allowDig = !foreignUseSeen && !foreignDigSeen && !foreignEntitySeen && !HandSwapGate.holdsDigs
         ownSend = true
         val report = try {
             miner.execute(mine, view, rayIgnore, allowDig, foreignDigSeen)

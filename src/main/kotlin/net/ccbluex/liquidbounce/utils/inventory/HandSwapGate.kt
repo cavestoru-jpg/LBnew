@@ -38,8 +38,13 @@ import net.minecraft.world.inventory.ContainerInput
 import net.minecraft.world.inventory.InventoryMenu
 
 /**
- * Stands the whole client down for the packet window a HAND SWAP occupies: while one is in flight no second
- * inventory click and no item use may go out.
+ * Stands the whole client down for the packet window a HAND SWAP occupies: while one is in flight nothing acts -
+ * no second inventory click, no use, no attack, no dig.
+ *
+ * ROTATIONS ARE DELIBERATELY LEFT ALONE. They are not actions: a rotation rides the movement packet every tick
+ * regardless, and taking the aim away for the swap window would make the auras snap back and re-acquire - visible,
+ * expensive, and pointless, since the aim is not what a swap puts in doubt. So the auras keep looking at their
+ * target through the hold and only their CLICK stands down.
  *
  * ### What counts as a hand swap
  * Every click that can change what a hand HOLDS:
@@ -79,9 +84,18 @@ import net.minecraft.world.inventory.InventoryMenu
  * [MAX_HOLD_TICKS] caps it as a dead man's switch: a gate that blocks everything must never be able to stick.
  *
  * ### What this is NOT
- * It does not track confirmation - that is [OffhandSyncTracker]'s job and `AutoTotem.AntiGhost` acts on it. It also
- * does not gate attacks or digs: container traffic sits outside vanilla's click loops entirely
- * (`Minecraft.java:2015-2025`), so no packet-order check reads an attack against it.
+ * It does not track confirmation - that is [OffhandSyncTracker]'s job and `AutoTotem.AntiGhost` acts on it.
+ *
+ * The attack and dig holds are not a packet-order argument: container traffic sits outside vanilla's click loops
+ * entirely (`Minecraft.java:2015-2025`), so no packet-order check reads an attack against a container click. They
+ * exist because the module logic behind them is what has to pause - an aura that keeps swinging through a swap
+ * spends its click budget, its hit delay and its ledger marks on a hand whose contents are in doubt.
+ *
+ * Attacks and digs have no chokepoint at all, so [holdsAttacks] / [holdsDigs] are read by the modules that own
+ * them - `ModuleKillAura`, `ModuleCrystalAura`, `ModuleAnchorOptimizer` - at the point where they decide, before
+ * any of the attack event's listeners get to put their sprint packets and slot switches on the wire. Whatever
+ * attacks outside those (`CatleanPlaceModule`'s raw attack packet, `ModuleAutoClicker`, which simulates the
+ * player's own attack key) is not held.
  *
  * It reaches only the sanctioned paths - the [InventoryManager] schedule and `utils/entity/InteractionUtils` - while
  * every swap ARMS it, including those it cannot hold back. A click that skips the schedule is therefore not held:
@@ -118,6 +132,19 @@ object HandSwapGate : EventListener, ValueGroup("SwapGate") {
 
     /** Hold every further inventory action - swaps included - for the window. */
     private val holdClicks by boolean("HoldClicks", true)
+
+    /**
+     * Hold attacks. Read by the auras at their own decision point, NOT enforced by vetoing
+     * `AttackEntityEvent`: `EventManager.callEvent` runs every handler regardless of cancellation
+     * (`EventManager.kt:346-369`), and the handlers on that event do not check `isCancelled` - `ModuleCriticals`
+     * (`:87-90`) and `ModuleSuperKnockback` (`:99-109`) put sprint packets on the wire and `ModuleAutoWeapon`
+     * (`:130-142`) switches the slot. A veto there would leave all of that standing with no attack behind it,
+     * which is a worse wire shape than the attack itself.
+     */
+    private val holdAttacks by boolean("HoldAttacks", true)
+
+    /** Hold block breaking (the aura's AutoMine step). */
+    private val holdDigs by boolean("HoldDigs", true)
 
     /**
      * Ticks held ON TOP of the tick that carried the swap. The default 0 is the swap's own tick alone, which is
@@ -176,6 +203,14 @@ object HandSwapGate : EventListener, ValueGroup("SwapGate") {
     /** Whether further inventory actions have to stand down right now. */
     val holdsClicks: Boolean
         get() = holdClicks && isSwapping
+
+    /** Whether attacks have to stand down right now - read by the auras before they spend their click. */
+    val holdsAttacks: Boolean
+        get() = holdAttacks && isSwapping
+
+    /** Whether block breaking has to stand down right now. */
+    val holdsDigs: Boolean
+        get() = holdDigs && isSwapping
 
     /**
      * Whether [InventoryManager] may run [chain] now.
@@ -271,6 +306,8 @@ object HandSwapGate : EventListener, ValueGroup("SwapGate") {
         debugParameter("Swap Gate") { armedBy?.let { "$it (${heldTicks ?: "-"}t)" } ?: "idle" }
         debugParameter("Swap Gate Holds Uses") { holdsUses }
         debugParameter("Swap Gate Holds Clicks") { holdsClicks }
+        debugParameter("Swap Gate Holds Attacks") { holdsAttacks }
+        debugParameter("Swap Gate Holds Digs") { holdsDigs }
     }
 
     @Suppress("unused")
