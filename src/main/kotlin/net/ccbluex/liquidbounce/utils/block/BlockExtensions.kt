@@ -116,6 +116,8 @@ import net.minecraft.world.phys.Vec3
 import net.minecraft.world.phys.shapes.CollisionContext
 import net.minecraft.world.phys.shapes.Shapes
 import net.minecraft.world.phys.shapes.VoxelShape
+import net.minecraft.world.level.block.BubbleColumnBlock
+import net.minecraft.world.level.block.LiquidBlock
 import java.util.function.Consumer
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -613,9 +615,47 @@ fun doBreak(
 
 fun BlockState.isNotBreakable(pos: BlockPos) = !isBreakable(pos)
 
+/**
+ * Whether a dig on [pos] can ever finish. Every block-breaking module in the client asks this before it sends a
+ * `PLAYER_ACTION`, so a hole here is a hole in all of them at once.
+ *
+ * Four refusals:
+ * - **air** - nothing there.
+ * - **a liquid block** ([LiquidBlock], i.e. water and lava) and a [BubbleColumnBlock]. These read as breakable on
+ *   hardness alone and are not: water is registered with `.strength(100.0F)`
+ *   (`net/minecraft/world/level/block/Blocks.java:233-245`), so `getDestroySpeed` answers `100` and the old form
+ *   of this function said yes. A dig on one is futile AND is Grim's `AirLiquidBreak` on the spot - that check
+ *   names `WATER`, `LAVA` and `BUBBLE_COLUMN` outright and flags ANY dig action on them, not just a finish
+ *   (`checks/impl/breaking/AirLiquidBreak.java:59-69`). Note this refuses the liquid BLOCK, not a waterlogged
+ *   one: a waterlogged slab is perfectly breakable and neither vanilla nor Grim minds it. (The crystal aura's
+ *   `mine/MineSearch.isDiggable` is stricter and refuses any block carrying a fluid, because breaking one leaves
+ *   water where it needs a pedestal - that is its own rule, not this one.)
+ * - **[Blocks.LIGHT] and [Blocks.MOVING_PISTON]**, which have no hitbox to dig and are on the same Grim list.
+ *   Hardness `-1` already refuses them in survival; naming them keeps the creative branch below from letting them
+ *   through. A creative player holding a light item can legitimately break a light block - a nuance not worth a
+ *   parameter here, since refusing costs only that.
+ * - **hardness `-1`** (`BlockStateBase.getDestroySpeed`), unless in creative, where vanilla's insta-break really
+ *   does remove bedrock.
+ */
 fun BlockState.isBreakable(pos: BlockPos): Boolean {
-    return !isAir && (player.isCreative || getDestroySpeed(world, pos) >= 0f)
+    if (isNeverDiggable()) return false
+    return player.isCreative || getDestroySpeed(world, pos) >= 0f
 }
+
+/**
+ * The gamemode-independent half of [isBreakable]: blocks that no dig can ever finish, whatever the tool and
+ * whatever the gamemode, because there is nothing there to dig.
+ *
+ * Pure - no world, no player, no position - so it is the part that can be unit-tested, and it is the part that
+ * was missing: a liquid reads as perfectly breakable on hardness alone. See [isBreakable] for the reasoning and
+ * the citations behind each entry.
+ */
+fun BlockState.isNeverDiggable(): Boolean =
+    isAir ||
+        block is LiquidBlock ||
+        block is BubbleColumnBlock ||
+        `is`(Blocks.LIGHT) ||
+        `is`(Blocks.MOVING_PISTON)
 
 private val FALL_DAMAGE_BLOCKING_BLOCKS = arrayOf(
     Blocks.WATER, Blocks.COBWEB, Blocks.POWDER_SNOW, Blocks.HAY_BLOCK, Blocks.SLIME_BLOCK
