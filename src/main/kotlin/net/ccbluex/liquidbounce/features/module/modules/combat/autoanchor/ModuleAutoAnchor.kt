@@ -50,6 +50,7 @@ import net.ccbluex.liquidbounce.utils.client.chat
 import net.ccbluex.liquidbounce.utils.combat.TargetPriority
 import net.ccbluex.liquidbounce.utils.combat.TargetTracker
 import net.ccbluex.liquidbounce.utils.entity.ping
+import net.ccbluex.liquidbounce.utils.inventory.HandSwapGate
 import net.ccbluex.liquidbounce.utils.world.respawnAnchorWorks
 import net.minecraft.client.multiplayer.ClientLevel
 import net.minecraft.core.BlockPos
@@ -412,7 +413,11 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
         // A block interaction may not follow a foreign use, dig or entity interaction inside one tick window:
         // `PacketOrderI.java:98-123`, `MultiActionsF.java:21, 43-74` and `PacketOrderJ.java:12, 24` all read that
         // window, and `InputHandleEvent` fires after every click vanilla itself made this tick.
-        val allowUse = !foreignUseSeen && !foreignDigSeen && !foreignEntitySeen
+        // Same for a hand swap of this window: the glowstone or the anchor may not be in the hand server-side yet,
+        // and the click would sit between the swap and its close packet ([HandSwapGate]). Read here and not left to
+        // `interactBlock`, because [AnchorExecutor] counts a returned `useItemOn` as sent whatever it answered -
+        // a rejection down there would advance the flow and book a detonation that never happened.
+        val allowUse = !foreignUseSeen && !foreignDigSeen && !foreignEntitySeen && !HandSwapGate.holdsUses
         ownSend = true
         val report = try {
             job.execute(current, view, rayIgnore, allowUse)

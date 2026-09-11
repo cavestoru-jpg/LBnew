@@ -24,6 +24,7 @@ import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.block.SwingMode
 import net.ccbluex.liquidbounce.utils.client.mc
 import net.ccbluex.liquidbounce.utils.client.player
+import net.ccbluex.liquidbounce.utils.inventory.HandSwapGate
 import net.ccbluex.liquidbounce.utils.network.useItem
 import net.minecraft.client.multiplayer.MultiPlayerGameMode
 import net.minecraft.world.InteractionHand
@@ -82,6 +83,13 @@ fun useItem(
     xRot: Float = RotationManager.currentRotation?.xRot ?: player.xRot,
     swingMode: SwingMode = SwingMode.DO_NOT_HIDE,
 ): InteractionResult {
+    // No use may share the packet window of a hand swap - what the server holds is not what we see yet
+    // ([HandSwapGate]). PASS is vanilla's "this hand did not handle it", so every hand loop above falls through
+    // to the next hand and ends up sending nothing.
+    if (HandSwapGate.holdsUses) {
+        return InteractionResult.PASS
+    }
+
     val useItemResult = gameMode.useItem(player, hand, yRot, xRot)
 
     if (useItemResult is InteractionResult.Success) {
@@ -127,6 +135,11 @@ fun interactEntity(
     hand: InteractionHand = InteractionHand.MAIN_HAND,
     swingMode: SwingMode = SwingMode.DO_NOT_HIDE,
 ): InteractionResult? {
+    // Held by a hand swap ([HandSwapGate]); null is this function's own "cannot interact".
+    if (HandSwapGate.holdsUses) {
+        return null
+    }
+
     val level = entity.level()
     if (!level.worldBorder.isWithinBounds(entity.blockPosition())) {
         return null
@@ -198,6 +211,12 @@ fun interactBlock(
     hand: InteractionHand = InteractionHand.MAIN_HAND,
     swingMode: SwingMode = SwingMode.DO_NOT_HIDE,
 ): InteractionResult {
+    // Held by a hand swap ([HandSwapGate]). Callers that treat a call to this as a packet already spent - the
+    // crystal and anchor executors do - MUST read the gate themselves before getting here; their hubs do.
+    if (HandSwapGate.holdsUses) {
+        return InteractionResult.PASS
+    }
+
     val itemStack = player.getItemInHand(hand)
     val oldCount = itemStack.count
     val useResult = gameMode.useItemOn(player, hand, hitResult)

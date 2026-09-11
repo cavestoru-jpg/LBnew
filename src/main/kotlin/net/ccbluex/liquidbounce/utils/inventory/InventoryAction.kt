@@ -180,11 +180,17 @@ sealed interface InventoryAction {
     ) : InventoryAction {
 
         override fun canPerformAction(inventoryConstraints: InventoryConstraints) =
-            !InventoryManager.isInventoryOpen && !isInContainerScreen && !isInInventoryScreen
+            !InventoryManager.isInventoryOpen && !isInContainerScreen && !isInInventoryScreen &&
+                !HandSwapGate.holdsUses
 
+        /**
+         * [HandSwapGate.admitted], because a scheduled use is gated when the chain is ADMITTED, not per packet: the
+         * `[swap, use, swap]` chains of `ElytraFlyModeFirework` and `NavFireworks` arm the gate with their own first
+         * action and would otherwise swallow their own use whenever `ClickDelay` is 0.
+         */
         override fun performAction(): Boolean {
             SilentHotbar.selectSlotSilently(requester, hotbarItemSlot, 1)
-            useItem(hotbarItemSlot.useHand)
+            HandSwapGate.admitted { useItem(hotbarItemSlot.useHand) }
             return true
         }
 

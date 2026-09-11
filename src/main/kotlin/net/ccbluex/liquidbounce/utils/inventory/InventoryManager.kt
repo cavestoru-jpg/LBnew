@@ -120,7 +120,11 @@ object InventoryManager : EventListener {
             val event = EventManager.callEvent(ScheduleInventoryActionEvent())
             val schedule = event.schedule
                 .filterTo(ObjectArrayList()) { actionChain ->
-                    actionChain.canPerformAction() && actionChain.actions.isNotEmpty()
+                    // A hand swap owns the packet window it went out in and nothing may click into it
+                    // ([HandSwapGate]). The filter is what enforces it, and it runs per CYCLE, not per action,
+                    // so a chain that already started stays atomic - only the next one is held back.
+                    HandSwapGate.allows(actionChain) &&
+                        actionChain.canPerformAction() && actionChain.actions.isNotEmpty()
                 }
 
             // If the schedule is empty, we can break the loop
@@ -178,8 +182,10 @@ object InventoryManager : EventListener {
                         }
                     }
 
-                    // This should usually not happen, but we have to check it
-                    if (!chained.canPerformAction()) {
+                    // This should usually not happen, but we have to check it.
+                    // Re-checked inside [HandSwapGate.admitted]: this chain is already running and may have armed
+                    // the gate with its own first action - the admission decision was the filter's, above.
+                    if (!HandSwapGate.admitted { chained.canPerformAction() }) {
                         logger.warn("Cannot perform action $action because it is not possible")
                         break
                     }

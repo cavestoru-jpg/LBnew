@@ -23,6 +23,7 @@ import net.ccbluex.liquidbounce.features.blink.BlinkManager
 import net.ccbluex.liquidbounce.features.command.CommandManager
 import net.ccbluex.liquidbounce.integration.backend.browser.GlobalBrowserSettings
 import net.ccbluex.liquidbounce.lang.LanguageManager
+import net.ccbluex.liquidbounce.utils.inventory.HandSwapGate
 
 /**
  * Global Manager
@@ -36,6 +37,7 @@ object GlobalManager : Config("Settings") {
         tree(CommandManager.GlobalSettings)
         tree(GlobalSettingsTarget)
         tree(BlinkManager)
+        tree(HandSwapGate)
         tree(GlobalSettingsAutoTranslate)
         tree(GlobalBrowserSettings)
         tree(GlobalSettingsClientChat)

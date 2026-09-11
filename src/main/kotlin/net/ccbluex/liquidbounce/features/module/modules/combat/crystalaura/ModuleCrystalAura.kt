@@ -63,6 +63,7 @@ import net.ccbluex.liquidbounce.utils.client.SilentHotbar
 import net.ccbluex.liquidbounce.utils.combat.TargetPriority
 import net.ccbluex.liquidbounce.utils.combat.TargetTracker
 import net.ccbluex.liquidbounce.utils.entity.ping
+import net.ccbluex.liquidbounce.utils.inventory.HandSwapGate
 import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
 import net.ccbluex.liquidbounce.utils.inventory.Slots
 import net.minecraft.client.multiplayer.ClientLevel
@@ -845,7 +846,11 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
         // MultiActionsF (`MultiActionsF.java:21, 43-74`) and PacketOrderJ (`PacketOrderJ.java:12, 24`), and the
         // window is closed by our own move packet, which goes out AFTER the clicks. So a foreign attack this tick
         // (KillAura, the player's own left click) blocks our placement exactly like a foreign dig does.
-        val allowUse = !foreignDigSeen && !foreignEntitySeen
+        // A hand swap that went out this window takes the use with it: the offhand crystal may not be there
+        // server-side yet, and the click would sit between the swap and its close packet ([HandSwapGate]). The gate
+        // is read HERE rather than trusted to reject inside `interactBlock`, because `useItemOn` counts as spent
+        // whatever it returns - a silent rejection down there would book a placement that never left.
+        val allowUse = !foreignDigSeen && !foreignEntitySeen && !HandSwapGate.holdsUses
         val attacksBefore = attackPackets
         ownSend = true
         val report = try {
