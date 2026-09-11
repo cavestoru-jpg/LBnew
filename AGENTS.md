@@ -239,11 +239,36 @@ CLAIM to be verified, not a result.
 
   Invariants, do NOT regress:
   - Arbitration is split by KIND. The tick is yielded for 200 ms after another module's block
-    INTERACTION (wall clock — handler order between modules is undefined); the AIM is separated by
-    rotation PRIORITY, `IMPORTANT_FOR_USAGE_2` against CrystalAura's `_3` and AnchorOptimizer's
-    `IMPORTANT_FOR_PLAYER_LIFE`. Do not put another module's `isRotating` back into the stand-down:
-    that flag is true for as long as the module has a target, so reading it is a permanent silence,
-    not an arbitration — it made this module look dead for a whole session.
+    INTERACTION (wall clock — handler order between modules is undefined). The AIM is the aura chain
+    below.
+  - **The aura chain, set by the user 2026-09-11: KillAura < AutoAnchor < CrystalAura.** Ordered by
+    how often a module CAN act, inverted — KillAura swings at anything in reach, an anchor at the
+    victim's feet almost always clears its damage floor, a crystal needs a pedestal AND enough
+    damage. The rarest opportunity therefore outranks the commonest. Enforced by ABSTENTION, the
+    idiom KillAura already used for CrystalAura: the lower module files no rotation request at all
+    while a higher one is aiming (`ModuleKillAura.anAuraIsWorking`, `AutoAnchor.standDownReason`).
+    The priority numbers are only the second layer — AutoAnchor and KillAura both sit at
+    `IMPORTANT_FOR_USAGE_2`, and `RequestHandler` orders by priority alone, so the tie is broken by
+    the abstention and not by the numbers. `ModuleAnchorOptimizer` is outside the chain and above all
+    of it (`IMPORTANT_FOR_PLAYER_LIFE`).
+    The flag is `isActing`, meaning WORKING — a packet sent within the last ~5 ticks, or a cycle
+    still in flight. NOT `isRotating`: that is stamped whenever CrystalAura merely HOLDS the aim,
+    which it does whenever a breakable crystal is in range, so gating on it made the lower auras
+    stand down for a module that was only switched on. Enabled is not active, and the user's rule is
+    "while one WORKS the others wait".
+  - **Never CLICK a block inside a live blast shadow** (`AnchorLedger.isBlastShadowed`). Grim's
+    `AirLiquidPlace` reads the clicked block out of its own lag-compensated world, flags when it is
+    air or a no-place liquid, and runs on EVERY `PLAYER_BLOCK_PLACEMENT` — a charge and a detonate
+    click count exactly as much as a placement — with cancel VL 0, so the first violation resyncs.
+    An anchor blast destroys ordinary blocks on the normal rules (`RespawnAnchorBlock.explode` passes
+    `ExplosionInteraction.BLOCK`; its calculator overrides the resistance only for the anchor's own
+    cell in water), and the client predicts NO part of the detonation — so for about one round trip
+    it still draws a sphere of blocks the server has removed, supports included. The shadow is armed
+    at OUR detonating click (not when the explosion comes back — that is already too late) and by any
+    `ClientboundExplodePacket`, and lasts ping + 2 ticks. Reported in game 2026-09-11 as "AutoAnchor
+    and AnchorOptimizer sometimes get flagged by AirLiquidPlace". `ModuleAnchorOptimizer` only ever
+    clicks the anchor itself, and an anchor is obsidian-tier so no blast can break it — its own guard
+    is therefore per-cell (`detonatedAnchors`), not a sphere.
   - Take the aim ONCE per cycle and hold it. `DuplicateRotPlace` arms only on a repeated yaw delta
     above 2 degrees, so clicking one cell three ticks running is the SAFE shape and re-aiming
     before every click is the dangerous one.

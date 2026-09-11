@@ -46,6 +46,15 @@ data class PendingDetonation(
 )
 
 /**
+ * One explosion whose block changes may still be travelling, as [AnchorLedger.isBlastShadowed] reads it.
+ *
+ * @param centre the blast centre, exactly as the server named it.
+ * @param radiusSq squared reach including [AnchorLedger.BLAST_SLACK], so the test needs no square root.
+ * @param expireTick the client tick at which the shadow lifts.
+ */
+private class Blast(val centre: Vec3, val radiusSq: Double, val expireTick: Int)
+
+/**
  * Bookkeeping for the one thing the client cannot see for itself: whether the anchor we clicked actually blew up.
  *
  * Pure state, main thread only (not thread-safe; incoming packets are queued on the netty thread and drained into
@@ -114,6 +123,11 @@ data class PendingDetonation(
  * through tick `t + n` and is dropped at tick `t + n + 1`, so a timeout of 0 expires on the next tick. Entries
  * stamped after the current tick (the counter went backwards without [reset]) are dropped as stale.
  */
+// Detekt's 11-function ceiling is meant to catch a class that has grown two jobs. This one has a single job -
+// it is the module's whole memory of what the server has and has not confirmed - and the count is simply the
+// number of facts worth remembering: pending detonations, the grace memory, duds, lastHurt estimates and the
+// blast shadow, each with an arm, a query and an expiry. Splitting them would put one tick's bookkeeping in
+// several places that all have to be advanced in the right order, which is the bug this class exists to avoid.
 @Suppress("TooManyFunctions")
 class AnchorLedger(private val clock: () -> Long = System::currentTimeMillis) {
 
@@ -148,14 +162,25 @@ class AnchorLedger(private val clock: () -> Long = System::currentTimeMillis) {
     private var latchNotice = false
 
     /**
+     * Blasts whose block changes may not have reached this client yet; see [isBlastShadowed]. A handful at most,
+     * so a plain list beats any map - it is walked, never looked up by key.
+     */
+    private val blasts = ArrayList<Blast>()
+
+    /** How long a blast keeps its shadow, in ticks; set from the hub each tick so a ping change takes effect. */
+    private var blastShadowTicks = 0
+
+    /**
      * Called once per tick before anything else. Expires pending detonations older than [detonateTimeoutTicks] -
      * each of those is a DUD, counted against [dudLimit] - the grace memory after [DETONATION_GRACE_TICKS], dud
      * marks after [dudTicks] and lastHurt estimates after [LAST_HURT_TICKS].
      *
      * All three windows are read live, so a setting changed mid-fight takes effect at once.
      */
-    fun onTickStart(tick: Int, detonateTimeoutTicks: Int, dudTicks: Int, dudLimit: Int) {
+    fun onTickStart(tick: Int, detonateTimeoutTicks: Int, dudTicks: Int, dudLimit: Int, blastShadowTicks: Int) {
         this.tick = tick
+        this.blastShadowTicks = blastShadowTicks
+        expireBlasts()
         expirePending(detonateTimeoutTicks, dudLimit)
         // Measured from the CLICK, so the window has to cover the pending phase too - otherwise a cell that duds
         // after a long `detonateTimeout` would be swept out of the grace memory in the very same call that put it
@@ -177,6 +202,10 @@ class AnchorLedger(private val clock: () -> Long = System::currentTimeMillis) {
      */
     fun markDetonated(pos: BlockPos, predictedLastHurt: Map<Int, Float>) {
         val immutable = pos.immutable()
+        // The shadow starts HERE, at the click, not when the explosion comes back: the server removes the blocks
+        // roughly half a ping from now and we only see it a full ping from now, and that gap is precisely the
+        // window in which clicking one of them looks like a click on air ([isBlastShadowed]).
+        shadowBlast(AnchorMath.anchorCenter(immutable), AnchorMath.POWER)
         pending.put(
             immutable.asLong(),
             PendingDetonation(immutable, tick, clock(), AnchorMath.anchorCenter(immutable)),
@@ -198,7 +227,12 @@ class AnchorLedger(private val clock: () -> Long = System::currentTimeMillis) {
      *
      * @return whether the explosion was attributable to one of our detonations.
      */
-    fun onExplosion(centre: Vec3): Boolean {
+    fun onExplosion(centre: Vec3, radius: Float): Boolean {
+        // Anyone's explosion, ours included: the block updates it caused are still in flight. Ours already has a
+        // shadow from [markDetonated]; re-shadowing refreshes it, which is right - the confirmation proves the
+        // server has acted, and the updates follow it rather than precede it.
+        shadowBlast(centre, radius)
+
         val key = matchCentre(pending, centre)
         if (key != null) {
             settle(key)
@@ -343,6 +377,44 @@ class AnchorLedger(private val clock: () -> Long = System::currentTimeMillis) {
 
     private fun isExpired(stampedTick: Int, timeoutTicks: Int): Boolean = (tick - stampedTick) !in 0..timeoutTicks
 
+    /**
+     * Whether [pos] sits inside a blast whose aftermath this client may not have received yet, and therefore
+     * must not be CLICKED.
+     *
+     * This is what Grim's `AirLiquidPlace` punishes (`checks/impl/scaffolding/AirLiquidPlace.java`): it reads the
+     * block at the clicked position out of its own lag-compensated world and flags when that is air or a
+     * no-place liquid - and it runs on EVERY `PLAYER_BLOCK_PLACEMENT`, so a charge or a detonate click counts
+     * exactly as much as a placement. Its cancel VL is 0, so the first violation already resyncs the placement.
+     *
+     * An anchor blast is the one thing this module does that routinely destroys the blocks it is about to click.
+     * `RespawnAnchorBlock.explode` passes `ExplosionInteraction.BLOCK` and a damage calculator that overrides the
+     * resistance only for the anchor's own cell when it stands in water
+     * (`net/minecraft/world/level/block/RespawnAnchorBlock.java:150-169`), so everything around it is destroyed on
+     * the ordinary rules. Meanwhile the client predicts NO part of the detonation, so for about one ping it still
+     * draws a sphere of blocks that the server has already removed - and every one of them is a click that reads
+     * as a click on air.
+     *
+     * Deliberately coarse: the whole sphere is refused rather than the blocks vanilla's ray walk would actually
+     * have broken. Replicating that walk would be a second damage model to keep true, and the cost of being
+     * coarse is a pause of a few ticks in a place we genuinely do not know the state of.
+     */
+    fun isBlastShadowed(pos: BlockPos): Boolean {
+        if (blasts.isEmpty()) return false
+        val centre = pos.center
+        return blasts.any { centre.distanceToSqr(it.centre) <= it.radiusSq }
+    }
+
+    /** Arms a shadow around [centre] for [blastShadowTicks]; a zero budget disarms the mechanism entirely. */
+    private fun shadowBlast(centre: Vec3, radius: Float) {
+        if (blastShadowTicks <= 0 || radius <= 0f) return
+        val reach = radius.toDouble() + BLAST_SLACK
+        blasts.add(Blast(centre, reach * reach, tick + blastShadowTicks))
+    }
+
+    private fun expireBlasts() {
+        blasts.removeIf { it.expireTick <= tick }
+    }
+
     private fun expirePending(timeoutTicks: Int, dudLimit: Int) {
         val iterator = pending.long2ObjectEntrySet().fastIterator()
         while (iterator.hasNext()) {
@@ -396,5 +468,12 @@ class AnchorLedger(private val clock: () -> Long = System::currentTimeMillis) {
          * only widen the foreign-anchor ambiguity.
          */
         const val DETONATION_GRACE_TICKS = 20
+
+        /**
+         * Blocks of margin added to a blast's radius before it is refused. Vanilla's ray walk can break a block
+         * whose centre sits slightly outside the nominal radius, and the cost of one extra block of caution is
+         * nothing next to a flag.
+         */
+        const val BLAST_SLACK = 1.0
     }
 }

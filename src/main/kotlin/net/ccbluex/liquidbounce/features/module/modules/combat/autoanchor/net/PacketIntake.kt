@@ -105,7 +105,7 @@ class PacketIntake {
             when (packet) {
                 is ClientboundExplodePacket -> {
                     explosions++
-                    ledger.onExplosion(packet.center())
+                    ledger.onExplosion(packet.center(), packet.radius())
                 }
                 is ClientboundDamageEventPacket -> ledger.onDamageEvent(
                     packet.entityId(),

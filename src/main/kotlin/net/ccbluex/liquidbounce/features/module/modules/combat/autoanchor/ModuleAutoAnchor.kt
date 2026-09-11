@@ -145,17 +145,30 @@ import java.util.concurrent.ConcurrentLinkedQueue
  *   That window is the whole of what `PacketOrderI` needs: it counts INTERACTIONS per tick, and an interaction
  *   is a packet.
  *
- * What the stand-down deliberately does NOT cover any more is the other module merely AIMING. It used to: the
- * gate also read `ModuleCrystalAura.isRotating`, which is true on every tick that module has a target, so with
- * both auras enabled this one never got a single tick - it did not look like an arbitration, it looked like a
- * dead module. The aim is now arbitrated where aims belong, by `RequestHandler`: this module requests at
- * `IMPORTANT_FOR_USAGE_2` (30) and the crystal aura at `IMPORTANT_FOR_USAGE_3` (35), so the crystal aura wins
- * whenever it wants the tick, and this one aims on the ticks it leaves free. Losing that arbitration is safe by
- * construction - every click is verified against `AuraRotation.outgoing`, and a lost aim sends nothing at all.
+ * ### The aura chain: KillAura < AutoAnchor < CrystalAura
+ * Set by the user on 2026-09-11, and the ordering is by how OFTEN a module can act, inverted. KillAura can swing
+ * at anything in reach, so it can act nearly every tick; this module can reach a cell nearly every time, because
+ * an anchor detonated at the victim's feet almost always clears `MinDamage`; CrystalAura is the pickiest, since a
+ * crystal needs an obsidian pedestal AND enough damage. So the rarest opportunity outranks the commonest: when
+ * CrystalAura has work it takes the tick, otherwise this module does, and KillAura fills what is left.
  *
- * [ModuleAnchorOptimizer] sits higher still (`IMPORTANT_FOR_PLAYER_LIFE`, 40) and so keeps its aim outright; it
- * additionally yields to this module's own [lastActionMs] / [isRotating] in its `pauseReason()`, which is what
- * keeps the two from interleaving clicks on the same anchor.
+ * The test is WORKING - [ModuleCrystalAura.isActing] - and the distinction is the whole point. `isRotating` was
+ * tried first and was far too broad: that aura holds the aim whenever a breakable crystal is in range, so this
+ * module stood down for an aura that was merely SWITCHED ON. Enabled is not active. `isActing` is true only while
+ * a cycle is really in progress - a packet within the last few ticks, or a placement still in flight - so an aura
+ * with nothing to do steps aside instead of squatting on the chain.
+ *
+ * Enforced by ABSTENTION, the idiom this codebase already used: the lower module does not file a rotation request
+ * at all while a higher one is working (`ModuleKillAura.anAuraIsWorking` does exactly that, and did it for
+ * CrystalAura long before this module existed). Deterministic in a way a priority comparison is not - and the
+ * numbers are only the second layer, `IMPORTANT_FOR_USAGE_2` (30) here against CrystalAura's `_3` (35).
+ *
+ * If this module ever does go quiet, that is visible rather than mysterious: `Debug` prints the reason and the
+ * overlay greys the cell and draws it (`render/AnchorRenderer`).
+ *
+ * [ModuleAnchorOptimizer] sits outside that chain, higher than all of it (`IMPORTANT_FOR_PLAYER_LIFE`, 40), and
+ * keeps its aim outright; it additionally yields to this module's own [lastActionMs] / [isRotating] in its
+ * `pauseReason()`, which is what keeps the two from interleaving clicks on the same anchor.
  *
  * ### Bookkeeping
  * Incoming packets are queued on the netty thread ([PacketIntake]) and drained in PLAN, right after the ledger
@@ -225,6 +238,17 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
      */
     val isRotating: Boolean
         get() = running && tick - rotatingTick <= 1
+
+    /**
+     * Whether this module is WORKING right now - not merely enabled, and not merely aiming.
+     *
+     * The signal the aura chain runs on (class KDoc). A cycle here is up to three ticks of one interaction each,
+     * so both terms are needed: an interaction went out less than [ACTING_MS] ago, or a cycle is running and has
+     * simply not reached its next click yet. Between them they cover a whole place -> charge -> detonate run
+     * without ever staying true once the module goes quiet.
+     */
+    val isActing: Boolean
+        get() = running && (System.currentTimeMillis() - lastActionMs < ACTING_MS || job.active)
 
     private var rotatingTick = Int.MIN_VALUE
 
@@ -329,7 +353,10 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
         val pingTicks = Math.round(player.ping / MS_PER_TICK).toInt()
         // The ledger stamps everything with its own clock, so it has to advance BEFORE the drain, or the drained
         // packets are dated one tick early and every timeout they touch is one tick short.
-        ledger.onTickStart(tick, detonateTimeout(pingTicks), cycle.dudTicks, cycle.dudLimit)
+        ledger.onTickStart(
+            tick, detonateTimeout(pingTicks), cycle.dudTicks, cycle.dudLimit,
+            blastShadowTicks = pingTicks + BLAST_SHADOW_MARGIN_TICKS,
+        )
         intake.drainInto(ledger)
         confirmDetonations()
         tracePreviousTick()
@@ -477,7 +504,9 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
         !anchor.anyDimension && ledger.latched -> "dud latch: detonations here produce no explosion"
         player.isSecondaryUseActive -> "sneaking: the server skips the block interaction"
         player.offhandItem.`is`(Items.GLOWSTONE) -> "glowstone in the offhand: useItemOn returns PASS, no detonation"
-        isBusy(ModuleCrystalAura.running, ModuleCrystalAura.lastActionMs) -> "CrystalAura just interacted"
+        // The aura chain (class KDoc). Subsumes the packet-order window for this module: `isActing` already
+        // covers "sent something in the last few ticks", which is what `PacketOrderI` cares about.
+        ModuleCrystalAura.isActing -> "CrystalAura is working"
         isBusy(ModuleAnchorOptimizer.running, ModuleAnchorOptimizer.lastActionMs) ->
             "AnchorOptimizer just interacted"
         else -> null
@@ -490,9 +519,8 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
      * theirs within the same tick - so neither can look at the other's tick counter and get a stable answer, and
      * `PacketOrderI` counts packets per tick, not per handler.
      *
-     * Their AIM is not part of this test, and must not become part of it again: `isRotating` is true for as long
-     * as a module has a target, so reading it here is a permanent stand-down rather than an arbitration (class
-     * KDoc). Aims are separated by rotation priority instead.
+     * Their AIM is a separate question and has its own gate above this one (the aura chain, class KDoc): a
+     * module that is merely aiming has sent no packet, so `PacketOrderI` has nothing to say about it.
      */
     private fun isBusy(enabled: Boolean, lastAction: Long): Boolean =
         enabled && System.currentTimeMillis() - lastAction < YIELD_MS
@@ -845,6 +873,14 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
 
     private const val DAMAGE_FONT_NAME = "SF Pro Rounded Bold"
 
+    /**
+     * Ticks added to the round-trip estimate before a blast's shadow lifts (`AnchorLedger.isBlastShadowed`).
+     *
+     * The danger window runs from OUR detonating click to the moment the resulting block updates land, which is
+     * one round trip; the margin covers the server's own tick boundary and the jitter in `player.ping`.
+     */
+    private const val BLAST_SHADOW_MARGIN_TICKS = 2
+
     private const val MS_PER_TICK = 50.0
 
     /** Half the round trip: the blast happens when the server processes our click ([predictTicks]). */
@@ -861,6 +897,9 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
      * anchor cycle that loses a tick mid-way costs nothing to abandon.
      */
     private const val YIELD_MS = 200L
+
+    /** How long after a sent interaction the module still counts as working; see [isActing]. Five ticks. */
+    private const val ACTING_MS = 250L
 
     /** Minimum gap between two `Debug` state lines. */
     private const val LOG_INTERVAL_MS = 500L

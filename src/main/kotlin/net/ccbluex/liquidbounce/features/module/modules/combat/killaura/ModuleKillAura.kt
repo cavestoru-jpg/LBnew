@@ -94,6 +94,7 @@ import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.phys.AABB
 import net.minecraft.world.phys.Vec3
+import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.ModuleAutoAnchor
 
 /**
  * KillAura module
@@ -167,6 +168,28 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
         tree(KillAuraSpearReach)
         tree(KillAuraSprint)
     }
+
+    /**
+     * Whether a higher module of the aura chain is steering the view right now, in which case this one files no
+     * rotation request at all.
+     *
+     * The chain is **KillAura < AutoAnchor < CrystalAura**, set by the user on 2026-09-11 and ordered by how often
+     * each module can act, inverted: this one can swing at anything in reach and so gets its pick nearly every
+     * tick, an anchor at the victim's feet almost always clears its damage floor, and a crystal needs both a
+     * pedestal and enough damage - so the pickiest wins, because its chance is the rare one.
+     *
+     * The test is WORKING, not enabled and not aiming. `isRotating` was tried first and was too broad: CrystalAura
+     * holds the aim whenever a breakable crystal is in range, so this module stood down for an aura that was
+     * merely switched on. `isActing` is true only while a cycle is actually in progress - a packet sent within the
+     * last few ticks, or a placement still in flight - so an aura that has nothing to do gets out of the way.
+     *
+     * Abstaining rather than filing a losing request is deliberate, and is what this module already did for
+     * CrystalAura alone. A lower-priority request would be arbitrated away by `RequestHandler` anyway, but
+     * abstaining is deterministic where a priority comparison is not: `ModuleAutoAnchor` requests at the same
+     * `IMPORTANT_FOR_USAGE_2` this module does, and `RequestHandler` orders by priority alone.
+     */
+    private val anAuraIsWorking: Boolean
+        get() = ModuleCrystalAura.isActing || ModuleAutoAnchor.isActing
 
     override fun onDisabled() {
         targetTracker.reset()
@@ -528,7 +551,7 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
         } else if (KillAuraFightBot.enabled) {
             KillAuraFightBot.updateTarget()
 
-            if (!ModuleCrystalAura.isRotating) {
+            if (!anAuraIsWorking) {
                 RotationManager.setRotationTarget(
                     rotations.toRotationTarget(
                         KillAuraFightBot.getMovementRotation(),
@@ -587,8 +610,8 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
             }
         }
 
-        // Yield rotation control to AutoCrystal while it is actively aiming (higher priority)
-        if (!ModuleCrystalAura.isRotating) {
+        // Yield the aim to whichever aura is mid-cycle right now; see [anAuraIsWorking].
+        if (!anAuraIsWorking) {
             RotationManager.setRotationTarget(
                 rotations.toRotationTarget(
                     rotation,

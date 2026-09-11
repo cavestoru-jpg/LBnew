@@ -19,6 +19,7 @@
 
 package net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.state
 
+import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.calc.AnchorMath
 import net.minecraft.core.BlockPos
 import net.minecraft.world.phys.Vec3
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -50,10 +51,14 @@ class AnchorLedgerTest {
     private val dudTicks = 5
     private val dudLimit = 2
 
-    private fun ledgerAt(tick: Int): AnchorLedger =
-        AnchorLedger { now }.also { it.onTickStart(tick, detonateTimeout, dudTicks, dudLimit) }
+    /** Blast-shadow budget the helpers advance the ledger with; individual tests override it. */
+    private var shadowTicks = 0
 
-    private fun AnchorLedger.advanceTo(tick: Int) = onTickStart(tick, detonateTimeout, dudTicks, dudLimit)
+    private fun ledgerAt(tick: Int): AnchorLedger =
+        AnchorLedger { now }.also { it.onTickStart(tick, detonateTimeout, dudTicks, dudLimit, shadowTicks) }
+
+    private fun AnchorLedger.advanceTo(tick: Int) =
+        onTickStart(tick, detonateTimeout, dudTicks, dudLimit, shadowTicks)
 
     // -----------------------------------------------------------------------
     //  Pending detonation: set, and the three ways it clears
@@ -86,7 +91,7 @@ class AnchorLedgerTest {
         val ledger = ledgerAt(0)
         ledger.markDetonated(cell, emptyMap())
 
-        assertTrue(ledger.onExplosion(centre))
+        assertTrue(ledger.onExplosion(centre, AnchorMath.POWER))
         assertFalse(ledger.isDetonating(cell))
         assertFalse(ledger.isExcluded(cell))
         assertEquals(0, ledger.dudStreak)
@@ -98,7 +103,7 @@ class AnchorLedgerTest {
         val ledger = ledgerAt(0)
         ledger.markDetonated(cell, emptyMap())
 
-        assertFalse(ledger.onExplosion(Vec3(5.5, 64.5, -6.5)))
+        assertFalse(ledger.onExplosion(Vec3(5.5, 64.5, -6.5), AnchorMath.POWER))
         assertTrue(ledger.isDetonating(cell))
     }
 
@@ -182,7 +187,7 @@ class AnchorLedgerTest {
         assertEquals(1, ledger.dudStreak)
 
         ledger.markDetonated(other, emptyMap())
-        assertTrue(ledger.onExplosion(other.center))
+        assertTrue(ledger.onExplosion(other.center, AnchorMath.POWER))
         assertEquals(0, ledger.dudStreak)
         assertFalse(ledger.latched)
     }
@@ -201,7 +206,7 @@ class AnchorLedgerTest {
         assertTrue(ledger.latched)
         assertTrue(ledger.isDud(cell))
 
-        assertTrue(ledger.onExplosion(centre))
+        assertTrue(ledger.onExplosion(centre, AnchorMath.POWER))
         assertFalse(ledger.isDud(cell))
         assertEquals(0, ledger.dudStreak)
         assertFalse(ledger.latched)
@@ -322,5 +327,66 @@ class AnchorLedgerTest {
         assertFalse(ledger.isDetonating(cell))
         assertFalse(ledger.isDud(cell))
         assertNull(ledger.lastHurtEstimate(7))
+    }
+
+    // ---- The blast shadow: what keeps Grim's AirLiquidPlace quiet ----
+
+    @Test
+    fun `our own detonating click shadows its blast at once, before any explosion comes back`() {
+        shadowTicks = 4
+        val ledger = ledgerAt(1)
+        val cell = BlockPos(0, 64, 0)
+        ledger.markDetonated(cell, emptyMap())
+
+        // The click is the start of the danger window: the server has not answered yet, and by the time it does
+        // the blocks around the anchor are already gone.
+        assertTrue(ledger.isBlastShadowed(cell), "the anchor's own cell")
+        assertTrue(ledger.isBlastShadowed(cell.offset(4, 0, 0)), "a support well inside the blast")
+    }
+
+    @Test
+    fun `the shadow covers the blast radius and stops outside it`() {
+        shadowTicks = 4
+        val ledger = ledgerAt(1)
+        ledger.markDetonated(BlockPos(0, 64, 0), emptyMap())
+
+        // Radius 5 plus one block of slack, measured between block centres.
+        assertTrue(ledger.isBlastShadowed(BlockPos(5, 64, 0)), "inside")
+        assertFalse(ledger.isBlastShadowed(BlockPos(9, 64, 0)), "clear of the blast and its slack")
+    }
+
+    @Test
+    fun `the shadow lifts on its own`() {
+        shadowTicks = 3
+        val ledger = ledgerAt(1)
+        val cell = BlockPos(0, 64, 0)
+        ledger.markDetonated(cell, emptyMap())
+
+        ledger.advanceTo(3)
+        assertTrue(ledger.isBlastShadowed(cell), "still inside the window")
+        ledger.advanceTo(4)
+        assertFalse(ledger.isBlastShadowed(cell), "the window has passed")
+    }
+
+    @Test
+    fun `a foreign explosion shadows its own radius`() {
+        shadowTicks = 4
+        val ledger = ledgerAt(1)
+        val centre = Vec3(40.5, 64.5, 40.5)
+
+        // Nothing of ours: the return value says so, but the aftermath is in flight all the same.
+        assertFalse(ledger.onExplosion(centre, AnchorMath.POWER))
+        assertTrue(ledger.isBlastShadowed(BlockPos(42, 64, 40)))
+        assertFalse(ledger.isBlastShadowed(BlockPos(0, 64, 0)))
+    }
+
+    @Test
+    fun `a zero budget disarms the shadow entirely`() {
+        shadowTicks = 0
+        val ledger = ledgerAt(1)
+        val cell = BlockPos(0, 64, 0)
+        ledger.markDetonated(cell, emptyMap())
+
+        assertFalse(ledger.isBlastShadowed(cell))
     }
 }

@@ -61,6 +61,7 @@ import net.minecraft.world.phys.AABB
 import net.minecraft.world.phys.BlockHitResult
 import net.minecraft.world.phys.HitResult
 import net.minecraft.world.phys.Vec3
+import net.ccbluex.liquidbounce.utils.entity.ping
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.ceil
 import kotlin.math.min
@@ -193,6 +194,9 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
      * a window the other still considers its own.
      */
     private const val FOREIGN_ACTION_WINDOW_MS = 200L
+
+    /** Margin added to the round trip before a detonated cell may be clicked again; see [detonatedAnchors]. */
+    private const val DETONATION_GHOST_MARGIN_MS = 100L
 
     // ── Reach ────────────────────────────────────────────────────────────────
 
@@ -355,6 +359,21 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
      */
     private val ownAnchors = HashMap<Long, Long>()
 
+    /**
+     * Cell -> wall clock of the detonating click WE sent for it, until the block actually disappears.
+     *
+     * This is what keeps Grim's `AirLiquidPlace` quiet. That check reads the clicked block out of its own
+     * lag-compensated world and flags when it is air, it runs on EVERY `PLAYER_BLOCK_PLACEMENT` — a charge and a
+     * detonate click included, not just placements — and its cancel VL is 0, so the first violation already
+     * resyncs. Meanwhile the client predicts NO part of a detonation: `RespawnAnchorBlock.useWithoutItem` returns
+     * `CONSUME` client-side and `ClientLevel.explode` has an empty body, so the anchor stays drawn for about a
+     * round trip after the server has already removed it. Without this map the very next tick finds that ghost
+     * anchor, clicks it again, and the click lands on air.
+     *
+     * Cleared the moment the block is gone (the honest signal), or after [detonationWindowMs] as a backstop.
+     */
+    private val detonatedAnchors = HashMap<Long, Long>()
+
     private var ledgerWorld: ClientLevel? = null
 
     /** A cell we placed an anchor into, waiting for the block to actually be standing in it. */
@@ -454,6 +473,7 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
 
     private fun clearLedger() {
         ownAnchors.clear()
+        detonatedAnchors.clear()
         pendingPlacements.clear()
         ledgerWorld = null
     }
@@ -461,6 +481,8 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
     /** Drops every owned position whose block is no longer an anchor (exploded, broken, reverted). */
     private fun pruneOwnAnchors() {
         ownAnchors.keys.removeIf { world.getBlockState(BlockPos.of(it)).block !== Blocks.RESPAWN_ANCHOR }
+        // A vanished block is the honest end of the ghost window; the clock is only the backstop.
+        detonatedAnchors.keys.removeIf { world.getBlockState(BlockPos.of(it)).block !== Blocks.RESPAWN_ANCHOR }
     }
 
     /**
@@ -744,6 +766,8 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
                 pendingSwapBack = owed
             }
             slotBeforeCharge = -1
+            // The anchor is a ghost from here until the server's removal lands; see [detonatedAnchors].
+            detonatedAnchors[hitResult.blockPos.asLong()] = System.currentTimeMillis()
             // The detonation click ends the commitment (the block-gone validation would catch it
             // next tick anyway; this just keeps the state exact).
             committedAnchor = null
@@ -860,6 +884,10 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
 
     /** Null when the in-range anchor at [pos] is usable; otherwise the gate that rejects it. */
     private fun rejectReason(pos: BlockPos, state: BlockState, canCharge: Boolean, now: Long): String? {
+        detonatedAnchors[pos.asLong()]?.let { clicked ->
+            if (now - clicked < detonationWindowMs()) return "we already detonated it; the server has not caught up"
+        }
+
         if (blockedByOffhandFuel(state)) return "respawn fuel in the offhand blocks the detonation click"
 
         if (ownOnly && pos != committedAnchor) {
@@ -900,6 +928,12 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
     private fun blockedByOffhandFuel(state: BlockState): Boolean =
         isRespawnFuel(player.offhandItem) &&
             state.getValue(RespawnAnchorBlock.CHARGE) < MAX_ANCHOR_CHARGES
+
+    /**
+     * How long a detonated cell stays refused: one round trip plus a margin for the server's tick boundary and
+     * for the jitter in `player.ping`. The block-gone sweep normally ends the window long before this.
+     */
+    private fun detonationWindowMs(): Long = player.ping.toLong() + DETONATION_GHOST_MARGIN_MS
 
     // ── Aim / raytrace ───────────────────────────────────────────────────────
 
