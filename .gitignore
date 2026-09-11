@@ -28,3 +28,6 @@ node_modules/
 
 # Bundled archive (redundant: extracted source is in CometRenderer-main/)
 /CometRenderer-main.zip
+
+# Decompiled reference client (competitor jar sources) - local research only, ~925 MB
+/rockstar-client-src/
