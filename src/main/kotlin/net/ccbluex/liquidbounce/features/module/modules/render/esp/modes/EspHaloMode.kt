@@ -148,6 +148,14 @@ object EspHaloMode : EspMode("Halo", requiresTrueSight = true) {
         }
 
         blurAndComposite(event.renderTarget)
+
+        // Vanilla would blend this same target over the frame in `LevelRenderer.doEntityOutline`,
+        // but that runs after the world render event, so the silhouettes would land on top of
+        // everything drawn there - the target renderer on the very entity they cover, nametags,
+        // tracers. `MixinLevelRenderer` cancels that pass while Halo owns the target and the blend
+        // happens here instead: same look against the world, nothing buried afterwards.
+        val screen = mc.mainRenderTarget.colorTextureView ?: return@handler
+        event.renderTarget.blitAndBlendToTexture(screen)
     }
 
     /** Box source: we draw the silhouette ourselves, so nothing has to glow. */

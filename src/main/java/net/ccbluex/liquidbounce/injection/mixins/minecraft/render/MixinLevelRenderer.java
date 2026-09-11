@@ -51,6 +51,7 @@ import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.ModifyArg;
@@ -151,8 +152,11 @@ public abstract class MixinLevelRenderer {
         // the silhouettes themselves are flushed in the main pass, which this does not gate.
         // Another module that asked for the outline pass still gets it.
         if (EspHaloMode.usesVanillaSilhouette() && !OutlineFlag.drawOutline) {
+            liquid_bounce$haloOwnsOutlineTarget = true;
             return false;
         }
+
+        liquid_bounce$haloOwnsOutlineTarget = false;
 
         var flag = OutlineFlag.drawOutline;
         if (flag) {
@@ -160,6 +164,26 @@ public abstract class MixinLevelRenderer {
             return true;
         }
         return original.call(instance);
+    }
+
+    /**
+     * Set while Halo has taken the entity-outline target over for its own composite, so the
+     * silhouettes in it were never turned into outlines by the vanilla post chain.
+     */
+    @Unique
+    private static boolean liquid_bounce$haloOwnsOutlineTarget;
+
+    /**
+     * Vanilla blends the entity-outline target over the finished frame here, which is after the
+     * world render event - so the raw silhouettes Halo left in it would bury everything drawn
+     * there: target renderers, nametags, tracers. Halo blends the same target itself, next to its
+     * composite in the main pass, so this pass has nothing left to do.
+     */
+    @Inject(method = "doEntityOutline", at = @At("HEAD"), cancellable = true)
+    private void cancelHaloOutlineBlit(CallbackInfo ci) {
+        if (liquid_bounce$haloOwnsOutlineTarget) {
+            ci.cancel();
+        }
     }
 
     @ModifyArg(method = "update", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/LevelRenderer;cullTerrain(Lnet/minecraft/client/Camera;Lnet/minecraft/client/renderer/culling/Frustum;Z)V"), index = 2)
