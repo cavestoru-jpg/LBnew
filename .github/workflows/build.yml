@@ -105,14 +105,18 @@ jobs:
           free -h
           df -h /
 
-      # Tests run; detekt does not. The tree carries 231 pre-existing detekt issues
-      # inherited from upstream, so gating on it would paint every build red and say
-      # nothing about the commit that triggered it. Run `./gradlew detekt` locally.
+      # The jar is built and uploaded BEFORE the tests, so a failing suite still leaves
+      # you a downloadable build. The job goes red either way — this orders the work,
+      # it does not excuse anything.
+      #
+      # detekt is excluded outright: 231 pre-existing issues inherited from upstream, so
+      # gating on it would paint every build red without saying anything about the commit
+      # that triggered it. Run `./gradlew detekt` locally.
       - name: Build
         env:
           CI: true
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ./gradlew build -x detekt
+        run: ./gradlew build -x detekt -x test
 
       - name: Upload the mod jar
         uses: actions/upload-artifact@v4
@@ -124,11 +128,22 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      # Currently failing, and not because of CI: GuidedSearchTest (every run) and
+      # NavSectionGraphTest (intermittently) both assert that a search finds a path and
+      # get null. They arrived with 25023f4 "feat(pathing)". Reproduce with
+      # `./gradlew test --rerun` — a warm `build/` leaves :test UP-TO-DATE and hides it.
+      - name: Test
+        env:
+          CI: true
+        run: ./gradlew test
+
       - name: Upload test reports
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: test-reports-${{ steps.versions.outputs.short_sha }}
-          path: build/reports/tests/
+          path: |
+            build/reports/tests/
+            build/test-results/
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 14
