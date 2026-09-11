@@ -19,6 +19,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -84,6 +85,25 @@ jobs:
           path: ~/.djl.ai
           key: djl-${{ runner.os }}-${{ hashFiles('gradle/libs.versions.toml') }}
           restore-keys: djl-${{ runner.os }}-
+
+      # gradle.properties is tuned for a workstation: -Xmx6144m with ZGC, parallel on.
+      # A private repository gets a 2-core / 7 GB runner, so the daemon alone reserves
+      # almost the whole box and the Kotlin daemon that forks for :compileKotlin kills
+      # it — the runner dies mid-task with a shutdown signal and no OOM in the log.
+      # GRADLE_USER_HOME's gradle.properties outranks the project's, so the workstation
+      # settings stay untouched and only CI is constrained.
+      - name: Constrain Gradle to the runner
+        run: |
+          mkdir -p ~/.gradle
+          cat >> ~/.gradle/gradle.properties <<'PROPS'
+          org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=768m
+          org.gradle.parallel=false
+          org.gradle.workers.max=2
+          org.gradle.vfs.watch=false
+          kotlin.daemon.jvmargs=-Xmx2g -XX:MaxMetaspaceSize=512m
+          PROPS
+          free -h
+          df -h /
 
       # Tests run; detekt does not. The tree carries 231 pre-existing detekt issues
       # inherited from upstream, so gating on it would paint every build red and say
