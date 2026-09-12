@@ -23,7 +23,8 @@
  * 26.1 component API used (verified via javap on `minecraft-merged.jar` 26.1.2 and against
  * existing repo call sites):
  *   - `DataComponents.CUSTOM_MODEL_DATA` -> `CustomModelData.floats(): List<Float>`
- *     (repo: ModuleAutoTotem.kt:339,350).
+ *     (repo: this file, :148-149 and :164 — ModuleAutoTotem.kt lost its custom-model-data filter
+ *     when it was replaced by the javelin port on 2026-09-12).
  *   - `DataComponents.POTION_CONTENTS` -> `PotionContents.customColor(): Optional<Integer>`
  *     (repo: ItemExtensions.kt:140,148; javap PotionContents).
  *   - `DataComponents.LORE` -> `ItemLore.lines(): List<Component>` (javap ItemLore).
