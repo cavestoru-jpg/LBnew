@@ -127,6 +127,34 @@ CLAIM to be verified, not a result.
 
 ## Custom module map ("ours", not upstream)
 
+- `combat/ModuleAutoTotem.kt` — **AutoTotem**, a port of javelin's
+  `tech.javelin.features.module.impl.combat.AutoTotem` (source supplied inline by the user,
+  Yarn mappings). It REPLACED the SystemDLC port that lived in this file until 2026-09-12; that
+  module's Hand/main-hand path, TNT + trident triggers, sacrificial-talisman filter,
+  PreferUnenchanted, SkipOnCooldown, NoSwapWhileEating, WithoutFireworks and the whole AntiGhost
+  tree (Rescue / Park, on `OffhandSyncTracker` + `SilentHotbar`) are GONE — do not resurrect them
+  from git history without asking; the user asked for the javelin logic specifically.
+  Offhand-only, no rotations, no hotbar selection. Invariants, do NOT regress:
+  - Every click goes through `ScheduleInventoryActionEvent` + `InventoryAction.Click.performSwap`
+    (javelin's `swapManager.grimSwap(0, slot, 40, SWAP)`), so the Constraints tree, click delays and
+    `HandSwapGate` all apply. Never emit a container click from this module directly.
+  - `cooldownTicks` gates the SWAP BACK only, never the equip: 10 ticks after a crystal within
+    dx/dz 7, dy 4 and not above us vanished, 6 after our own totem popped, 6 while falling.
+  - The 300 ms `tasksDelay` covers BOTH branches here, unlike javelin, because
+    `ScheduleInventoryActionEvent` fires once per InventoryManager CYCLE, not once per tick — an
+    ungated branch is a click spammer.
+  - `savedStack` survives until the item is really back in the offhand (a chain refused by the
+    Constraints tree would otherwise lose it for good). Javelin clears on emit; we do not.
+  - `savedGeneralStack` is compared by IDENTITY (`===`), matching javelin's `stack.equals(...)`:
+    ItemStack does not override equals and a client-side swap moves the instance, so it means
+    "any enchanted totem but the one we started with". A container resync breaks it by design.
+  - Add / remove / entity-event packets are parked on the netty thread and replayed IN ORDER at the
+    head of the tick; never read entities on the netty thread. The crystal-position ledger is
+    rebuilt from the world each tick AND topped up from `ClientboundAddEntityPacket`, because a
+    crystal placed and destroyed inside one packet drain never exists at a tick boundary and its
+    removal would otherwise have no position to test.
+  OVERLAP: `player/offhand/ModuleOffhand.kt` (alias "AutoTotem") manages offhand totems too —
+  enable only one of the two.
 - `combat/ModuleAutoWeb.kt` — catlean AutoWeb on the `CatleanPlaceModule` placer, webbing the
   target's own cells. 2026-09-06, aim arbitration with KillAura: the placer's rotation priority
   is `placeRotationPriority` (open, default `IMPORTANT_FOR_USAGE_2` = a TIE with KillAura, which is
