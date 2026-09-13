@@ -107,6 +107,14 @@ object ModuleHudTest : ClientModule("HudTest", ModuleCategories.RENDER) {
     fun editMode(): Boolean = mc.screen is ChatScreen || mc.screen is AbstractContainerScreen<*>
 
     /**
+     * Whether the vanilla corner effect icons should stay off screen: the Potions panel is the
+     * same list, so leaving both on draws every effect twice. Hooked from
+     * `MixinGui#extractEffects`.
+     */
+    @JvmStatic
+    fun shouldHideVanillaEffects(): Boolean = running && !HideAppearance.isHidingNow && potions.enabled
+
+    /**
      * The region-limited background blur every card samples. All panels share one capture per
      * frame, because vanilla allows the blur marker only once per frame.
      */

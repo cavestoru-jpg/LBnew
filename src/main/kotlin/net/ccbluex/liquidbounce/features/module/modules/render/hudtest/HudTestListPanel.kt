@@ -23,12 +23,11 @@ import net.ccbluex.liquidbounce.event.events.OverlayRenderEvent
 import net.ccbluex.liquidbounce.features.module.modules.render.WatermarkFont
 import net.ccbluex.liquidbounce.features.module.modules.render.scaleAlpha
 import net.minecraft.client.gui.GuiGraphicsExtractor
-import net.minecraft.client.renderer.RenderPipelines
 import net.minecraft.resources.Identifier
 import net.minecraft.world.item.ItemStack
 import kotlin.math.roundToInt
 
-/** The leading 12x12 marker of a list row. */
+/** The leading marker of a list row, drawn in the icon column the header mark shares. */
 internal sealed interface HudTestRowIcon {
 
     /** A vector glyph painted into the panel's shape batch. */
@@ -58,14 +57,18 @@ internal class HudTestRow(
  *
  * ```
  * width 188, radius 12, padding-x 15
- * header 36 high: icon 12x12 at x=15, title at x=33, "..." right-aligned to width-15
+ * header 36 high: mark centred on x=21, title at x=33, "..." right-aligned to width-15
  * hairline at y=36 from x=13 to width-13, white @ 6 %
- * rows from y=40, pitch 26: icon 12x12 at x=15, label at x=33, value right-aligned to width-15
+ * rows from y=40, pitch 26: mark centred on x=21, label at x=33, value right-aligned to width-15
  * height = 48 + 26 * rows
  * ```
  *
  * Clicking the header's `...` opens [HudTestSettingsPopover] beside the card; the toggles it shows
  * are this panel's own [displayOptions], so they drive what actually gets drawn here.
+ *
+ * A panel whose rows carry no marker of their own says so with [rowIcons]; its labels then move
+ * into the icon column, so a keybind list is not left with an empty gutter down its side. The
+ * header title does the same when the Icon toggle is off and the header mark goes with it.
  */
 internal abstract class HudTestListPanel(
     parent: EventListener,
@@ -88,6 +91,24 @@ internal abstract class HudTestListPanel(
 
     /** Shown instead of the real rows while a screen is open and there is nothing to list. */
     protected abstract val emptyLabel: String
+
+    /**
+     * Whether this panel's rows carry a marker at all. `false` gives up the icon column for the
+     * rows — the header keeps its own mark — so the labels are not left hanging off an empty
+     * gutter.
+     */
+    protected open val rowIcons: Boolean get() = true
+
+    /** Whether the rows draw into the icon column this frame. */
+    private val markersShown: Boolean get() = optionIcon.enabled && rowIcons
+
+    /** Where the header title starts: beside its mark, or at the padding once the mark is off. */
+    private val titleX: Float
+        get() = if (optionIcon.enabled) HudTestTheme.LABEL_X else HudTestTheme.PAD_X
+
+    /** Where a row label starts: beside its marker, or in the icon column when there is none. */
+    private val labelX: Float
+        get() = if (markersShown) HudTestTheme.LABEL_X else HudTestTheme.PAD_X
 
     /** The lavender glyph in the header. */
     protected abstract fun drawHeaderIcon(shapes: HudTestShapes, x: Float, y: Float, size: Float, argb: Int)
@@ -131,9 +152,11 @@ internal abstract class HudTestListPanel(
 
     private fun paintHeader(shapes: HudTestShapes, alpha: Float) {
         if (optionIcon.enabled) {
-            val iconY = (HudTestTheme.HEADER_HEIGHT - HudTestTheme.HEADER_ICON) * 0.5f
             drawHeaderIcon(
-                shapes, HudTestTheme.PAD_X, iconY, HudTestTheme.HEADER_ICON,
+                shapes,
+                HudTestTheme.ICON_CENTER_X - HudTestTheme.ICON * 0.5f,
+                (HudTestTheme.HEADER_HEIGHT - HudTestTheme.ICON) * 0.5f,
+                HudTestTheme.ICON,
                 scaleAlpha(HudTestTheme.ACCENT, alpha),
             )
         }
@@ -156,11 +179,10 @@ internal abstract class HudTestListPanel(
         val top = textTopCentered(
             WatermarkFont.BRAND, HudTestTheme.TEXT_PX, frame.density, 0f, HudTestTheme.HEADER_HEIGHT,
         )
-        val room = HudTestTheme.LIST_WIDTH - HudTestTheme.PAD_X - ELLIPSIS_WIDTH -
-            LABEL_GAP - HudTestTheme.LABEL_X
+        val room = HudTestTheme.LIST_WIDTH - HudTestTheme.PAD_X - ELLIPSIS_WIDTH - LABEL_GAP - titleX
         ctx.hudText(
             WatermarkFont.BRAND, fitText(WatermarkFont.BRAND, title, HudTestTheme.TEXT_PX, frame.density, room),
-            HudTestTheme.LABEL_X, top,
+            titleX, top,
             HudTestTheme.TEXT_PX, frame.density, scaleAlpha(HudTestTheme.WHITE, alpha),
         )
         HudTestInput.addButton(
@@ -178,14 +200,15 @@ internal abstract class HudTestListPanel(
         contentTop + index * HudTestTheme.ROW_PITCH
 
     private fun paintRowIcons(shapes: HudTestShapes, rows: List<HudTestRow>, contentTop: Float, alpha: Float) {
-        if (!optionIcon.enabled) {
+        if (!markersShown) {
             return
         }
-        val inset = (HudTestTheme.ROW_PITCH - HudTestTheme.ROW_ICON) * 0.5f
+        val left = HudTestTheme.ICON_CENTER_X - HudTestTheme.ICON * 0.5f
+        val inset = (HudTestTheme.ROW_PITCH - HudTestTheme.ICON) * 0.5f
         for ((index, row) in rows.withIndex()) {
             val icon = row.icon as? HudTestRowIcon.Vector ?: continue
             icon.draw(
-                shapes, HudTestTheme.PAD_X, rowTop(contentTop, index) + inset, HudTestTheme.ROW_ICON,
+                shapes, left, rowTop(contentTop, index) + inset, HudTestTheme.ICON,
                 scaleAlpha(icon.argb, alpha),
             )
         }
@@ -199,7 +222,7 @@ internal abstract class HudTestListPanel(
         alpha: Float,
     ) {
         val density = frame.density
-        val labelX = if (optionIcon.enabled) HudTestTheme.LABEL_X else HudTestTheme.PAD_X
+        val left = labelX
         for ((index, row) in rows.withIndex()) {
             val top = rowTop(contentTop, index)
             val labelTop = textTopCentered(
@@ -219,18 +242,18 @@ internal abstract class HudTestListPanel(
             } else {
                 WatermarkFont.TEXT.width(row.suffix, HudTestTheme.UNIT_PX, density) + SUFFIX_GAP
             }
-            val labelRoom = HudTestTheme.LIST_WIDTH - HudTestTheme.PAD_X - trailingWidth - suffixWidth - labelX
+            val labelRoom = HudTestTheme.LIST_WIDTH - HudTestTheme.PAD_X - trailingWidth - suffixWidth - left
 
             var labelWidth = 0f
             if (optionName.enabled) {
                 val label = fitText(WatermarkFont.BRAND, row.label, HudTestTheme.TEXT_PX, density, labelRoom)
                 labelWidth = WatermarkFont.BRAND.width(label, HudTestTheme.TEXT_PX, density)
                 ctx.hudText(
-                    WatermarkFont.BRAND, label, labelX, labelTop,
+                    WatermarkFont.BRAND, label, left, labelTop,
                     HudTestTheme.TEXT_PX, density, scaleAlpha(HudTestTheme.WHITE, alpha),
                 )
             }
-            writeSuffix(ctx, row, labelX + labelWidth, baseline, density, alpha)
+            writeSuffix(ctx, row, left + labelWidth, baseline, density, alpha)
             if (row.trailing.isNotEmpty()) {
                 val width = WatermarkFont.BRAND.width(row.trailing, HudTestTheme.TEXT_PX, density)
                 ctx.hudText(
@@ -269,32 +292,19 @@ internal abstract class HudTestListPanel(
         rows: List<HudTestRow>,
         contentTop: Float,
     ) {
-        if (!optionIcon.enabled) {
+        if (!markersShown) {
             return
         }
-        val inset = (HudTestTheme.ROW_PITCH - HudTestTheme.ROW_ICON) * 0.5f
         val deviceSize = (HudTestTheme.ROW_ICON * frame.density * frame.grow).roundToInt().coerceAtLeast(4)
+        val guiX = frame.guiX(HudTestTheme.ICON_CENTER_X - HudTestTheme.ROW_ICON * 0.5f)
         for ((index, row) in rows.withIndex()) {
-            val top = rowTop(contentTop, index) + inset
+            val guiY = frame.guiY(rowTop(contentTop, index) + TEXTURE_INSET)
             when (val icon = row.icon) {
-                is HudTestRowIcon.Sprite -> drawSprite(ctx, frame, icon.id, top)
-                is HudTestRowIcon.Stack -> HudTestItemIcons.draw(
-                    ctx, icon.stack,
-                    frame.guiX(HudTestTheme.PAD_X), frame.guiY(top), deviceSize,
-                )
+                is HudTestRowIcon.Sprite -> HudTestItemIcons.drawTexture(ctx, icon.id, guiX, guiY, deviceSize)
+                is HudTestRowIcon.Stack -> HudTestItemIcons.draw(ctx, icon.stack, guiX, guiY, deviceSize)
                 else -> Unit
             }
         }
-    }
-
-    private fun drawSprite(ctx: GuiGraphicsExtractor, frame: HudTestFrame, sprite: Identifier, localTop: Float) {
-        ctx.pushFrame(frame)
-        ctx.blitSprite(
-            RenderPipelines.GUI_TEXTURED, sprite,
-            HudTestTheme.PAD_X.roundToInt(), localTop.roundToInt(),
-            HudTestTheme.ROW_ICON.roundToInt(), HudTestTheme.ROW_ICON.roundToInt(),
-        )
-        ctx.popFrame()
     }
 
     protected companion object {
@@ -312,5 +322,8 @@ internal abstract class HudTestListPanel(
 
         /** Clear space kept between a row's label and its right-aligned value. */
         const val LABEL_GAP = 8f
+
+        /** What centres a textured row marker in its band; the band's centre is the text's too. */
+        const val TEXTURE_INSET = (HudTestTheme.ROW_PITCH - HudTestTheme.ROW_ICON) * 0.5f
     }
 }

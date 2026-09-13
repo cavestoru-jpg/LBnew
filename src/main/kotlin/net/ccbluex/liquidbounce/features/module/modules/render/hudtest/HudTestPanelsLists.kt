@@ -89,8 +89,12 @@ internal class HudTestPotionsPanel(parent: EventListener) : HudTestListPanel(
 }
 
 /**
- * Keybinds — every module that carries a bind, with its category marker, its name and the key
- * name the client itself reports.
+ * Keybinds — every module that carries a bind, with its name and the key name the client itself
+ * reports.
+ *
+ * The rows carry no marker: the client has no per-module icon asset, so the reference's unique
+ * little pictogram per module cannot be reproduced, and a per-category stand-in only ever repeated
+ * the same handful of glyphs down the list. The labels take the icon column instead.
  */
 internal class HudTestKeybindsPanel(parent: EventListener) : HudTestListPanel(
     parent,
@@ -102,11 +106,14 @@ internal class HudTestKeybindsPanel(parent: EventListener) : HudTestListPanel(
 ) {
 
     private val optionKey = displayOption("Key")
+    private val optionOnlyEnabled = displayOption("OnlyEnabled", default = false)
     private val maxRows by int("MaxRows", 8, 1..16)
 
-    override val extraOptions: List<HudTestOption> get() = listOf(optionKey)
+    override val extraOptions: List<HudTestOption> get() = listOf(optionKey, optionOnlyEnabled)
 
-    override val emptyLabel: String get() = "No binds"
+    override val emptyLabel: String get() = if (optionOnlyEnabled.enabled) "Nothing on" else "No binds"
+
+    override val rowIcons: Boolean get() = false
 
     override fun drawHeaderIcon(shapes: HudTestShapes, x: Float, y: Float, size: Float, argb: Int) {
         shapes.iconKeyboard(x, y, size, argb)
@@ -115,14 +122,12 @@ internal class HudTestKeybindsPanel(parent: EventListener) : HudTestListPanel(
     override fun collectRows(): List<HudTestRow> = ModuleManager
         .asSequence()
         .filter { !it.bind.isUnbound && !it.hidden && !it.notActivatable }
+        .filter { !optionOnlyEnabled.enabled || it.enabled }
         .sortedBy { it.name }
         .take(maxRows)
         .map { module ->
-            val category = module.category
             HudTestRow(
-                icon = HudTestRowIcon.Vector(HudTestTheme.ACCENT_ICON) { x, y, size, argb ->
-                    glyphCategory(category, x, y, size, argb)
-                },
+                icon = null,
                 label = module.name,
                 trailing = if (optionKey.enabled) module.bind.keyName else "",
             )

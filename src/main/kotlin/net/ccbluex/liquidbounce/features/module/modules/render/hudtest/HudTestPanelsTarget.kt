@@ -39,10 +39,20 @@ import net.minecraft.world.item.ItemStack
 import org.joml.Matrix3x2f
 import kotlin.math.roundToInt
 
+/** A face is 8x8 skin texels, and the head only stays square when it covers a whole multiple. */
+private const val FACE_TEXELS = 8
+
 /**
  * A player head drawn straight from their skin: the face (skin pixels 8..16 of 64) with the hat
  * layer (40..48) over it, both mapped across one rounded square and sampled with NEAREST so the
  * skin's own pixels stay square.
+ *
+ * The head is fitted to a whole multiple of [FACE_TEXELS] device pixels off a device-aligned
+ * origin before anything is drawn. NEAREST hands every destination pixel the texel its centre
+ * lands in, so at the raw 46 px the 8 face texels came out 6, 5, 6, 6, 6, 5, 6, 6 pixels wide —
+ * both eyes rendered a pixel apart in width and the nose sat off the middle of the face. Rounding
+ * the head to 48 gives all eight texels the same six pixels and the face comes out symmetric.
+ * [density] is physical pixels per local unit, which is what the fit is measured in.
  */
 @Suppress("LongParameterList")
 internal fun GuiGraphicsExtractor.hudSkinHead(
@@ -54,9 +64,16 @@ internal fun GuiGraphicsExtractor.hudSkinHead(
     density: Float,
     alpha: Float,
 ) {
+    val scale = density.coerceAtLeast(0.01f)
+    val deviceSize = (size * scale / FACE_TEXELS).roundToInt().coerceAtLeast(1) * FACE_TEXELS
+    val fitted = deviceSize / scale
+    val left = Math.round((x + (size - fitted) * 0.5f) * scale) / scale
+    val top = Math.round((y + (size - fitted) * 0.5f) * scale) / scale
+    val fittedRadius = radius * fitted / size
+
     if (skin == null) {
-        hudShapes(x, y, x + size, y + size, density) {
-            roundRect(x, y, size, size, radius, scaleAlpha(HudTestTheme.PLACEHOLDER, alpha))
+        hudShapes(left, top, left + fitted, top + fitted, density) {
+            roundRect(left, top, fitted, fitted, fittedRadius, scaleAlpha(HudTestTheme.PLACEHOLDER, alpha))
         }
         return
     }
@@ -66,11 +83,11 @@ internal fun GuiGraphicsExtractor.hudSkinHead(
         texture.textureView,
         RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST),
     )
-    val contour = HudTestGeometry.contour(x, y, x + size, y + size, radius, 0f)
+    val contour = HudTestGeometry.contour(left, top, left + fitted, top + fitted, fittedRadius, 0f)
     val tint = scaleAlpha(-1, alpha)
-    val faceU = { vx: Float -> 0.125f + (vx - x) / size * 0.125f }
-    val faceV = { vy: Float -> 0.125f + (vy - y) / size * 0.125f }
-    val hatU = { vx: Float -> 0.625f + (vx - x) / size * 0.125f }
+    val faceU = { vx: Float -> 0.125f + (vx - left) / fitted * 0.125f }
+    val faceV = { vy: Float -> 0.125f + (vy - top) / fitted * 0.125f }
+    val hatU = { vx: Float -> 0.625f + (vx - left) / fitted * 0.125f }
 
     guiRenderState.addGuiElement(
         WatermarkGuiElement(
@@ -78,12 +95,12 @@ internal fun GuiGraphicsExtractor.hudSkinHead(
             setup,
             Matrix3x2f(pose()),
             scissorStack.peek(),
-            watermarkBounds(x, y, x + size, y + size),
+            watermarkBounds(left, top, left + fitted, top + fitted),
         ) { pose ->
-            HudTestGeometry.fan(contour, x + size * 0.5f, y + size * 0.5f) { vx, vy ->
+            HudTestGeometry.fan(contour, left + fitted * 0.5f, top + fitted * 0.5f) { vx, vy ->
                 addVertexWith2DPose(pose, vx, vy).setUv(faceU(vx), faceV(vy)).setColor(tint)
             }
-            HudTestGeometry.fan(contour, x + size * 0.5f, y + size * 0.5f) { vx, vy ->
+            HudTestGeometry.fan(contour, left + fitted * 0.5f, top + fitted * 0.5f) { vx, vy ->
                 addVertexWith2DPose(pose, vx, vy).setUv(hatU(vx), faceV(vy)).setColor(tint)
             }
         }
@@ -93,7 +110,7 @@ internal fun GuiGraphicsExtractor.hudSkinHead(
 /**
  * The centre target hud and the gear strip beneath it.
  *
- * The card itself is 188x52 with a 46 px head inset by 3, the name on a fixed baseline, the hp
+ * The card itself is 188x52 with a 48 px head inset by 2, the name on a fixed baseline, the hp
  * number right-aligned to `width - 15` and a two-pixel health bar that eases towards
  * `health / maxHealth` instead of snapping. The gear strip is a second, smaller card centred on the
  * same axis, holding six 16 px cells at a pitch of 16 — the four armour pieces, the main hand and
@@ -236,9 +253,16 @@ internal class HudTestTargetPanel(parent: EventListener) : HudTestPanel(
         const val WIDTH = 188f
         const val HEIGHT = 52f
         const val RADIUS = 10f
-        const val HEAD_INSET = 3f
-        const val HEAD_SIZE = 46f
-        const val HEAD_RADIUS = 9f
+
+        /**
+         * The head's corner has to stay concentric with the card's: an inset of 2 inside a card
+         * radius of 10 leaves a corner radius of 8. The 3 / 9 pair this used to carry put the
+         * head's arc centre 2.8 px off the card's, which pushed the head's top-left and
+         * bottom-left corners nearly two pixels outside the card's own rounding.
+         */
+        const val HEAD_INSET = 2f
+        const val HEAD_SIZE = HEIGHT - HEAD_INSET * 2f
+        const val HEAD_RADIUS = RADIUS - HEAD_INSET
         const val TEXT_X = 64f
 
         /** Clear space kept between the name and the hp block so they never touch. */

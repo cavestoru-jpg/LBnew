@@ -190,7 +190,7 @@ internal class HudTestNotificationsPanel(parent: EventListener) : HudTestPanel(
         const val WELL = 34f
         const val TEXT_GAP = 20f
         const val PAD_RIGHT = 14f
-        const val ICON = 10f
+        const val ICON = HudTestTheme.ICON
         const val GAP = 8f
         const val MIN_WIDTH = 120f
         const val SLIDE = 14f

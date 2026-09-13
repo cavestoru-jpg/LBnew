@@ -90,12 +90,37 @@ internal object HudTestTheme {
     const val LIST_RADIUS = 12f
     const val PAD_X = 15f
     const val HEADER_HEIGHT = 36f
-    const val HEADER_ICON = 12f
     const val LABEL_X = 33f
     const val ROW_START = 40f
     const val ROW_PITCH = 26f
-    const val ROW_ICON = 12f
     const val BOTTOM_PAD = 8f
+
+    /**
+     * The slot every **vector** mark is fitted into — the status bar's rocket, a panel header
+     * glyph, a row's vector marker, the coordinate compass, the notification severity marks and
+     * the media transport.
+     *
+     * Ten native pixels is the text's own cap height at [TEXT_PX], which is where the reference
+     * puts its drawn glyphs: the heart in the Potions header measures exactly as tall as the
+     * `Potions` beside it.
+     */
+    const val ICON = 10f
+
+    /**
+     * The slot a **textured** row marker takes — a mob effect sprite, an item. Deliberately larger
+     * than [ICON]: the reference draws its row sprites at 1.26x the cap height, a pixel past the
+     * cap above and a pixel past the baseline below, and a picture does need that bit more room
+     * than a flat glyph to read at all. Every marker really does fill it, because the source art is
+     * trimmed to its ink first — see `HudTestItemIcons.squaredInk`.
+     */
+    const val ROW_ICON = 12f
+
+    /**
+     * The axis both slots are centred on. They are not the same width, so left-aligning them to
+     * [PAD_X] would leave the header glyph and the row markers on two different centres and at two
+     * different distances from their labels.
+     */
+    const val ICON_CENTER_X = PAD_X + ROW_ICON * 0.5f
 
     /** Height of a list panel with [rows] rows: `48 + 26 * rows`. */
     fun listHeight(rows: Int): Float = ROW_START + ROW_PITCH * rows + BOTTOM_PAD

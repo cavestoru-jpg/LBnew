@@ -76,7 +76,7 @@ internal object HudTestLogo {
  * the reference measures out:
  *
  * ```
- * pad 17 | logo 12 | gap 29 | icon 10 + gap 6 + value + unit | gap 13 | rule | gap 13 | ... | pad 17
+ * pad 17 | logo 10 | gap 29 | icon 10 + gap 7 + value + unit | gap 13 | rule | gap 13 | ... | pad 17
  * ```
  *
  * The three slots are live: frames per second, the connection latency the player list reports, and
@@ -243,10 +243,14 @@ internal class HudTestStatusBarPanel(parent: EventListener) : HudTestPanel(
         const val HEIGHT = 41f
         const val RADIUS = 14f
         const val PAD_X = 17f
-        const val LOGO = 12f
+
+        /** The droplet fills its texture edge to edge, so it takes the same slot as the marks. */
+        const val LOGO = HudTestTheme.ICON
         const val LOGO_GAP = 29f
-        const val ICON = 10f
-        const val ICON_GAP = 6f
+        const val ICON = HudTestTheme.ICON
+
+        /** Clear space between a mark and the value it introduces; the marks fill their slot. */
+        const val ICON_GAP = 7f
         const val RULE_WIDTH = 1f
         const val RULE_HEIGHT = 14f
         const val MIN_ALPHA = 0.004f
@@ -340,8 +344,10 @@ internal class HudTestCoordsPanel(parent: EventListener) : HudTestPanel(
     private companion object {
         const val HEIGHT = 40f
         const val RADIUS = 12f
-        const val ICON_X = 18f
-        const val ICON = 10f
+
+        /** The same 17 px pad the status bar puts before its droplet. */
+        const val ICON_X = 17f
+        const val ICON = HudTestTheme.ICON
 
         /** Where the readout starts — the same 29 px breathing room the status bar's logo gets. */
         const val READOUT_X = 57f

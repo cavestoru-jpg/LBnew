@@ -262,7 +262,7 @@ internal class HudTestMediaPanel(parent: EventListener) : HudTestPanel(
         const val BAR_WIDTH = 135f
         const val BAR_HEIGHT = 2f
 
-        const val GLYPH = 10f
+        const val GLYPH = HudTestTheme.ICON
         const val GLYPH_Y = 13f
         const val TRANSPORT_END = 202f
         const val TRANSPORT_PITCH = 16f

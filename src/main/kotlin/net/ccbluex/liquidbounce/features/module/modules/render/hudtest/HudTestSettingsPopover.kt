@@ -115,9 +115,11 @@ internal object HudTestSettingsPopover {
     }
 
     private fun paintChrome(shapes: HudTestShapes, options: List<HudTestOption>, alpha: Float) {
-        val iconY = (HudTestTheme.HEADER_HEIGHT - HudTestTheme.HEADER_ICON) * 0.5f
         shapes.iconGear(
-            HudTestTheme.PAD_X, iconY, HudTestTheme.HEADER_ICON, scaleAlpha(HudTestTheme.ACCENT, alpha),
+            HudTestTheme.ICON_CENTER_X - HudTestTheme.ICON * 0.5f,
+            (HudTestTheme.HEADER_HEIGHT - HudTestTheme.ICON) * 0.5f,
+            HudTestTheme.ICON,
+            scaleAlpha(HudTestTheme.ACCENT, alpha),
         )
         shapes.iconClose(
             HudTestTheme.LIST_WIDTH - HudTestTheme.PAD_X - CLOSE_SIZE,
