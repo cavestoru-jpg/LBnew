@@ -34,7 +34,6 @@ import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.imp
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.IntpolAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.GrimSnapAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.LinearAngleSmooth
-import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.MultipointAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.NaturalAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.SigmoidAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.SlothAngleSmooth
@@ -64,12 +63,12 @@ open class RotationsValueGroup(
             // monotone convergent hand-back, so it is safe outside combat too.
             IntpolAngleSmooth(it),
             NaturalAngleSmooth(it),
-            MultipointAngleSmooth(it),
             // Available to every module, not just combat: the profile is about how the turn is
             // shaped in time, which has nothing to do with there being a target.
             GrimSnapAngleSmooth(it),
-            // Volon "Sloth" spring port (replaced Shard, 2026-09-02). Without an entity it is a
-            // plain linear grid-truncated return, so it is safe for non-combat callers too.
+            // "Sloth", the user's own aura rotation (2026-09-13, replacing the Volon spring port
+            // that carried the name before). Without an entity it is a plain linear grid-truncated
+            // return, so it is safe for non-combat callers too.
             SlothAngleSmooth(it),
             if (combatSpecific) CloneAngleSmooth(it) else null,
             // The same clone run at its mean instead of sampled — see CloneVrockAngleSmooth.

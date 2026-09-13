@@ -391,89 +391,48 @@ CLAIM to be verified, not a result.
   `KeepSameAngle`, rare twitches + per-swing-re-rolled sine tremor, and a
   smoothly wandering aim point scaled to the target's angular size
   (`prefersFannedAimPoint = false` — the float replaces the fan). Carries the
-  same first-guide fixes as Multipoint (same session): visuomotor delay line +
-  interception lead (`Reaction`/`Lead`/`LeadWindow`) and a refractory-guarded
+  same first-guide fixes as the since-removed Multipoint (same session):
+  visuomotor delay line + interception lead
+  (`Reaction`/`Lead`/`LeadWindow`) and a refractory-guarded
   turn-reaction freeze on ≥`TurnThreshold` aim-point jumps — both OFF on the
   converging path. HONEST SCOPE
   (in the KDoc): heuristic-anticheat mode, off the GCD grid, statistics not
-  fitted to a recording — for Grim/Shard-class targets Multipoint/Clone
-  remain the answer (the Shard smoother itself was removed 2026-09-02, see Sloth). Invariant: on `entity == null` every feature is off and the
-  hand-back converges monotonically with a minimum step (release depends on it).
+  fitted to a recording — for Grim/Shard-class targets Clone remains the
+  answer (Shard was removed 2026-09-02, Multipoint 2026-09-13). Invariant: on
+  `entity == null` every feature is off and the hand-back converges
+  monotonically with a minimum step (release depends on it).
   Registered in `RotationsValueGroup` after Acceleration.
-- `utils/aiming/features/processors/anglesmooth/impl/MultipointAngleSmooth.kt` —
-  rotation mode driven by the MEASURED statistics of one real player's aim
-  (11 470 recorded combat ticks at sensitivity 0.5, one mouse count = 0.15°), not
-  by a physics model. Per tick: a pause/movement state machine with heavy-tailed
-  dwell times (`P(L >= n) = n^-tail`) decides whether the hand moves at all, a
-  gain curve on the remaining angle sets the step (0.22 of the remainder while
-  wide, a ~1.3° plateau, 0.46 of it inside ~3° — the player commits instead of
-  asymptoting), a log-normal spread widens it, and small steps are sometimes
-  dropped so the measured DIP through 1-4 counts survives. Gain is further scaled
-  by distance (tenfold: 0.30 inside three blocks down to 0.03 at 6-7) and by the
-  attack cooldown (1.47× as the weapon returns), both measured.
-  **The step is a process with velocity, not an independent per-tick draw** — this
-  is the load-bearing part and the reason for the rewrite. Real aim autocorrelates
-  at 0.585 / 0.263 / 0.121 (yaw, lags 1-3) and reverses direction on 21.8 % of
-  ticks; a per-tick draw gives a flat ~0.29 and 10 %, and a discriminator separates
-  it on that alone (a boosted tree gave direction reversals 49 % of its importance
-  and the lag-1 terms another 23 %, while the already-matched step-size marginals
-  contributed almost nothing). The measured decay is FASTER than any single-pole
-  filter and at a constant ratio of 0.45, so the velocity is ARMA(1,1)
-  (`Momentum` 0.45, `Carry` 0.65) fed by alternating over/under submovements
-  (`StrokeRate`, `StrokeSwing`) — noise enters the intent, never the output, or it
-  breaks the correlation it is supposed to carry. Every default is a measured
-  number; the KDoc lists which statistic each reproduces.
-  Registered in `RotationsValueGroup`, shows up in KillAura's AngleSmooth choices
-  as "Multipoint". Invariants, do NOT regress: output is quantized to a whole
-  number of `RotationUtil.gcd` and returned `isNormalized = true` (a real mouse
-  cannot emit a fraction of a count, so `Rotation.normalize`'s sub-quantum dither
-  would be the tell) — which is also why it sets `suppressesPostProcessors`,
-  since Fail/ShortStop/Jitter would push the result back off the grid. On the
-  reset path (`rotationTarget.entity == null`) the pause length is capped, the
-  swing and the skip are OFF and only the component of the carried velocity that
-  closes the residual is let out, plus a movement tick always spends at least one
-  count — so the residual strictly decreases whatever the velocity state was when
-  the fight ended; without that `RotationManager` never reaches zero and the
-  silent rotation is never released.
-  2026-08-26 additions (behavioural audit vs the same recording): visuomotor
-  delay line + interception lead (`Reaction`/`Lead`/`LeadWindow` — the player
-  lags the target by ~3 ticks and never leads; defaults INFERRED from
-  the since-removed ShardAngleSmooth's measured delay+lead sweep, not re-simulated), `Deadzone`
-  (stop short of the exact anchor instead of parking on it to within a count),
-  turn-reaction freeze on ≥`TurnThreshold` aim-point jumps (with a refractory,
-  never on first acquisition), and a smooth soft-cap on the intent tail
-  (`SOFT_KNEE`/`SOFT_RANGE` — a hard clamp would spike the delta histogram at
-  the cap). ALL FOUR are OFF on the converging path — keep it that way, they
-  must never delay or stall the hand-back.
-  Do NOT "improve" the tracking tightness: it looks loose because the player is
-  loose. Measured, the player's crosshair is within 3° of box centre on 2.1 % of
-  ticks, the view ray is inside the hitbox on 44.5 % of melee ticks, and the aim
-  LAGS the target by 3 ticks (~150 ms visuomotor latency — cross-correlation
-  minimum at k = −3, rising monotonically toward the target's future). Predictive
-  lead is a tell in the opposite direction. The pre-rewrite version scored better
-  on hitbox-hit only because its clamp could not overshoot, so it parked on the
-  target — which is exactly the tell being removed, and it showed up
-  independently in all three statistics.
-- `anglesmooth/impl/SlothAngleSmooth.kt` — "Sloth", port of the Volon/InjectClient aura
-  rotation (`SlothRotation.java` + the `AntiCheatEvasion`/`RotationStorage`/`GCDUtil` bits it
-  runs through; source zip `C:\Users\caves\Downloads\InjectClientReady.zip`). REPLACED
-  `ShardAngleSmooth` in `RotationsValueGroup` (2026-09-02, user's request; Shard file deleted).
-  Mechanism: a damped spring per axis (`v += diff·k − v·d`, velocity-capped) → second
-  exponential smoother → standing four-sine wobble added as an OFFSET, aim = box centre +
-  2-tick velocity lead + small random in-box offset re-rolled at random; reaction hold of
-  12–230 ms on a new target; W held / closing on the target halves stiffness and speed cap.
-  LOAD-BEARING: the original runs at a fixed 240 Hz from the render hook
-  (`MinecraftClientMixin.render`, `EventGameUpdate`), NOT per tick — every constant is per
-  1/240 s, so the port runs `SUBSTEPS = 12` sub-steps inside each tick. Do not "simplify" it to
-  one spring step per tick; the dynamics change completely. Grid: per sub-step TRUNCATING snap
-  onto `RotationUtil.gcd` (the original's `% gcd`, then its fixed-0.15° `GCDUtil` rounding),
-  `isNormalized = true`, `suppressesPostProcessors`, `derivesTargetFromEntity`. Deliberately
-  NOT ported (documented in the KDoc): the post-hit pitch flick (dead code — `Aura.attack()`
-  calls the WhiteRise/Sloth `onAttack` hooks swapped), the gliding speed ladder (unreachable
-  branch), the ElytraTarget prediction. Invariant: with `entity == null` it is a linear
-  `ReturnSpeed` return, grid-truncated with a guaranteed one-count step — keep the hand-back
-  monotone. HONEST SCOPE: heuristic, nothing fitted to a recording, no visuomotor delay, leads
-  the target — a heuristic-anticheat mode, not a Shard/Grim-AI answer.
+- `anglesmooth/impl/SlothAngleSmooth.kt` — "Sloth", the user's own aura rotation, pasted in and
+  ported as written (2026-09-13). REPLACED the Volon/InjectClient spring port that carried this
+  name before (which had itself replaced Shard on 2026-09-02). `MultipointAngleSmooth` was DELETED
+  in the same change at the user's request — and with it the `resolveMultipoint(target,
+  BestPoint.getPoint2(target), 3)` call the pasted code opened with.
+  Mechanism, ONE step per TICK (not per render frame — do not re-introduce sub-steps): a sawtooth
+  `speedAcceleration` ramps up by a gain banded on the remaining yaw (>60° / >50° / below), plus a
+  top-up when the crosshair is off the target and another when the weapon has recharged, flips at
+  0.45 and bleeds back to −0.03; ONE `jitterOffset` per tick (a ~52-tick sine biased negative)
+  multiplies the ramp, the smoothing AND the yaw speed — that sharing is load-bearing, three
+  independent draws would decorrelate the deltas; `smooth += 1.8` every 7th tick; the delta is
+  CLAMPED FIRST (±7.9°/±3.8° yaw/pitch, ±7.7/±3.5 charged, ±120/±140 while gliding) and scaled
+  AFTER (0.26 yaw / 0.13 pitch of `smooth`), so a tick moves ~13° of yaw at most and the negative
+  half of the jitter genuinely steps away from the target.
+  Deviations from the pasted source, all named in the KDoc: the aim point is the caller's
+  `targetRotation` (KillAura's own ray-traced best point) now that `resolveMultipoint`/`BestPoint`
+  are gone; `RotationComponent.update(..., clientLook)` is `RotationManager`'s job here
+  (`MovementCorrection`), so there is no `ClientLook` setting; `ticksToAttack` is a field of that
+  client's aura and not something a smoother is handed, so "ready to attack" is the cooldown alone
+  (`> 0.8`); `isTurnaroundActive` has no counterpart, so the gliding prediction runs whenever
+  `Predict` is on. Settings are only `Predict` / `PredictTicks` / `ReturnSpeed` — every tuning
+  number stays a constant, as pasted.
+  Invariants, do NOT regress: the step is rounded onto `RotationUtil.gcd` and returned
+  `isNormalized = true` with `suppressesPostProcessors` (Fail/ShortStop/Jitter and
+  `Rotation.normalize`'s sub-quantum dither would each push it back off the grid); and with
+  `entity == null` the mode does NOT run this algorithm — a step that is a FRACTION of the residual
+  never lands exactly and `RotationManager` releases the override only once it does, so that path
+  stays the linear `ReturnSpeed` return, grid-truncated with a guaranteed one-count step.
+  HONEST SCOPE: hand-tuned, nothing fitted to a recording, no visuomotor delay, and its two
+  signature features (the shared jitter, the 7-tick spike) are fixed periods a sequence classifier
+  can lock onto — a heuristic-anticheat mode, not a Grim/Shard-AI answer.
 - `deeplearn/clone/` + `misc/clonerecorder/ModuleCloneRecorder.kt` +
   `anglesmooth/impl/CloneAngleSmooth.kt` — recurrent per-player aim clone (schema/data v5).
   **v5 is intentionally incompatible with earlier recordings and models.** Recorder invariants:

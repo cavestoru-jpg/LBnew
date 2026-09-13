@@ -202,7 +202,7 @@ class SmoothAimSource(
      * Three things about a real fight are still not replayed, and the report says so rather than
      * presenting their consequences as measurements:
      *  - The attack cooldown comes off the live player instead of the recording. A smoother that
-     *    modulates itself by it — Multipoint swings 1.47× across it — is scored at whatever the
+     *    modulates itself by it — Sloth lifts its gain while the weapon is charged — is scored at whatever the
      *    user's own weapon happens to be at while the run goes past.
      *  - A hit check made through `isLookingAtEntity` cannot succeed, because that walks the
      *    level's entities and this one is deliberately not in the level. Acceleration and Natural

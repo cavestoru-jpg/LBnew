@@ -26,171 +26,100 @@ import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.Ang
 import net.ccbluex.liquidbounce.utils.aiming.utils.RotationUtil
 import net.minecraft.util.Mth
 import net.minecraft.world.entity.Entity
+import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.phys.Vec3
 import java.util.concurrent.ThreadLocalRandom
 import kotlin.math.abs
-import kotlin.math.cos
-import kotlin.math.floor
-import kotlin.math.hypot
+import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sign
 import kotlin.math.sin
 
 /**
- * "Sloth" — port of the Volon / InjectClient aura rotation
- * (`fun.volon.client.modules.impl.combat.components.rotations.SlothRotation`, plus the parts of
- * `AntiCheatEvasion`, `RotationStorage` and `GCDUtil` it runs through).
+ * "Sloth" — the aura rotation the user brought in, ported as written (2026-09-13; it replaced the
+ * Volon/InjectClient spring port that carried this name before).
  *
- * ## What the original does
+ * ## What it does
  *
- * One **critically damped spring** per axis drives an internal crosshair toward the target:
- * `v += (target - pos) * k - v * d`, `pos += v`, with the velocity clamped, a second exponential
- * smoother (`Smoothing`) on top of the spring, and a **standing sinusoidal wobble** (four sines at
- * fixed frequencies plus white noise, scaled by distance) added as an *offset* to the output.
- * The aim point is the target's box centre, extrapolated two ticks along its last position delta,
- * plus a small random offset inside the box that is re-rolled at random. On a new target the hand
- * holds still for a "reaction" of 12–230 ms chosen by how far it has to turn. The player pressing
- * W, or closing on the target, halves the spring's stiffness and speed cap.
+ * One tick, one step, and the step is a **fraction of the remaining angle** rather than a speed:
  *
- * The original does **not** run once per tick. Its `EventGameUpdate` is fired from the render
- * hook at a fixed **240 Hz** (`MinecraftClientMixin.render`, `4 166 666 ns` per call, up to 240
- * catch-up calls), and every one of those calls advances the spring and writes `mc.player`'s yaw
- * and pitch directly. All of its constants — stiffness `0.038`, damping `0.68`, the `7.5°` velocity
- * cap, the `0.015` aim re-roll chance, the `0.042` rad wobble rate — are therefore *per 1/240 s*.
- * This port keeps them verbatim and runs [SUBSTEPS] = 12 sub-steps inside every tick, so the
- * per-tick delta on the wire is what the original produces once vanilla ships the accumulated
- * rotation in the next move packet.
+ *  - **A sawtooth of attention.** [speedAcceleration] ramps up by a gain that depends on how far
+ *    the yaw still has to travel (three bands, at 60° / 50° / below), on whether the crosshair is
+ *    already on the target and on whether the weapon has recharged; once it passes [RAMP_TOP] the
+ *    ramp reverses and bleeds back down to [RAMP_BOTTOM], then starts over. The hand accelerates
+ *    into a turn and coasts out of it on a cycle of its own, not on the target's.
+ *  - **One jitter shared by every term.** [jitterOffset] is a single number per tick — a slow sine
+ *    (~52 ticks) biased negative and dithered — and it multiplies the ramp, the smoothing *and*
+ *    the yaw speed. It goes negative often enough that some ticks step away from the target, which
+ *    is the point: one number moving all three terms leaves the deltas correlated, where three
+ *    independent draws would not be.
+ *  - **A catch-up every seventh tick** ([SPIKE_PERIOD] → `smooth += 1.8`).
+ *  - **Clamp first, scale second.** The delta is clamped to ±7.9° yaw / ±3.8° pitch (±7.7 / ±3.5
+ *    with the weapon charged, ±120 / ±140 while the player is gliding) and only then scaled, so a
+ *    tick moves at most about 13° of yaw, and pitch always trails yaw ([PITCH_SPEED] against
+ *    [YAW_SPEED] of the same `smooth`).
+ *  - The step is finally rounded onto the mouse grid ([RotationUtil.gcd]) and the pitch clamped to
+ *    ±89°, so what leaves here is a whole number of mouse counts — hence [suppressesPostProcessors]
+ *    and `isNormalized = true` (Fail/ShortStop/Jitter and `Rotation.normalize`'s sub-quantum dither
+ *    would each push it back off the grid).
  *
- * ## Grid
+ * ## What changed from the source it was pasted from
  *
- * The original snaps every sub-step's delta with `out -= (out - lastSent) % gcd` — a *truncating*
- * remainder, so anything under one mouse count is dropped rather than rounded — and then
- * `RotationStorage` rounds the applied delta again onto a **fixed** `0.15°` grid (its `GCDUtil`
- * hard-codes sensitivity 0.5). This port keeps the truncating snap but against the real
- * [RotationUtil.gcd], and returns `isNormalized = true` so [Rotation.normalize]'s sub-quantum
- * dither does not run: the step is an exact whole number of counts, which is the one property the
- * original's double snap actually guarantees at sensitivity 0.5. That truncation is also what
- * makes the "reaction" phase a genuine hold: its ±0.11° jitter is under one count at any
- * sensitivity above ~0.4 and snaps to zero. [suppressesPostProcessors] for the same reason.
- *
- * ## What was left out, and why
- *
- *  - **The post-hit pitch flick** (`onAttack` → pitch eases to −89° over 25 sub-steps and back over
- *    20) is dead code in the shipped client: `Aura.attack()` calls `whiteRiseRotation.onAttack()`
- *    when the mode is Sloth and `slothRotation.onAttack()` when the mode is WhiteRise (lines
- *    924–931 of `Aura.java`), so a Sloth user never sees it. Not ported.
- *  - **The angle-dependent speed ladder for gliding** (`speedMultiplier` 0.18–1.0 inside the
- *    `playerFlying` branch) is unreachable: the outer `if (mc.player.isGliding())` already took the
- *    elytra path. Not ported. The elytra path itself is: while the player is fall-flying the
- *    original aims straight at `pos + 0.6·height` at 180°/step, i.e. an instant grid-rounded snap
- *    (`glide`); its ElytraTarget-module prediction is not available here and is omitted.
- *  - **`AntiCheatEvasion`'s smooth start/return transitions** are the other client's version of
- *    [net.ccbluex.liquidbounce.utils.aiming.RotationManager]'s hand-back and are replaced by it:
- *    with no entity this mode returns linearly at [returnSpeed] (the original's `RotationStorage`
- *    reset at 45°/tick), truncated onto the grid and with a guaranteed minimum step, so the
- *    residual strictly decreases and the override is released. Its per-tick Perlin micro-noise is
- *    ported as [microNoise] (off by default, as `smoothEvasion` is in the original).
+ *  - `resolveMultipoint(target, BestPoint.getPoint2(target), 3)` went with the Multipoint smoother
+ *    it belonged to, removed in the same change. The aim point is the one the caller has already
+ *    resolved and handed in as `targetRotation` — for KillAura, its own best point, ray-traced and
+ *    in range.
+ *  - `RotationComponent.update(..., clientLook)` is
+ *    [net.ccbluex.liquidbounce.utils.aiming.RotationManager]'s job here: this returns a rotation and
+ *    the manager decides what reaches the server and what the camera shows (`MovementCorrection`),
+ *    so the mode carries no `ClientLook` of its own.
+ *  - `ticksToAttack` is a field of that client's aura, not something a smoother is handed. "Ready
+ *    to attack" is the cooldown alone, which is the half of the original condition that is about
+ *    the hand.
+ *  - `isTurnaroundActive` has no counterpart and is dropped: the prediction runs whenever the
+ *    target is gliding and [predict] is on.
+ *  - **The hand-back is not this algorithm.** With no entity (`RotationTarget.entity == null` is
+ *    how the pipeline says "give the rotation back to the player") a step that is a *fraction* of
+ *    the residual never lands exactly, and `RotationManager` releases the override only once it
+ *    does — so that path stays a linear, grid-truncated return with a guaranteed one-count step.
  *
  * ## Honest scope
  *
- * This is a heuristic, hand-tuned smoother with nothing fitted to a recording. It has no
- * visuomotor delay (it reacts to the target's position in the same tick it moves), it *leads* the
- * target by two ticks of its velocity (a person lags it by about three), the wobble is a fixed
- * spectrum of sines rather than signal-dependent noise, and its output autocorrelation is that of
- * a heavily damped second-order filter — smooth and monotone, with direction reversals coming only
- * from the wobble. It is what its author shipped for Russian heuristic anticheats (it is listed
- * next to modes named after specific servers); against a sequence classifier trained on human aim
- * the modes in this package that reproduce measured statistics remain the answer.
+ * Nothing here is fitted to a recording. There is no visuomotor delay — it reacts to the target in
+ * the tick it moves — and the two features that give it its character, the shared jitter and the
+ * seven-tick spike, are fixed periods a sequence classifier can lock onto. This is a
+ * heuristic-anticheat mode; against a model trained on human aim the Clone modes in this package
+ * remain the answer.
  */
 @Suppress("TooManyFunctions")
-class SlothAngleSmooth(
-    parent: ModeValueGroup<*>
-) : AngleSmooth("Sloth", parent, listOf("Spring", "Volon")) {
+class SlothAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Sloth", parent) {
 
-    /** The aim point is the box centre plus this mode's own random offset — a fan would double it. */
-    override val prefersFannedAimPoint: Boolean get() = false
-
-    /** Every emitted step is a whole number of counts; Fail/ShortStop/Jitter would push it off the grid. */
+    /** Every emitted step is a whole number of counts; Fail/ShortStop/Jitter would push it off. */
     override val suppressesPostProcessors: Boolean get() = true
 
-    /** Aims at the entity's box centre (predicted), not at the rotation it is handed. */
-    override val derivesTargetFromEntity: Boolean get() = true
+    /** Lead a gliding target by [predictTicks] of its own motion (`predictate` in the original). */
+    private val predict by boolean("Predict", true)
 
-    // --- Spring (per 1/240 s sub-step, values verbatim from the original) ---------------------------
+    /** Ticks of the target's last position delta added to the aim point while it glides. */
+    private val predictTicks by float("PredictTicks", 1f, 0f..5f, "ticks")
 
-    /** Base stiffness `k` of `v += diff·k − v·d`. The original draws `0.038 + U·0.009` every sub-step. */
-    private val stiffness by float("Stiffness", 0.038f, 0.005f..0.15f)
-
-    /** Width of the uniform re-draw on [stiffness] per sub-step. */
-    private val stiffnessJitter by float("StiffnessJitter", 0.009f, 0f..0.05f)
-
-    /** Velocity damping `d` at full speed; slowed movement adds up to 0.12 on top. */
-    private val damping by float("Damping", 0.68f, 0.2f..0.95f)
-
-    /** Velocity cap per sub-step — 7.5°/step is 90°/tick, the hard ceiling on a flick. */
-    private val maxYawSpeed by float("MaxYawSpeed", 7.5f, 0.5f..30f, "°/step")
-    private val maxPitchSpeed by float("MaxPitchSpeed", 5.8f, 0.5f..30f, "°/step")
-
-    /** Exponential smoother between the spring and the output (pitch uses 0.95 of it). */
-    private val smoothing by float("Smoothing", 0.85f, 0.05f..1f)
-
-    // --- Target ------------------------------------------------------------------------------------
-
-    /** Ticks of the target's last position delta added to the aim point. */
-    private val predictTicks by int("Predict", 2, 0..5, "ticks")
-
-    /** Multiplier on the random in-box aim offset (±6 % width/depth, ±5.5 % height at 1). */
-    private val aimSpread by float("AimSpread", 1f, 0f..3f, "×")
-
-    /** Stiffness and speed-cap multiplier while W is held or the player is closing on the target. */
-    private val forwardSlowdown by float("ForwardSlowdown", 0.5f, 0.1f..1f, "×")
-
-    // --- Noise -------------------------------------------------------------------------------------
-
-    /** Amplitude of the standing wobble at 4.5+ blocks; scales down to a quarter at point blank. */
-    private val noiseAmplitude by float("Noise", 1.8f, 0f..5f, "°")
-
-    /** Hold still for 12–230 ms (by turn angle) after acquiring a new target. */
-    private val reaction by boolean("Reaction", true)
-
-    /** `AntiCheatEvasion.addMicroNoise` — Perlin ±0.1° on the snapped output, rounded back to the grid. */
-    private val microNoise by boolean("MicroNoise", false)
-
-    // --- Hand-back ---------------------------------------------------------------------------------
-
-    /** Linear return speed with no entity (the original's `RotationStorage` reset). */
+    /** Linear return speed with no entity — the hand-back path, not the aura path. */
     private val returnSpeed by float("ReturnSpeed", 45f, 5f..180f, "°/tick")
 
-    // --- State -------------------------------------------------------------------------------------
+    // --- State -------------------------------------------------------------------------------
 
     private var tracked: Entity? = null
 
-    /** The spring's own crosshair, unwrapped degrees. */
-    private var springYaw = 0f
-    private var springPitch = 0f
-    private var velocityYaw = 0f
-    private var velocityPitch = 0f
+    /** The attention sawtooth: climbs to [RAMP_TOP], falls back to [RAMP_BOTTOM], repeats. */
+    private var speedAcceleration = 0f
 
-    /** Second-stage smoother output. */
-    private var smoothYaw = 0f
-    private var smoothPitch = 0f
+    /** Which half of that sawtooth we are on. */
+    private var back = false
 
-    /** What has been "sent" so far this tick, on the grid, continuous with the tick's start rotation. */
-    private var sentYaw = 0f
-    private var sentPitch = 0f
+    private var tickCounter = 0
 
-    private var offsetX = 0.0
-    private var offsetY = 0.0
-    private var offsetZ = 0.0
-
-    private var noiseAngle = 0f
-    private var reactionSteps = 0
-    private var perlinT = 0.0
-
-    private var lastTick = -1
-
-    /** What we handed back last tick, to notice anything else moving the rotation underneath us. */
-    private var expected: Rotation? = null
+    /** One number per tick, shared by the ramp, the smoothing and the yaw speed. */
+    private var jitterOffset = 0f
 
     override fun process(
         rotationTarget: RotationTarget,
@@ -199,272 +128,142 @@ class SlothAngleSmooth(
     ): Rotation {
         val entity = rotationTarget.entity
         if (entity == null) {
-            forget()
+            tracked = null
             return converge(currentRotation, targetRotation)
         }
 
-        if (player.isFallFlying) {
-            forget()
-            return glide(currentRotation, entity)
+        if (tracked !== entity) {
+            tracked = entity
+            speedAcceleration = 0f
+            back = false
+            tickCounter = 0
         }
 
-        val rng = ThreadLocalRandom.current()
-        val gcd = RotationUtil.gcd
-        syncHand(currentRotation, entity, rng)
+        tickCounter++
+        jitterOffset = rollJitter(tickCounter)
 
-        val eye = player.eyePosition
-        val center = entity.boundingBox.center
-        val distance = eye.distanceTo(center).toFloat()
+        val ideal = aimAt(entity, targetRotation)
+        val looking = isLooking(entity, currentRotation)
+        val readyToAttack = player.getAttackStrengthScale(1f) > ATTACK_READY_SCALE
+        val gliding = player.isFallFlying
+
+        val diffYaw = Mth.wrapDegrees(ideal.yaw - currentRotation.yaw)
+        val diffPitch = ideal.pitch - currentRotation.pitch
+
+        advanceRamp(abs(diffYaw), looking, readyToAttack)
+        val smooth = smooth(readyToAttack, gliding)
+
+        val yawLimit = if (gliding) GLIDE_YAW_LIMIT else if (readyToAttack) READY_YAW_LIMIT else YAW_LIMIT
+        val pitchLimit = if (gliding) GLIDE_PITCH_LIMIT else if (readyToAttack) READY_PITCH_LIMIT else PITCH_LIMIT
+
+        val stepYaw = diffYaw.coerceIn(-yawLimit, yawLimit) * smooth * (YAW_SPEED + jitterOffset * YAW_SPEED_JITTER)
+        val stepPitch = diffPitch.coerceIn(-pitchLimit, pitchLimit) * smooth * PITCH_SPEED
+
+        ModuleDebug.debugParameter(this, "Ramp", speedAcceleration)
+        ModuleDebug.debugParameter(this, "Smooth", smooth)
+        ModuleDebug.debugParameter(this, "Looking", looking)
+
+        return snap(currentRotation, stepYaw, stepPitch)
+    }
+
+    // --- The tick ----------------------------------------------------------------------------
+
+    /**
+     * The original's `(sin(t·0.12)·0.56 + U(0, 0.08) − 0.22) · 0.95`: a ~52-tick sine, offset so the
+     * mean sits below zero, which is what makes the occasional step-away happen rather than being a
+     * symmetric wobble around the ideal path.
+     */
+    private fun rollJitter(tick: Int): Float {
+        val dither = ThreadLocalRandom.current().nextDouble() * JITTER_DITHER - JITTER_BIAS
+        return ((sin(tick * JITTER_RATE) * JITTER_SINE + dither) * JITTER_SCALE).toFloat()
+    }
+
+    /** The aim point: what the caller asked for, or the target's own lead while it is gliding. */
+    private fun aimAt(entity: Entity, targetRotation: Rotation): Rotation {
+        if (!predict || entity !is LivingEntity || !entity.isFallFlying) {
+            return targetRotation
+        }
+
         val velocity = Vec3(entity.x - entity.xOld, entity.y - entity.yOld, entity.z - entity.zOld)
-        val predicted = center.add(velocity.scale(predictTicks.toDouble()))
-        val speedMultiplier = if (mc.options.keyUp.isDown || isOvertaking(entity)) forwardSlowdown else 1f
-
-        ModuleDebug.debugParameter(this, "Distance", distance)
-        ModuleDebug.debugParameter(this, "SpeedMultiplier", speedMultiplier)
-        ModuleDebug.debugParameter(this, "ReactionSteps", reactionSteps)
-
-        repeat(SUBSTEPS) {
-            substep(entity, eye, predicted, distance, speedMultiplier, gcd, rng)
-        }
-
-        return emit(currentRotation, gcd)
+        val point = entity.boundingBox.center.add(velocity.scale(predictTicks.toDouble()))
+        return Rotation.lookingAt(point, player.eyePosition)
     }
 
-    // ------------------------------------------------------------------ per-tick machinery
-
     /**
-     * Re-seeds the spring from the rotation actually in force. The original does this only on a
-     * target switch (from `mc.player`'s yaw/pitch, which it owns outright); here the manager owns
-     * the rotation, so a tick gap or a drift away from what we last emitted re-seeds as well —
-     * otherwise the spring would carry a crosshair the wire never saw and the next step would jump.
+     * `RaytraceUtil.rayTrace(rotationVector, 6, box.expand(-0, -1, -0))` — whether the crosshair is
+     * already on the target. The shrink is a whole block on each side of a box under two blocks
+     * tall, so what `AABB` hands back after sorting its corners is a thin slab at chest height:
+     * "on the chest", not "anywhere on the hitbox". Kept as written — the check only decides
+     * whether the ramp gets its [GAIN_BLIND] top-up.
      */
-    private fun syncHand(currentRotation: Rotation, entity: Entity, rng: ThreadLocalRandom) {
-        val tick = player.tickCount
-        val gap = tick < lastTick || tick - lastTick > 1
-        lastTick = tick
+    private fun isLooking(entity: Entity, currentRotation: Rotation): Boolean {
+        val eye = player.eyePosition
+        val end = eye.add(currentRotation.directionVector.scale(LOOK_RANGE))
+        return entity.boundingBox.inflate(0.0, LOOK_BOX_SHRINK, 0.0).clip(eye, end).isPresent
+    }
 
-        val drifted = expected?.let { it.angleTo(currentRotation) > DRIFT_TOLERANCE } == true
-        val switched = tracked !== entity
-        if (!switched && !gap && !drifted) {
+    /** One step of the attention sawtooth. */
+    private fun advanceRamp(yawDiff: Float, looking: Boolean, readyToAttack: Boolean) {
+        if (back) {
+            val loss = if (readyToAttack) LOSS_CHARGED else LOSS_BASE
+            speedAcceleration -= loss * (RAMP_DOWN_JITTER_BASE + jitterOffset)
+            if (speedAcceleration <= RAMP_BOTTOM) {
+                back = false
+            }
             return
         }
 
-        tracked = entity
-        springYaw = currentRotation.yaw
-        springPitch = currentRotation.pitch
-        smoothYaw = springYaw
-        smoothPitch = springPitch
-        sentYaw = springYaw
-        sentPitch = springPitch
-        velocityYaw = 0f
-        velocityPitch = 0f
-        pickAimPoint(entity, rng)
-        noiseAngle = rng.nextFloat() * TWO_PI
-        reactionSteps = if (switched && reaction) {
-            reactionSteps(turnAngleTo(entity, currentRotation), rng)
-        } else {
-            0
+        var gain = GAIN_BASE + gainBand(yawDiff)
+        if (!looking) {
+            gain += GAIN_BLIND
+        }
+        if (readyToAttack) {
+            gain += GAIN_CHARGED
+        }
+
+        speedAcceleration += gain * (RAMP_UP_JITTER_BASE + jitterOffset)
+        if (speedAcceleration >= RAMP_TOP) {
+            back = true
         }
     }
 
-    private fun forget() {
-        tracked = null
-        expected = null
-        reactionSteps = 0
+    /** How much of a hurry the ramp is in, by how far the yaw still has to travel. */
+    private fun gainBand(yawDiff: Float) = when {
+        yawDiff > GAIN_WIDE_ANGLE -> GAIN_WIDE
+        yawDiff > GAIN_MID_ANGLE -> GAIN_MID
+        else -> GAIN_NEAR
     }
 
-    /**
-     * `computeReaction`: milliseconds by turn angle, converted to 240 Hz sub-steps. The original
-     * compares wall-clock time on every sub-step, which at its fixed rate is the same count.
-     */
-    private fun reactionSteps(angle: Float, rng: ThreadLocalRandom): Int {
-        val ms = when {
-            angle > REACTION_FAR_ANGLE -> REACTION_FAR_MS + rng.nextInt(REACTION_FAR_SPREAD)
-            angle > REACTION_MID_ANGLE -> REACTION_MID_MS + rng.nextInt(REACTION_MID_SPREAD)
-            angle > REACTION_NEAR_ANGLE -> REACTION_NEAR_MS + rng.nextInt(REACTION_NEAR_SPREAD)
-            else -> REACTION_CLOSE_MS + rng.nextInt(REACTION_CLOSE_SPREAD)
-        }
-        return (ms * SUBSTEPS_PER_MS).roundToInt()
-    }
+    /** The ramp turned into this tick's gain, with the charged top-up and the seven-tick spike. */
+    private fun smooth(readyToAttack: Boolean, gliding: Boolean): Float {
+        var smooth = speedAcceleration.coerceIn(0f, if (gliding) GLIDE_SMOOTH_CAP else SMOOTH_CAP)
 
-    /** `measureAngle`: |Δyaw| + |Δpitch| to the box centre — a sum, not a hypot, as in the original. */
-    private fun turnAngleTo(entity: Entity, currentRotation: Rotation): Float {
-        val need = Rotation.lookingAt(entity.boundingBox.center, player.eyePosition)
-        return abs(Mth.wrapDegrees(need.yaw - currentRotation.yaw)) + abs(need.pitch - currentRotation.pitch)
-    }
-
-    /** `pickAimPoint`: a random spot inside the middle of the box, relative to its centre. */
-    private fun pickAimPoint(entity: Entity, rng: ThreadLocalRandom) {
-        val box = entity.boundingBox
-        offsetX = (rng.nextDouble() - 0.5) * box.xsize * AIM_SPREAD_HORIZONTAL * aimSpread
-        offsetY = (rng.nextDouble() - 0.5) * box.ysize * AIM_SPREAD_VERTICAL * aimSpread
-        offsetZ = (rng.nextDouble() - 0.5) * box.zsize * AIM_SPREAD_HORIZONTAL * aimSpread
-    }
-
-    /** `isOvertakingTarget`: closing speed above 0.05 b/t inside four blocks (horizontal). */
-    private fun isOvertaking(entity: Entity): Boolean {
-        val playerPos = player.position()
-        val targetPos = entity.position()
-        val playerVel = Vec3(player.x - player.xOld, player.y - player.yOld, player.z - player.zOld)
-        val targetVel = Vec3(entity.x - entity.xOld, entity.y - entity.yOld, entity.z - entity.zOld)
-        val toTarget = targetPos.subtract(playerPos).normalize()
-        val closing = playerVel.dot(toTarget) + targetVel.dot(toTarget.scale(-1.0))
-        val horizontal = hypot(playerPos.x - targetPos.x, playerPos.z - targetPos.z)
-        return closing > OVERTAKE_SPEED && horizontal < OVERTAKE_DISTANCE
-    }
-
-    // ------------------------------------------------------------------ 240 Hz sub-step
-
-    @Suppress("LongParameterList")
-    private fun substep(
-        entity: Entity,
-        eye: Vec3,
-        predicted: Vec3,
-        distance: Float,
-        speedMultiplier: Float,
-        gcd: Double,
-        rng: ThreadLocalRandom
-    ) {
-        if (reactionSteps > 0) {
-            reactionSteps--
-            // The original jitters the held rotation by ±0.11°/±0.07° and then truncates onto the
-            // grid, which is a hold at any sensitivity where a count is wider than that jitter.
-            val jitterYaw = (rng.nextFloat() - 0.5f) * REACTION_JITTER_YAW
-            val jitterPitch = (rng.nextFloat() - 0.5f) * REACTION_JITTER_PITCH
-            send(sentYaw + jitterYaw, sentPitch + jitterPitch, gcd, rng)
-            return
+        if (readyToAttack) {
+            smooth = min(smooth + READY_SMOOTH_BONUS, if (gliding) GLIDE_READY_CAP else READY_CAP)
         }
 
-        if (rng.nextFloat() < AIM_REROLL_CHANCE) {
-            pickAimPoint(entity, rng)
+        smooth += jitterOffset * SMOOTH_JITTER
+        if (tickCounter % SPIKE_PERIOD == 0) {
+            smooth += SPIKE
         }
 
-        val (noiseYaw, noisePitch) = generateNoise(distance, rng)
-
-        val want = Rotation.lookingAt(predicted.add(offsetX, offsetY, offsetZ), eye)
-        val diffYaw = Mth.wrapDegrees(want.yaw - springYaw)
-        val diffPitch = want.pitch - springPitch
-
-        var k = (stiffness + rng.nextFloat() * stiffnessJitter) * speedMultiplier
-        val d = damping + DAMPING_SLOW_BONUS * (1f - speedMultiplier)
-        val total = hypot(diffYaw, diffPitch)
-        if (total > FAR_ANGLE) {
-            k += FAR_STIFFNESS * speedMultiplier
-        } else if (total < NEAR_ANGLE) {
-            k *= NEAR_STIFFNESS_SCALE
-        }
-        k += ((distance - DISTANCE_KNEE) / DISTANCE_RANGE).coerceIn(0f, DISTANCE_STIFFNESS_CAP) * speedMultiplier
-
-        val maxYaw = maxYawSpeed * speedMultiplier
-        val maxPitch = maxPitchSpeed * speedMultiplier
-        velocityYaw = (velocityYaw + diffYaw * k - velocityYaw * d).coerceIn(-maxYaw, maxYaw)
-        velocityPitch = (velocityPitch + diffPitch * k * PITCH_STIFFNESS_SCALE - velocityPitch * d)
-            .coerceIn(-maxPitch, maxPitch)
-
-        springYaw += velocityYaw
-        springPitch = (springPitch + velocityPitch).coerceIn(-PITCH_LIMIT, PITCH_LIMIT)
-
-        smoothYaw = lerpAngle(smoothYaw, springYaw, smoothing)
-        smoothPitch = lerpAngle(smoothPitch, springPitch, smoothing * PITCH_SMOOTHING_SCALE)
-
-        send(smoothYaw + noiseYaw, smoothPitch + noisePitch, gcd, rng)
+        return smooth
     }
 
-    /**
-     * The original's output stage: truncate the delta since the last sent rotation onto the grid
-     * (`out -= (out - lastSent) % gcd`), optionally add the evasion micro-noise, then round onto
-     * the grid the way `RotationStorage`/`GCDUtil` does before applying it.
-     */
-    private fun send(rawYaw: Float, rawPitch: Float, gcd: Double, rng: ThreadLocalRandom) {
-        val pitchIn = rawPitch.coerceIn(-PITCH_LIMIT, PITCH_LIMIT)
-        var countsYaw = ((rawYaw - sentYaw) / gcd).toInt()
-        var countsPitch = ((pitchIn - sentPitch) / gcd).toInt()
-
-        if (microNoise) {
-            val (noiseYaw, noisePitch) = microNoise(rng)
-            countsYaw = ((countsYaw * gcd + noiseYaw) / gcd).roundToInt()
-            countsPitch = ((countsPitch * gcd + noisePitch) / gcd).roundToInt()
-        }
-
-        sentYaw += (countsYaw * gcd).toFloat()
-        sentPitch = (sentPitch + (countsPitch * gcd).toFloat()).coerceIn(-90f, 90f)
-    }
-
-    /**
-     * The tick's result: the sub-steps' accumulated grid delta, re-counted from the start rotation
-     * so float accumulation across twelve steps cannot leave the step off the grid.
-     */
-    private fun emit(currentRotation: Rotation, gcd: Double): Rotation {
-        val countsYaw = (RotationUtil.angleDifference(sentYaw, currentRotation.yaw) / gcd).roundToInt()
-        val countsPitch = ((sentPitch - currentRotation.pitch) / gcd).roundToInt()
-
-        val yaw = currentRotation.yaw + (countsYaw * gcd).toFloat()
-        val pitch = (currentRotation.pitch + (countsPitch * gcd).toFloat()).coerceIn(-90f, 90f)
-        sentYaw = yaw
-        sentPitch = pitch
-
-        ModuleDebug.debugParameter(this, "Step", "$countsYaw / $countsPitch counts")
-        return Rotation(yaw, pitch, isNormalized = true).also { expected = it }
-    }
-
-    // ------------------------------------------------------------------ noise
-
-    /** `generateNoise`: four fixed-frequency sines on a slowly advancing phase, plus a white term. */
-    private fun generateNoise(distance: Float, rng: ThreadLocalRandom): Pair<Float, Float> {
-        noiseAngle += NOISE_RATE + rng.nextFloat() * NOISE_RATE_JITTER
-        val scale = (distance / NOISE_DISTANCE).coerceIn(NOISE_MIN_SCALE, 1f)
-        val amp = noiseAmplitude * scale
-
-        val n1 = sin(noiseAngle * NOISE_F1) * NOISE_A1
-        val n2 = sin(noiseAngle * NOISE_F2 + NOISE_P2) * NOISE_A2
-        val n3 = cos(noiseAngle * NOISE_F3 + NOISE_P3) * NOISE_A3
-        val n4 = cos(noiseAngle * NOISE_F4 + NOISE_P4) * NOISE_A4
-
-        val yaw = (n1 + n2) * amp + (rng.nextFloat() - 0.5f) * amp * NOISE_WHITE_YAW
-        val pitch = (n3 + n4) * amp * NOISE_PITCH_SCALE + (rng.nextFloat() - 0.5f) * amp * NOISE_WHITE_PITCH
-        return yaw to pitch
-    }
-
-    /** `AntiCheatEvasion.addMicroNoise` for `rotationType = "sloth"` (scale 0.35). */
-    private fun microNoise(rng: ThreadLocalRandom): Pair<Float, Float> {
-        perlinT += PERLIN_RATE + rng.nextDouble() * PERLIN_RATE_JITTER
-        val yaw = valueNoise((perlinT * PERLIN_YAW_F1).toFloat()) * PERLIN_YAW_A1 +
-            valueNoise((perlinT * PERLIN_YAW_F2).toFloat()) * PERLIN_YAW_A2
-        val pitch = valueNoise((perlinT * PERLIN_PITCH_F1 + PERLIN_PITCH_O1).toFloat()) * PERLIN_PITCH_A1 +
-            valueNoise((perlinT * PERLIN_PITCH_F2 + PERLIN_PITCH_O2).toFloat()) * PERLIN_PITCH_A2
-        return (yaw * MICRO_NOISE_SCALE) to (pitch * MICRO_NOISE_SCALE * MICRO_NOISE_PITCH_SCALE)
-    }
-
-    /** The other client's `PerlinNoise.noise`: 1-D value noise with a smoothstep blend. */
-    private fun valueNoise(x: Float): Float {
-        val i0 = floor(x).toInt()
-        val f = x - i0
-        val u = f * f * (3f - 2f * f)
-        return Mth.lerp(u, hashGradient(i0), hashGradient(i0 + 1))
-    }
-
-    private fun hashGradient(hash: Int): Float {
-        val h = hash * HASH_MUL + HASH_ADD
-        return ((h shr HASH_SHIFT) and HASH_MASK) / HASH_SCALE - 1f
-    }
-
-    // ------------------------------------------------------------------ non-combat paths
-
-    /** Elytra: `pos + 0.6·height`, applied whole at 180°/step and rounded onto the grid. */
-    private fun glide(currentRotation: Rotation, entity: Entity): Rotation {
-        val point = entity.position().add(0.0, entity.bbHeight * GLIDE_HEIGHT, 0.0)
-        val want = Rotation.lookingAt(point, player.eyePosition)
+    /** `GCDFixer`: the step is a whole number of mouse counts, measured from where we are now. */
+    private fun snap(currentRotation: Rotation, stepYaw: Float, stepPitch: Float): Rotation {
         val gcd = RotationUtil.gcd
-        val diff = currentRotation.rotationDeltaTo(want)
-        val yaw = currentRotation.yaw + ((diff.deltaYaw / gcd).roundToInt() * gcd).toFloat()
-        val pitch = currentRotation.pitch + ((diff.deltaPitch / gcd).roundToInt() * gcd).toFloat()
-        return Rotation(yaw, pitch.coerceIn(-90f, 90f), isNormalized = true)
+        val yaw = currentRotation.yaw + ((stepYaw / gcd).roundToInt() * gcd).toFloat()
+        val pitch = currentRotation.pitch + ((stepPitch / gcd).roundToInt() * gcd).toFloat()
+        return Rotation(yaw, pitch.coerceIn(-PITCH_CLAMP, PITCH_CLAMP), isNormalized = true)
     }
 
+    // --- Hand-back ---------------------------------------------------------------------------
+
     /**
-     * No entity: hand-back or a block. Linear at [returnSpeed], truncated onto the grid so it can
-     * never pass the target, with one count guaranteed whenever one is available, so |residual| is
-     * strictly decreasing and the manager can land exactly and release.
+     * No entity: hand-back, or a block. Linear at [returnSpeed], truncated onto the grid so it can
+     * never pass the target, with one count guaranteed whenever one is available — so the residual
+     * strictly decreases and `RotationManager` can land exactly and release the override.
      */
     private fun converge(currentRotation: Rotation, targetRotation: Rotation): Rotation {
         val gcd = RotationUtil.gcd
@@ -483,131 +282,107 @@ class SlothAngleSmooth(
         return (counts * gcd).toFloat()
     }
 
-    private fun lerpAngle(from: Float, to: Float, alpha: Float): Float =
-        from + Mth.wrapDegrees(to - from) * alpha.coerceIn(0f, 1f)
-
-    /** Noise-free replay of the spring at full attention, without the distance term or a reaction. */
+    /**
+     * Replay of the same step with the jitter at its mean, the crosshair assumed on the target and
+     * the weapon assumed cold — the slowest of the three branches, so the estimate is never
+     * optimistic. The ramp is stateful, so this starts it from rest rather than from wherever the
+     * live one happens to be.
+     */
     override fun calculateTicks(currentRotation: Rotation, targetRotation: Rotation): Int {
         val diff = currentRotation.rotationDeltaTo(targetRotation)
-        val k = stiffness + stiffnessJitter * 0.5f
-        var yaw = 0f
-        var pitch = 0f
-        var vy = 0f
-        var vp = 0f
+        var yaw = diff.deltaYaw
+        var pitch = diff.deltaPitch
+        var ramp = 0f
+        var falling = false
         var ticks = 0
 
-        while (ticks < MAX_TICKS && hypot(diff.deltaYaw - yaw, diff.deltaPitch - pitch) > ARRIVED_ANGLE) {
-            repeat(SUBSTEPS) {
-                val ey = diff.deltaYaw - yaw
-                val ep = diff.deltaPitch - pitch
-                val total = hypot(ey, ep)
-                var kk = k
-                if (total > FAR_ANGLE) {
-                    kk += FAR_STIFFNESS
-                } else if (total < NEAR_ANGLE) {
-                    kk *= NEAR_STIFFNESS_SCALE
-                }
-                vy = (vy + ey * kk - vy * damping).coerceIn(-maxYawSpeed, maxYawSpeed)
-                vp = (vp + ep * kk * PITCH_STIFFNESS_SCALE - vp * damping).coerceIn(-maxPitchSpeed, maxPitchSpeed)
-                yaw += vy
-                pitch += vp
-            }
+        while (ticks < MAX_TICKS && (abs(yaw) > ARRIVED_ANGLE || abs(pitch) > ARRIVED_ANGLE)) {
             ticks++
+            val jitter = ((sin(ticks * JITTER_RATE) * JITTER_SINE + MEAN_DITHER - JITTER_BIAS) * JITTER_SCALE)
+                .toFloat()
+
+            val (nextRamp, nextFalling) = rampStep(ramp, falling, abs(yaw), jitter)
+            ramp = nextRamp
+            falling = nextFalling
+
+            var smooth = ramp.coerceIn(0f, SMOOTH_CAP) + jitter * SMOOTH_JITTER
+            if (ticks % SPIKE_PERIOD == 0) {
+                smooth += SPIKE
+            }
+
+            yaw -= yaw.coerceIn(-YAW_LIMIT, YAW_LIMIT) * smooth * (YAW_SPEED + jitter * YAW_SPEED_JITTER)
+            pitch -= pitch.coerceIn(-PITCH_LIMIT, PITCH_LIMIT) * smooth * PITCH_SPEED
         }
 
         return ticks.coerceIn(1, MAX_TICKS)
     }
 
+    /**
+     * One step of the same sawtooth off a caller-held state instead of the live one, so
+     * [calculateTicks] can replay it without disturbing the fight in progress.
+     */
+    private fun rampStep(ramp: Float, falling: Boolean, yawDiff: Float, jitter: Float): Pair<Float, Boolean> {
+        if (falling) {
+            val next = ramp - LOSS_BASE * (RAMP_DOWN_JITTER_BASE + jitter)
+            return next to (next > RAMP_BOTTOM)
+        }
+
+        val next = ramp + (GAIN_BASE + gainBand(yawDiff)) * (RAMP_UP_JITTER_BASE + jitter)
+        return next to (next >= RAMP_TOP)
+    }
+
     private companion object {
-        /** `EventGameUpdate` rate over the tick rate: 240 Hz / 20 tps. */
-        const val SUBSTEPS = 12
-        const val SUBSTEPS_PER_MS = 0.24f
+        // jitterOffset
+        const val JITTER_RATE = 0.12
+        const val JITTER_SINE = 0.56
+        const val JITTER_DITHER = 0.08
+        const val JITTER_BIAS = 0.22
+        const val JITTER_SCALE = 0.95
 
-        const val TWO_PI = 6.2831855f
-        const val PITCH_LIMIT = 89f
+        /** The mean of `U(0, JITTER_DITHER)`, for the noise-free replay in [calculateTicks]. */
+        const val MEAN_DITHER = JITTER_DITHER / 2.0
 
-        /** How far the rotation may move underneath us before the spring is re-seeded. */
-        const val DRIFT_TOLERANCE = 0.5f
+        // the attention sawtooth
+        const val GAIN_BASE = 0.045f
+        const val GAIN_WIDE_ANGLE = 60f
+        const val GAIN_WIDE = 0.016f * 1.8f
+        const val GAIN_MID_ANGLE = 50f
+        const val GAIN_MID = 0.042f * 1.9f
+        const val GAIN_NEAR = 0.016f * 1.7f
+        const val GAIN_BLIND = 0.020f
+        const val GAIN_CHARGED = 0.017f / 1.4f
+        const val LOSS_BASE = 0.04f
+        const val LOSS_CHARGED = 0.08f
+        const val RAMP_UP_JITTER_BASE = 0.4f
+        const val RAMP_DOWN_JITTER_BASE = 1.1f
+        const val RAMP_TOP = 0.45f
+        const val RAMP_BOTTOM = -0.03f
 
-        // computeReaction
-        const val REACTION_FAR_ANGLE = 130f
-        const val REACTION_FAR_MS = 140
-        const val REACTION_FAR_SPREAD = 90
-        const val REACTION_MID_ANGLE = 70f
-        const val REACTION_MID_MS = 90
-        const val REACTION_MID_SPREAD = 60
-        const val REACTION_NEAR_ANGLE = 30f
-        const val REACTION_NEAR_MS = 45
-        const val REACTION_NEAR_SPREAD = 35
-        const val REACTION_CLOSE_MS = 12
-        const val REACTION_CLOSE_SPREAD = 20
-        const val REACTION_JITTER_YAW = 0.22f
-        const val REACTION_JITTER_PITCH = 0.14f
+        // smooth
+        const val SMOOTH_CAP = 6.7f
+        const val GLIDE_SMOOTH_CAP = 7.3f
+        const val READY_SMOOTH_BONUS = 0.1f
+        const val READY_CAP = 6.0f
+        const val GLIDE_READY_CAP = 7.0f
+        const val SMOOTH_JITTER = 0.8f
+        const val SPIKE_PERIOD = 7
+        const val SPIKE = 1.8f
 
-        // pickAimPoint
-        const val AIM_SPREAD_HORIZONTAL = 0.12
-        const val AIM_SPREAD_VERTICAL = 0.11
-        const val AIM_REROLL_CHANCE = 0.015f
+        // step
+        const val YAW_LIMIT = 7.9f
+        const val READY_YAW_LIMIT = 7.7f
+        const val GLIDE_YAW_LIMIT = 120f
+        const val PITCH_LIMIT = 3.8f
+        const val READY_PITCH_LIMIT = 3.5f
+        const val GLIDE_PITCH_LIMIT = 140f
+        const val YAW_SPEED = 0.26f
+        const val YAW_SPEED_JITTER = 0.9f
+        const val PITCH_SPEED = 0.13f
+        const val PITCH_CLAMP = 89f
 
-        // isOvertakingTarget
-        const val OVERTAKE_SPEED = 0.05
-        const val OVERTAKE_DISTANCE = 4.0
-
-        // spring shaping
-        const val DAMPING_SLOW_BONUS = 0.12f
-        const val FAR_ANGLE = 32f
-        const val FAR_STIFFNESS = 0.018f
-        const val NEAR_ANGLE = 4.2f
-        const val NEAR_STIFFNESS_SCALE = 0.48f
-        const val DISTANCE_KNEE = 1.6f
-        const val DISTANCE_RANGE = 7.5f
-        const val DISTANCE_STIFFNESS_CAP = 0.045f
-        const val PITCH_STIFFNESS_SCALE = 0.87f
-        const val PITCH_SMOOTHING_SCALE = 0.95f
-
-        // generateNoise
-        const val NOISE_RATE = 0.042f
-        const val NOISE_RATE_JITTER = 0.018f
-        const val NOISE_DISTANCE = 4.5f
-        const val NOISE_MIN_SCALE = 0.25f
-        const val NOISE_F1 = 0.87f
-        const val NOISE_A1 = 0.38f
-        const val NOISE_F2 = 1.43f
-        const val NOISE_P2 = 0.75f
-        const val NOISE_A2 = 0.28f
-        const val NOISE_F3 = 1.18f
-        const val NOISE_P3 = 0.35f
-        const val NOISE_A3 = 0.32f
-        const val NOISE_F4 = 1.76f
-        const val NOISE_P4 = 1.42f
-        const val NOISE_A4 = 0.23f
-        const val NOISE_PITCH_SCALE = 0.52f
-        const val NOISE_WHITE_YAW = 0.13f
-        const val NOISE_WHITE_PITCH = 0.09f
-
-        // addMicroNoise ("sloth")
-        const val MICRO_NOISE_SCALE = 0.35f
-        const val MICRO_NOISE_PITCH_SCALE = 0.6f
-        const val PERLIN_RATE = 0.08
-        const val PERLIN_RATE_JITTER = 0.04
-        const val PERLIN_YAW_F1 = 1.3
-        const val PERLIN_YAW_A1 = 0.18f
-        const val PERLIN_YAW_F2 = 2.7
-        const val PERLIN_YAW_A2 = 0.09f
-        const val PERLIN_PITCH_F1 = 1.1
-        const val PERLIN_PITCH_O1 = 5.0
-        const val PERLIN_PITCH_A1 = 0.12f
-        const val PERLIN_PITCH_F2 = 2.3
-        const val PERLIN_PITCH_O2 = 3.0
-        const val PERLIN_PITCH_A2 = 0.06f
-        const val HASH_MUL = 1103515245
-        const val HASH_ADD = 12345
-        const val HASH_SHIFT = 16
-        const val HASH_MASK = 0xFF
-        const val HASH_SCALE = 127.5f
-
-        // glide
-        const val GLIDE_HEIGHT = 0.6
+        const val ATTACK_READY_SCALE = 0.8f
+        const val LOOK_RANGE = 6.0
+        const val LOOK_BOX_SHRINK = -1.0
 
         // calculateTicks
         const val ARRIVED_ANGLE = 2f

@@ -82,7 +82,8 @@ import kotlin.math.sqrt
  *    [prefersFannedAimPoint] is false — the fanned anchor would be a second randomizer on top.
  *  - **The guide's mandatory delta clamp** ([maxYawSpeed] / [maxPitchSpeed], defaults 60/24 —
  *    the guide's own numbers) so a fresh span estimate can never turn into a snap.
- *  - **First-guide fixes, mirrored from [MultipointAngleSmooth]** (2026-08-26): a visuomotor
+ *  - **First-guide fixes, mirrored from the since-removed MultipointAngleSmooth** (2026-08-26,
+ *    that mode deleted 2026-09-13): a visuomotor
  *    delay line + interception lead ([reaction] / [lead] / [leadWindow]) — undelayed, this mode
  *    answered target motion in the very tick it happened, the "нулевая реакция" tell; the lead
  *    pays the delay back in hitrate (the since-removed ShardAngleSmooth measured the pair at 72.3 % on target vs
@@ -96,8 +97,7 @@ import kotlin.math.sqrt
  * NOT built against distribution-level ML checks: its output is off the mouse-count grid (like
  * [NaturalAngleSmooth], the sub-quantum dither of [Rotation.normalize] applies), an easing set is
  * still a finite family of profiles, and no statistic here was fitted to a recorded player. For
- * Grim/Shard-class targets use Shard / Multipoint / Clone; those trade-offs are documented in
- * their headers.
+ * Grim/Shard-class targets use Clone; those trade-offs are documented in its header.
  *
  * On the reset path (`rotationTarget.entity == null`) every guide feature is OFF and the rotation
  * converges monotonically with a minimum step, landing exactly on the target — the same
@@ -189,7 +189,7 @@ class IntpolAngleSmooth(
     /** How fast it wanders there (per-tick interpolation fraction). */
     private val driftSpeed by float("DriftSpeed", 0.25f, 0.05f..1f)
 
-    // --- Visuomotor delay & interception (mirrored from MultipointAngleSmooth) -------------------
+    // --- Visuomotor delay & interception (mirrored from the removed MultipointAngleSmooth) -------
 
     /** Ticks of delay on the observed target position. */
     private val reaction by int("Reaction", 1, 0..MAX_REACTION, "ticks")
