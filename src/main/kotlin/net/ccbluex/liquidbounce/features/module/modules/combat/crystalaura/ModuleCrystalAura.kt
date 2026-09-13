@@ -31,6 +31,7 @@ import net.ccbluex.liquidbounce.event.events.WorldRenderEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
+import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoTotem
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.aim.AuraRotation
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.base.BasePlaceSearch
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.base.BasePlan
@@ -422,8 +423,10 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
         foreignDigSeen = false
         foreignEntitySeen = false
 
-        if (mc.screen != null || mc.overlay != null) {
-            pauseForScreen()
+        val reason = standDownReason()
+        if (reason != null) {
+            standDown()
+            AuraDebug.log(this, debug) { "stand down: $reason" }
             return
         }
 
@@ -614,11 +617,31 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
     }
 
     /**
-     * A screen or overlay makes vanilla skip `handleKeybinds` (`Minecraft.java:1863-1869`) and with it EXECUTE, so
-     * a plan made now could never be clicked. Drop it and give the hand back instead of rotating the player
-     * server-side and holding a slot for a whole inventory session.
+     * Why the module may not act this tick, or null when both gates are open. Either verdict ends in [standDown].
+     *
+     * - **A screen or overlay** makes vanilla skip `handleKeybinds` (`Minecraft.java:1863-1869`) and with it
+     *   EXECUTE, so a plan made now could never be clicked. Drop it and give the hand back instead of rotating the
+     *   player server-side and holding a slot for a whole inventory session.
+     * - **[ModuleAutoTotem] has a totem swap in flight** (`ModuleAutoTotem.isSwapping`, added 2026-09-13 on the
+     *   user's report of ghosted totems). Every interaction this module sends consumes an inventory slot
+     *   server-side - a crystal, an obsidian, a mined block - and the server bumps the open menu's state id for
+     *   it. The totem's own container click still carries the state id from before that, so
+     *   `handleContainerClick` answers it with a full `ClientboundContainerSetContentPacket` resync
+     *   (`ServerGamePacketListenerImpl.java:1915-1916`) which overwrites the predicted offhand: the totem is
+     *   drawn in a hand the server does not have, and it does not pop. The module stands ALL the way down for the
+     *   window rather than only holding its click, because a `SetCarriedItem` of ours would otherwise still sit
+     *   between `InventoryManager`'s inventory open and its click - a packet shape vanilla, which cannot touch
+     *   the hotbar while its own menu is up, never produces. The window is a few ticks, and `HandSwapGate` covers
+     *   only the middle one of its three phases.
      */
-    private fun pauseForScreen() {
+    private fun standDownReason(): String? = when {
+        mc.screen != null || mc.overlay != null -> "a screen is open, so vanilla skips handleKeybinds and EXECUTE"
+        ModuleAutoTotem.isSwapping -> "AutoTotem has a totem swap in flight"
+        else -> null
+    }
+
+    /** Gives the tick back whole: no plan, no dig job, no slot of ours and no aim. */
+    private fun standDown() {
         plan = null
         minePlan = null
         miner.reset()

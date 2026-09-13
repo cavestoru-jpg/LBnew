@@ -28,6 +28,7 @@ import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAnchorOptimizer
+import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoTotem
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.ModuleCrystalAura
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.aim.AuraRotation
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.calc.DamageCalculator
@@ -139,6 +140,15 @@ import java.util.concurrent.ConcurrentLinkedQueue
  *   exploited: our own cycle never produces one.
  * - **Sneaking.** `performUseItemOn` sets `suppressUsingBlock = isSecondaryUseActive() && haveSomethingInOurHands`
  *   and skips the block entirely (`MultiPlayerGameMode.java:339-341`), so every click would be a dead packet.
+ * - **[ModuleAutoTotem] has a totem swap in flight** (`ModuleAutoTotem.isSwapping`, added 2026-09-13). Each move
+ *   of this module consumes an inventory slot server-side - an anchor, a glowstone - and the server bumps the open
+ *   menu's state id for it, so the totem's own container click, which still carries the older state id, is
+ *   answered with a full `ClientboundContainerSetContentPacket` resync
+ *   (`ServerGamePacketListenerImpl.java:1915-1916`). That resync overwrites the predicted offhand: the totem is
+ *   drawn in a hand the server does not have and does not pop - the ghost totem
+ *   (`utils/inventory/OffhandSyncTracker.kt`). A stand-down rather than a click hold, because the module's
+ *   `SetCarriedItem` is a packet too and would sit between `InventoryManager`'s inventory open and its click.
+ *   `HandSwapGate` covers only the middle of the swap's three phases; this covers all of them.
  * - **Another module's block interaction, [ModuleCrystalAura]'s or [ModuleAnchorOptimizer]'s.** Both publish a
  *   `lastActionMs` WALL CLOCK - a wall clock because handler order between modules is undefined, so neither can
  *   read the other's tick counter and get a stable answer - and this module yields for [YIELD_MS] after one.
@@ -504,6 +514,12 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
         !anchor.anyDimension && ledger.latched -> "dud latch: detonations here produce no explosion"
         player.isSecondaryUseActive -> "sneaking: the server skips the block interaction"
         player.offhandItem.`is`(Items.GLOWSTONE) -> "glowstone in the offhand: useItemOn returns PASS, no detonation"
+        // A totem swap of [ModuleAutoTotem]'s is in flight and every move of ours consumes an inventory slot
+        // server-side, which bumps the open menu's state id and turns that click into a full resync - the ghost
+        // totem (`ModuleAutoTotem.isSwapping`, `utils/inventory/OffhandSyncTracker.kt`). Stand-down, not just a
+        // click hold: the hotbar switch is a packet of ours too, and it would sit between `InventoryManager`'s
+        // inventory open and its click.
+        ModuleAutoTotem.isSwapping -> "AutoTotem has a totem swap in flight"
         // The aura chain (class KDoc). Subsumes the packet-order window for this module: `isActing` already
         // covers "sent something in the last few ticks", which is what `PacketOrderI` cares about.
         ModuleCrystalAura.isActing -> "CrystalAura is working"

@@ -34,6 +34,7 @@ import net.ccbluex.liquidbounce.utils.inventory.ArmorItemSlot
 import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
 import net.ccbluex.liquidbounce.utils.inventory.InventoryAction
 import net.ccbluex.liquidbounce.utils.inventory.ItemSlot
+import net.ccbluex.liquidbounce.utils.inventory.OffhandSyncTracker
 import net.ccbluex.liquidbounce.utils.inventory.PlayerInventoryConstraints
 import net.ccbluex.liquidbounce.utils.inventory.Slots
 import net.ccbluex.liquidbounce.utils.item.getEnchantmentCount
@@ -43,11 +44,15 @@ import net.minecraft.network.protocol.Packet
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket
 import net.minecraft.network.protocol.game.ClientboundEntityEventPacket
 import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket
+import net.minecraft.network.protocol.game.ServerboundContainerClickPacket
 import net.minecraft.world.effect.MobEffects
 import net.minecraft.world.entity.EntityEvent
 import net.minecraft.world.entity.EntityType
 import net.minecraft.world.entity.boss.enderdragon.EndCrystal
+import net.minecraft.world.entity.player.Inventory
 import net.minecraft.world.entity.player.Player
+import net.minecraft.world.inventory.ContainerInput
+import net.minecraft.world.inventory.InventoryMenu
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.ItemUseAnimation
 import net.minecraft.world.item.Items
@@ -95,6 +100,11 @@ import kotlin.math.hypot
  *   `45`/`slot - 36` offhand pair) is what [ItemSlot] already models, so it is gone.
  * - No packets are sent from the netty thread, no rotations are touched and the hotbar selection
  *   is never moved — the module only ever swaps into and out of the offhand.
+ * - The block modules stand down while a swap of ours is in flight ([isSwapping], added 2026-09-13
+ *   on the user's report of ghosted totems). Javelin has no such coupling; here CrystalAura and
+ *   AutoAnchor place, detonate and mine every tick they can, and an inventory slot they consume
+ *   server-side inside our click's round trip is what makes the server answer that click with a
+ *   full resync — the ghost. See [isSwapping] for the mechanism and the three phases it covers.
  * - Javelin's `EventRemoveEntity` / `EventRemoveEntityPacket` pair is one mechanism here, and
  *   `EventPopTotem` rides the same one: add / remove / entity-event packets are parked on the
  *   netty thread and replayed in arrival order at the head of the tick, because reading entity
@@ -166,6 +176,27 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
     /** See "Deliberate deviations" — a bound on the obsidian probe that cannot change a verdict. */
     private const val HOVER_PLAYER_RANGE = 16.0
 
+    /**
+     * Dead man's switch for the SCHEDULED half of [isSwapping]: how long a click we handed to
+     * `InventoryManager` may stay unsent before the gate lifts by itself.
+     *
+     * With the default `Constraints` the manager needs one `StartDelay` (1..2 ticks) to open the
+     * inventory before the click goes out, so 500 ms is about ten times the normal distance. It has
+     * to exist because the chain can still be dropped after [armSwapWindow] admitted it — the
+     * manager defers a chain [net.ccbluex.liquidbounce.utils.inventory.HandSwapGate] does not allow,
+     * and abandons the cycle on `requiresUpdate` — and a gate that stands two modules down must
+     * never be able to stick.
+     */
+    private const val PENDING_SWAP_MS = 500L
+
+    /**
+     * Dead man's switch for the SENT half of [isSwapping]. [OffhandSyncTracker] caps its own
+     * confirmation window at 1000 ms, but it also reports `isSuspectedDrop` as unconfirmed until
+     * server truth arrives — which, for a click that hit one of the three silent branches, may be
+     * never. This is the bound that covers that case.
+     */
+    private const val CONFIRM_SWAP_MS = 1000L
+
     private val inventoryConstraints = tree(PlayerInventoryConstraints())
 
     /** «Здоровье» — health at or below which a totem is taken (4.0, 1..20). */
@@ -213,6 +244,55 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
     /** `tasksDelay` — the 300 ms pacing between our own clicks. */
     private val tasksDelay = Chronometer()
 
+    /** Wall clock of the last click we handed to `InventoryManager`, or 0 while nothing is owed. */
+    @Volatile
+    private var swapScheduledMs = 0L
+
+    /** Wall clock of the last of those clicks that actually left the client, or 0. */
+    @Volatile
+    private var swapSentMs = 0L
+
+    /**
+     * Whether a totem swap of ours is in flight, in ANY of its three phases — the flag the block
+     * modules stand down on so the totem does not ghost.
+     *
+     * 1. **Scheduled, not sent.** [equip] / [swapBack] handed a chain to `InventoryManager`, which
+     *    opens the inventory and waits out `StartDelay` before it clicks. Nothing covers this today:
+     *    [net.ccbluex.liquidbounce.utils.inventory.HandSwapGate] arms on the OUTGOING packet, so for
+     *    those ticks our menu is open server-side with no swap on the wire yet. Bounded by
+     *    [PENDING_SWAP_MS].
+     * 2. **On the wire.** `HandSwapGate` owns this tick, and keeps owning it while the server still
+     *    has the menu open — this flag simply stays up with it.
+     * 3. **Sent, unconfirmed.** [OffhandSyncTracker.isUnconfirmed]: agreement is answered with
+     *    SILENCE, so for about one round trip the totem we render may not exist server-side.
+     *    Bounded by [CONFIRM_SWAP_MS].
+     *
+     * Why the block modules have to wait for all three: every interaction THEY send consumes an
+     * inventory slot server-side (a crystal, an anchor, a glowstone, a mined block), and the server
+     * bumps the open menu's state id for it. Our click carries the state id the client had BEFORE
+     * that, so `handleContainerClick` answers it with a full `ClientboundContainerSetContentPacket`
+     * resync (`ServerGamePacketListenerImpl.java:1915-1916`) which overwrites the offhand we
+     * predicted — and a totem that is drawn in a hand the server does not have is a totem that does
+     * not pop. That is the ghost, and the auras placing into this window is what produces it.
+     *
+     * Read by `combat/crystalaura/ModuleCrystalAura` and `combat/autoanchor/ModuleAutoAnchor`, both
+     * of which stand ALL the way down for it — no search, no hotbar switch, no click — because a
+     * `SetCarriedItem` of theirs would otherwise still sit between our inventory open and our click.
+     */
+    val isSwapping: Boolean
+        get() {
+            if (!running) {
+                return false
+            }
+
+            val now = System.currentTimeMillis()
+            val pending = swapScheduledMs != 0L && now - swapScheduledMs < PENDING_SWAP_MS
+            val unconfirmed = swapSentMs != 0L && now - swapSentMs < CONFIRM_SWAP_MS &&
+                OffhandSyncTracker.isUnconfirmed
+
+            return pending || unconfirmed
+        }
+
     /** Crystal entity id to the position it last occupied; written on the main thread only. */
     private val crystalPositions = Int2ObjectOpenHashMap<Vec3>()
 
@@ -232,6 +312,8 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
         savedStack = null
         cooldownTicks = 0
         tasksDelay.reset(0)
+        swapScheduledMs = 0L
+        swapSentMs = 0L
         crystalPositions.clear()
         packetQueue.clear()
     }
@@ -245,6 +327,11 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
 
     @Suppress("unused")
     private val packetHandler = handler<PacketEvent> { event ->
+        if (event.origin == TransferOrigin.OUTGOING) {
+            observeOwnSwap(event)
+            return@handler
+        }
+
         if (event.origin != TransferOrigin.INCOMING || !event.original) {
             return@handler
         }
@@ -259,6 +346,38 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
         }
     }
 
+    /**
+     * Phase 1 to phase 3 of [isSwapping]: the click we scheduled has left the client.
+     *
+     * The click is recognised as OURS by [swapScheduledMs] alone — we are waiting for one — rather
+     * than by comparing slots, because `InventoryManager` may have paced a miss-click or a foreign
+     * chain in front of it and either shape is still the window we have to cover. The two forms
+     * tested for are the ones the two [InventoryAction.Click.performSwap] calls below produce: a
+     * SWAP whose hotbar button is the offhand ([equip]), and a click ON the offhand slot with a
+     * hotbar button ([swapBack] to a hotbar slot). Same test as `OffhandSyncTracker.touchesOffhand`,
+     * which is private to that object.
+     *
+     * Not a netty-thread concern in practice — `InventoryManager` sends from the client tick — but
+     * the fields are volatile anyway, since outgoing [PacketEvent]s carry no such guarantee.
+     */
+    private fun observeOwnSwap(event: PacketEvent) {
+        if (event.isCancelled || swapScheduledMs == 0L) {
+            return
+        }
+
+        val packet = event.packet as? ServerboundContainerClickPacket ?: return
+        val touchesOffhand =
+            (packet.containerInput == ContainerInput.SWAP &&
+                packet.buttonNum.toInt() == Inventory.SLOT_OFFHAND) ||
+                (packet.containerId == InventoryMenu.CONTAINER_ID &&
+                    packet.slotNum.toInt() == InventoryMenu.SHIELD_SLOT)
+
+        if (touchesOffhand) {
+            swapScheduledMs = 0L
+            swapSentMs = System.currentTimeMillis()
+        }
+    }
+
     // ------------------------------------------------------------------------------------------
     // Tick bookkeeping (main thread)
     // ------------------------------------------------------------------------------------------
@@ -267,6 +386,7 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
     private val tickHandler = handler<GameTickEvent> {
         debugParameter("Totem Hold") { cooldownTicks }
         debugParameter("Totem Saved") { savedStack?.hoverName?.string ?: "-" }
+        debugParameter("Totem Swapping") { isSwapping }
 
         // Drained BEFORE the ledger is refreshed: a removed crystal is already out of the world by
         // now, so its position has to come from the previous refresh or from its own spawn packet.
@@ -481,6 +601,28 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
     // Execution
     // ------------------------------------------------------------------------------------------
 
+    /**
+     * Opens phase 1 of [isSwapping] for the click that was just scheduled.
+     *
+     * [InventoryAction.canPerformAction] is the SAME test `InventoryManager` filters the schedule
+     * with (`InventoryManager.kt:126-127`), read here in the same cycle and therefore against the
+     * same world: a chain the Constraints tree refuses never reaches the manager's cycle at all, so
+     * no click is coming and nothing may be stood down for it. Without this the gate would be a trap
+     * — a requirement that keeps failing (`Requires = NoMovement` while we run) has [equip] offering
+     * the same chain every 300 ms forever, and each offer would re-arm a window no packet ever ends.
+     *
+     * A fresh arming also drops the previous [swapSentMs]: that click is either confirmed or
+     * superseded by this one, and leaving it standing would hold the gate on a window that is over.
+     */
+    private fun armSwapWindow(action: InventoryAction) {
+        if (!action.canPerformAction(inventoryConstraints)) {
+            return
+        }
+
+        swapScheduledMs = System.currentTimeMillis()
+        swapSentMs = 0L
+    }
+
     private fun ItemStack.isTotem() = this.`is`(Items.TOTEM_OF_UNDYING)
 
     private fun ItemStack.isEnchantedTotem() = isTotem() && getEnchantmentCount() > 0
@@ -530,11 +672,10 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
             savedStack = offhand
         }
 
-        event.schedule(
-            inventoryConstraints,
-            InventoryAction.Click.performSwap(from = slot, to = HotbarItemSlot.OFFHAND)
-        )
+        val action = InventoryAction.Click.performSwap(from = slot, to = HotbarItemSlot.OFFHAND)
+        event.schedule(inventoryConstraints, action)
         tasksDelay.reset()
+        armSwapWindow(action)
     }
 
     /**
@@ -574,6 +715,7 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
 
         event.schedule(inventoryConstraints, action)
         tasksDelay.reset()
+        armSwapWindow(action)
     }
 
     /**
