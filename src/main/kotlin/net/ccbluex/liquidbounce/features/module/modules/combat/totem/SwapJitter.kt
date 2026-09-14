@@ -1,0 +1,145 @@
+/*
+ * This file is part of LiquidBounce (https://github.com/CCBlueX/LiquidBounce)
+ *
+ * Copyright (c) 2015 - 2026 CCBlueX
+ *
+ * LiquidBounce is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * LiquidBounce is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with LiquidBounce. If not, see <https://www.gnu.org/licenses/>.
+ */
+package net.ccbluex.liquidbounce.features.module.modules.combat.totem
+
+import net.ccbluex.liquidbounce.config.types.group.ValueGroup
+import net.ccbluex.liquidbounce.config.types.list.Tagged
+import net.ccbluex.liquidbounce.features.module.MinecraftShortcuts
+import kotlin.random.Random
+
+/**
+ * Spreads the pop-to-replenish interval so TotemGuard's `AutoTotemB` cannot read a machine off it.
+ *
+ * ## What is actually measured
+ *
+ * `TotemReplenishedDetector.onInventoryChanged:71-78` records
+ * `deltaRaw = replenishedAt - lastTotemUse` - from the totem popping to the tick a HAND slot is
+ * seen going from not-totem to totem. `PacketInventory.isHandSlot:183-185` is the offhand OR the
+ * main-hand slot, so every route this fork has is measured, main hand included. Intervals above
+ * `MAX_TRACKED_INTERVAL_MS` (2000) are discarded and produce no sample at all.
+ *
+ * `AutoTotemB.onTotemReplenished` then takes the SAMPLE standard deviation (`ss / (n - 1)`,
+ * `MathUtil.java:79-94`) of the last 5 intervals and scores:
+ * `stdDev < 5` punishes 3.0, `< 15` punishes 2.0, `> 60` rewards 1.0, against
+ * `flagThreshold() = 4.0`. Two sub-5 samples in a row is 6.0 and an instant flag.
+ *
+ * Two properties make this worse than a normal heuristic, and they are why the default is not OFF:
+ * - **`decayPerSecond() = 0`.** Unlike every other `HeuristicCheck`, time never cleans the buffer.
+ *   The only way down is the reward, so a spread that never exceeds 60 ms means any unlucky run
+ *   stays in the buffer for the rest of the session.
+ * - **`Buffer.clamp:26-30` pins negatives to 0.** Credit cannot be banked ahead of time; rewards
+ *   only cancel punishment that has already landed, one for one.
+ *
+ * ## Why this is a HOLD and not a randomised pacing
+ *
+ * The obvious implementation - randomising `ACTION_DELAY_MS` - does not work, and this is the
+ * mistake to avoid repeating. That constant is the minimum SPACING between two clicks of ours, not
+ * a delay measured from the pop. By the time a totem pops the spacing has almost always elapsed
+ * already, so the interval the anticheat sees is dominated by `InventoryManager`'s `StartDelay`
+ * and not by our pacing at all. Randomising it would move a number nobody measures.
+ *
+ * So the jitter is a hold applied AFTER the trigger fires and BEFORE the swap goes out, which is
+ * exactly the span `deltaRaw` covers.
+ *
+ * ## Why the spread is counted in ticks
+ *
+ * The client can only act on tick boundaries, so any randomisation finer than 50 ms is invisible -
+ * it rounds to the same tick and the interval comes out constant. A hold drawn uniformly from
+ * `0 until ticks` gives that many distinct values spaced 50 ms apart, whose standard deviation is
+ * `50 * sqrt((n^2 - 1) / 12)`:
+ *
+ * | ticks | stdDev | lands in |
+ * |---|---|---|
+ * | 4 | 56 ms | the 15..60 dead band: no punish, but no reward either |
+ * | 5 | 71 ms | above 60, earns the reward |
+ * | 8 | 115 ms | wide margin, even unlucky draws stay above 60 |
+ *
+ * [Mode.LOW] is in the dead band on purpose: it is the choice for someone who would rather not
+ * delay the totem and accepts that the buffer never cleans itself.
+ */
+object SwapJitter : ValueGroup("SwapJitter"), MinecraftShortcuts {
+
+    private const val NOT_ARMED = Int.MIN_VALUE
+
+    /** How wide the hold is drawn. See the class KDoc for what each one costs. */
+    private val mode by enumChoice("Mode", Mode.NORMAL)
+
+    /** Tick the current hold was armed on, or [NOT_ARMED] when no swap is pending. */
+    private var armedTick = NOT_ARMED
+
+    /**
+     * Ticks the current swap has to wait, drawn once per swap.
+     *
+     * Public for the debug read-out only: a plain [ValueGroup] is not a `DebuggedOwner`, so
+     * `SwapQuiet` reports this from its own tick handler.
+     */
+    var rolledTicks = 0
+        private set
+
+    @Suppress("unused")
+    enum class Mode(override val tag: String, @JvmField val ticks: Int) : Tagged {
+        /** No hold. The interval is then whatever `StartDelay` happens to give, about 25 ms. */
+        OFF("Off", 0),
+
+        /** 4 ticks, stdDev about 56 ms - under the reward line, so the buffer never cleans. */
+        LOW("Low", 4),
+
+        /** 5 ticks, stdDev about 71 ms - the least that reliably earns the reward. */
+        NORMAL("Normal", 5),
+
+        /** 8 ticks, stdDev about 115 ms. Safe margin, but the totem can be 350 ms late. */
+        HIGH("High", 8),
+    }
+
+    /**
+     * Whether the jittered hold for the current swap has elapsed.
+     *
+     * Arms and draws on the first call of a swap, so a caller only ever has to ask. Safe to call
+     * many times per tick - `ScheduleInventoryActionEvent` fires once per `InventoryManager` cycle -
+     * because the draw is kept until [release].
+     */
+    fun allows(): Boolean {
+        val ticks = mode.ticks
+        if (ticks <= 0) {
+            return true
+        }
+
+        val tick = mc.player?.tickCount ?: return false
+
+        if (armedTick == NOT_ARMED) {
+            armedTick = tick
+            rolledTicks = Random.nextInt(ticks)
+        }
+
+        return tick - armedTick >= rolledTicks
+    }
+
+    /**
+     * Ends the current hold so the next swap draws a fresh one.
+     *
+     * Call this where the swap is actually emitted, NOT where it is merely wanted - a hold that is
+     * released without a swap having gone out re-draws against the same pop and correlates
+     * consecutive intervals, which is the opposite of the point.
+     */
+    fun release() {
+        armedTick = NOT_ARMED
+        rolledTicks = 0
+    }
+
+}

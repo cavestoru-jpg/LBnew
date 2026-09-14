@@ -240,6 +240,7 @@ object SwapQuiet : EventListener, ValueGroup("SwapQuiet"), MinecraftShortcuts {
         debugParameter("Swap Quiet") { isQuiet }
         debugParameter("Swap Stopping") { isStopping }
         debugParameter("Swap Stop Run") { runTicks ?: -1 }
+        debugParameter("Totem Jitter") { SwapJitter.rolledTicks }
 
         if (TotemStaging.isStaging || ModuleAutoTotem.isSwapping) {
             requestStop()

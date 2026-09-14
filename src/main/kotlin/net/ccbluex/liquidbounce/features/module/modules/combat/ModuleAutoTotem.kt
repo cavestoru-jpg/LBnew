@@ -30,6 +30,7 @@ import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.combat.totem.IncomingDamage
+import net.ccbluex.liquidbounce.features.module.modules.combat.totem.SwapJitter
 import net.ccbluex.liquidbounce.features.module.modules.combat.totem.SwapQuiet
 import net.ccbluex.liquidbounce.features.module.modules.combat.totem.TotemStaging
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug.debugParameter
@@ -781,9 +782,17 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
             return
         }
 
+        // Jittered hold, drawn once per swap. This is the span `AutoTotemB` measures, so it is
+        // where the spread has to go - see `SwapJitter` on why randomising the pacing instead
+        // would move a number nobody looks at.
+        if (!SwapJitter.allows()) {
+            return
+        }
+
         val action = InventoryAction.Click.performSwap(from = slot, to = HotbarItemSlot.OFFHAND)
         event.schedule(inventoryConstraints, action)
         tasksDelay.reset()
+        SwapJitter.release()
         armSwapWindow(action)
     }
 
@@ -844,6 +853,13 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
             return
         }
 
+        // Jittered hold, drawn once per swap. This is the span `AutoTotemB` measures, so it is
+        // where the spread has to go - see `SwapJitter` on why randomising the pacing instead
+        // would move a number nobody looks at.
+        if (!SwapJitter.allows()) {
+            return
+        }
+
         val selected = SilentHotbar.serversideSlot
         if (selected != index) {
             network.sendHeldItemChange(index)
@@ -856,6 +872,7 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
         }
 
         tasksDelay.reset()
+        SwapJitter.release()
     }
 
     /**

@@ -35,6 +35,7 @@ import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.ScaffoldB
 import net.ccbluex.liquidbounce.utils.client.Chronometer
 import net.ccbluex.liquidbounce.utils.client.isNewerThanOrEquals1_16
 import net.ccbluex.liquidbounce.utils.network.sendHeldItemChange
+import net.ccbluex.liquidbounce.features.module.modules.combat.totem.SwapJitter
 import net.ccbluex.liquidbounce.features.module.modules.combat.totem.SwapQuiet
 import net.ccbluex.liquidbounce.utils.inventory.InventoryManager
 import net.ccbluex.liquidbounce.utils.network.sendSwapItemWithOffhand
@@ -224,6 +225,12 @@ object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases 
             return@handler
         }
 
+        // Only jitter the totem: the other modes are not what `AutoTotemB` samples, and holding a
+        // gapple or a crystal back for up to eight ticks would be a cost with nothing bought.
+        if (activeMode == Mode.TOTEM && !SwapJitter.allows()) {
+            return@handler
+        }
+
         val actions = switchMode.performSwitch(slot)
         if (actions.isEmpty()) {
             chronometer.reset()
@@ -232,6 +239,10 @@ object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases 
 
         if (activeMode != Mode.TOTEM || !Totem.send(actions)) {
             it.schedule(inventoryConstraints, actions)
+        }
+
+        if (activeMode == Mode.TOTEM) {
+            SwapJitter.release()
         }
 
         chronometer.reset()
