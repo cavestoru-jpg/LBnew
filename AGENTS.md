@@ -16,7 +16,13 @@ build/deploy workflow changes.
 - Custom ("ours") modules: see the map below. Ports come from source trees
   in `C:\Users\caves\Music\` (paths in the Porting section).
 - Grim-safety is a HARD requirement for anything that sends packets. Grim
-  clone: `C:\Users\caves\Music\lb+b\New folder\Grim`. Per-module invariants: Porting
+  clone: `C:\Users\caves\Music\lb+b\New folder\Grim` - **GONE as of 2026-09-14**, the whole
+  `Music\lb+b` tree is missing. Re-clone before any audit; both anticheats are public:
+  `git clone --depth 1 https://github.com/GrimAnticheat/Grim` and
+  `git clone --depth 1 --branch 3.0 https://github.com/Bram1903/TotemGuard`. On Windows set
+  `git config core.longpaths true` in the TotemGuard clone or its test-plugin path fails checkout
+  with `Filename too long`. Ask the user where to keep the clones - a scratchpad copy dies with the
+  session and the next audit starts from scratch. Per-module invariants: Porting
   section; audit workflow: "Adding a new module" section.
 - Language: the user chats in Russian; code, comments, docs and commit
   messages stay in English.
@@ -245,6 +251,70 @@ CLAIM to be verified, not a result.
     `ensureHasSentCarriedItem` rather than sending one here.
   - OVERLAP: MainHandTotem and AutoTotem's `Route = MainHand` share the anchor by design but want
     the slot for different hands - enable one.
+- `combat/totem/SwapQuiet.kt` — **the AutoTotem + InventoryMove coupling** (2026-09-14, the user's
+  ask: make the pair stop ghosting on TotemGuard 3.0 and on the latest Grim). Mounted in
+  `GlobalManager`. Audited against sources READ THIS SESSION: Grim `HEAD 8eb5f28` (2026-09-09) and
+  TotemGuard branch `3.0`. Invariants, do NOT regress:
+  - **The ghost had a single dominant cause and it was not our code being clever enough.** Grim
+    `checks/impl/multiactions/MultiActionsC.java:37-51` CANCELS any `CLICK_WINDOW` sent while
+    `player.isSprinting` (ungated by version), or `knownInput.moving()` (1.21.2+), or
+    `player.isSneaking` (<1.15 or **1.21.9+**, i.e. us). It is NOT experimental and the shipped
+    `punishments/en.yml` Misc group contains `"MultiActions"`, so it cancels out of the box. You
+    sprint in a fight, so the offhand swap was being cancelled in most fights.
+  - **A cancel is unrecoverable, which is why we refuse rather than risk it.**
+    `CompensatedInventory` applies the click BEFORE the cancel (dispatch order 121 vs 142, guard at
+    `utils/latency/CompensatedInventory.java:261`), so client and Grim both hold the totem and the
+    real server does not. The only repair is
+    `utils/lists/CorrectingPlayerInventoryStorage.java:66-68`, ~5 ticks later, and it early-returns
+    when `isPacketInventoryActive` is false (`:108`) - true for menus Grim does not model.
+  - `player.serverOpenedInventoryThisTick` (`MultiActionsC.java:40`) is NOT an escape hatch: it is
+    armed only by a server-to-client `OPEN_WINDOW`
+    (`events/packets/PreViaCheckManagerListener.java:55-57`), and container id 0 never produces
+    one. Do not try to satisfy it.
+  - TotemGuard wants the same state: `InventoryB.java:42-48` fails a `CLICK_WINDOW` while sprinting
+    or moving, and `:49-65` fails the `CLOSE_WINDOW` too - hence `HoldTicks` (3), so the quiet
+    outlasts the chain `InventoryManager` closes.
+  - **`Requires = NoMovement` is NOT a substitute.** It tests
+    `player.input.moveVector.isLikelyZero && !player.jumping`
+    (`utils/inventory/InventoryValueGroups.kt:123`) - no sprint, no sneak - and defaults to an
+    empty set. `isQuiet` instead compares `player.input.keyPresses == Input.EMPTY` plus
+    `!isSprinting && !isShiftKeyDown`, which covers all three MultiActionsC predicates.
+  - **Sprint is never released by a packet of ours.** Zeroing the input lets vanilla drop it; a
+    hand-sent `STOP_SPRINTING` risks `badpackets/BadPacketsF.java:42-51`, which CANCELS a redundant
+    stop and would leave Grim thinking we still sprint - the exact state that cancels our clicks.
+  - **`requestStop()` must be called on the SAME branch that bails out for lack of quiet.** A
+    feature that refuses to click has also opened no swap window, so the derived request would
+    never fire, the stop would never happen and the totem would never swap. That is a deadlock, not
+    a delay.
+  - **`MAX_STOP_TICKS` (20) bounds one CONTINUOUS run and is load-bearing.** Callers re-request
+    every cycle, so nothing else can ever expire the stop. If something pins sprint on (a
+    KeepSprint-style module, a mixin re-adding input after `FINAL_DECISION`) the quiet never
+    arrives, and a player frozen mid-fight is worse than a totem that did not swap. The budget
+    hands the input back and `reset()` ends the run so the next request starts fresh - a retry duty
+    cycle, never a freeze and never a permanent refusal.
+  - Also fixed under this audit: `ModuleAutoTotem`'s MainHand burst and
+    `ModuleMainHandTotem.holdHand` now refuse to fire while `InventoryManager.isInventoryOpenServerSide`.
+    TotemGuard `InventoryA.java:111-116` flags `HELD_ITEM_CHANGE` with a container up as
+    "change slot" and `:140-147` flags `SWAP_ITEM_WITH_OFFHAND` as "swap offhand"; vanilla can do
+    neither, so there is no tolerance to tune.
+  - Known-unfixed, accepted: `misc/Post.java:98-106` collects `HELD_ITEM_CHANGE` (1.8+) sent after a
+    movement packet - flag only, never cancels, and gated on `isTickingReliablyFor(3)`.
+    `multiactions/MultiActionsD.java:34-37` flags our `CLOSE_WINDOW` for movement and DELIBERATELY
+    does not cancel. `packetorder/PacketOrderO` flags anything after the tick's movement packet but
+    is experimental (off by default). `BadPacketsA.java:24-33` (live) cancels a `HELD_ITEM_CHANGE`
+    repeating the previous slot id - our two bracketing sends always differ, keep it that way.
+  - **AutoTotemB is the detection to respect, not AutoTotemA.** `AutoTotemA` cannot see us: it needs
+    `pickupTimestamp`, i.e. a CURSOR transition to a totem, and a mode-SWAP click never touches the
+    cursor. (Not because of `SlotAction` - `InboundInventoryProcessor.java:220` marks every slot in
+    the packet's map as `CLICK` regardless of click type.) `AutoTotemB` measures
+    `replenishedAt - lastTotemUse` over ANY hand slot (`PacketInventory.java:183-185`: offhand OR
+    main hand, so MainHandTotem counts too), takes the stdDev of the last 5, and punishes 3.0 under
+    5 ms / 2.0 under 15 ms against a threshold of 4.0 with **`decayPerSecond() = 0`** - violations
+    never decay, only a stdDev above 60 ms earns a reward. Our 300 ms pacing is a CONSTANT; the
+    swap interval still needs real jitter. NOT YET DONE.
+  - The 10 s inventory-camp guard in `HeuristicCheck.guarded()` does suppress AutoTotemB entirely,
+    but it is a trap, not a bypass: `InventoryA` flags `aim` on ANY rotation change while the
+    inventory is open, plus move/sprint/sneak/attack/use/dig. You cannot play in that state.
 - `combat/totem/IncomingDamage.kt` — reusable incoming-damage prediction for the totem features
   (2026-09-14, the user asked for "просчет всего урона от взрывов и тп"). The MODEL is not new and must not be
   rewritten: `utils/entity/EntityExtensions.kt` already mirrors vanilla (`getEffectiveDamage`,

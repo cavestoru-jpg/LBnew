@@ -30,6 +30,7 @@ import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug.debug
 import net.ccbluex.liquidbounce.utils.client.SilentHotbar
 import net.ccbluex.liquidbounce.utils.inventory.ArmorItemSlot
 import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
+import net.ccbluex.liquidbounce.utils.inventory.InventoryManager
 import net.ccbluex.liquidbounce.utils.inventory.PlayerInventoryConstraints
 import net.ccbluex.liquidbounce.utils.inventory.SwitchMode
 import net.minecraft.network.protocol.game.ClientboundEntityEventPacket
@@ -279,8 +280,21 @@ object ModuleMainHandTotem : ClientModule("MainHandTotem", ModuleCategories.COMB
         return player.health + absorption
     }
 
-    /** Asserts the staged slot as the held one, by whichever route the user picked. */
+    /**
+     * Asserts the staged slot as the held one, by whichever route the user picked.
+     *
+     * Refuses to do anything while our own inventory is open server-side. BOTH routes end in a
+     * `ServerboundSetCarriedItemPacket` - the silent one because `ensureHasSentCarriedItem` reports
+     * `SilentHotbar.serversideSlot` at the next interaction, the normal one because vanilla
+     * announces the field it writes - and TotemGuard 3.0 flags that as InventoryA "change slot"
+     * whenever a container is up (`common/.../check/impl/inventory/InventoryA.java:111-116`).
+     * Vanilla cannot change the held slot with a screen open, so there is nothing to tune.
+     */
     private fun holdHand(slot: HotbarItemSlot) {
+        if (InventoryManager.isInventoryOpenServerSide) {
+            return
+        }
+
         val index = slot.hotbarIndex ?: return
 
         when (switchMode) {

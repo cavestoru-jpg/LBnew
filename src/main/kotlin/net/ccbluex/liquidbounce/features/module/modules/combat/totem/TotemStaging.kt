@@ -277,6 +277,16 @@ object TotemStaging : ValueGroup("TotemStaging"), MinecraftShortcuts {
             return readyOr(fallback, StageState.WORKING)
         }
 
+        // The staging SWAP is a `CLICK_WINDOW`, so Grim's `MultiActionsC` CANCELS it outright while
+        // we sprint, move or sneak - and a cancelled click is the ghost, because the client applies
+        // it and the server never does. Ask for the stop on the same branch we bail out on, or the
+        // quiet would never arrive: refusing to click also means opening no window, and the stop is
+        // partly derived from those windows. See `SwapQuiet` for the cited sources.
+        if (!SwapQuiet.isQuiet) {
+            SwapQuiet.requestStop()
+            return readyOr(fallback, StageState.WORKING)
+        }
+
         // Only a real item is worth putting back. An empty slot displaces nothing, and a totem
         // cannot be here - the loaded-anchor branch above returned already.
         val occupant = destination.itemStack

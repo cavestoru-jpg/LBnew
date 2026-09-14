@@ -30,6 +30,7 @@ import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.combat.totem.IncomingDamage
+import net.ccbluex.liquidbounce.features.module.modules.combat.totem.SwapQuiet
 import net.ccbluex.liquidbounce.features.module.modules.combat.totem.TotemStaging
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug.debugParameter
 import net.ccbluex.liquidbounce.utils.client.Chronometer
@@ -38,6 +39,7 @@ import net.ccbluex.liquidbounce.utils.inventory.ArmorItemSlot
 import net.ccbluex.liquidbounce.utils.inventory.HandSwapGate
 import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
 import net.ccbluex.liquidbounce.utils.inventory.InventoryAction
+import net.ccbluex.liquidbounce.utils.inventory.InventoryManager
 import net.ccbluex.liquidbounce.utils.inventory.ItemSlot
 import net.ccbluex.liquidbounce.utils.inventory.OffhandSyncTracker
 import net.ccbluex.liquidbounce.utils.inventory.PlayerInventoryConstraints
@@ -767,6 +769,18 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
             return
         }
 
+        // Grim's `MultiActionsC` (`checks/impl/multiactions/MultiActionsC.java:37-51`, NOT
+        // experimental, enabled by the shipped punishments file) cancels ANY `CLICK_WINDOW` sent
+        // while we sprint, move or sneak. That cancel is the ghost: `CompensatedInventory` applies
+        // the click before the cancel (`:261`) so client and Grim both have the totem, the real
+        // server does not, and the only resync is conditional and ~5 ticks late. Sprinting alone
+        // is enough and is ungated by version, which is why this used to ghost in almost every
+        // fight - you sprint in a fight.
+        if (!SwapQuiet.isQuiet) {
+            SwapQuiet.requestStop()
+            return
+        }
+
         val action = InventoryAction.Click.performSwap(from = slot, to = HotbarItemSlot.OFFHAND)
         event.schedule(inventoryConstraints, action)
         tasksDelay.reset()
@@ -807,6 +821,29 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
             return
         }
 
+        // Not a `CLICK_WINDOW`, so `MultiActionsC` does not reach it - but the stop is still
+        // required here. Vanilla releases sprint by sending `STOP_SPRINTING`, and Grim's
+        // `PacketOrderF` (`checks/impl/packetorder/PacketOrderF.java:72-84`) cancels a
+        // `SWAP_ITEM_WITH_OFFHAND` that follows a sprint or sneak entity action inside the same
+        // tick. Waiting for the quiet to have SETTLED puts that action ticks behind us instead.
+        if (!SwapQuiet.isQuiet) {
+            SwapQuiet.requestStop()
+            return
+        }
+
+        // TotemGuard 3.0 flags BOTH halves of this burst when our own inventory is open
+        // server-side, and each is a separate violation:
+        //   `HELD_ITEM_CHANGE` -> InventoryA "change slot"
+        //     (common/.../check/impl/inventory/InventoryA.java:111-116)
+        //   `SWAP_ITEM_WITH_OFFHAND` -> InventoryA "swap offhand", off the PLAYER_DIGGING branch
+        //     (InventoryA.java:140-147)
+        // Vanilla cannot produce either with a container up, so there is no tolerance to tune here.
+        // `InventoryManager` may well have the window open from the staging click that fed us, so
+        // this is a real collision and not a theoretical one.
+        if (InventoryManager.isInventoryOpenServerSide) {
+            return
+        }
+
         val selected = SilentHotbar.serversideSlot
         if (selected != index) {
             network.sendHeldItemChange(index)
@@ -844,6 +881,13 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
         }
 
         if (!tasksDelay.hasAtLeastElapsed(ACTION_DELAY_MS)) {
+            return
+        }
+
+        // Same `CLICK_WINDOW` cancel applies to the restore. Losing this one does not cost a life,
+        // but a cancelled click still desyncs the offhand for good, so it waits too.
+        if (!SwapQuiet.isQuiet) {
+            SwapQuiet.requestStop()
             return
         }
 
