@@ -32,6 +32,7 @@ import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoTotem
+import net.ccbluex.liquidbounce.features.module.modules.combat.totem.ModuleMainHandTotem
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.aim.AuraRotation
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.base.BasePlaceSearch
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.base.BasePlan
@@ -637,6 +638,10 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
     private fun standDownReason(): String? = when {
         mc.screen != null || mc.overlay != null -> "a screen is open, so vanilla skips handleKeybinds and EXECUTE"
         ModuleAutoTotem.isSwapping -> "AutoTotem has a totem swap in flight"
+        // Same stand-down, the other totem feature: while `ModuleMainHandTotem` holds a totem in the MAIN hand
+        // there is no weapon there to place or detonate with, and its staging click is a container click that an
+        // interaction of ours would resync out from under exactly like AutoTotem's.
+        ModuleMainHandTotem.isBusy -> "MainHandTotem holds the main hand"
         else -> null
     }
 

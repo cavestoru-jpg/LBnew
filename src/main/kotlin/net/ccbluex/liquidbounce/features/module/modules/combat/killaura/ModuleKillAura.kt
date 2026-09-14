@@ -96,6 +96,7 @@ import net.minecraft.world.item.ItemStack
 import net.minecraft.world.phys.AABB
 import net.minecraft.world.phys.Vec3
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.ModuleAutoAnchor
+import net.ccbluex.liquidbounce.features.module.modules.combat.totem.ModuleMainHandTotem
 
 /**
  * KillAura module
@@ -299,7 +300,10 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
         // veto would still let the clicker spend its click, the hit delay reset and `hasBlockedSinceAttack` on a
         // swing that never left. Applied AFTER the sprint update so its state machine keeps seeing the input it
         // has always been given from here.
-        val canAttack = sprintAllowsAttack && !HandSwapGate.holdsAttacks
+        // `ModuleMainHandTotem` is read on the same line and for the same reason: while it holds a totem in the
+        // main hand the aura would be swinging a totem, which wastes the hit and announces the module. Rotation,
+        // target and sprint keep running exactly as they do for the swap window.
+        val canAttack = sprintAllowsAttack && !HandSwapGate.holdsAttacks && !ModuleMainHandTotem.isBusy
 
         attackTarget(crosshairTarget, rotation, canAttack)
     }

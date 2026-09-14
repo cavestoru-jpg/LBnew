@@ -20,6 +20,7 @@ package net.ccbluex.liquidbounce.features.module.modules.combat
 
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap
 import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
+import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.events.GameTickEvent
 import net.ccbluex.liquidbounce.event.events.PacketEvent
 import net.ccbluex.liquidbounce.event.events.ScheduleInventoryActionEvent
@@ -28,9 +29,12 @@ import net.ccbluex.liquidbounce.event.events.WorldChangeEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
+import net.ccbluex.liquidbounce.features.module.modules.combat.totem.TotemStaging
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug.debugParameter
 import net.ccbluex.liquidbounce.utils.client.Chronometer
+import net.ccbluex.liquidbounce.utils.client.SilentHotbar
 import net.ccbluex.liquidbounce.utils.inventory.ArmorItemSlot
+import net.ccbluex.liquidbounce.utils.inventory.HandSwapGate
 import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
 import net.ccbluex.liquidbounce.utils.inventory.InventoryAction
 import net.ccbluex.liquidbounce.utils.inventory.ItemSlot
@@ -38,6 +42,8 @@ import net.ccbluex.liquidbounce.utils.inventory.OffhandSyncTracker
 import net.ccbluex.liquidbounce.utils.inventory.PlayerInventoryConstraints
 import net.ccbluex.liquidbounce.utils.inventory.Slots
 import net.ccbluex.liquidbounce.utils.item.getEnchantmentCount
+import net.ccbluex.liquidbounce.utils.network.sendHeldItemChange
+import net.ccbluex.liquidbounce.utils.network.sendSwapItemWithOffhand
 import net.ccbluex.liquidbounce.utils.raytracing.rayTraceCollidingBlocks
 import net.minecraft.core.BlockPos
 import net.minecraft.network.protocol.Packet
@@ -214,6 +220,43 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
     /** «Работать на крисы» — also act on nearby crystals and on an enemy aiming at obsidian. */
     private val crystals by boolean("Crystals", false)
 
+    /** Which way a totem reaches the offhand. See [TotemRoute]. */
+    private val route by enumChoice("Route", TotemRoute.OFFHAND_CLICK)
+
+    /**
+     * How a totem gets into the offhand.
+     *
+     * [OFFHAND_CLICK] is javelin's original and the default: ONE
+     * `ServerboundContainerClickPacket` SWAP whose button is the offhand, scheduled through
+     * `InventoryManager` and therefore paced and vetted by the Constraints tree.
+     *
+     * [MAIN_HAND] is the route the user asked for on 2026-09-14 - "always keep a totem in the
+     * hotbar; when one is needed, switch to the slot and take it into the second hand". It keeps a
+     * totem staged in the hotbar through [TotemStaging] and then presses the VANILLA offhand swap
+     * on it: `SetCarriedItem` to the staged slot, `SWAP_ITEM_WITH_OFFHAND`, `SetCarriedItem` back.
+     *
+     * Why it is worth having: `SWAP_ITEM_WITH_OFFHAND` is a `ServerboundPlayerActionPacket`, so it
+     * carries NO container state id and cannot be answered with the full-inventory resync that
+     * ghosts an offhand click (see [isSwapping] for that mechanism). The one state-id click left in
+     * the feature is the staging SWAP, and that one happens AHEAD of the danger window instead of
+     * inside it, which is the whole point. The auras therefore only have to stand down for
+     * [TotemStaging.isStaging]; the swap itself is covered by `HandSwapGate`, which arms on
+     * `SWAP_ITEM_WITH_OFFHAND` of its own accord.
+     *
+     * What it costs: the swap burst is up to three packets in one tick (two `SetCarriedItem` around
+     * the action) and it does NOT go through the Constraints tree, because a player action is not a
+     * container click and `InventoryManager` does not carry it. That wire shape is not vanilla's -
+     * vanilla emits at most one `SetCarriedItem` per tick, from `ensureHasSentCarriedItem` - and it
+     * is the same shape `player/offhand/ModuleOffhand`'s SMART switch already uses here. It has NOT
+     * been audited against Grim: the clone AGENTS.md points at is gone from this machine, so no
+     * check source could be read this session. Treat the route as UNVERIFIED against anticheat and
+     * keep [OFFHAND_CLICK] as the default until it can be.
+     */
+    enum class TotemRoute(override val tag: String) : Tagged {
+        OFFHAND_CLICK("OffhandClick"),
+        MAIN_HAND("MainHand"),
+    }
+
     /** «Падение» — take a totem while falling; the two thresholds are its children. */
     private object Falling : ToggleableValueGroup(ModuleAutoTotem, "Falling", false) {
 
@@ -290,7 +333,11 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
             val unconfirmed = swapSentMs != 0L && now - swapSentMs < CONFIRM_SWAP_MS &&
                 OffhandSyncTracker.isUnconfirmed
 
-            return pending || unconfirmed
+            // The MainHand route's own click is the STAGING swap; the offhand swap that follows it
+            // is a player action with no state id and cannot ghost, so this is its whole window.
+            val staging = route == TotemRoute.MAIN_HAND && TotemStaging.isStaging
+
+            return pending || unconfirmed || staging
         }
 
     /** Crystal entity id to the position it last occupied; written on the main thread only. */
@@ -316,6 +363,13 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
         swapSentMs = 0L
         crystalPositions.clear()
         packetQueue.clear()
+
+        // Only ours to clear on the route that uses it. `ModuleMainHandTotem` shares the object and
+        // the two are documented as mutually exclusive, but there is no ownership tracking in it, so
+        // the route check is what keeps this module from wiping the other one's anchor.
+        if (route == TotemRoute.MAIN_HAND) {
+            TotemStaging.reset()
+        }
     }
 
     @Suppress("unused")
@@ -477,6 +531,16 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
         if (player.isDeadOrDying) {
             reset()
             return@handler
+        }
+
+        // The MainHand route keeps a totem in the bar at ALL times, not only once we are low. The
+        // staging swap is a container click and must NOT sit on the critical path of the hand swap
+        // it feeds: staged ahead of time, the dangerous tick costs one player action and nothing
+        // else. This is the refill too - `stagedSlot` goes null the tick the staged totem leaves,
+        // so the next cycle pulls the following one in. Idempotent, so `equipViaMainHand` asking
+        // again in the same cycle is free.
+        if (route == TotemRoute.MAIN_HAND) {
+            TotemStaging.ensureStaged(event, inventoryConstraints, saveEnchanted)
         }
 
         if (condition()) {
@@ -672,10 +736,63 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
             savedStack = offhand
         }
 
+        if (route == TotemRoute.MAIN_HAND) {
+            equipViaMainHand(event)
+            return
+        }
+
         val action = InventoryAction.Click.performSwap(from = slot, to = HotbarItemSlot.OFFHAND)
         event.schedule(inventoryConstraints, action)
         tasksDelay.reset()
         armSwapWindow(action)
+    }
+
+    /**
+     * [TotemRoute.MAIN_HAND]: get a totem into the hotbar, then press the vanilla offhand swap on
+     * that slot.
+     *
+     * The three packets are the same shape `player/offhand/ModuleOffhand`'s SMART switch sends, and
+     * the held slot they move around is the SERVER's - [SilentHotbar.serversideSlot], not
+     * `Inventory.selected`. Those two differ whenever any module holds a silent slot, and restoring
+     * to the client's field instead would hand the server a slot it never had.
+     *
+     * [armSwapWindow] is deliberately NOT called: it opens the window for a click that has been
+     * SCHEDULED but not sent, and there is no such phase here - the action is on the wire the moment
+     * this returns. From there `HandSwapGate` owns the tick (it arms on `SWAP_ITEM_WITH_OFFHAND`),
+     * and there is no third phase to cover either, because a player action carries no state id to
+     * be resynced and [OffhandSyncTracker] cannot see one anyway (its `touchesOffhand` only matches
+     * container clicks). The staging click is the only thing the auras have to wait for, and
+     * [isSwapping] already reports it.
+     */
+    private fun equipViaMainHand(event: ScheduleInventoryActionEvent) {
+        // Also the refill: `stagedSlot` goes null the tick the staged totem leaves, so the next
+        // cycle stages the next one with no pop detection of its own.
+        if (TotemStaging.ensureStaged(event, inventoryConstraints, saveEnchanted)
+            != TotemStaging.StageState.READY
+        ) {
+            return
+        }
+
+        val index = TotemStaging.stagedSlot?.hotbarIndex ?: return
+
+        // Nothing in the schedule paces a player action, so the gate is read here instead. A swap
+        // sent inside another swap's window is the one thing `HandSwapGate` exists to stop.
+        if (HandSwapGate.holdsClicks) {
+            return
+        }
+
+        val selected = SilentHotbar.serversideSlot
+        if (selected != index) {
+            network.sendHeldItemChange(index)
+        }
+
+        network.sendSwapItemWithOffhand()
+
+        if (selected != index) {
+            network.sendHeldItemChange(selected)
+        }
+
+        tasksDelay.reset()
     }
 
     /**

@@ -29,6 +29,7 @@ import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAnchorOptimizer
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoTotem
+import net.ccbluex.liquidbounce.features.module.modules.combat.totem.ModuleMainHandTotem
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.ModuleCrystalAura
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.aim.AuraRotation
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.calc.DamageCalculator
@@ -520,6 +521,9 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
         // click hold: the hotbar switch is a packet of ours too, and it would sit between `InventoryManager`'s
         // inventory open and its click.
         ModuleAutoTotem.isSwapping -> "AutoTotem has a totem swap in flight"
+        // Same stand-down, the other totem feature: a totem held in the MAIN hand is not glowstone and not an
+        // anchor, and MainHandTotem's staging click carries a state id our interactions would resync away.
+        ModuleMainHandTotem.isBusy -> "MainHandTotem holds the main hand"
         // The aura chain (class KDoc). Subsumes the packet-order window for this module: `isActing` already
         // covers "sent something in the last few ticks", which is what `PacketOrderI` cares about.
         ModuleCrystalAura.isActing -> "CrystalAura is working"

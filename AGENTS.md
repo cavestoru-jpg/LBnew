@@ -155,6 +155,69 @@ CLAIM to be verified, not a result.
     removal would otherwise have no position to test.
   OVERLAP: `player/offhand/ModuleOffhand.kt` (alias "AutoTotem") manages offhand totems too —
   enable only one of the two.
+  - **`Route` (2026-09-14, the user asked for a main-hand swap).** `OffhandClick` is everything
+    above and stays the DEFAULT. `MainHand` keeps a totem staged in the hotbar through
+    `combat/totem/TotemStaging` and then presses the vanilla offhand swap on that slot:
+    `SetCarriedItem` -> `SWAP_ITEM_WITH_OFFHAND` -> `SetCarriedItem` back. Invariants:
+    - The staging swap is PRE-staged, outside `condition()` - it runs in `scheduleHandler` on every
+      cycle whatever the health is. A container click on the critical path of the swap it feeds is
+      the thing this route exists to remove; putting it back inside `condition()` regresses the
+      whole point.
+    - The held slot moved around the action is `SilentHotbar.serversideSlot`, NOT
+      `Inventory.selected`. They differ whenever any module holds a silent slot, and restoring to
+      the client's field hands the server a slot it never had.
+    - `armSwapWindow` is deliberately NOT called on this route. There is no scheduled-but-unsent
+      phase (the action is on the wire immediately), `HandSwapGate` arms on
+      `SWAP_ITEM_WITH_OFFHAND` by itself, and there is no unconfirmed phase either because a player
+      action carries no state id and `OffhandSyncTracker.touchesOffhand` only matches container
+      clicks. `TotemStaging.isStaging` is the whole anti-ghost window and `isSwapping` reports it.
+    - `HandSwapGate.holdsClicks` is read by hand in `equipViaMainHand`: nothing in the schedule
+      paces a player action, so without it a swap could be sent inside another swap's window.
+    - `reset()` clears `TotemStaging` only on this route - the object is shared with
+      `ModuleMainHandTotem` and has no ownership tracking.
+    - NOT Grim-audited: the clone this file points at is gone from the machine, so no check source
+      could be read. The three-packet burst (two `SetCarriedItem` in one tick) is not vanilla's
+      shape - vanilla emits at most one, from `ensureHasSentCarriedItem` - though it is the shape
+      `player/offhand/ModuleOffhand`'s SMART switch already uses here. Treat as UNVERIFIED.
+- `combat/totem/TotemStaging.kt` + `combat/totem/ModuleMainHandTotem.kt` — **MainHandTotem** and the
+  hotbar staging both totem features share, written 2026-09-14 on the user's description. Staging is
+  a `ValueGroup` mounted in `GlobalManager` next to `HandSwapGate`, for the same reason that one is
+  global: two features moving items into one hotbar slot must agree on which slot and on what
+  happens to the item they displace. Invariants, do NOT regress:
+  - `ensureStaged` / `releaseDisplaced` take the CALLER's `InventoryConstraints` instead of owning
+    one, so AutoTotem's staging clicks stay governed by AutoTotem's own Constraints tree. That is
+    what keeps that module's "every click goes through its Constraints tree" invariant true on the
+    new route.
+  - The anchor is sticky for the whole engagement (first slot picked is reused for every refill), so
+    a fight does not walk the totem across the hotbar. Slot policy: first EMPTY hotbar slot, else
+    `FallbackSlot` (1..9), whose occupant is remembered and put back.
+  - `displaced` is matched by IDENTITY first, then `ItemStack.matches` - same reasoning as
+    `ModuleAutoTotem.findSlotOf`: ItemStack has no `equals`, a client-side swap moves the instance,
+    and a `ClientboundContainerSetContentPacket` resync breaks identity for good.
+  - The restore is RE-DERIVED from where the displaced stack actually is, not replayed blind the way
+    `AnchoredHotbarSwapController` does it. A SWAP is its own inverse only while both ends still
+    hold what they held, and the totem end is the one that gets spent.
+  - Staging is continuous while a feature wants it, so the displaced item can only go home on
+    `StageState.UNAVAILABLE` (out of totems everywhere - the anchor is pointless and holding
+    someone's item for a slot we cannot fill would be a bug). That state is sticky, so it cannot
+    ping-pong.
+  - `isStaging` is the anti-ghost window for the staging click, bounded at 500 ms. The staging SWAP
+    targets a hotbar slot, so unless that is the held one it does NOT arm `HandSwapGate`
+    (`handSwapReason` knows only the offhand button and the held slot) while still carrying a state
+    id - so it needs a window of its own.
+  - `ModuleMainHandTotem.isBusy` is the stand-down flag, read by `ModuleKillAura` (on the
+    `canAttack` line), `ModuleCrystalAura` and `ModuleAutoAnchor` (both `standDownReason`). Its tick
+    handler runs at priority 100 so those three see a FRESH flag - `EventHookRegistry` orders
+    descending, and at the default 0 the tick we start holding on is a tick they would still swing
+    on.
+  - Release is HP-above-`ReleaseHealth` or a totem pop, per the user's choice; there is no max-hold
+    ceiling by request. `ReleaseHealth` is coerced above the trigger at read time, because equal
+    thresholds flip the hold - and a `SetCarriedItem` - every tick.
+  - `SwitchMode.NORMAL` uses `ModuleCrystalAura`'s `normalSwitch` idiom including
+    `dropRestoreIfPlayerMoved`: never fight the player, and let vanilla announce the slot through
+    `ensureHasSentCarriedItem` rather than sending one here.
+  - OVERLAP: MainHandTotem and AutoTotem's `Route = MainHand` share the anchor by design but want
+    the slot for different hands - enable one.
 - `combat/ModuleAutoWeb.kt` — catlean AutoWeb on the `CatleanPlaceModule` placer, webbing the
   target's own cells. 2026-09-06, aim arbitration with KillAura: the placer's rotation priority
   is `placeRotationPriority` (open, default `IMPORTANT_FOR_USAGE_2` = a TIE with KillAura, which is

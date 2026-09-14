@@ -70,6 +70,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.ModuleC
 import net.ccbluex.liquidbounce.features.module.modules.combat.elytratarget.ModuleElytraTarget
 import net.ccbluex.liquidbounce.features.module.modules.combat.spearelytratarget.ModuleSpearElytraTarget
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura
+import net.ccbluex.liquidbounce.features.module.modules.combat.totem.ModuleMainHandTotem
 import net.ccbluex.liquidbounce.features.module.modules.combat.tpaura.ModuleTpAura
 import net.ccbluex.liquidbounce.features.module.modules.combat.velocity.ModuleVelocity
 import net.ccbluex.liquidbounce.features.module.modules.exploit.ModuleAbortBreaking
@@ -557,6 +558,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             { ModuleAutoAnchor },
             { ModuleAutoCity },
             { ModuleAutoTotem },
+            { ModuleMainHandTotem },
             { AutoMobHeal },
             { ModuleAutoLeave },
             { ModuleAutoBuff },

@@ -21,6 +21,7 @@ package net.ccbluex.liquidbounce.features.global
 import net.ccbluex.liquidbounce.config.types.Config
 import net.ccbluex.liquidbounce.features.blink.BlinkManager
 import net.ccbluex.liquidbounce.features.command.CommandManager
+import net.ccbluex.liquidbounce.features.module.modules.combat.totem.TotemStaging
 import net.ccbluex.liquidbounce.integration.backend.browser.GlobalBrowserSettings
 import net.ccbluex.liquidbounce.lang.LanguageManager
 import net.ccbluex.liquidbounce.utils.inventory.HandSwapGate
@@ -38,6 +39,7 @@ object GlobalManager : Config("Settings") {
         tree(GlobalSettingsTarget)
         tree(BlinkManager)
         tree(HandSwapGate)
+        tree(TotemStaging)
         tree(GlobalSettingsAutoTranslate)
         tree(GlobalBrowserSettings)
         tree(GlobalSettingsClientChat)
