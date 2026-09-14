@@ -18,6 +18,7 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.combat.totem
 
+import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
 import net.ccbluex.liquidbounce.config.types.group.ValueGroup
 import net.ccbluex.liquidbounce.event.EventListener
 import net.ccbluex.liquidbounce.event.events.GameTickEvent
@@ -27,6 +28,7 @@ import net.ccbluex.liquidbounce.features.module.MinecraftShortcuts
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoTotem
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug.debugParameter
 import net.ccbluex.liquidbounce.utils.client.inGame
+import net.ccbluex.liquidbounce.utils.inventory.InventoryManager
 import net.ccbluex.liquidbounce.utils.kotlin.EventPriorityConvention.FINAL_DECISION
 import net.ccbluex.liquidbounce.utils.movement.DirectionalInput
 import net.minecraft.world.entity.player.Input
@@ -121,16 +123,35 @@ object SwapQuiet : EventListener, ValueGroup("SwapQuiet"), MinecraftShortcuts {
      * so a permanently sprinting player simply never swaps. Only turn it off if you would rather
      * lose the totem than lose the sprint.
      */
-    private val stopMovement by boolean("StopMovement", true)
+    private val stop = tree(StopMovementGroup(this))
+
+    /** The movement stop and how long it outlasts the swap window. */
+    class StopMovementGroup(owner: EventListener) : ToggleableValueGroup(owner, "StopMovement", true) {
+
+        /**
+         * Ticks the stop is held past the last tick a swap window was up.
+         *
+         * The click and the `CLOSE_WINDOW` that follows it are separate packets in separate ticks,
+         * and TotemGuard fails the close for movement just like the click, so the quiet has to
+         * outlast the chain rather than end with it.
+         */
+        val holdTicks by int("HoldTicks", 3, 0..10, "ticks")
+
+    }
 
     /**
-     * Ticks the stop is held past the last tick a swap window was up.
+     * Refuse a hand swap while our own inventory is open server-side.
      *
-     * The click and the `CLOSE_WINDOW` that follows it are separate packets in separate ticks, and
-     * TotemGuard fails the close for movement just like the click, so the quiet has to outlast the
-     * chain rather than end with it.
+     * TotemGuard 3.0 counts both halves of a hand-swap burst as separate violations when a
+     * container is up: `HELD_ITEM_CHANGE` is InventoryA "change slot"
+     * (`common/.../check/impl/inventory/InventoryA.java:111-116`) and `SWAP_ITEM_WITH_OFFHAND` is
+     * InventoryA "swap offhand" off the PLAYER_DIGGING branch (`:140-147`). Vanilla can produce
+     * neither with a screen open, so this is not a tolerance - it is a shape vanilla never has.
+     *
+     * Optional like every other protection here, but turning it off does not buy speed: it only
+     * lets the burst go out into a window where it is certain to be flagged.
      */
-    private val holdTicks by int("HoldTicks", 3, 0..10, "ticks")
+    private val noSwapWithOpenInventory by boolean("NoSwapWithOpenInventory", true)
 
     /** Last tick a stop was requested or a swap window was seen up, or [NOT_ARMED]. */
     private var requestedTick = NOT_ARMED
@@ -165,6 +186,15 @@ object SwapQuiet : EventListener, ValueGroup("SwapQuiet"), MinecraftShortcuts {
                 !player.isShiftKeyDown
         }
 
+    /**
+     * Whether a hand swap - a `SetCarriedItem` or a `SWAP_ITEM_WITH_OFFHAND` - may be sent now.
+     *
+     * Separate from [isQuiet] because it answers a different anticheat rule and is separately
+     * switchable. True when the protection is off, so the callers keep their pre-audit behaviour.
+     */
+    val allowsHandSwapNow: Boolean
+        get() = !enabled || !noSwapWithOpenInventory || !InventoryManager.isInventoryOpenServerSide
+
     /** Ticks since the stop was last requested, or null when none is pending or it expired. */
     private val stopHeldTicks: Int?
         get() {
@@ -191,11 +221,11 @@ object SwapQuiet : EventListener, ValueGroup("SwapQuiet"), MinecraftShortcuts {
     /** Whether the movement input is being held down for a swap right now. */
     val isStopping: Boolean
         get() {
-            if (!running || !enabled || !stopMovement) {
+            if (!running || !enabled || !stop.enabled) {
                 return false
             }
 
-            if (stopHeldTicks?.let { it <= holdTicks } != true) {
+            if (stopHeldTicks?.let { it <= stop.holdTicks } != true) {
                 return false
             }
 
@@ -221,7 +251,7 @@ object SwapQuiet : EventListener, ValueGroup("SwapQuiet"), MinecraftShortcuts {
 
         // A run that has gone quiet for longer than the hold is over; the next request starts a
         // fresh one, which is also what re-arms the budget after it was abandoned.
-        if (stopHeldTicks?.let { it <= holdTicks } != true) {
+        if (stopHeldTicks?.let { it <= stop.holdTicks } != true) {
             runStartedTick = tick
         }
 

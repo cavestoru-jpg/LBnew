@@ -37,7 +37,6 @@ import net.ccbluex.liquidbounce.utils.client.isNewerThanOrEquals1_16
 import net.ccbluex.liquidbounce.utils.network.sendHeldItemChange
 import net.ccbluex.liquidbounce.features.module.modules.combat.totem.SwapJitter
 import net.ccbluex.liquidbounce.features.module.modules.combat.totem.SwapQuiet
-import net.ccbluex.liquidbounce.utils.inventory.InventoryManager
 import net.ccbluex.liquidbounce.utils.network.sendSwapItemWithOffhand
 import net.ccbluex.liquidbounce.utils.client.usesViaFabricPlus
 import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
@@ -249,14 +248,11 @@ object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases 
     }
 
     private fun performSwitch(from: ItemSlot, smart: Boolean): List<InventoryAction.Click> {
-        // TotemGuard 3.0 flags both halves of the SMART burst when our own inventory is open
-        // server-side, and each is its own violation: `HELD_ITEM_CHANGE` is InventoryA
-        // "change slot" (common/.../check/impl/inventory/InventoryA.java:111-116) and the action is
-        // InventoryA "swap offhand" off the PLAYER_DIGGING branch (:140-147). Vanilla can produce
-        // neither with a container up, so there is no tolerance to tune. Reporting no actions makes
+        // Both halves of the SMART burst are separate TotemGuard violations with a container up;
+        // the rule and its switch live in `SwapQuiet.allowsHandSwapNow`. Reporting no actions makes
         // the caller wait out its delay and try again rather than fall back to the PICKUP shape,
         // which is the one shape TotemGuard's AutoTotemA can actually see.
-        if (smart && InventoryManager.isInventoryOpenServerSide) {
+        if (smart && !SwapQuiet.allowsHandSwapNow) {
             return emptyList()
         }
 

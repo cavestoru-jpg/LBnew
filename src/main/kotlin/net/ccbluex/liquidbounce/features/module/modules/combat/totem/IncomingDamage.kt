@@ -69,8 +69,11 @@ import net.minecraft.world.level.block.RespawnAnchorBlock
  *   out of a saved config - that path leaves the field null and silently disables the block scan.
  * - **A null block state is skipped, not force-unwrapped.** The original dereferences the state of
  *   every sphere position; at a chunk border that is a crash rather than a missed prediction.
- * - The sub-toggles are flat booleans rather than nested toggleable groups, because a class cannot
- *   host nested `object` declarations the way the original's nested groups do.
+ * - The sub-features are nested `ToggleableValueGroup`s so the ClickGUI collapses their settings
+ *   when they are off (`LeetClickGuiScreen.kt:1680-1700` only grows the reveal while
+ *   `value.enabled`). They are nested CLASSES taking the owner as a constructor argument, not
+ *   nested `object`s: an object cannot reference the enclosing instance, which is why the original
+ *   could use objects (it is one) and this cannot.
  *
  * @param enabledByDefault off for `ModuleAutoTotem`, whose javelin semantics stay 1:1 by default
  *   (AGENTS.md guards that), on for `ModuleMainHandTotem`, which has no such legacy to protect.
@@ -94,17 +97,14 @@ class IncomingDamage(
     /** Which question the prediction answers. See [Trigger]. */
     private val trigger by enumChoice("Trigger", Trigger.THRESHOLD)
 
-    /** [Trigger.ONLY_LETHAL]: count a sword hit from the nearest opponent. */
-    private val meleeSword by boolean("MeleeSword", true)
-
     /**
-     * How close the nearest opponent has to be for their sword to count, as a boxed distance.
+     * [Trigger.ONLY_LETHAL]: count a sword hit from the nearest opponent.
      *
-     * Vanilla entity reach is 3, so the default leaves a block of margin for the step they take
-     * while our packet is in flight. Beyond this they cannot reach us this tick, and counting them
-     * would spend totems on someone still running at us from across the map.
+     * Read ONLY in that trigger. The ClickGUI has no way to hide a group based on an enum value -
+     * there is no visibility mechanism in this config system, only the static `notAnOption()` - so
+     * this stays visible in `Threshold` mode where it does nothing.
      */
-    private val meleeRange by float("MeleeRange", 4f, 1f..6f, "blocks")
+    private val melee = tree(MeleeGroup(this))
 
     /** Crystals, primed TNT, TNT minecarts and creepers, via [getExplosionDamageFromEntity]. */
     private val explosionEntities by boolean("ExplosionEntities", true)
@@ -116,20 +116,15 @@ class IncomingDamage(
     private val explosionBlocks by boolean("ExplosionBlocks", false)
 
     /** Fall damage, through the same predictor the offhand module uses. */
-    private val fall by boolean("FallDamage", true)
-
-    /** Do not count fall damage while actually gliding on an elytra. */
-    private val fallIgnoreElytra by boolean("FallIgnoreElytra", false)
+    private val fall = tree(FallDamageGroup(this))
 
     /**
-     * While burrowed or standing in a hole, use [safeHealth] in place of the caller's threshold.
+     * While burrowed or standing in a hole, substitute this group's lower threshold.
      *
      * Explosions barely reach through obsidian, so the lower number lets a useful item stay in hand
      * longer. It can only ever make the feature LESS eager, never more.
      */
-    private val safety by boolean("Safety", true)
-
-    private val safeHealth by float("SafeHealth", 10f, 0f..20f, "HP")
+    private val safety = tree(SafetyGroup(this))
 
     /** Offsets walked by [damageFromBlocks]; built once, on first use. */
     private val sphere by lazy { BlockPos.ZERO.getSortedSphere(BLOCK_SCAN_RADIUS) }
@@ -222,8 +217,8 @@ class IncomingDamage(
             return computeLethal(effectiveHealth)
         }
 
-        val safeNow = safety && (player.isBurrowed() || player.isInHole())
-        val effectiveThreshold = if (safeNow) safeHealth else threshold
+        val safeNow = safety.enabled && (player.isBurrowed() || player.isInHole())
+        val effectiveThreshold = if (safeNow) safety.safeHealth else threshold
 
         var allowedDamage = effectiveHealth - effectiveThreshold
 
@@ -348,7 +343,7 @@ class IncomingDamage(
      * so this under-predicts a jump-crit rather than spending totems on one that may never come.
      */
     private fun swordDamage(): Float {
-        if (!meleeSword) {
+        if (!melee.enabled) {
             return 0f
         }
 
@@ -360,9 +355,9 @@ class IncomingDamage(
         )
     }
 
-    /** The closest opponent within [meleeRange] holding a sword, or null. */
+    /** The closest opponent within the melee group's range holding a sword, or null. */
     private fun nearestArmedOpponent(): Player? {
-        val rangeSq = (meleeRange * meleeRange).toDouble()
+        val rangeSq = (melee.range * melee.range).toDouble()
         var best: Player? = null
         var bestDistance = Double.MAX_VALUE
 
@@ -459,11 +454,11 @@ class IncomingDamage(
 
     /** What the ground we are heading for would do to us. */
     private fun fallDamage(): Float {
-        if (!fall || ModuleNoFall.running || player.fallDistance <= MIN_FALL_DISTANCE) {
+        if (!fall.enabled || ModuleNoFall.running || player.fallDistance <= MIN_FALL_DISTANCE) {
             return 0f
         }
 
-        if (fallIgnoreElytra && player.isFallFlying && player.hasPose(Pose.FALL_FLYING)) {
+        if (fall.ignoreElytra && player.isFallFlying && player.hasPose(Pose.FALL_FLYING)) {
             return 0f
         }
 
@@ -478,6 +473,35 @@ class IncomingDamage(
             player.damageSources().fall(),
             player.calculateFallDamage(player.fallDistance, 1f).toFloat()
         )
+    }
+
+    /** Fall damage and its one option. */
+    class FallDamageGroup(owner: EventListener) : ToggleableValueGroup(owner, "FallDamage", true) {
+
+        /** Do not count fall damage while actually gliding on an elytra. */
+        val ignoreElytra by boolean("IgnoreElytra", false)
+
+    }
+
+    /** The burrowed / in-hole carve-out and the threshold it substitutes. */
+    class SafetyGroup(owner: EventListener) : ToggleableValueGroup(owner, "Safety", true) {
+
+        val safeHealth by float("SafeHealth", 10f, 0f..20f, "HP")
+
+    }
+
+    /** The nearest opponent's sword, and how close they have to be. */
+    class MeleeGroup(owner: EventListener) : ToggleableValueGroup(owner, "MeleeSword", true) {
+
+        /**
+         * How close the nearest opponent has to be for their sword to count, as a boxed distance.
+         *
+         * Vanilla entity reach is 3, so the default leaves a block of margin for the step they take
+         * while our packet is in flight. Beyond this they cannot reach us this tick, and counting
+         * them would spend totems on someone still running at us from across the map.
+         */
+        val range by float("Range", 4f, 1f..6f, "blocks")
+
     }
 
     private companion object {

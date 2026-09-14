@@ -40,7 +40,6 @@ import net.ccbluex.liquidbounce.utils.inventory.ArmorItemSlot
 import net.ccbluex.liquidbounce.utils.inventory.HandSwapGate
 import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
 import net.ccbluex.liquidbounce.utils.inventory.InventoryAction
-import net.ccbluex.liquidbounce.utils.inventory.InventoryManager
 import net.ccbluex.liquidbounce.utils.inventory.ItemSlot
 import net.ccbluex.liquidbounce.utils.inventory.OffhandSyncTracker
 import net.ccbluex.liquidbounce.utils.inventory.PlayerInventoryConstraints
@@ -840,16 +839,12 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
             return
         }
 
-        // TotemGuard 3.0 flags BOTH halves of this burst when our own inventory is open
-        // server-side, and each is a separate violation:
-        //   `HELD_ITEM_CHANGE` -> InventoryA "change slot"
-        //     (common/.../check/impl/inventory/InventoryA.java:111-116)
-        //   `SWAP_ITEM_WITH_OFFHAND` -> InventoryA "swap offhand", off the PLAYER_DIGGING branch
-        //     (InventoryA.java:140-147)
-        // Vanilla cannot produce either with a container up, so there is no tolerance to tune here.
-        // `InventoryManager` may well have the window open from the staging click that fed us, so
-        // this is a real collision and not a theoretical one.
-        if (InventoryManager.isInventoryOpenServerSide) {
+        // Both halves of this burst are separate TotemGuard violations when our own inventory is
+        // open server-side, and `InventoryManager` may well have the window open from the staging
+        // click that fed us - a real collision, not a theoretical one. Cited in
+        // `SwapQuiet.allowsHandSwapNow`, which owns the rule so it can be switched off there with
+        // the other protections.
+        if (!SwapQuiet.allowsHandSwapNow) {
             return
         }
 
