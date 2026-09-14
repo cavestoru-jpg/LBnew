@@ -19,6 +19,7 @@
 package net.ccbluex.liquidbounce.features.module.modules.combat.totem
 
 import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
+import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.EventListener
 import net.ccbluex.liquidbounce.features.module.modules.player.nofall.ModuleNoFall
 import net.ccbluex.liquidbounce.utils.block.getBlock
@@ -33,10 +34,16 @@ import net.ccbluex.liquidbounce.utils.entity.getEffectiveDamage
 import net.ccbluex.liquidbounce.utils.entity.getExplosionDamageFromEntity
 import net.ccbluex.liquidbounce.utils.entity.isBurrowed
 import net.ccbluex.liquidbounce.utils.entity.isInHole
+import net.ccbluex.liquidbounce.utils.entity.squaredBoxedDistanceTo
+import net.ccbluex.liquidbounce.utils.combat.shouldBeAttacked
+import net.ccbluex.liquidbounce.utils.item.attackDamage
+import net.ccbluex.liquidbounce.utils.item.isSword
 import net.ccbluex.liquidbounce.utils.world.bedRule
 import net.ccbluex.liquidbounce.utils.world.respawnAnchorWorks
 import net.minecraft.core.BlockPos
 import net.minecraft.world.entity.Pose
+import net.minecraft.world.entity.boss.enderdragon.EndCrystal
+import net.minecraft.world.entity.player.Player
 import net.minecraft.world.level.block.BedBlock
 import net.minecraft.world.level.block.RespawnAnchorBlock
 
@@ -84,6 +91,21 @@ class IncomingDamage(
      */
     private val subtractCalculatedDamage by boolean("SubtractCalculatedDamage", true)
 
+    /** Which question the prediction answers. See [Trigger]. */
+    private val trigger by enumChoice("Trigger", Trigger.THRESHOLD)
+
+    /** [Trigger.ONLY_LETHAL]: count a sword hit from the nearest opponent. */
+    private val meleeSword by boolean("MeleeSword", true)
+
+    /**
+     * How close the nearest opponent has to be for their sword to count, as a boxed distance.
+     *
+     * Vanilla entity reach is 3, so the default leaves a block of margin for the step they take
+     * while our packet is in flight. Beyond this they cannot reach us this tick, and counting them
+     * would spend totems on someone still running at us from across the map.
+     */
+    private val meleeRange by float("MeleeRange", 4f, 1f..6f, "blocks")
+
     /** Crystals, primed TNT, TNT minecarts and creepers, via [getExplosionDamageFromEntity]. */
     private val explosionEntities by boolean("ExplosionEntities", true)
 
@@ -111,6 +133,37 @@ class IncomingDamage(
 
     /** Offsets walked by [damageFromBlocks]; built once, on first use. */
     private val sphere by lazy { BlockPos.ZERO.getSortedSphere(BLOCK_SCAN_RADIUS) }
+
+    /**
+     * What the prediction is asked to decide.
+     *
+     * [THRESHOLD] is the general-purpose reading and the default: every enabled source, compared
+     * against the caller's health threshold (see [subtractCalculatedDamage] for how hard).
+     *
+     * [ONLY_LETHAL] is the crystal-PvP reading the user asked for on 2026-09-14 - take one only
+     * when we predict DEATH from an anchor, a crystal or the nearest opponent's sword. It answers a
+     * narrower question over a narrower source set, and in this mode [subtractCalculatedDamage],
+     * [explosionEntities], [explosionBlocks], [fall] and [safety] are all IGNORED, because each of
+     * them either widens the sources or moves the comparison off death:
+     * - the comparison is against the WHOLE health bar, never a threshold;
+     * - explosions are narrowed to end crystals and charged respawn anchors - no TNT, no creepers,
+     *   no beds;
+     * - fall damage does not count at all;
+     * - a sword in the nearest opponent's main hand does.
+     *
+     * The blast is the WORSE of the crystal and the anchor rather than their sum (both landing on
+     * one tick is not worth pre-spending a totem for), but the sword ADDS to it: crystal plus a hit
+     * in the same tick is how people actually die here, so a plain max over all three would miss
+     * the most common death outright. That combination was the user's explicit choice.
+     *
+     * Note there is no hysteresis in this mode - the threshold argument goes unused, so a hold is
+     * released the moment death stops being predicted. That is the point of the mode, but it does
+     * mean a flickering crystal flickers the hold.
+     */
+    enum class Trigger(override val tag: String) : Tagged {
+        THRESHOLD("Threshold"),
+        ONLY_LETHAL("OnlyLethal"),
+    }
 
     /** The last prediction, for the debug read-out only. */
     var lastPredicted = 0f
@@ -165,6 +218,10 @@ class IncomingDamage(
      * change any more.
      */
     private fun compute(effectiveHealth: Float, threshold: Float): Boolean {
+        if (trigger == Trigger.ONLY_LETHAL) {
+            return computeLethal(effectiveHealth)
+        }
+
         val safeNow = safety && (player.isBurrowed() || player.isInHole())
         val effectiveThreshold = if (safeNow) safeHealth else threshold
 
@@ -196,6 +253,134 @@ class IncomingDamage(
 
         lastPredicted = predicted
         return predicted >= allowedDamage
+    }
+
+    /**
+     * [Trigger.ONLY_LETHAL]: would an anchor, a crystal or the nearest opponent's sword kill us?
+     *
+     * No threshold anywhere - the allowance is the entire health bar, so this answers true only for
+     * damage that actually finishes us. See [Trigger] for why the blast is a max and the sword a
+     * sum.
+     */
+    private fun computeLethal(effectiveHealth: Float): Boolean {
+        val allowedDamage = effectiveHealth
+
+        var predicted = crystalDamage(allowedDamage).coerceAtLeast(anchorDamage(allowedDamage))
+        predicted += swordDamage()
+
+        lastPredicted = predicted
+        return predicted >= allowedDamage
+    }
+
+    /** The worst end crystal around us - crystals only, unlike [damageFromEntities]. */
+    private fun crystalDamage(allowedDamage: Float): Float {
+        var maxDamage = 0f
+
+        for (entity in world.entitiesForRendering()) {
+            if (entity !is EndCrystal) {
+                continue
+            }
+
+            maxDamage = maxDamage.coerceAtLeast(player.getExplosionDamageFromEntity(entity))
+
+            if (maxDamage >= allowedDamage) {
+                return maxDamage
+            }
+        }
+
+        return maxDamage
+    }
+
+    /**
+     * The worst charged respawn anchor around us - anchors only, unlike [damageFromBlocks].
+     *
+     * Returns nothing in a dimension where an anchor sets spawn instead of exploding, which also
+     * skips the sphere walk entirely there.
+     */
+    private fun anchorDamage(allowedDamage: Float): Float {
+        if (world.respawnAnchorWorks) {
+            return 0f
+        }
+
+        val playerPos = player.blockPosition()
+        var maxDamage = 0f
+
+        for (offset in sphere) {
+            val pos = offset.offset(playerPos)
+
+            val block = pos.getBlock()
+            if (block !is RespawnAnchorBlock) {
+                continue
+            }
+
+            val state = pos.getState() ?: continue
+            if (!block.isCharged(state)) {
+                continue
+            }
+
+            maxDamage = maxDamage.coerceAtLeast(
+                player.getDamageFromExplosion(
+                    pos = pos.center,
+                    power = BLOCK_BLAST_POWER,
+                    explosionRange = BLOCK_BLAST_RANGE,
+                    damageDistance = BLOCK_BLAST_RANGE * BLOCK_BLAST_RANGE,
+                    // Vanilla removes the anchor before resolving its blast, so leaving it in would
+                    // have it shield the explosion it is itself producing.
+                    exclude = listOf(pos),
+                    damageSource = player.damageSources().badRespawnPointExplosion(pos.center)
+                )
+            )
+
+            if (maxDamage >= allowedDamage) {
+                return maxDamage
+            }
+        }
+
+        return maxDamage
+    }
+
+    /**
+     * One sword hit from the nearest opponent in reach.
+     *
+     * Base item damage plus Sharpness, through [attackDamage] - the client cannot read enchantment
+     * damage off the item any more (MC-196250) and that property is where this fork works around
+     * it. Deliberately NO crit multiplier and no Strength: the user asked for the plain sword hit,
+     * so this under-predicts a jump-crit rather than spending totems on one that may never come.
+     */
+    private fun swordDamage(): Float {
+        if (!meleeSword) {
+            return 0f
+        }
+
+        val enemy = nearestArmedOpponent() ?: return 0f
+
+        return player.getEffectiveDamage(
+            player.damageSources().playerAttack(enemy),
+            enemy.mainHandItem.attackDamage.toFloat()
+        )
+    }
+
+    /** The closest opponent within [meleeRange] holding a sword, or null. */
+    private fun nearestArmedOpponent(): Player? {
+        val rangeSq = (meleeRange * meleeRange).toDouble()
+        var best: Player? = null
+        var bestDistance = Double.MAX_VALUE
+
+        for (other in world.players()) {
+            if (other === player || !other.shouldBeAttacked() || !other.mainHandItem.isSword) {
+                continue
+            }
+
+            val distance = player.squaredBoxedDistanceTo(other)
+            if (distance > rangeSq || distance >= bestDistance) {
+                continue
+            }
+
+            best = other
+            bestDistance = distance
+        }
+
+        return best
     }
 
     /** The worst single explosive entity around us. */

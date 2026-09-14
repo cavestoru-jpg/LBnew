@@ -191,6 +191,13 @@ CLAIM to be verified, not a result.
   - The anchor is sticky for the whole engagement (first slot picked is reused for every refill), so
     a fight does not walk the totem across the hotbar. Slot policy: first EMPTY hotbar slot, else
     `FallbackSlot` (1..9), whose occupant is remembered and put back.
+  - **The refill tops up the ANCHOR, not "the hotbar".** `ensureStaged` reports READY only when the
+    anchor itself holds a totem; a totem in some OTHER hotbar slot does not satisfy it, it is only
+    the fallback the caller may use meanwhile (`readyOr`). Reported 2026-09-14 - "refill even if
+    there are totems in the hotbar but one popped for us" - and the first cut of this, which treated
+    any hotbar totem as staged, is exactly what left the anchor empty after a pop. A totem STACK of
+    several keeps the anchor satisfied until the last one goes. Do not "simplify" this back into a
+    single `stagedSlot != null` check.
   - `displaced` is matched by IDENTITY first, then `ItemStack.matches` - same reasoning as
     `ModuleAutoTotem.findSlotOf`: ItemStack has no `equals`, a client-side swap moves the instance,
     and a `ClientboundContainerSetContentPacket` resync breaks identity for good.
@@ -250,6 +257,37 @@ CLAIM to be verified, not a result.
   - `Safety` (burrowed / in hole) substitutes `SafeHealth` for the caller's threshold and can only
     ever make the feature LESS eager. Fall damage ADDS to an explosion rather than competing with
     it - landing into a crystal is both at once.
+  - **`Trigger = OnlyLethal`** (2026-09-14, the user's words: take one only when we predict DEATH
+    from an anchor, a crystal or the nearest opponent's sword). It answers a NARROWER question over
+    a NARROWER source set, and in that mode `SubtractCalculatedDamage`, `ExplosionEntities`,
+    `ExplosionBlocks`, `FallDamage` and `Safety` are all ignored on purpose - each either widens the
+    sources or moves the comparison off death. Invariants:
+    - The comparison is against the WHOLE health bar. There is no threshold and therefore NO
+      hysteresis: the threshold argument goes unused, so a hold releases the moment death stops
+      being predicted. That is the mode, not a bug - but it does mean a flickering crystal flickers
+      the hold.
+    - **The blast is a MAX, the sword is a SUM.** `max(crystal, anchor) + sword`. Explicitly the
+      user's choice: a plain max over all three misses "crystal plus a hit in the same tick", which
+      is the most common death in this game mode; summing crystal AND anchor too would spend totems
+      on a coincidence that barely happens.
+    - Sources are narrowed to `EndCrystal` (no TNT, no minecarts, no creepers) and CHARGED
+      `RespawnAnchorBlock` (no beds). The anchor scan early-returns in a dimension where
+      `respawnAnchorWorks`, which also skips the sphere walk there.
+    - The sword is base item damage plus Sharpness via `utils/item/attackDamage` (the client cannot
+      read enchantment damage off an item any more, MC-196250, and that property is the workaround),
+      with NO crit multiplier and NO Strength - the user asked for the plain hit, so it
+      under-predicts a jump-crit rather than pre-spending a totem on one that may never land.
+    - Only the nearest opponent counts, only while holding a sword, and only inside `MeleeRange`
+      (boxed distance, default 4 against a vanilla reach of 3 - a block of margin for the step they
+      take while our packet flies). Enemy selection is `shouldBeAttacked()`, i.e. the client's own
+      target config.
+    - COST: unlike the THRESHOLD path, where the block scan is off by default, OnlyLethal always
+      walks the radius-10 sphere for anchors. The per-tick cache is what makes that affordable; it
+      is not optional here.
+    - FOOTGUN, documented deliberately: in this mode there is no plain low-health safety net at all.
+      At 2 HP with no crystal, anchor or sworded opponent nearby the module does NOTHING, because
+      that is literally what "only when we predict death from those three" means. Anything not
+      modelled (bows, other players' explosives, poison) will not trigger it.
 - `combat/ModuleAutoWeb.kt` — catlean AutoWeb on the `CatleanPlaceModule` placer, webbing the
   target's own cells. 2026-09-06, aim arbitration with KillAura: the placer's rotation priority
   is `placeRotationPriority` (open, default `IMPORTANT_FOR_USAGE_2` = a TIE with KillAura, which is

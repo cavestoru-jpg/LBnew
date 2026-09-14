@@ -45,6 +45,12 @@ import net.minecraft.world.item.Items
  * - **The anchor is sticky.** The first slot staging picks is remembered in [anchor] and reused for
  *   every later refill, so a fight does not walk the totem across the whole hotbar. It is dropped
  *   only by [reset] (feature disabled, world change, death) or when the displaced item is put back.
+ * - **The refill tops up the ANCHOR, not "the hotbar".** [ensureStaged] reports READY only when the
+ *   anchor itself holds a totem; a totem sitting in some OTHER hotbar slot does not satisfy it, it
+ *   only serves as the fallback the caller may use in the meantime. Reported 2026-09-14 - "refill
+ *   even if there are totems in the hotbar but one popped for us" - and the earlier behaviour of
+ *   treating any hotbar totem as staged is what left the anchor empty after a pop. A totem STACK of
+ *   several keeps the anchor satisfied until the last one goes.
  * - **The displaced item is remembered by IDENTITY first** ([findDisplaced]), exactly like
  *   `ModuleAutoTotem.findSlotOf`: `ItemStack` does not override `equals`, and a client-side swap
  *   moves the very same instance, so identity is the only thing that names the precise stack we
@@ -140,6 +146,10 @@ object TotemStaging : ValueGroup("TotemStaging") {
      * a staged totem is spent the next one is already on its way in. Nothing here looks at health or
      * danger — that is the caller's job.
      *
+     * The refill targets the ANCHOR specifically. A totem in another hotbar slot is returned as
+     * [StageState.READY] so the caller can still act this tick, but it does NOT stop the top-up -
+     * see the class KDoc.
+     *
      * @param preferPlain spend unenchanted totems first, mirroring `ModuleAutoTotem.saveEnchanted`.
      *   The enchanted-stack IDENTITY bookkeeping that module does for its offhand route is not
      *   reproduced here; this is the cheaper "plain first, enchanted only if that is all there is".
@@ -149,24 +159,37 @@ object TotemStaging : ValueGroup("TotemStaging") {
         constraints: InventoryConstraints,
         preferPlain: Boolean = true,
     ): StageState {
-        // Adopt whatever is already there. A totem the player parked in the hotbar by hand is a
-        // perfectly good staged totem, and claiming it displaces nothing.
-        stagedSlot?.let {
-            if (anchor == null) {
+        // No anchor yet: adopt a totem the player already parked in the hotbar. Free, and it
+        // displaces nothing.
+        if (anchor == null) {
+            hotbarTotem()?.let {
                 anchor = it
+                return StageState.READY
             }
+        }
+
+        // The anchor is loaded. Nothing to do - note a stack of several totems keeps satisfying
+        // this until the last one is gone.
+        if (anchor?.itemStack?.isTotem() == true) {
             return StageState.READY
         }
 
-        val source = findSource(preferPlain) ?: return StageState.UNAVAILABLE
-        val destination = anchor ?: pickAnchor() ?: return StageState.UNAVAILABLE
+        // THE ANCHOR IS EMPTY - ours was just spent. Top IT up even when other hotbar slots still
+        // hold totems: the slot the feature points at is the one that has to be loaded, and the
+        // 2026-09-14 report was exactly this ("refill even if there are totems in the hotbar but
+        // one popped for us"). `fallback` is whatever is reachable in the meantime, so a cycle
+        // spent refilling never reports worse than the totem that is genuinely still usable.
+        val fallback = hotbarTotem()
+
+        val source = findSource(preferPlain) ?: return readyOr(fallback, StageState.UNAVAILABLE)
+        val destination = anchor ?: pickAnchor() ?: return readyOr(fallback, StageState.UNAVAILABLE)
 
         if (!pace.hasAtLeastElapsed(ACTION_DELAY_MS)) {
-            return StageState.WORKING
+            return readyOr(fallback, StageState.WORKING)
         }
 
-        // Only a real item is worth putting back. An empty slot displaces nothing, and a totem in
-        // the anchor cannot happen here — stagedSlot would have returned READY above.
+        // Only a real item is worth putting back. An empty slot displaces nothing, and a totem
+        // cannot be here - the loaded-anchor branch above returned already.
         val occupant = destination.itemStack
         if (displaced == null && !occupant.isEmpty) {
             displaced = occupant
@@ -225,6 +248,19 @@ object TotemStaging : ValueGroup("TotemStaging") {
 
         return true
     }
+
+    /** Any hotbar slot holding a totem, the anchor included. */
+    private fun hotbarTotem(): HotbarItemSlot? = Slots.Hotbar.findSlot { it.isTotem() }
+
+    /**
+     * [StageState.READY] when [fallback] gives the caller something it can use this very tick,
+     * otherwise [otherwise].
+     *
+     * A refill of the anchor must never make the caller act as if it had NO totem while a perfectly
+     * usable one sits in another hotbar slot.
+     */
+    private fun readyOr(fallback: HotbarItemSlot?, otherwise: StageState): StageState =
+        if (fallback != null) StageState.READY else otherwise
 
     /** Drops all staging state. For disable / world change / death paths. */
     fun reset() = reset(keepWindow = false)
