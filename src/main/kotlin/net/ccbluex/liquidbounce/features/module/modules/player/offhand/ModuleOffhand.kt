@@ -35,6 +35,8 @@ import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.ScaffoldB
 import net.ccbluex.liquidbounce.utils.client.Chronometer
 import net.ccbluex.liquidbounce.utils.client.isNewerThanOrEquals1_16
 import net.ccbluex.liquidbounce.utils.network.sendHeldItemChange
+import net.ccbluex.liquidbounce.features.module.modules.combat.totem.SwapQuiet
+import net.ccbluex.liquidbounce.utils.inventory.InventoryManager
 import net.ccbluex.liquidbounce.utils.network.sendSwapItemWithOffhand
 import net.ccbluex.liquidbounce.utils.client.usesViaFabricPlus
 import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
@@ -202,6 +204,26 @@ object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases 
             last = slot.itemStack.item to slot
         }
 
+        // Every path out of `performSwitch` is one of the two shapes the 2026-09-14 totem audit
+        // covered, and none of them was gated:
+        //   SWITCH / AUTOMATIC -> one `CLICK_WINDOW`, PICKUP -> three of them. Grim's
+        //     `MultiActionsC` (checks/impl/multiactions/MultiActionsC.java:37-51, NOT experimental,
+        //     enabled by the shipped punishments file) CANCELS any of them while we sprint, move or
+        //     sneak, and a cancelled click is unrecoverable - `CompensatedInventory` applies it
+        //     before the cancel (:261) so the client keeps an offhand the server never got.
+        //   SMART -> the `SetCarriedItem` + `SWAP_ITEM_WITH_OFFHAND` burst, which Grim's
+        //     `PacketOrderF` can cancel when a sprint/sneak action shares its tick.
+        // The gate sits HERE, before the call, because SMART sends its packets as a SIDE EFFECT of
+        // `performSwitch` and reports `emptyList()` - by the time we could inspect the result the
+        // burst is already on the wire.
+        //
+        // Not restricted to `Mode.TOTEM`: the cancel is item-agnostic, so a ghosted gapple or
+        // crystal is exactly as broken as a ghosted totem.
+        if (!SwapQuiet.isQuiet) {
+            SwapQuiet.requestStop()
+            return@handler
+        }
+
         val actions = switchMode.performSwitch(slot)
         if (actions.isEmpty()) {
             chronometer.reset()
@@ -216,6 +238,17 @@ object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases 
     }
 
     private fun performSwitch(from: ItemSlot, smart: Boolean): List<InventoryAction.Click> {
+        // TotemGuard 3.0 flags both halves of the SMART burst when our own inventory is open
+        // server-side, and each is its own violation: `HELD_ITEM_CHANGE` is InventoryA
+        // "change slot" (common/.../check/impl/inventory/InventoryA.java:111-116) and the action is
+        // InventoryA "swap offhand" off the PLAYER_DIGGING branch (:140-147). Vanilla can produce
+        // neither with a container up, so there is no tolerance to tune. Reporting no actions makes
+        // the caller wait out its delay and try again rather than fall back to the PICKUP shape,
+        // which is the one shape TotemGuard's AutoTotemA can actually see.
+        if (smart && InventoryManager.isInventoryOpenServerSide) {
+            return emptyList()
+        }
+
         return if (smart && from is HotbarItemSlot) {
             val selectedSlot = player.inventory.selectedSlot
             val targetSlot = from.inventorySlot

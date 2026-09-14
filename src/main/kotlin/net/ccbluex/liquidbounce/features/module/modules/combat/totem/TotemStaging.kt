@@ -338,6 +338,14 @@ object TotemStaging : ValueGroup("TotemStaging"), MinecraftShortcuts {
             return false
         }
 
+        // The restore is a `CLICK_WINDOW` like any other, so Grim's `MultiActionsC` cancels it
+        // while we move - and a cancelled click here strands the displaced item in the inventory
+        // while the client draws it back in the hotbar. Lower stakes than a totem, same bug.
+        if (!SwapQuiet.isQuiet) {
+            SwapQuiet.requestStop()
+            return false
+        }
+
         val action = InventoryAction.Click.performSwap(from = source, to = slot)
         event.schedule(constraints, action)
 
