@@ -218,6 +218,38 @@ CLAIM to be verified, not a result.
     `ensureHasSentCarriedItem` rather than sending one here.
   - OVERLAP: MainHandTotem and AutoTotem's `Route = MainHand` share the anchor by design but want
     the slot for different hands - enable one.
+- `combat/totem/IncomingDamage.kt` — reusable incoming-damage prediction for the totem features
+  (2026-09-14, the user asked for "просчет всего урона от взрывов и тп"). The MODEL is not new and must not be
+  rewritten: `utils/entity/EntityExtensions.kt` already mirrors vanilla (`getEffectiveDamage`,
+  `getExplosionDamageFromEntity`, `getDamageFromExplosion`) and `player/offhand/Totem.kt`'s `Health`
+  group already wires it. This class only LIFTS that wiring out, because there it is nested
+  `object`s parented to `ModuleOffhand` and cannot be mounted elsewhere; it is a CLASS taking its
+  owner as a ctor arg, the `tree(WallHitBypass(this))` / `tree(PointTracker(this))` shape.
+  Invariants, do NOT regress:
+  - **The verdict is cached per tick, and that cache is load-bearing.** `ModuleAutoTotem.condition()`
+    runs once per `InventoryManager` CYCLE, not once per tick, so an uncached `damageFromBlocks`
+    walks a ~4000-block sphere several times a tick. The key is (tickCount, health, threshold) so a
+    mid-tick damage packet still recomputes and the cache can never answer differently from a fresh
+    call. Removing it is an FPS regression, not a cleanup.
+  - **Defaults encode a permission, not a taste.** `enabledByDefault` is FALSE for AutoTotem, whose
+    javelin semantics are 1:1 by invariant, and TRUE for MainHandTotem, which has no legacy. Do not
+    flip AutoTotem's default without asking; with the group off, `condition()` is byte-for-byte the
+    old behaviour.
+  - Callers check `enabled` themselves and fall back to their own plain health test. Do not fold the
+    predictor into the comparison - the fallback is what makes "off" exact.
+  - Both callers pass the threshold they would have compared against, ALREADY adjusted (elytra, and
+    MainHandTotem's release hysteresis). Feeding the higher release number in while holding is what
+    keeps hysteresis working on the predicted path; passing the trigger number there makes the hold
+    flap.
+  - `ExplosionBlocks` is OFF by default for the sphere-scan cost, matching the original.
+  - Three deliberate fixes over the original wiring, keep them: the sphere is `by lazy` (the
+    original builds it only in an `onChanged` hook, which does NOT fire when the setting loads as
+    true from a saved config, silently disabling the scan); a null block state is skipped rather
+    than force-unwrapped (chunk border = crash otherwise); sub-toggles are flat booleans because a
+    class cannot host nested `object` declarations.
+  - `Safety` (burrowed / in hole) substitutes `SafeHealth` for the caller's threshold and can only
+    ever make the feature LESS eager. Fall damage ADDS to an explosion rather than competing with
+    it - landing into a crystal is both at once.
 - `combat/ModuleAutoWeb.kt` — catlean AutoWeb on the `CatleanPlaceModule` placer, webbing the
   target's own cells. 2026-09-06, aim arbitration with KillAura: the placer's rotation priority
   is `placeRotationPriority` (open, default `IMPORTANT_FOR_USAGE_2` = a TIE with KillAura, which is

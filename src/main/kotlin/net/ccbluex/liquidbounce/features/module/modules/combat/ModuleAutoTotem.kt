@@ -29,6 +29,7 @@ import net.ccbluex.liquidbounce.event.events.WorldChangeEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
+import net.ccbluex.liquidbounce.features.module.modules.combat.totem.IncomingDamage
 import net.ccbluex.liquidbounce.features.module.modules.combat.totem.TotemStaging
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug.debugParameter
 import net.ccbluex.liquidbounce.utils.client.Chronometer
@@ -220,6 +221,15 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
     /** «Работать на крисы» — also act on nearby crystals and on an enemy aiming at obsidian. */
     private val crystals by boolean("Crystals", false)
 
+    /**
+     * Incoming-damage prediction, OFF by default.
+     *
+     * Javelin triggers on the health bar alone and this module is a 1:1 port of it, an invariant
+     * AGENTS.md guards; switching this on is a deliberate deviation the user asked for on
+     * 2026-09-14, not the module's own semantics. Off, [condition] behaves exactly as before.
+     */
+    private val incomingDamage = tree(IncomingDamage(this, enabledByDefault = false))
+
     /** Which way a totem reaches the offhand. See [TotemRoute]. */
     private val route by enumChoice("Route", TotemRoute.OFFHAND_CLICK)
 
@@ -363,6 +373,7 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
         swapSentMs = 0L
         crystalPositions.clear()
         packetQueue.clear()
+        incomingDamage.reset()
 
         // Only ours to clear on the route that uses it. `ModuleMainHandTotem` shares the object and
         // the two are documented as mutually exclusive, but there is no ownership tracking in it, so
@@ -441,6 +452,7 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
         debugParameter("Totem Hold") { cooldownTicks }
         debugParameter("Totem Saved") { savedStack?.hoverName?.string ?: "-" }
         debugParameter("Totem Swapping") { isSwapping }
+        debugParameter("Totem Predicted") { incomingDamage.lastPredicted }
 
         // Drained BEFORE the ledger is refreshed: a removed crystal is already out of the world by
         // now, so its position has to come from the previous refresh or from its own spawn packet.
@@ -448,7 +460,9 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
         refreshCrystalLedger()
 
         // `if (playerFalling) cooldownTicks = 6` — javelin does this inside condition(), which runs
-        // once per tick there. Here condition() is a pure read and the stamp lives on the tick.
+        // once per tick there. Here condition() holds no state the RULES read, so the stamp lives on
+        // the tick instead. (`IncomingDamage` does memoize inside it, but that is a per-tick cache
+        // whose only effect is to make the repeated calls cheap - it cannot change a verdict.)
         if (isFalling()) {
             cooldownTicks = POP_HOLD_TICKS
         }
@@ -560,6 +574,11 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
     /**
      * `condition()`, minus the `cooldownTicks` write — that side effect moved to the tick handler
      * because this method is read several times per tick here.
+     *
+     * That "several times per tick" is also why [IncomingDamage] memoizes: an uncached block scan
+     * called once per `InventoryManager` cycle would walk a ~4000-block sphere several times a tick.
+     * The cache is not a rule-bearing side effect - it is keyed on the health and the threshold, so
+     * it cannot answer differently from a fresh computation.
      */
     private fun condition(): Boolean {
         val playerHealth = effectiveHealth()
@@ -574,6 +593,13 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
         }
 
         if (isFalling()) {
+            return true
+        }
+
+        // Last of the health-shaped tests and after javelin's own, so the original ones keep
+        // deciding first and the cheap ones stay cheap. The predictor caches per tick, which it has
+        // to: this function runs once per `InventoryManager` CYCLE, not once per tick.
+        if (incomingDamage.enabled && incomingDamage.warrantsTotem(playerHealth, threshold)) {
             return true
         }
 

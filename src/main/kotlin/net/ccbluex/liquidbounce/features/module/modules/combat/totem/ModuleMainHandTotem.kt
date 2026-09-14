@@ -107,6 +107,12 @@ object ModuleMainHandTotem : ClientModule("MainHandTotem", ModuleCategories.COMB
 
     private val inventoryConstraints = tree(PlayerInventoryConstraints())
 
+    /**
+     * Incoming-damage prediction, ON by default here: a module whose whole job is to have a totem
+     * in hand before the hit lands has no reason to wait for the health bar to report it.
+     */
+    private val incomingDamage = tree(IncomingDamage(this, enabledByDefault = true))
+
     /** Health at or below which the totem goes into the main hand. */
     private val health by float("Health", 8f, 1f..20f, "HP")
 
@@ -159,6 +165,7 @@ object ModuleMainHandTotem : ClientModule("MainHandTotem", ModuleCategories.COMB
     }
 
     private fun reset() {
+        incomingDamage.reset()
         holding = false
         restoreSlot = null
         forcedSlot = null
@@ -197,6 +204,7 @@ object ModuleMainHandTotem : ClientModule("MainHandTotem", ModuleCategories.COMB
         debugParameter("Totem Hand Holding") { holding }
         debugParameter("Totem Hand Slot") { TotemStaging.stagedSlot?.hotbarIndex ?: -1 }
         debugParameter("Totem Hand Staging") { TotemStaging.isStaging }
+        debugParameter("Totem Hand Predicted") { incomingDamage.lastPredicted }
 
         drainPackets()
 
@@ -249,11 +257,17 @@ object ModuleMainHandTotem : ClientModule("MainHandTotem", ModuleCategories.COMB
      */
     private fun shouldHold(): Boolean {
         val effective = effectiveHealth()
-        val threshold = if (ArmorItemSlot.CHEST.itemStack.`is`(Items.ELYTRA)) elytraHealth else health
+        val base = if (ArmorItemSlot.CHEST.itemStack.`is`(Items.ELYTRA)) elytraHealth else health
 
-        // Already holding: keep it until the release threshold is genuinely cleared.
-        if (holding) {
-            return effective <= releaseHealth.coerceAtLeast(threshold + MIN_HYSTERESIS)
+        // Already holding: keep it until the release threshold is genuinely cleared. Handing the
+        // HIGHER number to the predictor as well is what keeps the hysteresis on the predicted path
+        // too - a smaller `allowedDamage` over there makes a hold easier to KEEP than to start.
+        val threshold = if (holding) releaseHealth.coerceAtLeast(base + MIN_HYSTERESIS) else base
+
+        // Off restores the plain health test exactly, which is why the predictor is asked rather
+        // than merged into the comparison.
+        if (incomingDamage.enabled) {
+            return incomingDamage.warrantsTotem(effective, threshold)
         }
 
         return effective <= threshold
