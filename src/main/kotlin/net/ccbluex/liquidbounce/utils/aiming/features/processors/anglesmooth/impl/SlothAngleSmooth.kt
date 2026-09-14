@@ -39,29 +39,43 @@ import kotlin.math.sin
  * "Sloth" — the aura rotation the user brought in, ported as written (2026-09-13; it replaced the
  * Volon/InjectClient spring port that carried this name before).
  *
- * ## What it does
+ * ## Rate: LOAD-BEARING
  *
- * One tick, one step, and the step is a **fraction of the remaining angle** rather than a speed:
+ * The pasted step is **per render frame, not per tick**. Its numbers say so on their own: a ±7.9°
+ * delta clamp, a 0.26 speed factor, gains of 0.016–0.045 on a ramp that has to climb to 0.45, a
+ * `sin(t · 0.12)` wobble (52 calls per period) and a catch-up every 7th call. Replayed once per
+ * tick that adds up to a 180° turn in **6.3 s** and ~34 °/s of tracking — which is exactly what
+ * the first version of this port did in game, and what the client it came from does not do.
+ * Replayed [substeps] = 12 times per tick (240 Hz over 20 tps, the same rate the previous
+ * Volon-family port here documented) the same arithmetic gives a 180° turn in **0.55 s** and
+ * ~300 °/s. Both numbers are from a replay of this step, not a measurement of the other client.
+ *
+ * So each tick runs the step [substeps] times against a working rotation and ships the accumulated
+ * delta, which is what vanilla would have sent anyway: the frames inside one tick only ever reach
+ * the server as the rotation the next move packet carries. Do not "simplify" this back to one step
+ * per tick — the constants are not per-tick constants. [substeps] is the speed knob: raise it for a
+ * faster hand, drop it for a slower one.
+ *
+ * ## What the step does
  *
  *  - **A sawtooth of attention.** [speedAcceleration] ramps up by a gain that depends on how far
  *    the yaw still has to travel (three bands, at 60° / 50° / below), on whether the crosshair is
  *    already on the target and on whether the weapon has recharged; once it passes [RAMP_TOP] the
  *    ramp reverses and bleeds back down to [RAMP_BOTTOM], then starts over. The hand accelerates
  *    into a turn and coasts out of it on a cycle of its own, not on the target's.
- *  - **One jitter shared by every term.** [jitterOffset] is a single number per tick — a slow sine
- *    (~52 ticks) biased negative and dithered — and it multiplies the ramp, the smoothing *and*
- *    the yaw speed. It goes negative often enough that some ticks step away from the target, which
- *    is the point: one number moving all three terms leaves the deltas correlated, where three
- *    independent draws would not be.
- *  - **A catch-up every seventh tick** ([SPIKE_PERIOD] → `smooth += 1.8`).
+ *  - **One jitter shared by every term.** [jitterOffset] is a single number per sub-step — a sine
+ *    biased negative and dithered — and it multiplies the ramp, the smoothing *and* the yaw speed.
+ *    It goes negative often enough that some sub-steps step away from the target, which is the
+ *    point: one number moving all three terms leaves the deltas correlated, where three independent
+ *    draws would not be.
+ *  - **A catch-up every seventh sub-step** ([SPIKE_PERIOD] → `smooth += 1.8`).
  *  - **Clamp first, scale second.** The delta is clamped to ±7.9° yaw / ±3.8° pitch (±7.7 / ±3.5
- *    with the weapon charged, ±120 / ±140 while the player is gliding) and only then scaled, so a
- *    tick moves at most about 13° of yaw, and pitch always trails yaw ([PITCH_SPEED] against
- *    [YAW_SPEED] of the same `smooth`).
- *  - The step is finally rounded onto the mouse grid ([RotationUtil.gcd]) and the pitch clamped to
- *    ±89°, so what leaves here is a whole number of mouse counts — hence [suppressesPostProcessors]
- *    and `isNormalized = true` (Fail/ShortStop/Jitter and `Rotation.normalize`'s sub-quantum dither
- *    would each push it back off the grid).
+ *    with the weapon charged, ±120 / ±140 while the player is gliding) and only then scaled, so
+ *    pitch always trails yaw ([PITCH_SPEED] against [YAW_SPEED] of the same `smooth`).
+ *  - Every sub-step is rounded onto the mouse grid ([RotationUtil.gcd]) and the tick's total is
+ *    re-counted from the start rotation, so what leaves here is a whole number of mouse counts —
+ *    hence [suppressesPostProcessors] and `isNormalized = true` (Fail/ShortStop/Jitter and
+ *    `Rotation.normalize`'s sub-quantum dither would each push it back off the grid).
  *
  * ## What changed from the source it was pasted from
  *
@@ -87,7 +101,7 @@ import kotlin.math.sin
  *
  * Nothing here is fitted to a recording. There is no visuomotor delay — it reacts to the target in
  * the tick it moves — and the two features that give it its character, the shared jitter and the
- * seven-tick spike, are fixed periods a sequence classifier can lock onto. This is a
+ * seven-sub-step spike, are fixed periods a sequence classifier can lock onto. This is a
  * heuristic-anticheat mode; against a model trained on human aim the Clone modes in this package
  * remain the answer.
  */
@@ -96,6 +110,13 @@ class SlothAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Sloth", parent)
 
     /** Every emitted step is a whole number of counts; Fail/ShortStop/Jitter would push it off. */
     override val suppressesPostProcessors: Boolean get() = true
+
+    /**
+     * How many times the pasted step runs per tick. Its constants are per render frame, so this is
+     * the call rate, and with it the speed of the hand: 12 is 240 Hz over 20 tps (a 180° turn in
+     * ~0.55 s), 1 replays it at tick rate and crawls (~6 s for the same turn).
+     */
+    private val substeps by int("Substeps", 12, 1..32)
 
     /** Lead a gliding target by [predictTicks] of its own motion (`predictate` in the original). */
     private val predict by boolean("Predict", true)
@@ -116,10 +137,15 @@ class SlothAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Sloth", parent)
     /** Which half of that sawtooth we are on. */
     private var back = false
 
-    private var tickCounter = 0
+    /** Counts SUB-STEPS, not ticks — it drives the wobble's phase and the seven-step spike. */
+    private var stepCounter = 0
 
-    /** One number per tick, shared by the ramp, the smoothing and the yaw speed. */
+    /** One number per sub-step, shared by the ramp, the smoothing and the yaw speed. */
     private var jitterOffset = 0f
+
+    /** Where the sub-steps have walked to; only meaningful inside one [process] call. */
+    private var workYaw = 0f
+    private var workPitch = 0f
 
     override fun process(
         rotationTarget: RotationTarget,
@@ -136,46 +162,81 @@ class SlothAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Sloth", parent)
             tracked = entity
             speedAcceleration = 0f
             back = false
-            tickCounter = 0
+            stepCounter = 0
         }
 
-        tickCounter++
-        jitterOffset = rollJitter(tickCounter)
+        val frame = Frame(
+            ideal = aimAt(entity, targetRotation),
+            readyToAttack = player.getAttackStrengthScale(1f) > ATTACK_READY_SCALE,
+            gliding = player.isFallFlying,
+            gcd = RotationUtil.gcd
+        )
 
-        val ideal = aimAt(entity, targetRotation)
-        val looking = isLooking(entity, currentRotation)
-        val readyToAttack = player.getAttackStrengthScale(1f) > ATTACK_READY_SCALE
-        val gliding = player.isFallFlying
+        workYaw = currentRotation.yaw
+        workPitch = currentRotation.pitch
+        repeat(substeps) {
+            substep(entity, frame)
+        }
 
-        val diffYaw = Mth.wrapDegrees(ideal.yaw - currentRotation.yaw)
-        val diffPitch = ideal.pitch - currentRotation.pitch
+        ModuleDebug.debugParameter(this, "Ramp", speedAcceleration)
+        ModuleDebug.debugParameter(this, "Step", Mth.wrapDegrees(workYaw - currentRotation.yaw))
 
-        advanceRamp(abs(diffYaw), looking, readyToAttack)
-        val smooth = smooth(readyToAttack, gliding)
+        return emit(currentRotation, frame.gcd)
+    }
 
-        val yawLimit = if (gliding) GLIDE_YAW_LIMIT else if (readyToAttack) READY_YAW_LIMIT else YAW_LIMIT
-        val pitchLimit = if (gliding) GLIDE_PITCH_LIMIT else if (readyToAttack) READY_PITCH_LIMIT else PITCH_LIMIT
+    /** What the whole tick shares: everything a sub-step reads that cannot change inside one tick. */
+    private class Frame(
+        val ideal: Rotation,
+        val readyToAttack: Boolean,
+        val gliding: Boolean,
+        val gcd: Double
+    )
+
+    // --- One sub-step (one call of the pasted method) ------------------------------------------
+
+    private fun substep(entity: Entity, frame: Frame) {
+        stepCounter++
+        jitterOffset = rollJitter(stepCounter)
+
+        val looking = isLooking(entity)
+        val diffYaw = Mth.wrapDegrees(frame.ideal.yaw - workYaw)
+        val diffPitch = frame.ideal.pitch - workPitch
+
+        advanceRamp(abs(diffYaw), looking, frame.readyToAttack)
+        val smooth = smooth(frame.readyToAttack, frame.gliding)
+
+        val yawLimit = if (frame.gliding) {
+            GLIDE_YAW_LIMIT
+        } else if (frame.readyToAttack) {
+            READY_YAW_LIMIT
+        } else {
+            YAW_LIMIT
+        }
+        val pitchLimit = if (frame.gliding) {
+            GLIDE_PITCH_LIMIT
+        } else if (frame.readyToAttack) {
+            READY_PITCH_LIMIT
+        } else {
+            PITCH_LIMIT
+        }
 
         val stepYaw = diffYaw.coerceIn(-yawLimit, yawLimit) * smooth * (YAW_SPEED + jitterOffset * YAW_SPEED_JITTER)
         val stepPitch = diffPitch.coerceIn(-pitchLimit, pitchLimit) * smooth * PITCH_SPEED
 
-        ModuleDebug.debugParameter(this, "Ramp", speedAcceleration)
-        ModuleDebug.debugParameter(this, "Smooth", smooth)
-        ModuleDebug.debugParameter(this, "Looking", looking)
-
-        return snap(currentRotation, stepYaw, stepPitch)
+        // GCDFixer: each call snaps its own delta onto the mouse grid before it is applied.
+        workYaw += ((stepYaw / frame.gcd).roundToInt() * frame.gcd).toFloat()
+        workPitch = (workPitch + ((stepPitch / frame.gcd).roundToInt() * frame.gcd).toFloat())
+            .coerceIn(-PITCH_CLAMP, PITCH_CLAMP)
     }
 
-    // --- The tick ----------------------------------------------------------------------------
-
     /**
-     * The original's `(sin(t·0.12)·0.56 + U(0, 0.08) − 0.22) · 0.95`: a ~52-tick sine, offset so the
+     * The original's `(sin(t·0.12)·0.56 + U(0, 0.08) − 0.22) · 0.95`: a 52-call sine, offset so the
      * mean sits below zero, which is what makes the occasional step-away happen rather than being a
      * symmetric wobble around the ideal path.
      */
-    private fun rollJitter(tick: Int): Float {
+    private fun rollJitter(step: Int): Float {
         val dither = ThreadLocalRandom.current().nextDouble() * JITTER_DITHER - JITTER_BIAS
-        return ((sin(tick * JITTER_RATE) * JITTER_SINE + dither) * JITTER_SCALE).toFloat()
+        return ((sin(step * JITTER_RATE) * JITTER_SINE + dither) * JITTER_SCALE).toFloat()
     }
 
     /** The aim point: what the caller asked for, or the target's own lead while it is gliding. */
@@ -191,14 +252,14 @@ class SlothAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Sloth", parent)
 
     /**
      * `RaytraceUtil.rayTrace(rotationVector, 6, box.expand(-0, -1, -0))` — whether the crosshair is
-     * already on the target. The shrink is a whole block on each side of a box under two blocks
-     * tall, so what `AABB` hands back after sorting its corners is a thin slab at chest height:
-     * "on the chest", not "anywhere on the hitbox". Kept as written — the check only decides
-     * whether the ramp gets its [GAIN_BLIND] top-up.
+     * already on the target, asked of the rotation this sub-step starts from. The shrink is a whole
+     * block on each side of a box under two blocks tall, so what `AABB` hands back after sorting
+     * its corners is a thin slab at chest height: "on the chest", not "anywhere on the hitbox".
+     * Kept as written — the check only decides whether the ramp gets its [GAIN_BLIND] top-up.
      */
-    private fun isLooking(entity: Entity, currentRotation: Rotation): Boolean {
+    private fun isLooking(entity: Entity): Boolean {
         val eye = player.eyePosition
-        val end = eye.add(currentRotation.directionVector.scale(LOOK_RANGE))
+        val end = eye.add(Vec3.directionFromRotation(workPitch, workYaw).scale(LOOK_RANGE))
         return entity.boundingBox.inflate(0.0, LOOK_BOX_SHRINK, 0.0).clip(eye, end).isPresent
     }
 
@@ -234,7 +295,7 @@ class SlothAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Sloth", parent)
         else -> GAIN_NEAR
     }
 
-    /** The ramp turned into this tick's gain, with the charged top-up and the seven-tick spike. */
+    /** The ramp turned into this sub-step's gain, with the charged top-up and the spike. */
     private fun smooth(readyToAttack: Boolean, gliding: Boolean): Float {
         var smooth = speedAcceleration.coerceIn(0f, if (gliding) GLIDE_SMOOTH_CAP else SMOOTH_CAP)
 
@@ -243,19 +304,24 @@ class SlothAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Sloth", parent)
         }
 
         smooth += jitterOffset * SMOOTH_JITTER
-        if (tickCounter % SPIKE_PERIOD == 0) {
+        if (stepCounter % SPIKE_PERIOD == 0) {
             smooth += SPIKE
         }
 
         return smooth
     }
 
-    /** `GCDFixer`: the step is a whole number of mouse counts, measured from where we are now. */
-    private fun snap(currentRotation: Rotation, stepYaw: Float, stepPitch: Float): Rotation {
-        val gcd = RotationUtil.gcd
-        val yaw = currentRotation.yaw + ((stepYaw / gcd).roundToInt() * gcd).toFloat()
-        val pitch = currentRotation.pitch + ((stepPitch / gcd).roundToInt() * gcd).toFloat()
-        return Rotation(yaw, pitch.coerceIn(-PITCH_CLAMP, PITCH_CLAMP), isNormalized = true)
+    /**
+     * The tick's result: the sub-steps' accumulated delta, re-counted from the start rotation so
+     * float accumulation across the sub-steps cannot leave the step off the grid.
+     */
+    private fun emit(currentRotation: Rotation, gcd: Double): Rotation {
+        val countsYaw = (RotationUtil.angleDifference(workYaw, currentRotation.yaw) / gcd).roundToInt()
+        val countsPitch = ((workPitch - currentRotation.pitch) / gcd).roundToInt()
+
+        val yaw = currentRotation.yaw + (countsYaw * gcd).toFloat()
+        val pitch = (currentRotation.pitch + (countsPitch * gcd).toFloat()).coerceIn(-PITCH_CLAMP, PITCH_CLAMP)
+        return Rotation(yaw, pitch, isNormalized = true)
     }
 
     // --- Hand-back ---------------------------------------------------------------------------
@@ -283,52 +349,53 @@ class SlothAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Sloth", parent)
     }
 
     /**
-     * Replay of the same step with the jitter at its mean, the crosshair assumed on the target and
-     * the weapon assumed cold — the slowest of the three branches, so the estimate is never
-     * optimistic. The ramp is stateful, so this starts it from rest rather than from wherever the
-     * live one happens to be.
+     * Replay of the same sub-steps with the jitter at its mean, the crosshair assumed on the target
+     * and the weapon assumed cold — the slowest of the branches, so the estimate is never
+     * optimistic. It runs on a throwaway [Replay] rather than the live sawtooth, which belongs to
+     * the fight in progress.
      */
     override fun calculateTicks(currentRotation: Rotation, targetRotation: Rotation): Int {
         val diff = currentRotation.rotationDeltaTo(targetRotation)
-        var yaw = diff.deltaYaw
-        var pitch = diff.deltaPitch
-        var ramp = 0f
-        var falling = false
+        val replay = Replay(diff.deltaYaw, diff.deltaPitch)
         var ticks = 0
 
-        while (ticks < MAX_TICKS && (abs(yaw) > ARRIVED_ANGLE || abs(pitch) > ARRIVED_ANGLE)) {
+        while (ticks < MAX_TICKS && (abs(replay.yaw) > ARRIVED_ANGLE || abs(replay.pitch) > ARRIVED_ANGLE)) {
             ticks++
-            val jitter = ((sin(ticks * JITTER_RATE) * JITTER_SINE + MEAN_DITHER - JITTER_BIAS) * JITTER_SCALE)
+            repeat(substeps) {
+                replay.substep()
+            }
+        }
+
+        return ticks.coerceIn(1, MAX_TICKS)
+    }
+
+    /** The same step over a residual, off the live state, for [calculateTicks]. */
+    private inner class Replay(var yaw: Float, var pitch: Float) {
+        private var ramp = 0f
+        private var falling = false
+        private var step = 0
+
+        fun substep() {
+            step++
+            val jitter = ((sin(step * JITTER_RATE) * JITTER_SINE + MEAN_DITHER - JITTER_BIAS) * JITTER_SCALE)
                 .toFloat()
 
-            val (nextRamp, nextFalling) = rampStep(ramp, falling, abs(yaw), jitter)
-            ramp = nextRamp
-            falling = nextFalling
+            if (falling) {
+                ramp -= LOSS_BASE * (RAMP_DOWN_JITTER_BASE + jitter)
+                falling = ramp > RAMP_BOTTOM
+            } else {
+                ramp += (GAIN_BASE + gainBand(abs(yaw))) * (RAMP_UP_JITTER_BASE + jitter)
+                falling = ramp >= RAMP_TOP
+            }
 
             var smooth = ramp.coerceIn(0f, SMOOTH_CAP) + jitter * SMOOTH_JITTER
-            if (ticks % SPIKE_PERIOD == 0) {
+            if (step % SPIKE_PERIOD == 0) {
                 smooth += SPIKE
             }
 
             yaw -= yaw.coerceIn(-YAW_LIMIT, YAW_LIMIT) * smooth * (YAW_SPEED + jitter * YAW_SPEED_JITTER)
             pitch -= pitch.coerceIn(-PITCH_LIMIT, PITCH_LIMIT) * smooth * PITCH_SPEED
         }
-
-        return ticks.coerceIn(1, MAX_TICKS)
-    }
-
-    /**
-     * One step of the same sawtooth off a caller-held state instead of the live one, so
-     * [calculateTicks] can replay it without disturbing the fight in progress.
-     */
-    private fun rampStep(ramp: Float, falling: Boolean, yawDiff: Float, jitter: Float): Pair<Float, Boolean> {
-        if (falling) {
-            val next = ramp - LOSS_BASE * (RAMP_DOWN_JITTER_BASE + jitter)
-            return next to (next > RAMP_BOTTOM)
-        }
-
-        val next = ramp + (GAIN_BASE + gainBand(yawDiff)) * (RAMP_UP_JITTER_BASE + jitter)
-        return next to (next >= RAMP_TOP)
     }
 
     private companion object {

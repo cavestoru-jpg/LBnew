@@ -407,31 +407,41 @@ CLAIM to be verified, not a result.
   name before (which had itself replaced Shard on 2026-09-02). `MultipointAngleSmooth` was DELETED
   in the same change at the user's request — and with it the `resolveMultipoint(target,
   BestPoint.getPoint2(target), 3)` call the pasted code opened with.
-  Mechanism, ONE step per TICK (not per render frame — do not re-introduce sub-steps): a sawtooth
-  `speedAcceleration` ramps up by a gain banded on the remaining yaw (>60° / >50° / below), plus a
-  top-up when the crosshair is off the target and another when the weapon has recharged, flips at
-  0.45 and bleeds back to −0.03; ONE `jitterOffset` per tick (a ~52-tick sine biased negative)
-  multiplies the ramp, the smoothing AND the yaw speed — that sharing is load-bearing, three
-  independent draws would decorrelate the deltas; `smooth += 1.8` every 7th tick; the delta is
-  CLAMPED FIRST (±7.9°/±3.8° yaw/pitch, ±7.7/±3.5 charged, ±120/±140 while gliding) and scaled
-  AFTER (0.26 yaw / 0.13 pitch of `smooth`), so a tick moves ~13° of yaw at most and the negative
-  half of the jitter genuinely steps away from the target.
+  RATE IS LOAD-BEARING (fixed 2026-09-14 after the user reported "дико медленно разворачивается"):
+  the pasted step is per RENDER FRAME, not per tick — a ±7.9° delta clamp, a 0.26 speed factor,
+  gains of 0.016–0.045 on a ramp that must climb to 0.45, a `sin(t·0.12)` wobble (52 calls/period)
+  and a spike every 7th call. Replayed once per tick that is a 180° turn in 6.3 s (~34 °/s); at
+  `Substeps` = 12 (240 Hz over 20 tps, the same rate the previous Volon-family port documented) the
+  SAME arithmetic gives 0.55 s and ~300 °/s. Both from a replay of the step, not a measurement of
+  the other client. So `process` runs the step `Substeps` times per tick over a working rotation
+  and ships the accumulated delta; `Substeps` (1..32) is the speed knob, and `calculateTicks` must
+  use it too or KillAura schedules swings against the wrong hand speed. Do NOT collapse it back to
+  one step per tick.
+  Mechanism, per sub-step: a sawtooth `speedAcceleration` ramps up by a gain banded on the
+  remaining yaw (>60° / >50° / below), plus a top-up when the crosshair is off the target and
+  another when the weapon has recharged, flips at 0.45 and bleeds back to −0.03; ONE `jitterOffset`
+  per sub-step (a 52-call sine biased negative) multiplies the ramp, the smoothing AND the yaw
+  speed — that sharing is load-bearing, three independent draws would decorrelate the deltas;
+  `smooth += 1.8` every 7th sub-step; the delta is CLAMPED FIRST (±7.9°/±3.8° yaw/pitch, ±7.7/±3.5
+  charged, ±120/±140 while gliding) and scaled AFTER (0.26 yaw / 0.13 pitch of `smooth`), so the
+  negative half of the jitter genuinely steps away from the target.
   Deviations from the pasted source, all named in the KDoc: the aim point is the caller's
   `targetRotation` (KillAura's own ray-traced best point) now that `resolveMultipoint`/`BestPoint`
   are gone; `RotationComponent.update(..., clientLook)` is `RotationManager`'s job here
   (`MovementCorrection`), so there is no `ClientLook` setting; `ticksToAttack` is a field of that
   client's aura and not something a smoother is handed, so "ready to attack" is the cooldown alone
   (`> 0.8`); `isTurnaroundActive` has no counterpart, so the gliding prediction runs whenever
-  `Predict` is on. Settings are only `Predict` / `PredictTicks` / `ReturnSpeed` — every tuning
-  number stays a constant, as pasted.
-  Invariants, do NOT regress: the step is rounded onto `RotationUtil.gcd` and returned
+  `Predict` is on. Settings are only `Substeps` / `Predict` / `PredictTicks` / `ReturnSpeed` —
+  every tuning number stays a constant, as pasted.
+  Invariants, do NOT regress: every sub-step is rounded onto `RotationUtil.gcd` and the tick's
+  total re-counted from the start rotation, returned
   `isNormalized = true` with `suppressesPostProcessors` (Fail/ShortStop/Jitter and
   `Rotation.normalize`'s sub-quantum dither would each push it back off the grid); and with
   `entity == null` the mode does NOT run this algorithm — a step that is a FRACTION of the residual
   never lands exactly and `RotationManager` releases the override only once it does, so that path
   stays the linear `ReturnSpeed` return, grid-truncated with a guaranteed one-count step.
   HONEST SCOPE: hand-tuned, nothing fitted to a recording, no visuomotor delay, and its two
-  signature features (the shared jitter, the 7-tick spike) are fixed periods a sequence classifier
+  signature features (the shared jitter, the 7-sub-step spike) are fixed periods a sequence classifier
   can lock onto — a heuristic-anticheat mode, not a Grim/Shard-AI answer.
 - `deeplearn/clone/` + `misc/clonerecorder/ModuleCloneRecorder.kt` +
   `anglesmooth/impl/CloneAngleSmooth.kt` — recurrent per-player aim clone (schema/data v5).
