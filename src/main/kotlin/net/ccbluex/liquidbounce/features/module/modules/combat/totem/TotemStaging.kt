@@ -21,6 +21,8 @@ package net.ccbluex.liquidbounce.features.module.modules.combat.totem
 import net.ccbluex.liquidbounce.config.types.group.ValueGroup
 import net.ccbluex.liquidbounce.event.events.ScheduleInventoryActionEvent
 import net.ccbluex.liquidbounce.utils.client.Chronometer
+import net.ccbluex.liquidbounce.features.module.MinecraftShortcuts
+import net.ccbluex.liquidbounce.utils.inventory.HandSwapGate
 import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
 import net.ccbluex.liquidbounce.utils.inventory.InventoryAction
 import net.ccbluex.liquidbounce.utils.inventory.InventoryConstraints
@@ -65,6 +67,13 @@ import net.minecraft.world.item.Items
  *   made for AutoTotem is paced and gated by AutoTotem's settings and a click made for
  *   MainHandTotem by its own. That keeps AutoTotem's "every click goes through its Constraints
  *   tree" invariant intact even on the new route.
+ * - **The auras are stood down BEFORE the click, not merely for it** ([preArmTicks]). Arming at
+ *   schedule time leaves the tick our own click is decided on unprotected: an aura that already
+ *   spent an inventory slot earlier in that tick has bumped the menu's state id, and our click then
+ *   carries the older one. So a refill first declares an intent, which puts [isStaging] up, and only
+ *   clicks a couple of ticks later - into a window nothing else has written to. Bounded by
+ *   [MAX_INTENT_TICKS], and `canPerformAction` is tested before the intent is declared at all, so a
+ *   permanently refused chain can neither stick the gate nor duty-cycle it.
  * - **[isStaging] is the anti-ghost window** for the staging click itself. The staging SWAP targets
  *   a hotbar slot, so unless that slot happens to be the held one it does NOT arm `HandSwapGate`
  *   (`HandSwapGate.handSwapReason` only knows the offhand button and the held slot) — and it is
@@ -72,7 +81,7 @@ import net.minecraft.world.item.Items
  *   trip makes the server answer it with a full resync and the staged totem becomes a ghost. The
  *   owning feature ORs this into whatever flag the auras stand down on.
  */
-object TotemStaging : ValueGroup("TotemStaging") {
+object TotemStaging : ValueGroup("TotemStaging"), MinecraftShortcuts {
 
     /** Minimum spacing between two staging clicks of ours, matching `ModuleAutoTotem`'s pacing. */
     private const val ACTION_DELAY_MS = 300L
@@ -85,6 +94,17 @@ object TotemStaging : ValueGroup("TotemStaging") {
      */
     private const val PENDING_STAGE_MS = 500L
 
+    private const val NOT_ARMED = Int.MIN_VALUE
+
+    /**
+     * Hard bound on the PRE-ARM half of [isStaging].
+     *
+     * A gate that stands two auras down must never be able to stick. Nothing should ever come close
+     * to this - the pre-arm is a couple of ticks - so reaching it means the click is not coming, and
+     * the right answer is to let the auras go rather than keep waiting.
+     */
+    private const val MAX_INTENT_TICKS = 20
+
     /** Prefer an empty hotbar slot; fall back to [fallbackSlot] only when the hotbar is full. */
     private val autoFreeSlot by boolean("AutoFreeSlot", true)
 
@@ -93,6 +113,22 @@ object TotemStaging : ValueGroup("TotemStaging") {
 
     /** Put whatever the totem displaced back into the anchor once the feature is done with it. */
     private val restoreDisplaced by boolean("RestoreDisplaced", true)
+
+    /**
+     * Ticks the auras are stood down BEFORE the staging click is handed to `InventoryManager`.
+     *
+     * Arming the window at schedule time is too late on its own: an aura that consumed an inventory
+     * slot earlier in the SAME tick has already bumped the open menu's state id, so our click goes
+     * out carrying the older one and the server answers it with a full resync - the staged totem
+     * becomes a ghost. Declaring the intent first, waiting, and only then clicking means the click
+     * lands in a window nothing else has written to.
+     *
+     * Two ticks is enough because the auras stand down on the very tick the gate goes up (they read
+     * it at their own decision point, before they spend anything). 0 restores the old behaviour of
+     * arming and scheduling in one go. Costs nothing in practice: both features pre-stage outside
+     * the danger window, so these ticks are spent while nothing is happening.
+     */
+    private val preArmTicks by int("PreArmTicks", 2, 0..10, "ticks")
 
     /** The hotbar slot staging settled on, sticky for the whole engagement. */
     private var anchor: HotbarItemSlot? = null
@@ -107,6 +143,9 @@ object TotemStaging : ValueGroup("TotemStaging") {
     @Volatile
     private var scheduledMs = 0L
 
+    /** Tick a refill intent was declared on, or [NOT_ARMED] while none is pending. */
+    private var intentTick = NOT_ARMED
+
     /**
      * Whether a staging click of ours may still be in flight — see the class KDoc.
      *
@@ -115,8 +154,27 @@ object TotemStaging : ValueGroup("TotemStaging") {
      */
     val isStaging: Boolean
         get() {
+            // Phase 1, the pre-arm: we know a refill is due and have not clicked yet.
+            if (intentHeldTicks != null) {
+                return true
+            }
+
+            // Phase 2: the click is with `InventoryManager`, which still has to open the inventory
+            // and wait out `StartDelay` before it goes on the wire.
             val scheduled = scheduledMs
             return scheduled != 0L && System.currentTimeMillis() - scheduled < PENDING_STAGE_MS
+        }
+
+    /** Ticks since a refill intent was declared, or null when none is pending or it has expired. */
+    private val intentHeldTicks: Int?
+        get() {
+            val armed = intentTick
+            if (armed == NOT_ARMED) {
+                return null
+            }
+
+            val elapsed = (mc.player?.tickCount ?: return null) - armed
+            return elapsed.takeIf { it in 0..MAX_INTENT_TICKS }
         }
 
     /** The hotbar slot that holds a staged totem right now, or null when none does. */
@@ -188,6 +246,37 @@ object TotemStaging : ValueGroup("TotemStaging") {
             return readyOr(fallback, StageState.WORKING)
         }
 
+        val action = InventoryAction.Click.performSwap(from = source, to = destination)
+
+        // Tested BEFORE the pre-arm, not just before the click: a chain the Constraints tree
+        // refuses never reaches `InventoryManager`, so no click is coming and nothing may be stood
+        // down for it. Without this, a requirement that keeps failing (`Requires = NoMovement`
+        // while we run) would have us declare an intent every few ticks forever and duty-cycle the
+        // auras against a swap that never happens.
+        if (!action.canPerformAction(constraints)) {
+            intentTick = NOT_ARMED
+            return readyOr(fallback, StageState.UNAVAILABLE)
+        }
+
+        // PRE-ARM. Declare the intent, stand everything down, and come back for the click - see
+        // [preArmTicks] for why arming at schedule time is not enough on its own.
+        val held = intentHeldTicks
+        if (held == null) {
+            intentTick = mc.player?.tickCount ?: return readyOr(fallback, StageState.WORKING)
+            return readyOr(fallback, StageState.WORKING)
+        }
+
+        if (held < preArmTicks) {
+            return readyOr(fallback, StageState.WORKING)
+        }
+
+        // Someone else's hand swap owns this window. `InventoryManager` would defer our chain for
+        // it anyway; bailing here keeps the intent up instead of burning the pre-arm on a tick the
+        // click cannot leave on.
+        if (HandSwapGate.holdsClicks) {
+            return readyOr(fallback, StageState.WORKING)
+        }
+
         // Only a real item is worth putting back. An empty slot displaces nothing, and a totem
         // cannot be here - the loaded-anchor branch above returned already.
         val occupant = destination.itemStack
@@ -195,11 +284,11 @@ object TotemStaging : ValueGroup("TotemStaging") {
             displaced = occupant
         }
 
-        val action = InventoryAction.Click.performSwap(from = source, to = destination)
         event.schedule(constraints, action)
 
         anchor = destination
         pace.reset()
+        intentTick = NOT_ARMED
         armStageWindow(action, constraints)
 
         return StageState.WORKING
@@ -271,6 +360,7 @@ object TotemStaging : ValueGroup("TotemStaging") {
 
         if (!keepWindow) {
             scheduledMs = 0L
+            intentTick = NOT_ARMED
             pace.reset(0)
         }
     }

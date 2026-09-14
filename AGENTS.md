@@ -212,6 +212,26 @@ CLAIM to be verified, not a result.
     targets a hotbar slot, so unless that is the held one it does NOT arm `HandSwapGate`
     (`handSwapReason` knows only the offhand button and the held slot) while still carrying a state
     id - so it needs a window of its own.
+  - **The auras are stood down BEFORE the click, not merely for it** (`PreArmTicks`, default 2;
+    2026-09-14, the user's words: stop everything before the hotbar swap too, like in the
+    antighost). Arming at schedule time leaves the tick our own click is DECIDED on unprotected: an
+    aura that already spent an inventory slot earlier in that same tick has bumped the menu's state
+    id, and our click then goes out carrying the older one - resync, ghost. So a refill first
+    declares an INTENT, which is phase 1 of `isStaging`, and only clicks `PreArmTicks` later, into a
+    window nothing else has written to. Do not collapse this back into arm-and-schedule-in-one-go;
+    0 is the setting for that.
+    - `canPerformAction` is tested BEFORE the intent is declared, not just before the click. A
+      requirement that keeps failing (`Requires = NoMovement` while running) would otherwise have us
+      declare an intent every few ticks forever and duty-cycle two auras against a swap that never
+      happens. This is the same reasoning as `ModuleAutoTotem.armSwapWindow`, one step earlier.
+    - Bounded by `MAX_INTENT_TICKS` (20). Nothing should come near it - the pre-arm is a couple of
+      ticks - so reaching it means the click is not coming and the auras must be released rather
+      than kept waiting.
+    - `HandSwapGate.holdsClicks` is checked at the end of the handshake rather than the start, so a
+      tick the click could not have left on does not burn the pre-arm.
+    - COST: the refill after a pop is `PreArmTicks` ticks later than it used to be. Acceptable only
+      because both features PRE-stage outside the danger window - if that ever changes, this delay
+      lands on the critical path and has to be reconsidered.
   - `ModuleMainHandTotem.isBusy` is the stand-down flag, read by `ModuleKillAura` (on the
     `canAttack` line), `ModuleCrystalAura` and `ModuleAutoAnchor` (both `standDownReason`). Its tick
     handler runs at priority 100 so those three see a FRESH flag - `EventHookRegistry` orders
