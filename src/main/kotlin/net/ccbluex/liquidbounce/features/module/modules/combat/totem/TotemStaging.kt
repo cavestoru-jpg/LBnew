@@ -47,6 +47,10 @@ import net.minecraft.world.item.Items
  * - **The anchor is sticky.** The first slot staging picks is remembered in [anchor] and reused for
  *   every later refill, so a fight does not walk the totem across the whole hotbar. It is dropped
  *   only by [reset] (feature disabled, world change, death) or when the displaced item is put back.
+ * - **[stagedSlot] prefers an OLDER hotbar totem over the one we just staged.** The fresh one is
+ *   only a prediction until its click has been through a round trip; an older one has either been
+ *   confirmed or already corrected. This is the reverse of what the first cut did - it preferred
+ *   the anchor, which is precisely the slot our own last click wrote.
  * - **The refill tops up the ANCHOR, not "the hotbar".** [ensureStaged] reports READY only when the
  *   anchor itself holds a totem; a totem sitting in some OTHER hotbar slot does not satisfy it, it
  *   only serves as the fallback the caller may use in the meantime. Reported 2026-09-14 - "refill
@@ -95,6 +99,17 @@ object TotemStaging : ValueGroup("TotemStaging"), MinecraftShortcuts {
     private const val PENDING_STAGE_MS = 500L
 
     private const val NOT_ARMED = Int.MIN_VALUE
+
+    /**
+     * How long a freshly staged totem stays UNTRUSTED, measured from the tick its click was handed
+     * to `InventoryManager`.
+     *
+     * Longer than [PENDING_STAGE_MS] on purpose: that one only covers the wait before the click
+     * leaves the client, while this has to outlast one server round trip - the time in which a
+     * cancelled click or a resync would still be on its way back to us. Same value and same
+     * reasoning as `ModuleAutoTotem.CONFIRM_SWAP_MS`.
+     */
+    private const val CONFIRM_STAGE_MS = 1000L
 
     /**
      * Hard bound on the PRE-ARM half of [isStaging].
@@ -180,8 +195,40 @@ object TotemStaging : ValueGroup("TotemStaging"), MinecraftShortcuts {
     /** The hotbar slot that holds a staged totem right now, or null when none does. */
     val stagedSlot: HotbarItemSlot?
         get() {
-            anchor?.takeIf { it.itemStack.isTotem() }?.let { return it }
+            val anchorSlot = anchor?.takeIf { it.itemStack.isTotem() }
+
+            // PREFER THE OLDER TOTEM (2026-09-14, the user's point). A totem our own last staging
+            // click just wrote exists only in the client's prediction: if that click was cancelled
+            // - Grim's `MultiActionsC` does exactly that while we move, and `CompensatedInventory`
+            // has already applied it client-side by then - or if the server answered it with a
+            // full resync, the slot is EMPTY server-side and holding it means holding a ghost.
+            //
+            // Any other hotbar totem predates that click, so it has either been confirmed or
+            // already been corrected by a resync. It is not "unghostable" in principle, but it is
+            // strictly better evidence than a prediction that is still in flight, so it wins for
+            // as long as ours is untrusted.
+            //
+            // Costs nothing when there is only one totem: the fallbacks below still return it.
+            if (anchorSlot != null && isAnchorUnconfirmed) {
+                Slots.Hotbar.firstOrNull { it != anchorSlot && it.itemStack.isTotem() }
+                    ?.let { return it }
+            }
+
+            anchorSlot?.let { return it }
             return Slots.Hotbar.findSlot { it.isTotem() }
+        }
+
+    /**
+     * Whether the totem in [anchor] is still only a client-side prediction.
+     *
+     * Read from [scheduledMs], the same stamp [isStaging] uses, because that is the moment we
+     * handed the click over - there is no per-slot confirmation tracker for the hotbar the way
+     * `OffhandSyncTracker` does it for the offhand.
+     */
+    private val isAnchorUnconfirmed: Boolean
+        get() {
+            val scheduled = scheduledMs
+            return scheduled != 0L && System.currentTimeMillis() - scheduled < CONFIRM_STAGE_MS
         }
 
     /** What [ensureStaged] managed to do this cycle. */
