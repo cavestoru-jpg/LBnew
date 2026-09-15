@@ -55,6 +55,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleKnockbackDe
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleKnockbackDisplace
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleMaceKill
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleNoMissCooldown
+import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleSpearKill
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleSpearLunge
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleSpearReach
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleSuperKnockback
@@ -68,6 +69,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.autoarmor.ModuleA
 import net.ccbluex.liquidbounce.features.module.modules.combat.backtrack.ModuleBacktrack
 import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.ModuleCriticals
 import net.ccbluex.liquidbounce.features.module.modules.combat.elytratarget.ModuleElytraTarget
+import net.ccbluex.liquidbounce.features.module.modules.combat.testelytratarget.ModuleTestElytraTarget
 import net.ccbluex.liquidbounce.features.module.modules.combat.spearelytratarget.ModuleSpearElytraTarget
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura
 import net.ccbluex.liquidbounce.features.module.modules.combat.totem.ModuleMainHandTotem
@@ -576,6 +578,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             { ModuleSuperKnockback },
             { ModuleSpearReach },
             { ModuleSpearLunge },
+            { ModuleSpearKill },
             { ModuleTimerRange },
             { ModuleTickBase },
             { ModuleTotemHit },
@@ -639,6 +642,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             { ModuleItemScroller },
             { ModuleBetterChat },
             { ModuleElytraTarget },
+            { ModuleTestElytraTarget },
             { ModuleSpearElytraTarget },
             { ModuleMacros },
             { ModuleMiddleClickAction },

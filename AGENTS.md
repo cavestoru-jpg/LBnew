@@ -159,6 +159,19 @@ CLAIM to be verified, not a result.
     rebuilt from the world each tick AND topped up from `ClientboundAddEntityPacket`, because a
     crystal placed and destroyed inside one packet drain never exists at a tick boundary and its
     removal would otherwise have no position to test.
+  - **`isSwapping` is the anti-ghost gate** (2026-09-13, the user's report "totems ghost while the
+    auras work"). It is up for all three phases of a swap of ours: scheduled but not sent (the
+    ticks `InventoryManager` spends opening the inventory and waiting out `StartDelay` — nothing
+    else covers those, `HandSwapGate` arms on the OUTGOING packet), on the wire, and sent but
+    unconfirmed (`OffhandSyncTracker.isUnconfirmed`). `CrystalAura` and `AutoAnchor` stand fully
+    down on it. The mechanism is the STATE ID: any inventory slot an aura consumes server-side
+    bumps the open menu's state id, our click still carries the older one, and
+    `handleContainerClick` answers it with a full `ClientboundContainerSetContentPacket` resync
+    (`ServerGamePacketListenerImpl.java:1915-1916`) that overwrites the predicted offhand — the
+    ghost. Both dead-man's switches (500 ms pending, 1000 ms unconfirmed) and the
+    `canPerformAction` check in `armSwapWindow` are load-bearing: a gate that stands two modules
+    down must never be able to stick, and a Constraints requirement that keeps failing
+    (`NoMovement` while running) would otherwise re-arm a window no packet ever ends.
   OVERLAP: `player/offhand/ModuleOffhand.kt` (alias "AutoTotem") manages offhand totems too —
   enable only one of the two.
   - **`Route` (2026-09-14, the user asked for a main-hand swap).** `OffhandClick` is everything
@@ -408,6 +421,59 @@ CLAIM to be verified, not a result.
   a web went down (block + entity interaction in one window = MultiActionsF/PacketOrderJ); the
   ordering is guaranteed because every `RotationUpdateEvent` handler runs inside RotationManager's
   FIRST_PRIORITY `GameTickEvent` handler, ahead of the aura's own tick handler.
+- `combat/testelytratarget/` — **TestElytraTarget**, an elytra chase autopilot rewritten from
+  scratch (2026-09-15, user's request "с 0, не ориентируясь на текущий"). It REPLACED the
+  2026-09-13 module of the same name, which was deleted whole along with its tests; it shares no
+  file and no control design with it, nor with the catlean `combat/elytratarget/` port, which stays
+  canonical until this one is proven in game (then renames, TestAutoAnchor precedent). While
+  `ModuleElytraTarget` or `ModuleSpearElytraTarget` is `running` this one stands down wholly and
+  warns once.
+  The module does NOT attack — KillAura does, by the user's decision; this owns only target choice,
+  steering, fireworks and takeoff. PLAN on `RotationUpdateEvent` (tick head, inside RotationManager's
+  FIRST_PRIORITY handler, before `update()`), EXECUTE on `InputHandleEvent`.
+  Control is a GUIDANCE LAW plus a feasibility filter, NOT the candidate-rollout search the previous
+  module used. `guide/Guidance` blends, continuously by range: proportional navigation far out
+  (command the velocity to rotate at `N` times the line-of-sight rate — the constant-bearing rule),
+  a lead turn onto the EDGE of the attack band at the merge, and an orbit inside it. Because the
+  blend is smoothstepped there are no phases and no hysteresis — a continuous blend cannot chatter.
+  `guide/EnergyController` owns the flight-path angle only (guidance owns azimuth): it flies to hold
+  a specific-energy margin `v^2/2 + g*h` over the target, which makes OVERSHOOT self-correcting —
+  blowing past is a kinetic surplus, so the same feedback commands the climb that banks it as height.
+  `guide/Feasibility` only ever vetoes: it rolls the command forward through vanilla physics and
+  searches alternatives solely on the ticks where terrain/void/stall rejects it.
+  Three modes. LEGIT: `CHANGE_LOOK`, and it requests BELOW the aura (`IMPORTANT_FOR_USAGE_1` vs the
+  aura's `_2`) so that whenever the aura has a rotation — meaning a target in reach — the aura owns
+  the precise aim while our heading points at the target anyway. HVH: `STRICT`, `_3`, pass-through
+  processor, no zoom climb (the user: in HvH we do not turn around), so the orbit keeps the vertical.
+  FULL_HVH: flies on `ModuleElytraFly` Vanilla mode, taken into custody and restored on exit.
+  Invariants, do NOT regress:
+  - The wing is steered ONLY through `RotationManager`; `MixinLivingEntity:250-290` makes vanilla
+    fall-flying read `currentRotation`. Never write `player.yRot`.
+  - The rotation request repeats EVERY tick while there is a target: `CHANGE_LOOK` is forced to
+    `ticksUntilReset = 1` (`RotationManager.kt:147-150`) and a lapsed request is a reset tick, which
+    in the air is the wing snapping back and out again.
+  - `command` is nulled on EVERY early PLAN return, so EXECUTE can never act on stale geometry.
+  - Reach is the AURA's (`ModuleKillAura.range`) and is a BAND: vanilla checks
+    `distance >= minReach && distance <= maxReach` from the eyes to the hit point, so the orbit's
+    radial term is two-sided and must be able to push outwards. Never introduce a private range.
+  - FULL_HVH vertical is written from `handler<GameTickEvent>(priority = READ_FINAL_STATE)`, after
+    ElytraFly's handler at 0 — `tickHandler {}` CANNOT do this, it takes no priority
+    (`SuspendHandlers.kt:57-66`). ElytraFly's mode is changed only via `modes.setByString`
+    (`activeMode` has a private setter) and the previous tag is always restored.
+  - FULL_HVH control lags one tick on BOTH channels (yaw reaches `player.yRot` only via the
+    render-time write, `RotationManager.kt:238-253`; forged input reaches `player.input` at the end
+    of the tick, `MixinKeyboardInput.java:76-81`), so it plans against frame t+1. Equal lag on both
+    is a delay, not a distortion — do not try to defeat it.
+  - One firework use per tick; `HandSwapGate`, `ModuleOffhand.isOperating()` and
+    `OFFHAND.canBeSwapTarget` are checked BEFORE the cooldown is spent, and a rocket is never stacked
+    on a burning one.
+  - `Standoff` defaults to 0.3 because it was MEASURED, not guessed (see below). Do not "restore" it
+    to a wide value without re-running the comparison.
+  - 30 headless unit tests under `src/test/.../testelytratarget/`. The centrepiece is the simulated
+    comparison against pure pursuit, asserted in BOTH directions: a >3x win in the overshoot regime
+    (measured 32 vs 6 and 47 vs 9 ticks in reach) and mere parity in a straight tail chase, so the
+    claim cannot be read as broader than it is. Physics invariants are properties, not fixtures —
+    there is no headless vanilla entity to compare against. The only render is the Debug group.
 - `combat/crystalaura/` — **CrystalAura**, THE crystal aura of this client and an ORIGINAL module
   (the doctrine it was built under has its own section below — read it before changing anything here)
   written from scratch (2026-09-06/07, user's request "с 0"). It shares no code and no design with
@@ -445,8 +511,13 @@ CLAIM to be verified, not a result.
   - The slot switch is filed in PLAN so `gameMode.tick()` emits the single `SetCarriedItem` at its
     own position, BEFORE the clicks. Moving it later forfeits Grim's same-tick rotation.
   - The module stands down for a tick when the PLAYER's own use/dig/attack packet already went out.
-  - PLAN skips while a screen is open; state resets on a `ClientLevel` identity check at the head
-    of PLAN (`WorldChangeEvent` is `running`-gated and never fires on disconnect/reconnect).
+  - PLAN skips while a screen is open OR while `ModuleAutoTotem.isSwapping` (2026-09-13, the ghost
+    totem — see that module's entry above for the state-id mechanism). Both go through
+    `standDownReason()` / `standDown()` and stand the module ALL the way down, hotbar switch
+    included: a `SetCarriedItem` of ours between `InventoryManager`'s inventory open and its click
+    is a shape vanilla, which cannot touch the hotbar while its own menu is up, never produces.
+    Holding only the click would not be enough. State resets on a `ClientLevel` identity check at
+    the head of PLAN (`WorldChangeEvent` is `running`-gated and never fires on disconnect/reconnect).
   - AutoMine drives vanilla's own progressive breaking (`doBreak` → `continueDestroyBlock`); never
     `doBreak(immediate = true)` (two dig packets in one call). Aborts go through
     `stopDestroyBlock()` (face `DOWN`, sequence 0 — `PositionBreakB`). Never retarget while the
@@ -509,7 +580,9 @@ CLAIM to be verified, not a result.
   Invariants, do NOT regress:
   - Arbitration is split by KIND. The tick is yielded for 200 ms after another module's block
     INTERACTION (wall clock — handler order between modules is undefined). The AIM is the aura chain
-    below.
+    below. `ModuleAutoTotem.isSwapping` is a THIRD kind and a full stand-down in `standDownReason()`
+    (2026-09-13, the ghost totem — see that module's entry above); an aborted cycle is cheaper than
+    a totem that does not pop.
   - **The aura chain, set by the user 2026-09-11: KillAura < AutoAnchor < CrystalAura.** Ordered by
     how often a module CAN act, inverted — KillAura swings at anything in reach, an anchor at the
     victim's feet almost always clears its damage floor, a crystal needs a pedestal AND enough

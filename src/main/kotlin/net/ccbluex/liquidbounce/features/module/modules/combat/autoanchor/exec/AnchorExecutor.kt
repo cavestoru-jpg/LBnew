@@ -168,22 +168,29 @@ class AnchorExecutor(private val settings: AnchorSettings) : MinecraftShortcuts 
 
     /**
      * Runs [test] against [aim] - the rotation this tick's movement packet will carry - and, when that misses,
-     * against the rotation already on the wire.
+     * against the previous YAW carrying THIS TICK'S PITCH.
      *
-     * Both are EXACT rotations, and both are raytrace candidates of the post-flying check that actually decides:
-     * `(yawN, pitchN)` and `(yawN-1, pitchN-1)` (`scaffolding/RotationPlace.java:83-134`), and `didRayTraceHit`
-     * passes as soon as ANY candidate reaches the target. So nothing here is loosened: each attempt is the same
-     * exact ray test from a rotation the server is known to accept, and a click that reaches from neither is still
-     * refused.
+     * Both are exactly the two rays `RotationPlace.didRayTraceHit` casts: `(yaw, pitch)` and `(lastYaw, pitch)`
+     * (`scaffolding/RotationPlace.java:83-90`). It passes as soon as either reaches the target, so nothing here is
+     * loosened - and nothing is invented either, which is the part that matters. Every one of this module's three
+     * interactions is a `UseItemOn`, so all three are judged by that check and by no other.
      *
-     * Why both rather than the outgoing one alone: that would drop an interaction whenever our rotation request
-     * lost to a higher-priority module and whenever a `RotationMode.SMOOTH` step is still in flight - both cases
-     * the wire-only verification used to perform, so accepting both keeps this a strict superset of it.
+     * The fallback is deliberately NOT the whole previous rotation. `RotationPlace` has no `(lastYaw, lastPitch)`
+     * candidate, unlike `RotationBreak` (`:99-107`) and `Reach` (`:267-280`), which both add one for a 1.9+
+     * client - so a click verified against the previous PITCH is verified against a ray the check never casts.
+     * That is worth being exact about because this check's buffer is asymmetric: one post-flying miss sets
+     * `flagBuffer = 1`, a clean interaction pays back only `0.1`, and while it is above zero the pre-flying leg
+     * CANCELS rather than flags (`place.resync()`). One bad click silently eats up to ten more.
+     *
+     * A `RotationMode.SMOOTH` step moves yaw AND pitch every tick, which is precisely when the old fallback was
+     * wrong and fired most often; see the crystal aura's `ActionExecutor.byPlaceAim` for the report that found it.
      */
     private inline fun <T : Any> byAim(aim: Rotation, test: (Rotation) -> T?): T? {
         test(aim)?.let { return it }
-        val wire = AuraRotation.wire
-        return if (wire == aim) null else test(wire)
+        val lastYaw = AuraRotation.wire.yaw
+        if (lastYaw == aim.yaw) return null
+        // Never sent, only ray-tested and used to build the hit vector; both halves are already on the grid.
+        return test(Rotation(lastYaw, aim.pitch, isNormalized = true))
     }
 
     /** Gates every flavour shares (see the class KDoc), null when open. */

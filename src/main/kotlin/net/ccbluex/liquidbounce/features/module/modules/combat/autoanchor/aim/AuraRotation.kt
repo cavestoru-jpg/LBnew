@@ -35,6 +35,10 @@ import java.lang.ref.WeakReference
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.min
+import kotlin.random.Random
+
+/** Relative jitter applied to a speed-CLAMPED smoothing step; see `SmoothProcessor.approachSpeed`. */
+private const val CLAMP_JITTER = 0.02f
 
 /**
  * Speed-limited turn towards the target rotation; the single processor of every [RotationMode.SMOOTH]
@@ -132,7 +136,19 @@ class SmoothProcessor(private val settings: RotationSettings) : RotationProcesso
     private fun approachSpeed(dist: Float): Float {
         val maxSpeed = settings.maxSpeed
         val minSpeed = min(settings.minSpeed, maxSpeed)
-        return (settings.accel * dist).coerceIn(minSpeed, maxSpeed)
+        val raw = settings.accel * dist
+        val clamped = raw.coerceIn(minSpeed, maxSpeed)
+        if (clamped == raw) {
+            return raw
+        }
+
+        // Inside the clamped band the step is a CONSTANT, and a constant approach to a STATIONARY cell repeats
+        // the same yaw delta tick after tick. That is the one shape `DuplicateRotPlace` flags: it arms at a yaw
+        // delta above 2 degrees and fires when the delta REPEATS within 1e-4 across two consecutive placements
+        // (`checks/impl/scaffolding/DuplicateRotPlace.java:37-45`). A jitter of up to [CLAMP_JITTER] is three
+        // orders of magnitude above that comparison and far below anything visible in play - 0.3 degrees at the
+        // default MinSpeed of 15. It only ever SLOWS the step, so the configured MaxSpeed stays a real ceiling.
+        return clamped * (1f - Random.nextFloat() * CLAMP_JITTER)
     }
 
     /**

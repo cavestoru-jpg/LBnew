@@ -150,7 +150,16 @@ enum class PredictMode(override val tag: String) : Tagged {
  */
 class PlaceSettings : ValueGroup("Place") {
 
-    /** Maximum distance from the eye to the hit point on the clicked block face. */
+    /**
+     * Maximum distance from the eye to the hit point on the clicked block face.
+     *
+     * The default is vanilla's own `BLOCK_INTERACTION_RANGE` (4.5) and that is also the ceiling Grim's `FarPlace`
+     * enforces: it measures the eye to the CLOSEST point of the clicked block's box against that attribute plus a
+     * movement-threshold margin of about 0.04, and cancels (`place.resync()`) on the first violation
+     * (`checks/impl/scaffolding/FarPlace.java:31-56`). So a value above ~4.54 does not reach further - it makes
+     * placements silently disappear. The slider still goes higher because the attribute is an ATTRIBUTE: a server
+     * that raises it makes the larger value real.
+     */
     val range by float("Range", 4.5f, 1f..5.5f)
 
     /** Minimum time between two placements. */
@@ -377,7 +386,8 @@ class BasePlaceSettings(parent: EventListener) : ToggleableValueGroup(parent, "B
     /** Minimum damage gain over the best direct placement, in percent. */
     val minGain by float("MinGain", 20f, 0f..200f, "%")
 
-    /** Maximum distance from the eye to the hit point when placing the obsidian. */
+    /** Maximum distance from the eye to the hit point when placing the obsidian; see `PlaceSettings.range`
+     *  for why 4.5 is a ceiling and not a default. */
     val range by float("Range", 4.5f, 1f..5.5f)
 
     /** Mine the cells that stand between us and a better base. */

@@ -219,11 +219,14 @@ class ActionExecutor(
      * Runs [test] against [aim] - the rotation this tick's movement packet will carry - and, when that misses,
      * against the rotation already on the wire.
      *
-     * Both are EXACT rotations, and both are raytrace candidates of the post-flying check that actually decides:
-     * `(yawN, pitchN)` and `(yawN-1, pitchN-1)` (`scaffolding/RotationPlace.java:83-134`,
-     * `breaking/RotationBreak.java:99-112`, `combat/Reach.java:267-278`), and `didRayTraceHit` passes as soon as ANY
-     * candidate reaches the target. So nothing here is loosened: each attempt is the same exact ray test from a
-     * rotation the server is known to accept, and an action that reaches from neither is still refused.
+     * Both are EXACT rotations, and for an ATTACK or a BREAK both are raytrace candidates of the check that
+     * decides: `Reach` casts `(yaw, pitch)`, `(lastYaw, pitch)` and `(lastYaw, lastPitch)`
+     * (`combat/Reach.java:267-280`) and `RotationBreak` the same three for a 1.9+ client
+     * (`breaking/RotationBreak.java:99-107`), and each passes as soon as ANY candidate reaches the target. So
+     * nothing here is loosened: each attempt is the same exact ray test from a rotation the server is known to
+     * accept, and an action that reaches from neither is still refused.
+     *
+     * A PLACEMENT does NOT share that candidate set and must go through [byPlaceAim] instead - see there.
      *
      * Why both rather than the outgoing one alone: that would drop an action whenever our rotation request lost to a
      * higher-priority module, whenever a `RotationMode.SMOOTH` step is still in flight, and - with `SameTick` - on
@@ -234,6 +237,32 @@ class ActionExecutor(
         test(aim)?.let { return it }
         val wire = AuraRotation.wire
         return if (wire == aim) null else test(wire)
+    }
+
+    /**
+     * [byAim] for a PLACEMENT, whose check does NOT have the same candidate set as the attack and break ones.
+     *
+     * `RotationPlace.didRayTraceHit` casts from exactly two rotations - `(yaw, pitch)` and `(lastYaw, pitch)`
+     * (`scaffolding/RotationPlace.java:83-90`) - and it has no `(lastYaw, lastPitch)` branch at all, where
+     * `RotationBreak` (`:99-107`) and `Reach` (`:267-280`) both add one for a 1.9+ client. So the fallback for a
+     * placement is the PREVIOUS YAW carrying THIS TICK'S PITCH, never the whole previous rotation: verifying a
+     * placement against the latter verifies a ray the check never casts.
+     *
+     * Why the difference bites so hard. `RotationPlace` is the one check with an asymmetric buffer: a single
+     * post-flying miss sets `flagBuffer = 1`, each clean placement pays back only `0.1`, and while it is above
+     * zero the PRE-flying leg does not flag but CANCELS - `place.resync()` (`:36-49, 66-76`). One misjudged
+     * placement therefore costs up to ten more, and they fail silently: the block simply never appears.
+     *
+     * With a `SMOOTH` rotation both yaw and pitch move every tick, so the whole-previous-rotation fallback fired
+     * constantly and kept that buffer armed. Reported in game on 2026-09-14 as "BasePlace barely registers on one
+     * server, about 1 in 4" - the one-in-ten recovery rate is exactly the shape of it.
+     */
+    private inline fun <T : Any> byPlaceAim(aim: Rotation, test: (Rotation) -> T?): T? {
+        test(aim)?.let { return it }
+        val lastYaw = AuraRotation.wire.yaw
+        if (lastYaw == aim.yaw) return null
+        // Never sent, only ray-tested and used to build the hit vector; both halves are already on the grid.
+        return test(Rotation(lastYaw, aim.pitch, isNormalized = true))
     }
 
     /** Gates shared by both actions (see the class KDoc), null when open. */
@@ -443,7 +472,7 @@ class ActionExecutor(
         val pos = candidate.pos
         val above = pos.above()
         crystalGate(pos, above, view, ledger)?.let { return it }
-        val hit = byAim(aim) { RayTests.hitsBlock(view.eye, it, pos, placeRange, ignore, place.throughBlocks) }
+        val hit = byPlaceAim(aim) { RayTests.hitsBlock(view.eye, it, pos, placeRange, ignore, place.throughBlocks) }
             ?: return "use ray misses"
 
         val outcome = if (slot.isOffHand) {
@@ -572,7 +601,7 @@ class ActionExecutor(
             return "base block no longer replaceable"
         }
         if (!world.worldBorder.isWithinBounds(base.clickPos)) return "outside the world border"
-        val hit = byAim(aim) { rot ->
+        val hit = byPlaceAim(aim) { rot ->
             RayTests.hitsBlock(view.eye, rot, base.clickPos, baseRange, ignore, place.throughBlocks)
                 ?.takeIf { base.face == null || it.direction == base.face }
         } ?: return "base ray misses"

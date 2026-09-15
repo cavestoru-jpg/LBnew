@@ -54,6 +54,12 @@ class AnchorLedgerTest {
     /** Blast-shadow budget the helpers advance the ledger with; individual tests override it. */
     private var shadowTicks = 0
 
+    /** `Block.getExplosionResistance` of ordinary terrain - well under what a power-5 blast breaks. */
+    private val stoneResistance = 6f
+
+    /** Obsidian, crying obsidian and a respawn anchor all sit here, far above the ceiling. */
+    private val obsidianResistance = 1200f
+
     private fun ledgerAt(tick: Int): AnchorLedger =
         AnchorLedger { now }.also { it.onTickStart(tick, detonateTimeout, dudTicks, dudLimit, shadowTicks) }
 
@@ -340,8 +346,8 @@ class AnchorLedgerTest {
 
         // The click is the start of the danger window: the server has not answered yet, and by the time it does
         // the blocks around the anchor are already gone.
-        assertTrue(ledger.isBlastShadowed(cell), "the anchor's own cell")
-        assertTrue(ledger.isBlastShadowed(cell.offset(4, 0, 0)), "a support well inside the blast")
+        assertTrue(ledger.isBlastShadowed(cell, stoneResistance), "the anchor's own cell")
+        assertTrue(ledger.isBlastShadowed(cell.offset(4, 0, 0), stoneResistance), "a support well inside the blast")
     }
 
     @Test
@@ -351,8 +357,8 @@ class AnchorLedgerTest {
         ledger.markDetonated(BlockPos(0, 64, 0), emptyMap())
 
         // Radius 5 plus one block of slack, measured between block centres.
-        assertTrue(ledger.isBlastShadowed(BlockPos(5, 64, 0)), "inside")
-        assertFalse(ledger.isBlastShadowed(BlockPos(9, 64, 0)), "clear of the blast and its slack")
+        assertTrue(ledger.isBlastShadowed(BlockPos(5, 64, 0), stoneResistance), "inside")
+        assertFalse(ledger.isBlastShadowed(BlockPos(9, 64, 0), stoneResistance), "clear of the blast and its slack")
     }
 
     @Test
@@ -363,9 +369,9 @@ class AnchorLedgerTest {
         ledger.markDetonated(cell, emptyMap())
 
         ledger.advanceTo(3)
-        assertTrue(ledger.isBlastShadowed(cell), "still inside the window")
+        assertTrue(ledger.isBlastShadowed(cell, stoneResistance), "still inside the window")
         ledger.advanceTo(4)
-        assertFalse(ledger.isBlastShadowed(cell), "the window has passed")
+        assertFalse(ledger.isBlastShadowed(cell, stoneResistance), "the window has passed")
     }
 
     @Test
@@ -376,8 +382,8 @@ class AnchorLedgerTest {
 
         // Nothing of ours: the return value says so, but the aftermath is in flight all the same.
         assertFalse(ledger.onExplosion(centre, AnchorMath.POWER))
-        assertTrue(ledger.isBlastShadowed(BlockPos(42, 64, 40)))
-        assertFalse(ledger.isBlastShadowed(BlockPos(0, 64, 0)))
+        assertTrue(ledger.isBlastShadowed(BlockPos(42, 64, 40), stoneResistance))
+        assertFalse(ledger.isBlastShadowed(BlockPos(0, 64, 0), stoneResistance))
     }
 
     @Test
@@ -387,6 +393,34 @@ class AnchorLedgerTest {
         val cell = BlockPos(0, 64, 0)
         ledger.markDetonated(cell, emptyMap())
 
-        assertFalse(ledger.isBlastShadowed(cell))
+        assertFalse(ledger.isBlastShadowed(cell, stoneResistance))
+    }
+
+    /**
+     * The term that keeps a detonation from costing the next cycle a round trip. A power-5 blast can never break
+     * through a resistance of ~21.4 (`AnchorLedger.isBlastShadowed`), and anchor supports are obsidian.
+     */
+    @Test
+    fun `a blast-proof block is never shadowed, however deep inside the blast it sits`() {
+        shadowTicks = 4
+        val ledger = ledgerAt(1)
+        val cell = BlockPos(0, 64, 0)
+        ledger.markDetonated(cell, emptyMap())
+
+        val support = cell.offset(1, 0, 0)
+        assertTrue(ledger.isBlastShadowed(support, stoneResistance), "stone could have been blown away")
+        assertFalse(ledger.isBlastShadowed(support, obsidianResistance), "obsidian could not")
+    }
+
+    @Test
+    fun `the resistance ceiling sits where vanilla's arithmetic puts it`() {
+        shadowTicks = 4
+        val ledger = ledgerAt(1)
+        ledger.markDetonated(BlockPos(0, 64, 0), emptyMap())
+        val probe = BlockPos(1, 64, 0)
+
+        // radius 5 * 1.3 / 0.3 - 0.3 = 21.3666...
+        assertTrue(ledger.isBlastShadowed(probe, 21.3f), "just under the ceiling")
+        assertFalse(ledger.isBlastShadowed(probe, 21.4f), "just over it")
     }
 }

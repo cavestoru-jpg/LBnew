@@ -217,6 +217,9 @@ class AnchorSettings : ValueGroup("Anchor") {
      * checked at `ServerGamePacketListenerImpl.java:1321`), which is looser than anything selectable here, so the
      * setting is a self-imposed ceiling rather than a limit to be probed.
      */
+    // 4.5 is vanilla's `BLOCK_INTERACTION_RANGE` and also the ceiling Grim's `FarPlace` enforces -
+    // it cancels the placement on the first violation, so a higher value loses clicks rather than
+    // gaining reach unless the server really raised the attribute (`FarPlace.java:31-56`).
     val range by float("Range", 4.5f, 1f..5.5f)
 
     /**

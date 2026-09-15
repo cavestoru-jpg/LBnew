@@ -52,7 +52,12 @@ data class PendingDetonation(
  * @param radiusSq squared reach including [AnchorLedger.BLAST_SLACK], so the test needs no square root.
  * @param expireTick the client tick at which the shadow lifts.
  */
-private class Blast(val centre: Vec3, val radiusSq: Double, val expireTick: Int)
+private class Blast(
+    val centre: Vec3,
+    val radiusSq: Double,
+    val maxResistance: Float,
+    val expireTick: Int,
+)
 
 /**
  * Bookkeeping for the one thing the client cannot see for itself: whether the anchor we clicked actually blew up.
@@ -394,21 +399,38 @@ class AnchorLedger(private val clock: () -> Long = System::currentTimeMillis) {
      * draws a sphere of blocks that the server has already removed - and every one of them is a click that reads
      * as a click on air.
      *
-     * Deliberately coarse: the whole sphere is refused rather than the blocks vanilla's ray walk would actually
-     * have broken. Replicating that walk would be a second damage model to keep true, and the cost of being
-     * coarse is a pause of a few ticks in a place we genuinely do not know the state of.
+     * Coarse in one direction and exact in the other. The whole SPHERE is refused rather than the cells
+     * vanilla's ray walk would really have reached - replicating that walk would be a second damage model to keep
+     * true - but a block the blast provably cannot break is never refused at all, and that is what
+     * [resistance] is for.
+     *
+     * The bound is arithmetic, not a guess. `ServerExplosion.calculateExplodedPositions`
+     * (`net/minecraft/world/level/ServerExplosion.java:121-161`) starts each ray at
+     * `radius * (0.7 + random * 0.6)` and every cell it enters costs it `(resistance + 0.3) * 0.3`, so the very
+     * first cell - the best case a block can hope for - survives unless
+     * `radius * 1.3 - (resistance + 0.3) * 0.3 > 0`. For an anchor at radius 5 that puts the ceiling at a
+     * resistance of about 21.4, which obsidian (1200), bedrock, crying obsidian and a respawn anchor itself are
+     * all far above. Those are exactly what anchor supports are made of, which is why this matters: without the
+     * term, every detonation cost the module a full round trip before it could place again.
+     *
+     * @param resistance `Block.getExplosionResistance` of the block at [pos], read by the caller - the ledger
+     *   holds no world so that it stays headlessly testable.
      */
-    fun isBlastShadowed(pos: BlockPos): Boolean {
+    fun isBlastShadowed(pos: BlockPos, resistance: Float): Boolean {
         if (blasts.isEmpty()) return false
         val centre = pos.center
-        return blasts.any { centre.distanceToSqr(it.centre) <= it.radiusSq }
+        return blasts.any {
+            resistance < it.maxResistance && centre.distanceToSqr(it.centre) <= it.radiusSq
+        }
     }
 
     /** Arms a shadow around [centre] for [blastShadowTicks]; a zero budget disarms the mechanism entirely. */
     private fun shadowBlast(centre: Vec3, radius: Float) {
         if (blastShadowTicks <= 0 || radius <= 0f) return
         val reach = radius.toDouble() + BLAST_SLACK
-        blasts.add(Blast(centre, reach * reach, tick + blastShadowTicks))
+        // The highest resistance this blast could ever break through; see [isBlastShadowed].
+        val ceiling = radius * MAX_POWER_FACTOR / RESISTANCE_COST - RESISTANCE_BIAS
+        blasts.add(Blast(centre, reach * reach, ceiling, tick + blastShadowTicks))
     }
 
     private fun expireBlasts() {
@@ -468,6 +490,13 @@ class AnchorLedger(private val clock: () -> Long = System::currentTimeMillis) {
          * only widen the foreign-anchor ambiguity.
          */
         const val DETONATION_GRACE_TICKS = 20
+
+        /** `radius * (0.7 + random * 0.6)`: the luckiest ray a blast can cast (`ServerExplosion.java:136`). */
+        const val MAX_POWER_FACTOR = 1.3f
+
+        /** A cell costs a ray `(resistance + 0.3) * 0.3` (`ServerExplosion.java:151`). */
+        const val RESISTANCE_COST = 0.3f
+        const val RESISTANCE_BIAS = 0.3f
 
         /**
          * Blocks of margin added to a blast's radius before it is refused. Vanilla's ray walk can break a block

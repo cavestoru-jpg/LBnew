@@ -398,7 +398,7 @@ class AnchorJob(
             // The charge and the detonation click the anchor itself, and the anchor is inside its own blast - so
             // this is also the gate that stops a second click on a cell whose anchor the server has already blown
             // up while the client still draws it.
-            return if (inRange(view, pos) && !ledger.isBlastShadowed(pos)) ClickTarget(pos, null) else null
+            return if (inRange(view, pos) && !shadowed(view, ledger, pos)) ClickTarget(pos, null) else null
         }
 
         val frozen = clickDir?.takeIf { isClickable(view, ledger, pos.relative(it)) }
@@ -520,7 +520,7 @@ class AnchorJob(
      * block (`MultiPlayerGameMode.java:339-341`), so a sneaking tick never reaches this method.
      */
     private fun isClickable(view: AnchorView, ledger: AnchorLedger, pos: BlockPos): Boolean {
-        if (!inRange(view, pos) || ledger.isBlastShadowed(pos)) return false
+        if (!inRange(view, pos) || shadowed(view, ledger, pos)) return false
 
         val state = view.state(pos)
         return !view.isReplaceable(state, pos) && !state.isInteractable
@@ -534,12 +534,20 @@ class AnchorJob(
      * entirely while `player.isSecondaryUseActive`, so a sneaking tick never reaches this method.
      */
     private fun isSelfClickable(view: AnchorView, ledger: AnchorLedger, pos: BlockPos): Boolean {
-        if (!inRange(view, pos) || ledger.isBlastShadowed(pos)) return false
+        if (!inRange(view, pos) || shadowed(view, ledger, pos)) return false
 
         val state = view.state(pos)
         val replaceable = view.isReplaceable(state, pos)
         return isReplaceInPlace(world, pos, state, replaceable, CollisionContext.of(player), sneaking = false)
     }
+
+    /**
+     * [AnchorLedger.isBlastShadowed] for the block at [pos], with its explosion resistance read here - the ledger
+     * holds no world of its own. A block the blast could not have broken is not shadowed, which is what keeps a
+     * detonation from costing the next cycle a full round trip on obsidian ground.
+     */
+    private fun shadowed(view: AnchorView, ledger: AnchorLedger, pos: BlockPos): Boolean =
+        ledger.isBlastShadowed(pos, view.state(pos).block.explosionResistance)
 
     /** Eye to `AABB(pos)` inside `Anchor.Range`: the lower bound of the eye-to-hit-point distance of the click. */
     private fun inRange(view: AnchorView, pos: BlockPos): Boolean {
