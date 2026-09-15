@@ -277,8 +277,21 @@ CLAIM to be verified, not a result.
   - **`Requires = NoMovement` is NOT a substitute.** It tests
     `player.input.moveVector.isLikelyZero && !player.jumping`
     (`utils/inventory/InventoryValueGroups.kt:123`) - no sprint, no sneak - and defaults to an
-    empty set. `isQuiet` instead compares `player.input.keyPresses == Input.EMPTY` plus
-    `!isSprinting && !isShiftKeyDown`, which covers all three MultiActionsC predicates.
+    empty set. `isQuiet` instead reads `forward/backward/left/right/jump` plus `shift` off
+    `player.input.keyPresses`, plus `!isSprinting && !isShiftKeyDown`, which covers all three
+    MultiActionsC predicates.
+  - **`isQuiet` must NEVER read the input record's SPRINT field.** It did until 2026-09-15
+    (`keyPresses == Input.EMPTY`, and `Input` is a seven-field record whose last field is
+    `keySprint.isDown()`) and that was the freeze the tester reported the night of 2026-09-14: the
+    stop travels through `MovementInputEvent`, which carries direction, jump and sneak ONLY - the
+    sprint field is decided by a separate `SprintEvent` `SwapQuiet` does not handle - so for anyone
+    holding the sprint key, and permanently for anyone with vanilla's Toggle Sprint on
+    (`ToggleKeyMapping.isDown` stays true until pressed again), the quiet could never arrive. The
+    callers re-request every tick (`InventoryManager`'s scheduler is a tick handler), so the player
+    was pinned in place indefinitely for a swap that could never fire. Neither anticheat reads that
+    bit: Grim's `knownInput.moving()` is `forward || backward || left || right || jump` and the
+    sprint STATE it checks is the entity flag, which vanilla drops on its own once the impulse is
+    zero (`LocalPlayer.shouldStopRunSprinting`).
   - **Sprint is never released by a packet of ours.** Zeroing the input lets vanilla drop it; a
     hand-sent `STOP_SPRINTING` risks `badpackets/BadPacketsF.java:42-51`, which CANCELS a redundant
     stop and would leave Grim thinking we still sprint - the exact state that cancels our clicks.
@@ -292,6 +305,11 @@ CLAIM to be verified, not a result.
     arrives, and a player frozen mid-fight is worse than a totem that did not swap. The budget
     hands the input back and `reset()` ends the run so the next request starts fresh - a retry duty
     cycle, never a freeze and never a permanent refusal.
+  - **`RETRY_COOLDOWN_TICKS` (20) is what makes that duty cycle real** (added 2026-09-15 with the
+    `isQuiet` fix above). On its own the budget buys ONE tick: `reset()` runs in the same tick
+    handler the callers request from, so the very next tick starts another run. The cooldown refuses
+    a fresh run for 20 ticks after an abandoned one, which is the difference between ~95% and ~50%
+    of the ticks being the client's when something genuinely does pin sprint on.
   - Also fixed under this audit: `ModuleAutoTotem`'s MainHand burst and
     `ModuleMainHandTotem.holdHand` now refuse to fire while `InventoryManager.isInventoryOpenServerSide`.
     TotemGuard `InventoryA.java:111-116` flags `HELD_ITEM_CHANGE` with a container up as

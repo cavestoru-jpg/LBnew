@@ -28,10 +28,10 @@ import net.ccbluex.liquidbounce.features.module.MinecraftShortcuts
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoTotem
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug.debugParameter
 import net.ccbluex.liquidbounce.utils.client.inGame
+import net.ccbluex.liquidbounce.utils.entity.anyHorizontal
 import net.ccbluex.liquidbounce.utils.inventory.InventoryManager
 import net.ccbluex.liquidbounce.utils.kotlin.EventPriorityConvention.FINAL_DECISION
 import net.ccbluex.liquidbounce.utils.movement.DirectionalInput
-import net.minecraft.world.entity.player.Input
 
 /**
  * Makes the totem features' container clicks survive the two anticheats that cancel or flag them.
@@ -113,6 +113,17 @@ object SwapQuiet : EventListener, ValueGroup("SwapQuiet"), MinecraftShortcuts {
      */
     private const val MAX_STOP_TICKS = 20
 
+    /**
+     * Ticks a fresh run is refused for after one was abandoned on [MAX_STOP_TICKS].
+     *
+     * Without it that budget is not a duty cycle, it is a single free tick. `InventoryManager`'s
+     * scheduler is a TICK HANDLER, so the callers re-request on every tick they still want a swap:
+     * the tick [reset] ends an abandoned run, the next request starts another one and the player is
+     * pinned again immediately. This cooldown is what actually hands the movement back - about half
+     * the time stopped, half the time the player's, for as long as the quiet keeps not arriving.
+     */
+    private const val RETRY_COOLDOWN_TICKS = 20
+
     /** Master switch. Off means the totem features click exactly as they did before. */
     private val enabled by boolean("Enabled", true)
 
@@ -159,17 +170,19 @@ object SwapQuiet : EventListener, ValueGroup("SwapQuiet"), MinecraftShortcuts {
     /** First tick of the current continuous run, for the [MAX_STOP_TICKS] budget. */
     private var runStartedTick = NOT_ARMED
 
+    /** Tick a new run may be started again after one was abandoned, or [NOT_ARMED]. */
+    private var cooldownUntilTick = NOT_ARMED
+
     override val running: Boolean
         get() = super.running && inGame
 
     /**
      * Whether a container click sent RIGHT NOW would survive both anticheats.
      *
-     * `Input.EMPTY` is the strictest and simplest mirror of Grim's `knownInput.moving()`: it is
-     * every movement key plus jump, and also sneak and sprint, so one comparison covers all three
-     * of `MultiActionsC`'s conditions on the input side. The two state reads after it are the ones
-     * the input record cannot answer, because Grim takes them from the entity-action packets rather
-     * than from the input: `isSprinting` and `isShiftKeyDown`.
+     * Every movement key plus jump, which is Grim's `knownInput.moving()` exactly, plus sneak for
+     * its `isVerboseSneaking`. The two state reads after them are the ones the input record cannot
+     * answer, because Grim takes them from the entity-action packets rather than from the input:
+     * `isSprinting` and `isShiftKeyDown`.
      *
      * When [enabled] is off this is always true, which restores the previous behaviour exactly.
      */
@@ -181,7 +194,29 @@ object SwapQuiet : EventListener, ValueGroup("SwapQuiet"), MinecraftShortcuts {
 
             val player = mc.player ?: return false
 
-            return player.input.keyPresses == Input.EMPTY &&
+            val keys = player.input.keyPresses
+
+            // THE SPRINT KEY IS DELIBERATELY NOT READ HERE, and reading it was the freeze reported on
+            // 2026-09-14 (the client stopping the player hard, at times nothing needed a swap).
+            // This used to be `keyPresses == Input.EMPTY`, and `Input` is a SEVEN-field record whose
+            // last field is `keySprint.isDown()` (`client/player/KeyboardInput.tick`,
+            // `world/entity/player/Input.java:6`) - a field NOTHING here can clear. The stop runs
+            // through `MovementInputEvent`, which carries direction, jump and sneak only, while that
+            // field is decided by the separate `SprintEvent` this object does not handle. So for
+            // anyone holding the sprint key - or with vanilla's Toggle Sprint on, where
+            // `ToggleKeyMapping.isDown` stays true until it is pressed again - the comparison could
+            // never be true. The callers then re-requested the stop every tick forever (see
+            // [RETRY_COOLDOWN_TICKS]) and the player was pinned in place for a swap that could
+            // never fire.
+            //
+            // Neither anticheat reads that bit. Grim's `knownInput.moving()`
+            // (`utils/data/KnownInput.java:10-12`) is `forward || backward || left || right ||
+            // jump`; the sprint STATE it does read is the entity flag, which is `player.isSprinting`
+            // below - and vanilla drops that by itself once the impulse is zero
+            // (`LocalPlayer.shouldStopRunSprinting`, `:919`), which is exactly what the stop causes.
+            // A held sprint key with no movement is also what every vanilla player standing still
+            // with Toggle Sprint on sends, so it cannot be what either check keys off.
+            return !keys.anyHorizontal && !keys.jump && !keys.shift &&
                 !player.isSprinting &&
                 !player.isShiftKeyDown
         }
@@ -249,6 +284,17 @@ object SwapQuiet : EventListener, ValueGroup("SwapQuiet"), MinecraftShortcuts {
     fun requestStop() {
         val tick = mc.player?.tickCount ?: return
 
+        // A run abandoned on the budget owes the player their movement back before we take it
+        // again. The range test also clears a cooldown left behind by a `tickCount` that restarted
+        // under us (a respawn, a dimension change), which would otherwise sit there unreachable.
+        if (cooldownUntilTick != NOT_ARMED) {
+            if (cooldownUntilTick - tick in 1..RETRY_COOLDOWN_TICKS) {
+                return
+            }
+
+            cooldownUntilTick = NOT_ARMED
+        }
+
         // A run that has gone quiet for longer than the hold is over; the next request starts a
         // fresh one, which is also what re-arms the budget after it was abandoned.
         if (stopHeldTicks?.let { it <= stop.holdTicks } != true) {
@@ -270,6 +316,7 @@ object SwapQuiet : EventListener, ValueGroup("SwapQuiet"), MinecraftShortcuts {
         debugParameter("Swap Quiet") { isQuiet }
         debugParameter("Swap Stopping") { isStopping }
         debugParameter("Swap Stop Run") { runTicks ?: -1 }
+        debugParameter("Swap Stop Cooldown") { cooldownUntilTick != NOT_ARMED }
         debugParameter("Totem Jitter") { SwapJitter.rolledTicks }
 
         if (TotemStaging.isStaging || ModuleAutoTotem.isSwapping) {
@@ -277,8 +324,10 @@ object SwapQuiet : EventListener, ValueGroup("SwapQuiet"), MinecraftShortcuts {
         }
 
         // End an abandoned run so the next request can start a clean one; leaving it standing would
-        // make the budget a one-shot for the rest of the session.
+        // make the budget a one-shot for the rest of the session. The cooldown is what makes the
+        // hand-back real against callers that ask again on the very next tick.
         if ((runTicks ?: 0) > MAX_STOP_TICKS) {
+            mc.player?.let { cooldownUntilTick = it.tickCount + RETRY_COOLDOWN_TICKS }
             reset()
         }
     }
