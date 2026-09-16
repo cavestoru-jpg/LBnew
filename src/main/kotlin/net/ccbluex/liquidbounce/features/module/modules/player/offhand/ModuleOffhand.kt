@@ -32,7 +32,9 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKi
 import net.ccbluex.liquidbounce.features.module.modules.player.ModuleEagle
 import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.ModuleScaffold
 import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.ScaffoldBlockItemSelection
+import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug
 import net.ccbluex.liquidbounce.utils.client.Chronometer
+import net.ccbluex.liquidbounce.utils.client.logger
 import net.ccbluex.liquidbounce.utils.client.isNewerThanOrEquals1_16
 import net.ccbluex.liquidbounce.utils.network.sendHeldItemChange
 import net.ccbluex.liquidbounce.features.module.modules.combat.totem.SwapJitter
@@ -60,6 +62,9 @@ import java.util.function.Predicate
  * Manages your offhand.
  */
 object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases = listOf("AutoTotem")) {
+
+    /** One refusal line per this many ms, so a per-tick refusal does not flood the log. */
+    private const val REFUSAL_LOG_MS = 1000L
 
     private val inventoryConstraints = tree(PlayerInventoryConstraints())
 
@@ -226,6 +231,7 @@ object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases 
         // again, and the next tick asked for it all over again: a stutter of one stop per hold
         // instead of one stop right before the click, and none of those stops bought a swap.
         if (activeMode == Mode.TOTEM && !jitter.allows()) {
+            logRefusal("jitter: roll=${jitter.rolledTicks} left=${jitter.remainingTicks}")
             return@handler
         }
 
@@ -246,6 +252,7 @@ object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases 
         // crystal is exactly as broken as a ghosted totem.
         if (!quiet.isQuiet) {
             quiet.requestStop()
+            logRefusal("quiet: blocked by ${quiet.quietBlocker}; ${quiet.stopDiagnostic}")
             return@handler
         }
 
@@ -264,6 +271,25 @@ object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases 
         }
 
         chronometer.reset()
+    }
+
+    /** Pacing for [logRefusal] so a refusal that repeats every tick is one line a second. */
+    private val refusalLog = Chronometer()
+
+    /**
+     * Names the gate that refused a swap, in `latest.log`, once a second, while `Debug` is on.
+     *
+     * Added 2026-09-16 because a report of "the jitter is done and it still does not swap" could
+     * not be checked: every gate in this path reports through `debugParameter`, which draws to the
+     * Debug overlay and never reaches the log. Gated on `Debug` so it costs nothing in normal play.
+     */
+    private fun logRefusal(reason: String) {
+        if (!ModuleDebug.running || !refusalLog.hasAtLeastElapsed(REFUSAL_LOG_MS)) {
+            return
+        }
+
+        refusalLog.reset()
+        logger.info("[Offhand] $activeMode swap refused - $reason")
     }
 
     private fun performSwitch(from: ItemSlot, smart: Boolean): List<InventoryAction.Click> {

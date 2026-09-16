@@ -200,6 +200,19 @@ class SwapJitter(owner: EventListener) :
     }
 
     /**
+     * Ticks still to wait on the current hold, or -1 when no hold is armed. Diagnostic only.
+     */
+    val remainingTicks: Int
+        get() {
+            if (armedTick == NOT_ARMED) {
+                return -1
+            }
+
+            val tick = mc.player?.tickCount ?: return -1
+            return (rolledTicks - (tick - armedTick)).coerceAtLeast(0)
+        }
+
+    /**
      * Ends the current hold so the next swap draws a fresh one.
      *
      * Call this where the swap is actually emitted, NOT where it is merely wanted - a hold that is

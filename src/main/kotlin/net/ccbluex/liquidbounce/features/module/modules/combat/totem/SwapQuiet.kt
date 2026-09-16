@@ -231,6 +231,46 @@ class SwapQuiet(
         }
 
     /**
+     * WHICH condition is holding [isQuiet] down, or null when nothing is.
+     *
+     * Diagnostic only. Exists because none of this reaches `latest.log` otherwise - `debugParameter`
+     * feeds the Debug overlay, not the log - so a report of "it just does not swap" had nothing to
+     * read. The order matches [isQuiet] so the name is the one that would fail first.
+     */
+    val quietBlocker: String?
+        get() {
+            if (!enabled) {
+                return null
+            }
+
+            val player = mc.player ?: return "no player"
+            val keys = player.input.keyPresses
+
+            return when {
+                keys.anyHorizontal -> "move key"
+                keys.jump -> "jump key"
+                keys.shift -> "sneak key"
+                player.isSprinting -> "sprinting"
+                player.isShiftKeyDown -> "sneaking"
+                else -> null
+            }
+        }
+
+    /**
+     * The stop machine's state in one line, for the refusal log.
+     *
+     * `run` is how long the current continuous stop has lasted against [MAX_STOP_TICKS], and
+     * `cooldown` is the ticks left of a [RETRY_COOLDOWN_TICKS] hand-back. A cooldown counting down
+     * while a swap is wanted is the signature of a run that was abandoned without reaching quiet.
+     */
+    val stopDiagnostic: String
+        get() {
+            val tick = mc.player?.tickCount ?: 0
+            val cooldownLeft = if (cooldownUntilTick == NOT_ARMED) -1 else cooldownUntilTick - tick
+            return "stopping=$isStopping run=${runTicks ?: -1}/$MAX_STOP_TICKS cooldown=$cooldownLeft"
+        }
+
+    /**
      * Whether a hand swap - a `SetCarriedItem` or a `SWAP_ITEM_WITH_OFFHAND` - may be sent now.
      *
      * Separate from [isQuiet] because it answers a different anticheat rule and is separately
