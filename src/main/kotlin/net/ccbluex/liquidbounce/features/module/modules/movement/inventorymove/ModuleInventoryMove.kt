@@ -38,6 +38,7 @@ import net.ccbluex.liquidbounce.utils.inventory.InventoryManager
 import net.ccbluex.liquidbounce.utils.inventory.isInInventoryScreen
 import net.ccbluex.liquidbounce.utils.kotlin.EventPriorityConvention.FINAL_DECISION
 import net.ccbluex.liquidbounce.utils.kotlin.EventPriorityConvention.FIRST_PRIORITY
+import net.ccbluex.liquidbounce.utils.entity.anyHorizontal
 import net.ccbluex.liquidbounce.utils.movement.DirectionalInput
 import net.ccbluex.liquidbounce.utils.network.isC2SContainerPacket
 import net.minecraft.client.KeyMapping
@@ -48,7 +49,6 @@ import net.minecraft.client.gui.screens.inventory.CreativeModeInventoryScreen
 import net.minecraft.client.gui.screens.inventory.InventoryScreen
 import net.minecraft.client.input.KeyEvent
 import net.minecraft.network.protocol.Packet
-import net.minecraft.world.entity.player.Input
 import net.minecraft.world.item.CreativeModeTabs
 import org.lwjgl.glfw.GLFW
 
@@ -139,6 +139,30 @@ object ModuleInventoryMove : ClientModule("InventoryMove", ModuleCategories.MOVE
 
     private val delayedContainerPackets = mutableListOf<Packet<*>>()
 
+    /**
+     * Whether a container packet has to wait for [Behaviour.STOP_ON_ACTION]'s stop.
+     *
+     * NOT `player.input.keyPresses != Input.EMPTY`, which is what this used to be. `Input` is a
+     * SEVEN-field record and its last field is `keySprint.isDown()`
+     * (`client/player/KeyboardInput.tick`) - a bit that is set for anyone holding the sprint key and
+     * set PERMANENTLY for anyone using vanilla's Toggle Sprint, where `ToggleKeyMapping.isDown`
+     * stays true until the key is pressed again. Against that comparison the module was "moving"
+     * while standing perfectly still, so EVERY container packet of EVERY feature was held back a
+     * frame and cost the player a tick of movement - and a click another feature had deliberately
+     * timed into a no-movement window (`totem/SwapQuiet`) was flushed back OUT of that window,
+     * where Grim's `MultiActionsC` cancels it and the swap ghosts. That is the "it stops me but
+     * never takes the totem" report of 2026-09-16.
+     *
+     * The keys read here are [movementKeys] - which is where this module defines movement, and it
+     * has never included sprint - plus the sprint STATE, i.e. the entity flag the anticheats read
+     * and the same notion [InventoryMoveSystemBypass] already uses.
+     */
+    private val movesForContainerAction: Boolean
+        get() {
+            val keys = (mc.player ?: return false).input.keyPresses
+            return keys.anyHorizontal || keys.jump || keys.shift || player.isSprinting
+        }
+
     override fun onDisabled() {
         delayedContainerPackets.clear()
         InventoryMoveGuiBypass.cleanup()
@@ -172,7 +196,7 @@ object ModuleInventoryMove : ClientModule("InventoryMove", ModuleCategories.MOVE
 
         val packet = event.packet
 
-        if (packet.isC2SContainerPacket() && player.input.keyPresses != Input.EMPTY) {
+        if (packet.isC2SContainerPacket() && movesForContainerAction) {
             event.cancelEvent()
             // Here only be called from render thread because [packet] is c2s
             delayedContainerPackets += packet

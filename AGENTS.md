@@ -323,6 +323,24 @@ CLAIM to be verified, not a result.
     handler the callers request from, so the very next tick starts another run. The cooldown refuses
     a fresh run for 20 ticks after an abandoned one, which is the difference between ~95% and ~50%
     of the ticks being the client's when something genuinely does pin sprint on.
+  - **`ModuleInventoryMove`'s `Behaviour.STOP_ON_ACTION` is the OTHER half of the same bug, and it
+    is the one that ate the swap** (2026-09-16, the user's own log: Offhand set to always hold a
+    totem, `InventoryMove = StopOnAction`, `Sprint` on - "he does not take it but stops me").
+    `ModuleInventoryMove.kt` cancelled every `isC2SContainerPacket()` while
+    `player.input.keyPresses != Input.EMPTY`, queued it in `delayedContainerPackets` and flushed it
+    from its own `MovementInputEvent` handler - which ALSO zeroes the input for that tick. With the
+    sprint bit in that comparison the module was "moving" while the player stood still, so EVERY
+    container packet was held a frame and cost a tick of movement, and the totem click `SwapQuiet`
+    had just bought a quiet window for was flushed a frame LATER, back outside it, where
+    `MultiActionsC` cancels it - the ghost. The test is now movement keys + jump + sneak +
+    `player.isSprinting` (the entity flag), which is what `movementKeys` and
+    `InventoryMoveSystemBypass.isMovingByInput` already meant by moving.
+  - **`SwapJitter.allows()` is waited out BEFORE `isQuiet` is asked for, never after.** With the
+    quiet first, the caller stopped the player, went quiet, then sat out the random hold with
+    nothing requesting anything: the stop expired mid-hold, sprint came back, and the next tick
+    started the whole thing again - one stop per hold, none of which bought a swap. Order is
+    `allows()` -> `isQuiet`/`requestStop()` -> click in `ModuleOffhand` and both routes of
+    `ModuleAutoTotem`.
   - Also fixed under this audit: `ModuleAutoTotem`'s MainHand burst and
     `ModuleMainHandTotem.holdHand` now refuse to fire while `InventoryManager.isInventoryOpenServerSide`.
     TotemGuard `InventoryA.java:111-116` flags `HELD_ITEM_CHANGE` with a container up as

@@ -769,6 +769,15 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
             return
         }
 
+        // Jittered hold, drawn once per swap. This is the span `AutoTotemB` measures, so it is
+        // where the spread has to go - see `SwapJitter` on why randomising the pacing instead
+        // would move a number nobody looks at. It is waited out BEFORE the stop is asked for:
+        // holding the quiet across the whole hold would freeze the player for it, and asking only
+        // in front of the hold makes the stop flap on and off for as many ticks as it lasts.
+        if (!SwapJitter.allows()) {
+            return
+        }
+
         // Grim's `MultiActionsC` (`checks/impl/multiactions/MultiActionsC.java:37-51`, NOT
         // experimental, enabled by the shipped punishments file) cancels ANY `CLICK_WINDOW` sent
         // while we sprint, move or sneak. That cancel is the ghost: `CompensatedInventory` applies
@@ -778,13 +787,6 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
         // fight - you sprint in a fight.
         if (!SwapQuiet.isQuiet) {
             SwapQuiet.requestStop()
-            return
-        }
-
-        // Jittered hold, drawn once per swap. This is the span `AutoTotemB` measures, so it is
-        // where the spread has to go - see `SwapJitter` on why randomising the pacing instead
-        // would move a number nobody looks at.
-        if (!SwapJitter.allows()) {
             return
         }
 
@@ -829,6 +831,12 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
             return
         }
 
+        // Jittered hold first, for the same reason as the offhand route above: the stop belongs to
+        // the ticks right before the swap, not to the random hold in front of it.
+        if (!SwapJitter.allows()) {
+            return
+        }
+
         // Not a `CLICK_WINDOW`, so `MultiActionsC` does not reach it - but the stop is still
         // required here. Vanilla releases sprint by sending `STOP_SPRINTING`, and Grim's
         // `PacketOrderF` (`checks/impl/packetorder/PacketOrderF.java:72-84`) cancels a
@@ -845,13 +853,6 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
         // `SwapQuiet.allowsHandSwapNow`, which owns the rule so it can be switched off there with
         // the other protections.
         if (!SwapQuiet.allowsHandSwapNow) {
-            return
-        }
-
-        // Jittered hold, drawn once per swap. This is the span `AutoTotemB` measures, so it is
-        // where the spread has to go - see `SwapJitter` on why randomising the pacing instead
-        // would move a number nobody looks at.
-        if (!SwapJitter.allows()) {
             return
         }
 

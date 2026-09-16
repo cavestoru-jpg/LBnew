@@ -204,6 +204,18 @@ object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases 
             last = slot.itemStack.item to slot
         }
 
+        // Only the totem is jittered: the other modes are not what `AutoTotemB` samples, and holding
+        // a gapple or a crystal back for up to eight ticks would be a cost with nothing bought.
+        //
+        // THE HOLD IS WAITED OUT BEFORE THE QUIET IS ASKED FOR, and that order is load-bearing. The
+        // other way round the module asked for the stop, went quiet, and then sat out the jitter
+        // with nothing asking for anything - so the stop expired mid-hold, the player sprinted
+        // again, and the next tick asked for it all over again: a stutter of one stop per hold
+        // instead of one stop right before the click, and none of those stops bought a swap.
+        if (activeMode == Mode.TOTEM && !SwapJitter.allows()) {
+            return@handler
+        }
+
         // Every path out of `performSwitch` is one of the two shapes the 2026-09-14 totem audit
         // covered, and none of them was gated:
         //   SWITCH / AUTOMATIC -> one `CLICK_WINDOW`, PICKUP -> three of them. Grim's
@@ -221,12 +233,6 @@ object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases 
         // crystal is exactly as broken as a ghosted totem.
         if (!SwapQuiet.isQuiet) {
             SwapQuiet.requestStop()
-            return@handler
-        }
-
-        // Only jitter the totem: the other modes are not what `AutoTotemB` samples, and holding a
-        // gapple or a crystal back for up to eight ticks would be a cost with nothing bought.
-        if (activeMode == Mode.TOTEM && !SwapJitter.allows()) {
             return@handler
         }
 
