@@ -32,11 +32,10 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKi
 import net.ccbluex.liquidbounce.features.module.modules.player.ModuleEagle
 import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.ModuleScaffold
 import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.ScaffoldBlockItemSelection
-import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug
 import net.ccbluex.liquidbounce.utils.client.Chronometer
-import net.ccbluex.liquidbounce.utils.client.logger
 import net.ccbluex.liquidbounce.utils.client.isNewerThanOrEquals1_16
 import net.ccbluex.liquidbounce.utils.network.sendHeldItemChange
+import net.ccbluex.liquidbounce.features.module.modules.combat.totem.SwapDebug
 import net.ccbluex.liquidbounce.features.module.modules.combat.totem.SwapJitter
 import net.ccbluex.liquidbounce.features.module.modules.combat.totem.SwapQuiet
 import net.ccbluex.liquidbounce.utils.network.sendSwapItemWithOffhand
@@ -63,9 +62,6 @@ import java.util.function.Predicate
  */
 object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases = listOf("AutoTotem")) {
 
-    /** One refusal line per this many ms, so a per-tick refusal does not flood the log. */
-    private const val REFUSAL_LOG_MS = 1000L
-
     private val inventoryConstraints = tree(PlayerInventoryConstraints())
 
     /** The pop-to-replenish spread for this module's totem swaps. */
@@ -80,6 +76,9 @@ object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases 
      * `CLOSE_WINDOW` that follows it.
      */
     private val quiet = tree(SwapQuiet(this) { false })
+
+    /** This module's own text-only debug channel; the render `Debug` module is not involved. */
+    private val swapDebug = tree(SwapDebug(this))
     private val switchMode by enumChoice(
         "SwitchMode",
         default = if (!usesViaFabricPlus) SwitchMode.SWITCH else SwitchMode.AUTOMATIC
@@ -273,24 +272,11 @@ object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases 
         chronometer.reset()
     }
 
-    /** Pacing for [logRefusal] so a refusal that repeats every tick is one line a second. */
-    private val refusalLog = Chronometer()
-
     /**
-     * Names the gate that refused a swap, in `latest.log`, once a second, while `Debug` is on.
-     *
-     * Added 2026-09-16 because a report of "the jitter is done and it still does not swap" could
-     * not be checked: every gate in this path reports through `debugParameter`, which draws to the
-     * Debug overlay and never reaches the log. Gated on `Debug` so it costs nothing in normal play.
+     * Names the gate that refused a swap. Text only, off by default - see [SwapDebug] for why the
+     * `Debug` MODULE was the wrong switch for this.
      */
-    private fun logRefusal(reason: String) {
-        if (!ModuleDebug.running || !refusalLog.hasAtLeastElapsed(REFUSAL_LOG_MS)) {
-            return
-        }
-
-        refusalLog.reset()
-        logger.info("[Offhand] $activeMode swap refused - $reason")
-    }
+    private fun logRefusal(reason: String) = swapDebug.log("$activeMode swap refused - $reason")
 
     private fun performSwitch(from: ItemSlot, smart: Boolean): List<InventoryAction.Click> {
         // Both halves of the SMART burst are separate TotemGuard violations with a container up;
