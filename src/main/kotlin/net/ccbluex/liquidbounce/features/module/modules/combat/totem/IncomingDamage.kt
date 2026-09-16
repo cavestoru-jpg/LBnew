@@ -94,17 +94,35 @@ class IncomingDamage(
      */
     private val subtractCalculatedDamage by boolean("SubtractCalculatedDamage", true)
 
-    /** Which question the prediction answers. See [Trigger]. */
-    private val trigger by enumChoice("Trigger", Trigger.THRESHOLD)
-
     /**
      * [Trigger.ONLY_LETHAL]: count a sword hit from the nearest opponent.
      *
-     * Read ONLY in that trigger. The ClickGUI has no way to hide a group based on an enum value -
-     * there is no visibility mechanism in this config system, only the static `notAnOption()` - so
-     * this stays visible in `Threshold` mode where it does nothing.
+     * Read ONLY in that trigger, and hidden outside it. Declared BEFORE [trigger] because the
+     * hook there touches this field. A whole nested group can be hidden this way because
+     * `ValueGroup` IS a `Value` (`config/types/group/ValueGroup.kt:94`), so the GUI's
+     * `notAnOption` skip applies to it exactly like it does to a single setting.
      */
     private val melee = tree(MeleeGroup(this))
+
+    /**
+     * Which question the prediction answers. See [Trigger].
+     *
+     * The hook moves [melee] in and out of the GUI, and fires on a config load as well as a click -
+     * `Value.deserializeFrom` ends in `set` (`config/types/Value.kt:307`), which runs the
+     * changed-listeners (`:244`).
+     */
+    private val trigger by enumChoice("Trigger", Trigger.THRESHOLD)
+        .onChanged { syncMeleeVisibility(it) }
+
+    init {
+        // A change hook cannot cover the INITIAL state; the default needs this.
+        syncMeleeVisibility(trigger)
+    }
+
+    /** Shows [melee] only under [Trigger.ONLY_LETHAL]. See `SwapJitter.syncCustomVisibility`. */
+    private fun syncMeleeVisibility(current: Trigger) {
+        melee.notAnOption(current != Trigger.ONLY_LETHAL)
+    }
 
     /** Crystals, primed TNT, TNT minecarts and creepers, via [getExplosionDamageFromEntity]. */
     private val explosionEntities by boolean("ExplosionEntities", true)

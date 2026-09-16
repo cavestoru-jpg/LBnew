@@ -84,17 +84,51 @@ class SwapJitter(owner: EventListener) :
 
     private val NOT_ARMED = Int.MIN_VALUE
 
-    /** How wide the hold is drawn. See the class KDoc for what each one costs. */
-    private val mode by enumChoice("Mode", Mode.NORMAL)
-
     /**
      * The spread used by [Mode.CUSTOM], as the NUMBER OF DISTINCT tick values - not a duration.
      *
      * The hold is uniform over `0 until this`, so it contributes `50 * sqrt((n^2 - 1) / 12)` ms of
      * standard deviation. Below 2 there is no spread at all and the interval comes out constant,
      * which is the case `AutoTotemB` punishes hardest - so 0 and 1 mean "no jitter", not "a little".
+     *
+     * Hidden unless [mode] is [Mode.CUSTOM] - see [syncCustomVisibility]. Declared BEFORE [mode]
+     * on purpose: the change hook below touches this field, and a hook firing against a field the
+     * constructor has not reached yet would read null.
      */
-    private val customTicks by int("CustomTicks", 5, 0..20, "ticks")
+    private val customTicksValue = int("CustomTicks", 5, 0..20, "ticks")
+
+    private val customTicks by customTicksValue
+
+    /**
+     * How wide the hold is drawn. See the class KDoc for what each one costs.
+     *
+     * The hook is what drives [Mode.CUSTOM]'s setting in and out of the GUI. It fires on a config
+     * LOAD too, not just on a click: `Value.deserializeFrom` finishes by calling `set`
+     * (`config/types/Value.kt:307`), and `set` runs the changed-listeners (`:244`).
+     */
+    private val mode by enumChoice("Mode", Mode.NORMAL)
+        .onChanged { syncCustomVisibility(it) }
+
+    init {
+        // A change hook cannot cover the INITIAL state - nothing changed yet - so the default (and
+        // a saved value that happens to equal it) needs this.
+        syncCustomVisibility(mode)
+    }
+
+    /**
+     * Shows [customTicksValue] only under [Mode.CUSTOM].
+     *
+     * `notAnOption` is a plain `var` on `Value` (`config/types/Value.kt:110`) and both ClickGUIs
+     * skip a value that has it set (`HellhitClickGuiScreen.kt:1358`, and it is excluded from
+     * `hasVisibleSettings` at `:1369`), so flipping it at runtime IS conditional visibility - this
+     * config system has no dedicated mechanism for it. Safe for persistence: the config writer is
+     * built with `includeNotAnOption = true` (`ValueGroupSerializer.kt:44-46`), so a hidden value
+     * keeps its saved number and gets it back when the mode returns. Only the interop/web
+     * serializer drops them, which is what "hidden" should mean there.
+     */
+    private fun syncCustomVisibility(current: Mode) {
+        customTicksValue.notAnOption(current != Mode.CUSTOM)
+    }
 
     /** Tick the current hold was armed on, or [NOT_ARMED] when no swap is pending. */
     private var armedTick = NOT_ARMED

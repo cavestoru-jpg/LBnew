@@ -1034,6 +1034,71 @@ one object):
 - Such splits must be PURE moves (plus visibility/import adjustments) —
   no logic edits, no renames; verify with `compileKotlin`.
 
+## Settings style (hard rule, the user has asked twice)
+
+A setting that does not apply right now must not be on screen. Two mechanisms, and they are not
+interchangeable:
+
+**1. A sub-feature with its own settings -> a nested `ToggleableValueGroup`.** Both ClickGUIs already
+collapse the children of a disabled group - Hellhit at `HellhitClickGuiScreen.kt:1404-1406`, Leet at
+`LeetClickGuiScreen.kt:1680-1700`; each grows its reveal only while `value.enabled`, and
+`hasVisibleSettings` skips a group whose only child is `Enabled`. So the GUI needs NO work: declaring
+the sub-toggle as a flat `boolean` next to its options is what leaves the GUI nothing to collapse.
+That was the actual fault both times this came back.
+
+In a CLASS (an `IncomingDamage`-style group owned per module) the sub-group must be a nested CLASS
+taking the owner as a constructor argument, not a nested `object` - an object cannot reference the
+enclosing instance. `object` only works inside an `object` (which is why `player/offhand/Totem.kt`
+can nest them).
+
+**2. A setting that only applies under one MODE of a sibling -> drive `notAnOption` from an
+`onChanged` hook.** There is no dedicated visibility mechanism in this config system; this is it.
+
+- `Value.notAnOption` is read-public / `private set` (`config/types/Value.kt:110`). The no-arg
+  `notAnOption()` is ONE-WAY. Use `notAnOption(state: Boolean)` (added 2026-09-16 for exactly this)
+  so the value can come back.
+- Both GUIs skip a flagged value (`HellhitClickGuiScreen.kt:1358`, `LeetClickGuiScreen.kt:1651`).
+- A whole nested group can be hidden the same way: `ValueGroup` IS a `Value`
+  (`config/types/group/ValueGroup.kt:94`).
+- **Persistence is safe.** The file writer is built with `includeNotAnOption = true`
+  (`gson/serializer/ValueGroupSerializer.kt:44-46`), so a hidden setting keeps its saved number and
+  gets it back. Only the interop/web serializer drops them.
+- The hook fires on a config LOAD as well as a click: `Value.deserializeFrom` ends in `set`
+  (`Value.kt:307`) and `set` runs the changed-listeners (`:244`).
+- **An `init` block is still required**, and forgetting it is the bug to expect: a change hook cannot
+  cover the INITIAL state, so the default - and a saved value that happens to equal it - would come
+  up with stale visibility until the dropdown is touched.
+- **Declare the hidden value BEFORE the mode that hides it.** The hook touches that field, and a
+  hook firing against a field the constructor has not reached yet reads null.
+
+Shape:
+```kotlin
+private val customTicksValue = int("CustomTicks", 5, 0..20, "ticks")   // declared first
+private val customTicks by customTicksValue
+
+private val mode by enumChoice("Mode", Mode.NORMAL)
+    .onChanged { syncCustomVisibility(it) }
+
+init { syncCustomVisibility(mode) }                                     // covers the default
+
+private fun syncCustomVisibility(current: Mode) =
+    customTicksValue.notAnOption(current != Mode.CUSTOM)
+```
+Live examples: `combat/totem/SwapJitter` (`CustomTicks` under `Mode = Custom`) and
+`combat/totem/IncomingDamage` (the whole `MeleeSword` group under `Trigger = OnlyLethal`).
+
+**3. Prefer a toggle over an `Off` enum entry.** A `ToggleableValueGroup` already has `Enabled`, and
+its children collapse with it; an extra `Off` in the mode enum duplicates that and leaves a dead
+dropdown entry. `SwapJitter.Mode` lost its `OFF` for this reason.
+
+**4. Cross-cutting groups belong to the MODULE, not to `GlobalManager`.** Mounting shared settings
+globally puts them in the Hellhit `Settings` panel (gear icon, `HellhitClickGuiScreen.kt:993`), far
+from the module they affect and unreachable in the Leet GUI, which renders no `GlobalManager` at all
+(zero references). It also means one module's setting silently drives another's behaviour. Make the
+group a class and give each module its own instance - `SwapQuiet`, `SwapJitter` and `TotemStaging`
+were moved out of `GlobalManager` on 2026-09-16 for this. `HandSwapGate` stays global because it is
+genuinely client-wide.
+
 ## Adding a new module
 
 - Location: `features/module/modules/<category>/`; register in

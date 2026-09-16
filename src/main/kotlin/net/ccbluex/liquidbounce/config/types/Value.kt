@@ -281,6 +281,24 @@ open class Value<T : Any>(
         notAnOption = true
     }
 
+    /**
+     * Sets [notAnOption] EITHER way, so a value can be moved in and out of the GUI at runtime.
+     *
+     * The no-arg overload above is one-way and is for values that are never options. Conditional
+     * visibility - a setting that only applies under one mode of a sibling - needs it to come back,
+     * which is what this is for. Both ClickGUIs skip a value that has the flag set
+     * (`HellhitClickGuiScreen.kt:1358`, `LeetClickGuiScreen.kt:1651`), so driving it from an
+     * `onChanged` hook is how this config system expresses "show only when".
+     *
+     * Safe for persistence: the file writer is built with `includeNotAnOption = true`
+     * (`gson/serializer/ValueGroupSerializer.kt:44-46`), so a hidden value keeps its saved number
+     * and gets it back when it becomes relevant again. Only the interop/web serializer drops them,
+     * which is what hidden should mean there.
+     */
+    fun notAnOption(state: Boolean) = apply {
+        notAnOption = state
+    }
+
     fun independentDescription() = apply {
         independentDescription = true
     }
