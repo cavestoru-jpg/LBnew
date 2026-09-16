@@ -212,7 +212,7 @@ object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases 
         // with nothing asking for anything - so the stop expired mid-hold, the player sprinted
         // again, and the next tick asked for it all over again: a stutter of one stop per hold
         // instead of one stop right before the click, and none of those stops bought a swap.
-        if (activeMode == Mode.TOTEM && !SwapJitter.allows()) {
+        if (activeMode == Mode.TOTEM && !SwapJitter.allows(Totem.customJitterTicks())) {
             return@handler
         }
 

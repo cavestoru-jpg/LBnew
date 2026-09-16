@@ -72,6 +72,10 @@ import kotlin.random.Random
  *
  * [Mode.LOW] is in the dead band on purpose: it is the choice for someone who would rather not
  * delay the totem and accepts that the buffer never cleans itself.
+ *
+ * A caller may pass its own spread to [allows] instead of using [mode] - see
+ * `player/offhand/Totem.CustomJitter`. The table above is the whole basis for picking a number, so
+ * anything under 5 is a deliberate choice to sit in the dead band, not a safe middle.
  */
 object SwapJitter : ValueGroup("SwapJitter"), MinecraftShortcuts {
 
@@ -82,6 +86,17 @@ object SwapJitter : ValueGroup("SwapJitter"), MinecraftShortcuts {
 
     /** Tick the current hold was armed on, or [NOT_ARMED] when no swap is pending. */
     private var armedTick = NOT_ARMED
+
+    /**
+     * Spread the current draw was made against, or -1.
+     *
+     * The state here is shared by every totem manager, which is fine while only one of them runs -
+     * they are documented as mutually exclusive. It stops being fine once a caller supplies its own
+     * spread: a draw made for 5 ticks must not be reused as if it had been made for 12. So a change
+     * of spread re-draws, which also means a caller can switch its setting mid-fight without
+     * inheriting a hold from the old range.
+     */
+    private var rolledForTicks = -1
 
     /**
      * Ticks the current swap has to wait, drawn once per swap.
@@ -114,17 +129,19 @@ object SwapJitter : ValueGroup("SwapJitter"), MinecraftShortcuts {
      * many times per tick - `ScheduleInventoryActionEvent` fires once per `InventoryManager` cycle -
      * because the draw is kept until [release].
      */
-    fun allows(): Boolean {
-        val ticks = mode.ticks
+    @JvmOverloads
+    fun allows(ticksOverride: Int? = null): Boolean {
+        val ticks = ticksOverride ?: mode.ticks
         if (ticks <= 0) {
             return true
         }
 
         val tick = mc.player?.tickCount ?: return false
 
-        if (armedTick == NOT_ARMED) {
+        if (armedTick == NOT_ARMED || rolledForTicks != ticks) {
             armedTick = tick
             rolledTicks = Random.nextInt(ticks)
+            rolledForTicks = ticks
         }
 
         return tick - armedTick >= rolledTicks
@@ -140,6 +157,7 @@ object SwapJitter : ValueGroup("SwapJitter"), MinecraftShortcuts {
     fun release() {
         armedTick = NOT_ARMED
         rolledTicks = 0
+        rolledForTicks = -1
     }
 
 }
