@@ -18,8 +18,9 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.combat.totem
 
-import net.ccbluex.liquidbounce.config.types.group.ValueGroup
+import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
 import net.ccbluex.liquidbounce.config.types.list.Tagged
+import net.ccbluex.liquidbounce.event.EventListener
 import net.ccbluex.liquidbounce.features.module.MinecraftShortcuts
 import kotlin.random.Random
 
@@ -73,16 +74,27 @@ import kotlin.random.Random
  * [Mode.LOW] is in the dead band on purpose: it is the choice for someone who would rather not
  * delay the totem and accepts that the buffer never cleans itself.
  *
- * A caller may pass its own spread to [allows] instead of using [mode] - see
- * `player/offhand/Totem.CustomJitter`. The table above is the whole basis for picking a number, so
- * anything under 5 is a deliberate choice to sit in the dead band, not a safe middle.
+ * One instance per module, owned by the module, so the spread and the draw are that module's
+ * alone - a swap by one manager can no longer inherit a hold drawn for another. The table above is
+ * the whole basis for picking a number, so anything under 5 is a deliberate choice to sit in the
+ * dead band, not a safe middle. [Mode.CUSTOM] takes it from [customTicks].
  */
-object SwapJitter : ValueGroup("SwapJitter"), MinecraftShortcuts {
+class SwapJitter(owner: EventListener) :
+    ToggleableValueGroup(owner, "SwapJitter", true), MinecraftShortcuts {
 
-    private const val NOT_ARMED = Int.MIN_VALUE
+    private val NOT_ARMED = Int.MIN_VALUE
 
     /** How wide the hold is drawn. See the class KDoc for what each one costs. */
     private val mode by enumChoice("Mode", Mode.NORMAL)
+
+    /**
+     * The spread used by [Mode.CUSTOM], as the NUMBER OF DISTINCT tick values - not a duration.
+     *
+     * The hold is uniform over `0 until this`, so it contributes `50 * sqrt((n^2 - 1) / 12)` ms of
+     * standard deviation. Below 2 there is no spread at all and the interval comes out constant,
+     * which is the case `AutoTotemB` punishes hardest - so 0 and 1 mean "no jitter", not "a little".
+     */
+    private val customTicks by int("CustomTicks", 5, 0..20, "ticks")
 
     /** Tick the current hold was armed on, or [NOT_ARMED] when no swap is pending. */
     private var armedTick = NOT_ARMED
@@ -101,17 +113,13 @@ object SwapJitter : ValueGroup("SwapJitter"), MinecraftShortcuts {
     /**
      * Ticks the current swap has to wait, drawn once per swap.
      *
-     * Public for the debug read-out only: a plain [ValueGroup] is not a `DebuggedOwner`, so
-     * `SwapQuiet` reports this from its own tick handler.
+     * Public for the debug read-out only; the owning module reports it.
      */
     var rolledTicks = 0
         private set
 
     @Suppress("unused")
     enum class Mode(override val tag: String, @JvmField val ticks: Int) : Tagged {
-        /** No hold. The interval is then whatever `StartDelay` happens to give, about 25 ms. */
-        OFF("Off", 0),
-
         /** 4 ticks, stdDev about 56 ms - under the reward line, so the buffer never cleans. */
         LOW("Low", 4),
 
@@ -120,7 +128,14 @@ object SwapJitter : ValueGroup("SwapJitter"), MinecraftShortcuts {
 
         /** 8 ticks, stdDev about 115 ms. Safe margin, but the totem can be 350 ms late. */
         HIGH("High", 8),
+
+        /** Whatever [customTicks] says. There is no `Off` - the group's own toggle is that. */
+        CUSTOM("Custom", -1),
     }
+
+    /** The spread in force, resolving [Mode.CUSTOM] against [customTicks]. */
+    private val spreadTicks: Int
+        get() = if (mode == Mode.CUSTOM) customTicks else mode.ticks
 
     /**
      * Whether the jittered hold for the current swap has elapsed.
@@ -129,9 +144,12 @@ object SwapJitter : ValueGroup("SwapJitter"), MinecraftShortcuts {
      * many times per tick - `ScheduleInventoryActionEvent` fires once per `InventoryManager` cycle -
      * because the draw is kept until [release].
      */
-    @JvmOverloads
-    fun allows(ticksOverride: Int? = null): Boolean {
-        val ticks = ticksOverride ?: mode.ticks
+    fun allows(): Boolean {
+        if (!enabled) {
+            return true
+        }
+
+        val ticks = spreadTicks
         if (ticks <= 0) {
             return true
         }

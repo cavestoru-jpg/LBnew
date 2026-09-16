@@ -79,9 +79,11 @@ import java.util.concurrent.ConcurrentLinkedQueue
  *   re-asserting [SilentHotbar] every tick with a short reset, so letting go of the module releases
  *   the slot on its own.
  *
- * OVERLAP: `ModuleAutoTotem` with `Route = MainHand` stages through the same [TotemStaging] and then
- * presses the vanilla offhand swap on the staged slot. The two share the anchor by design, but they
- * want the slot for different things — enable the one whose hand you want the totem in.
+ * OVERLAP: `ModuleAutoTotem` with `Route = MainHand` also stages a totem in the hotbar, and since
+ * 2026-09-16 each module owns its OWN [TotemStaging] rather than sharing one. That makes the
+ * settings independent, which is the point, but it does not make the two safe together: both
+ * resolvers prefer the first EMPTY hotbar slot, so with both enabled they pick the same slot and
+ * then undo each other's refills. Enable the one whose hand you want the totem in.
  */
 object ModuleMainHandTotem : ClientModule("MainHandTotem", ModuleCategories.COMBAT) {
 
@@ -112,6 +114,20 @@ object ModuleMainHandTotem : ClientModule("MainHandTotem", ModuleCategories.COMB
      * in hand before the hit lands has no reason to wait for the health bar to report it.
      */
     private val incomingDamage = tree(IncomingDamage(this, enabledByDefault = true))
+
+    /**
+     * Hotbar staging, OURS alone: the anchor, the displaced item and the slot policy belong to this
+     * module and are not shared with `ModuleAutoTotem` any more.
+     */
+    private val staging = tree(TotemStaging(this))
+
+    /**
+     * The anticheat gate for this module's staging clicks.
+     *
+     * The staging window IS this module's swap window - the hold itself is a `SetCarriedItem`, not
+     * a container click - so that is what keeps the movement stop alive.
+     */
+    private val quiet = tree(SwapQuiet(this) { staging.isStaging })
 
     /** Health at or below which the totem goes into the main hand. */
     private val health by float("Health", 8f, 1f..20f, "HP")
@@ -154,13 +170,13 @@ object ModuleMainHandTotem : ClientModule("MainHandTotem", ModuleCategories.COMB
      * alongside `ModuleAutoTotem.isSwapping`.
      */
     val isBusy: Boolean
-        get() = running && (holding || TotemStaging.isStaging)
+        get() = running && (holding || staging.isStaging)
 
     override fun onEnabled() = reset()
 
     override fun onDisabled() {
         releaseHand()
-        TotemStaging.reset()
+        staging.reset()
         reset()
     }
 
@@ -175,7 +191,7 @@ object ModuleMainHandTotem : ClientModule("MainHandTotem", ModuleCategories.COMB
 
     @Suppress("unused")
     private val worldChangeHandler = handler<WorldChangeEvent> {
-        TotemStaging.reset()
+        staging.reset()
         reset()
     }
 
@@ -202,8 +218,8 @@ object ModuleMainHandTotem : ClientModule("MainHandTotem", ModuleCategories.COMB
     @Suppress("unused")
     private val tickHandler = handler<GameTickEvent>(priority = TICK_PRIORITY) {
         debugParameter("Totem Hand Holding") { holding }
-        debugParameter("Totem Hand Slot") { TotemStaging.stagedSlot?.hotbarIndex ?: -1 }
-        debugParameter("Totem Hand Staging") { TotemStaging.isStaging }
+        debugParameter("Totem Hand Slot") { staging.stagedSlot?.hotbarIndex ?: -1 }
+        debugParameter("Totem Hand Staging") { staging.isStaging }
         debugParameter("Totem Hand Predicted") { incomingDamage.lastPredicted }
 
         drainPackets()
@@ -227,7 +243,7 @@ object ModuleMainHandTotem : ClientModule("MainHandTotem", ModuleCategories.COMB
             return@handler
         }
 
-        val slot = TotemStaging.stagedSlot
+        val slot = staging.stagedSlot
         if (slot == null) {
             releaseHand()
             return@handler
@@ -289,7 +305,7 @@ object ModuleMainHandTotem : ClientModule("MainHandTotem", ModuleCategories.COMB
      * and its switch live in [SwapQuiet.allowsHandSwapNow].
      */
     private fun holdHand(slot: HotbarItemSlot) {
-        if (!SwapQuiet.allowsHandSwapNow) {
+        if (!quiet.allowsHandSwapNow) {
             return
         }
 
@@ -390,8 +406,10 @@ object ModuleMainHandTotem : ClientModule("MainHandTotem", ModuleCategories.COMB
             return@handler
         }
 
-        if (TotemStaging.ensureStaged(event, inventoryConstraints) == TotemStaging.StageState.UNAVAILABLE) {
-            TotemStaging.releaseDisplaced(event, inventoryConstraints)
+        if (staging.ensureStaged(event, inventoryConstraints, quiet) ==
+            TotemStaging.StageState.UNAVAILABLE
+        ) {
+            staging.releaseDisplaced(event, inventoryConstraints, quiet)
         }
     }
 

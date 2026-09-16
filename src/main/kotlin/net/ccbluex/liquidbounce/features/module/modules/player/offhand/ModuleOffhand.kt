@@ -62,6 +62,19 @@ import java.util.function.Predicate
 object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases = listOf("AutoTotem")) {
 
     private val inventoryConstraints = tree(PlayerInventoryConstraints())
+
+    /** The pop-to-replenish spread for this module's totem swaps. */
+    private val jitter = tree(SwapJitter(this))
+
+    /**
+     * The anticheat gate for this module's clicks.
+     *
+     * `windowUp` is constantly false here because this module has no in-flight flag of its own to
+     * report: it asks for the stop explicitly on the branch where it refuses to click, and
+     * `StopMovement.HoldTicks` is what carries the quiet past the click and over the
+     * `CLOSE_WINDOW` that follows it.
+     */
+    private val quiet = tree(SwapQuiet(this) { false })
     private val switchMode by enumChoice(
         "SwitchMode",
         default = if (!usesViaFabricPlus) SwitchMode.SWITCH else SwitchMode.AUTOMATIC
@@ -212,7 +225,7 @@ object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases 
         // with nothing asking for anything - so the stop expired mid-hold, the player sprinted
         // again, and the next tick asked for it all over again: a stutter of one stop per hold
         // instead of one stop right before the click, and none of those stops bought a swap.
-        if (activeMode == Mode.TOTEM && !SwapJitter.allows(Totem.customJitterTicks())) {
+        if (activeMode == Mode.TOTEM && !jitter.allows()) {
             return@handler
         }
 
@@ -231,8 +244,8 @@ object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases 
         //
         // Not restricted to `Mode.TOTEM`: the cancel is item-agnostic, so a ghosted gapple or
         // crystal is exactly as broken as a ghosted totem.
-        if (!SwapQuiet.isQuiet) {
-            SwapQuiet.requestStop()
+        if (!quiet.isQuiet) {
+            quiet.requestStop()
             return@handler
         }
 
@@ -247,7 +260,7 @@ object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases 
         }
 
         if (activeMode == Mode.TOTEM) {
-            SwapJitter.release()
+            jitter.release()
         }
 
         chronometer.reset()
@@ -258,7 +271,7 @@ object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases 
         // the rule and its switch live in `SwapQuiet.allowsHandSwapNow`. Reporting no actions makes
         // the caller wait out its delay and try again rather than fall back to the PICKUP shape,
         // which is the one shape TotemGuard's AutoTotemA can actually see.
-        if (smart && !SwapQuiet.allowsHandSwapNow) {
+        if (smart && !quiet.allowsHandSwapNow) {
             return emptyList()
         }
 

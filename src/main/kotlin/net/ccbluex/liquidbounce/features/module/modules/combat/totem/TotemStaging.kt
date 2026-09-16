@@ -18,7 +18,8 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.combat.totem
 
-import net.ccbluex.liquidbounce.config.types.group.ValueGroup
+import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
+import net.ccbluex.liquidbounce.event.EventListener
 import net.ccbluex.liquidbounce.event.events.ScheduleInventoryActionEvent
 import net.ccbluex.liquidbounce.utils.client.Chronometer
 import net.ccbluex.liquidbounce.features.module.MinecraftShortcuts
@@ -33,15 +34,20 @@ import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.Items
 
 /**
- * Shared hotbar staging for the two totem features that need a totem in the HOTBAR rather than
- * straight in the offhand: [ModuleMainHandTotem], which then holds that slot in the main hand, and
+ * Hotbar staging for the totem features that need a totem in the HOTBAR rather than straight in
+ * the offhand: [ModuleMainHandTotem], which then holds that slot in the main hand, and
  * `ModuleAutoTotem`'s `Route = MainHand`, which then presses the vanilla offhand swap on it.
  *
- * One group for both, mounted in `GlobalManager` next to
- * [net.ccbluex.liquidbounce.utils.inventory.HandSwapGate], for the same reason that one is global:
- * two features that both move items into one hotbar slot must agree on WHICH slot and on what
- * happens to the item they displace, or they spend the fight undoing each other. Each feature keeps
- * its own triggers and thresholds; only the slot policy and the refill live here.
+ * One instance PER MODULE, owned by the module, so its anchor and its displaced item belong to
+ * that module alone. It used to be a single global object shared by both managers - the argument
+ * being that two features writing into one hotbar slot must agree on which slot - but the two are
+ * documented as mutually exclusive anyway, and sharing meant one module's settings silently drove
+ * the other's behaviour. Per-instance is the isolation the user asked for on 2026-09-16.
+ *
+ * The cost of that isolation is real and is not papered over: [pickAnchor] prefers the first EMPTY
+ * hotbar slot, so two instances running at once choose the same slot and undo each other's refills.
+ * That is the same collision the global object existed to prevent - it is now simply the caller's
+ * problem, which is acceptable only because the two features are documented as mutually exclusive.
  *
  * Design notes:
  * - **The anchor is sticky.** The first slot staging picks is remembered in [anchor] and reused for
@@ -85,10 +91,11 @@ import net.minecraft.world.item.Items
  *   trip makes the server answer it with a full resync and the staged totem becomes a ghost. The
  *   owning feature ORs this into whatever flag the auras stand down on.
  */
-object TotemStaging : ValueGroup("TotemStaging"), MinecraftShortcuts {
+class TotemStaging(owner: EventListener) :
+    ToggleableValueGroup(owner, "TotemStaging", true), MinecraftShortcuts {
 
     /** Minimum spacing between two staging clicks of ours, matching `ModuleAutoTotem`'s pacing. */
-    private const val ACTION_DELAY_MS = 300L
+    private val ACTION_DELAY_MS = 300L
 
     /**
      * Dead man's switch for [isStaging]: how long a staging click may stay unsent before the window
@@ -96,9 +103,9 @@ object TotemStaging : ValueGroup("TotemStaging"), MinecraftShortcuts {
      * can still be dropped after we scheduled it (`HandSwapGate` defers it, the cycle aborts on
      * `requiresUpdate`), and a flag that stands the auras down must never be able to stick.
      */
-    private const val PENDING_STAGE_MS = 500L
+    private val PENDING_STAGE_MS = 500L
 
-    private const val NOT_ARMED = Int.MIN_VALUE
+    private val NOT_ARMED = Int.MIN_VALUE
 
     /**
      * How long a freshly staged totem stays UNTRUSTED, measured from the tick its click was handed
@@ -109,7 +116,7 @@ object TotemStaging : ValueGroup("TotemStaging"), MinecraftShortcuts {
      * cancelled click or a resync would still be on its way back to us. Same value and same
      * reasoning as `ModuleAutoTotem.CONFIRM_SWAP_MS`.
      */
-    private const val CONFIRM_STAGE_MS = 1000L
+    private val CONFIRM_STAGE_MS = 1000L
 
     /**
      * Hard bound on the PRE-ARM half of [isStaging].
@@ -118,7 +125,7 @@ object TotemStaging : ValueGroup("TotemStaging"), MinecraftShortcuts {
      * to this - the pre-arm is a couple of ticks - so reaching it means the click is not coming, and
      * the right answer is to let the auras go rather than keep waiting.
      */
-    private const val MAX_INTENT_TICKS = 20
+    private val MAX_INTENT_TICKS = 20
 
     /** Prefer an empty hotbar slot; fall back to [fallbackSlot] only when the hotbar is full. */
     private val autoFreeSlot by boolean("AutoFreeSlot", true)
@@ -262,6 +269,7 @@ object TotemStaging : ValueGroup("TotemStaging"), MinecraftShortcuts {
     fun ensureStaged(
         event: ScheduleInventoryActionEvent,
         constraints: InventoryConstraints,
+        quiet: SwapQuiet,
         preferPlain: Boolean = true,
     ): StageState {
         // No anchor yet: adopt a totem the player already parked in the hotbar. Free, and it
@@ -329,8 +337,8 @@ object TotemStaging : ValueGroup("TotemStaging"), MinecraftShortcuts {
         // it and the server never does. Ask for the stop on the same branch we bail out on, or the
         // quiet would never arrive: refusing to click also means opening no window, and the stop is
         // partly derived from those windows. See `SwapQuiet` for the cited sources.
-        if (!SwapQuiet.isQuiet) {
-            SwapQuiet.requestStop()
+        if (!quiet.isQuiet) {
+            quiet.requestStop()
             return readyOr(fallback, StageState.WORKING)
         }
 
@@ -358,7 +366,11 @@ object TotemStaging : ValueGroup("TotemStaging"), MinecraftShortcuts {
      *   anything to put back, or the stack is gone for good (spent, dropped, moved by hand). False
      *   means a click was scheduled or is being paced and the caller should ask again.
      */
-    fun releaseDisplaced(event: ScheduleInventoryActionEvent, constraints: InventoryConstraints): Boolean {
+    fun releaseDisplaced(
+        event: ScheduleInventoryActionEvent,
+        constraints: InventoryConstraints,
+        quiet: SwapQuiet,
+    ): Boolean {
         val saved = displaced
         val slot = anchor
 
@@ -388,8 +400,8 @@ object TotemStaging : ValueGroup("TotemStaging"), MinecraftShortcuts {
         // The restore is a `CLICK_WINDOW` like any other, so Grim's `MultiActionsC` cancels it
         // while we move - and a cancelled click here strands the displaced item in the inventory
         // while the client draws it back in the hotbar. Lower stakes than a totem, same bug.
-        if (!SwapQuiet.isQuiet) {
-            SwapQuiet.requestStop()
+        if (!quiet.isQuiet) {
+            quiet.requestStop()
             return false
         }
 

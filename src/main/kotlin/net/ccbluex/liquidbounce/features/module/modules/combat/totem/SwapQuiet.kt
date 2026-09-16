@@ -19,13 +19,11 @@
 package net.ccbluex.liquidbounce.features.module.modules.combat.totem
 
 import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
-import net.ccbluex.liquidbounce.config.types.group.ValueGroup
 import net.ccbluex.liquidbounce.event.EventListener
 import net.ccbluex.liquidbounce.event.events.GameTickEvent
 import net.ccbluex.liquidbounce.event.events.MovementInputEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.MinecraftShortcuts
-import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoTotem
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleDebug.debugParameter
 import net.ccbluex.liquidbounce.utils.client.inGame
 import net.ccbluex.liquidbounce.utils.entity.anyHorizontal
@@ -35,6 +33,10 @@ import net.ccbluex.liquidbounce.utils.movement.DirectionalInput
 
 /**
  * Makes the totem features' container clicks survive the two anticheats that cancel or flag them.
+ *
+ * One instance PER MODULE, owned by the module: the settings and the movement stop belong to that
+ * module alone, and [windowUp] is how the owner says when its own swap is in flight. It was a single
+ * global object until 2026-09-16.
  *
  * This is the AutoTotem + InventoryMove coupling the user asked for on 2026-09-14. It is NOT a
  * heuristic - both anticheats were read from source this session and they want the same thing, so
@@ -94,9 +96,19 @@ import net.ccbluex.liquidbounce.utils.movement.DirectionalInput
  * (`checks/impl/badpackets/BadPacketsF.java:42-51`), which CANCELS a redundant stop and would
  * leave Grim believing we are still sprinting - the exact state that gets our clicks cancelled.
  */
-object SwapQuiet : EventListener, ValueGroup("SwapQuiet"), MinecraftShortcuts {
+class SwapQuiet(
+    owner: EventListener,
+    /**
+     * Whether the OWNING module has a swap window up right now.
+     *
+     * Supplied by the module instead of read from a global, so this instance only ever reacts
+     * to its own owner. [tickHandler] keeps the stop alive from it, which is what stops a
+     * feature having to remember to release anything.
+     */
+    private val windowUp: () -> Boolean,
+) : ToggleableValueGroup(owner, "SwapQuiet", true), MinecraftShortcuts {
 
-    private const val NOT_ARMED = Int.MIN_VALUE
+    private val NOT_ARMED = Int.MIN_VALUE
 
     /**
      * Hard bound on ONE CONTINUOUS RUN of the stop, and the most load-bearing number here.
@@ -111,7 +123,7 @@ object SwapQuiet : EventListener, ValueGroup("SwapQuiet"), MinecraftShortcuts {
      * handed back, [reset] ends the run, and the next request starts a fresh one. That yields a
      * retry duty cycle instead of either a freeze or a permanent refusal.
      */
-    private const val MAX_STOP_TICKS = 20
+    private val MAX_STOP_TICKS = 20
 
     /**
      * Ticks a fresh run is refused for after one was abandoned on [MAX_STOP_TICKS].
@@ -122,10 +134,7 @@ object SwapQuiet : EventListener, ValueGroup("SwapQuiet"), MinecraftShortcuts {
      * pinned again immediately. This cooldown is what actually hands the movement back - about half
      * the time stopped, half the time the player's, for as long as the quiet keeps not arriving.
      */
-    private const val RETRY_COOLDOWN_TICKS = 20
-
-    /** Master switch. Off means the totem features click exactly as they did before. */
-    private val enabled by boolean("Enabled", true)
+    private val RETRY_COOLDOWN_TICKS = 20
 
     /**
      * Zero the movement input for the swap window so the quiet actually arrives.
@@ -307,9 +316,8 @@ object SwapQuiet : EventListener, ValueGroup("SwapQuiet"), MinecraftShortcuts {
     /**
      * Notices a swap window and keeps the stop alive for [holdTicks] past it.
      *
-     * Derived from the windows themselves rather than from an explicit request, so a feature cannot
-     * forget to release it: [TotemStaging.isStaging] covers the pre-arm and the scheduled staging
-     * click, and `ModuleAutoTotem.isSwapping` covers that module's own offhand chain.
+     * Derived from [windowUp] rather than from an explicit request, so a feature cannot forget to
+     * release it. The owner decides what counts as its window.
      */
     @Suppress("unused")
     private val tickHandler = handler<GameTickEvent> {
@@ -317,9 +325,8 @@ object SwapQuiet : EventListener, ValueGroup("SwapQuiet"), MinecraftShortcuts {
         debugParameter("Swap Stopping") { isStopping }
         debugParameter("Swap Stop Run") { runTicks ?: -1 }
         debugParameter("Swap Stop Cooldown") { cooldownUntilTick != NOT_ARMED }
-        debugParameter("Totem Jitter") { SwapJitter.rolledTicks }
 
-        if (TotemStaging.isStaging || ModuleAutoTotem.isSwapping) {
+        if (windowUp()) {
             requestStop()
         }
 

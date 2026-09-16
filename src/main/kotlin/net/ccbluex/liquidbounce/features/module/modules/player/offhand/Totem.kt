@@ -258,33 +258,7 @@ internal object Totem : ToggleableValueGroup(ModuleOffhand, "Totem", true) {
 
     }
 
-    /**
-     * Per-module override for the shared [SwapJitter] spread.
-     *
-     * The global setting only offers presets, and this module's timing is not the other managers':
-     * it has its own [switchDelay] and [switchBackDelay] on top of the pacing, so the spread that
-     * lands the pop-to-replenish interval where it should differs. Off means the global
-     * `SwapJitter.Mode` decides, which is the previous behaviour.
-     *
-     * [ticks] is the NUMBER OF DISTINCT tick values the hold is drawn from - the hold itself is
-     * uniform over `0 until ticks`, so the standard deviation it contributes is
-     * `50 * sqrt((ticks^2 - 1) / 12)` ms. TotemGuard's `AutoTotemB` rewards above 60 ms and
-     * punishes below 15: 5 ticks is 71 ms and is the least that reliably earns the reward, 4 is
-     * 56 ms and sits in the dead band, 8 is 115 ms. Below 2 there is no spread at all and the
-     * interval comes out constant, which is the case that punishes hardest - so that is what 0
-     * and 1 mean here, not "a little jitter".
-     */
-    object CustomJitter : ToggleableValueGroup(this, "CustomJitter", false) {
-
-        val ticks by int("Ticks", 5, 0..20, "ticks")
-
-    }
-
-    /** The spread this module wants, or null to let the global `SwapJitter.Mode` decide. */
-    fun customJitterTicks(): Int? = if (CustomJitter.enabled) CustomJitter.ticks else null
-
     init {
-        tree(CustomJitter)
         tree(Health)
     }
 

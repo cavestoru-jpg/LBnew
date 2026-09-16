@@ -232,6 +232,23 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
      */
     private val incomingDamage = tree(IncomingDamage(this, enabledByDefault = false))
 
+    /**
+     * Hotbar staging for [TotemRoute.MAIN_HAND]. OURS, not shared: the anchor, the displaced item
+     * and the slot policy belong to this module only.
+     */
+    private val staging = tree(TotemStaging(this))
+
+    /** The pop-to-replenish spread for this module's swaps. */
+    private val jitter = tree(SwapJitter(this))
+
+    /**
+     * The anticheat gate for this module's clicks.
+     *
+     * [isSwapping] is what this module calls its swap window, so that is what keeps the movement
+     * stop alive. Declared after [staging] because that flag reads it.
+     */
+    private val quiet = tree(SwapQuiet(this) { isSwapping })
+
     /** Which way a totem reaches the offhand. See [TotemRoute]. */
     private val route by enumChoice("Route", TotemRoute.OFFHAND_CLICK)
 
@@ -347,7 +364,7 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
 
             // The MainHand route's own click is the STAGING swap; the offhand swap that follows it
             // is a player action with no state id and cannot ghost, so this is its whole window.
-            val staging = route == TotemRoute.MAIN_HAND && TotemStaging.isStaging
+            val staging = route == TotemRoute.MAIN_HAND && staging.isStaging
 
             return pending || unconfirmed || staging
         }
@@ -377,12 +394,9 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
         packetQueue.clear()
         incomingDamage.reset()
 
-        // Only ours to clear on the route that uses it. `ModuleMainHandTotem` shares the object and
-        // the two are documented as mutually exclusive, but there is no ownership tracking in it, so
-        // the route check is what keeps this module from wiping the other one's anchor.
-        if (route == TotemRoute.MAIN_HAND) {
-            TotemStaging.reset()
-        }
+        // Unconditional since 2026-09-16: the staging instance is this module's own, so there is
+        // no longer another module's anchor to wipe. It used to be route-gated for exactly that.
+        staging.reset()
     }
 
     @Suppress("unused")
@@ -556,7 +570,7 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
         // so the next cycle pulls the following one in. Idempotent, so `equipViaMainHand` asking
         // again in the same cycle is free.
         if (route == TotemRoute.MAIN_HAND) {
-            TotemStaging.ensureStaged(event, inventoryConstraints, saveEnchanted)
+            staging.ensureStaged(event, inventoryConstraints, quiet, saveEnchanted)
         }
 
         if (condition()) {
@@ -774,7 +788,7 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
         // would move a number nobody looks at. It is waited out BEFORE the stop is asked for:
         // holding the quiet across the whole hold would freeze the player for it, and asking only
         // in front of the hold makes the stop flap on and off for as many ticks as it lasts.
-        if (!SwapJitter.allows()) {
+        if (!jitter.allows()) {
             return
         }
 
@@ -785,15 +799,15 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
         // server does not, and the only resync is conditional and ~5 ticks late. Sprinting alone
         // is enough and is ungated by version, which is why this used to ghost in almost every
         // fight - you sprint in a fight.
-        if (!SwapQuiet.isQuiet) {
-            SwapQuiet.requestStop()
+        if (!quiet.isQuiet) {
+            quiet.requestStop()
             return
         }
 
         val action = InventoryAction.Click.performSwap(from = slot, to = HotbarItemSlot.OFFHAND)
         event.schedule(inventoryConstraints, action)
         tasksDelay.reset()
-        SwapJitter.release()
+        jitter.release()
         armSwapWindow(action)
     }
 
@@ -817,13 +831,13 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
     private fun equipViaMainHand(event: ScheduleInventoryActionEvent) {
         // Also the refill: `stagedSlot` goes null the tick the staged totem leaves, so the next
         // cycle stages the next one with no pop detection of its own.
-        if (TotemStaging.ensureStaged(event, inventoryConstraints, saveEnchanted)
+        if (staging.ensureStaged(event, inventoryConstraints, quiet, saveEnchanted)
             != TotemStaging.StageState.READY
         ) {
             return
         }
 
-        val index = TotemStaging.stagedSlot?.hotbarIndex ?: return
+        val index = staging.stagedSlot?.hotbarIndex ?: return
 
         // Nothing in the schedule paces a player action, so the gate is read here instead. A swap
         // sent inside another swap's window is the one thing `HandSwapGate` exists to stop.
@@ -833,7 +847,7 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
 
         // Jittered hold first, for the same reason as the offhand route above: the stop belongs to
         // the ticks right before the swap, not to the random hold in front of it.
-        if (!SwapJitter.allows()) {
+        if (!jitter.allows()) {
             return
         }
 
@@ -842,8 +856,8 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
         // `PacketOrderF` (`checks/impl/packetorder/PacketOrderF.java:72-84`) cancels a
         // `SWAP_ITEM_WITH_OFFHAND` that follows a sprint or sneak entity action inside the same
         // tick. Waiting for the quiet to have SETTLED puts that action ticks behind us instead.
-        if (!SwapQuiet.isQuiet) {
-            SwapQuiet.requestStop()
+        if (!quiet.isQuiet) {
+            quiet.requestStop()
             return
         }
 
@@ -852,7 +866,7 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
         // click that fed us - a real collision, not a theoretical one. Cited in
         // `SwapQuiet.allowsHandSwapNow`, which owns the rule so it can be switched off there with
         // the other protections.
-        if (!SwapQuiet.allowsHandSwapNow) {
+        if (!quiet.allowsHandSwapNow) {
             return
         }
 
@@ -868,7 +882,7 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
         }
 
         tasksDelay.reset()
-        SwapJitter.release()
+        jitter.release()
     }
 
     /**
@@ -899,8 +913,8 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
 
         // Same `CLICK_WINDOW` cancel applies to the restore. Losing this one does not cost a life,
         // but a cancelled click still desyncs the offhand for good, so it waits too.
-        if (!SwapQuiet.isQuiet) {
-            SwapQuiet.requestStop()
+        if (!quiet.isQuiet) {
+            quiet.requestStop()
             return
         }
 
