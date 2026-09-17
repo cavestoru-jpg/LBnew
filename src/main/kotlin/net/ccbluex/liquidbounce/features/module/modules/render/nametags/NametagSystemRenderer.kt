@@ -21,6 +21,7 @@ package net.ccbluex.liquidbounce.features.module.modules.render.nametags
 import net.ccbluex.liquidbounce.config.types.group.ValueGroup
 import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.features.misc.FriendManager
+import net.ccbluex.liquidbounce.features.module.modules.render.nametags.NametagEffects.drawEffectRow
 import net.ccbluex.liquidbounce.features.module.modules.render.systemdlc.SystemDlcTheme
 import net.ccbluex.liquidbounce.render.drawRoundedRect
 import net.ccbluex.liquidbounce.render.engine.font.system.SystemFont
@@ -105,8 +106,17 @@ object NametagSystemStyle : ValueGroup("System") {
 
     // --- settings (apply ONLY when ModuleNametags.style == SYSTEM) ---
 
-    /** "Размер" — name/plate scale fed to [SystemDlcTheme.distanceScale] (source default 0.35). */
-    private val size by float("Size", 0.35f, 0.01f..1.0f)
+    /**
+     * "Размер" — name/plate scale fed to [SystemDlcTheme.distanceScale] (source default 0.35).
+     *
+     * This is the DISTANCE-INDEPENDENT half of the plate's size: [SystemDlcTheme.distanceScale] clamps
+     * `distance * 0.0025` to `0.02..0.1`, which holds the plate at a constant on-screen size between 8
+     * and 40 blocks, and this value is the flat factor on top of it. The distance-dependent half is
+     * [ModuleNametags.scale], the same `Distance -> Scale` curve the DEFAULT style uses (wired in
+     * 2026-09-17; before that the curve did nothing here). The range goes past the source's 1.0 because
+     * 0.35 is a small plate and there was nothing above it to reach for.
+     */
+    private val size by float("Size", 0.35f, 0.01f..3.0f)
 
     /** "Фон плашки" — draw the rounded backdrop; off = text + icons only. */
     private val background by boolean("Background", true)
@@ -186,6 +196,9 @@ object NametagSystemStyle : ValueGroup("System") {
     private val seen = HashSet<UUID>()
     private var lastFrameTime = System.currentTimeMillis()
 
+    /** Clearance between the plate's top edge and the effect row, in plate units. */
+    private const val EFFECT_ROW_GAP = 3f
+
     /** SystemDLC text sizes: name/prefix/HP at size 14, the in-slot stack count at size 8. */
     private const val NAME_SIZE = 14f
     private const val COUNT_SIZE = 8f
@@ -223,7 +236,7 @@ object NametagSystemStyle : ValueGroup("System") {
                 if (entity !is Player || entity === self) {
                     continue
                 }
-                drawPlayer(entity, self, tickDelta, dt, up)
+                drawPlayer(entity, self, tickDelta, dt, up, entities[i].scale)
             }
         }
         animMap.keys.retainAll(seen)
@@ -236,13 +249,17 @@ object NametagSystemStyle : ValueGroup("System") {
         tickDelta: Float,
         dt: Float,
         up: org.joml.Vector3fc,
+        curveScale: Float,
     ) {
         val uuid = entity.uuid
         val distance = self.distanceTo(entity).toDouble()
 
-        // Plate anchor: interpolated position + bbHeight + 0.5 (NameTagCache.java:267-268).
+        // Plate anchor: interpolated position + bbHeight + 0.5 (NameTagCache.java:267-268), plus the
+        // module-wide VerticalOffset so the two styles answer the same setting. The DEFAULT plate adds
+        // it in NametagRenderState.calculateScreenPos; this style projects its own anchor and so has to
+        // add it here.
         val anchor = entity.interpolateCurrentPosition(tickDelta)
-            .add(0.0, entity.bbHeight.toDouble() + 0.5, 0.0)
+            .add(0.0, entity.bbHeight.toDouble() + 0.5 + ModuleNametags.verticalOffset, 0.0)
         val anchorScreen = WorldToScreen.calculateScreenPos(anchor) ?: return
 
         val anim = animMap.getOrPut(uuid) { SystemAnim() }
@@ -378,7 +395,9 @@ object NametagSystemStyle : ValueGroup("System") {
             (upScreen.x - anchorScreen.x).toDouble(),
             (upScreen.y - anchorScreen.y).toDouble(),
         ).toFloat()
-        val screenScale = anim.scaleValue * pixelsPerBlock
+        // anim.scaleValue is the plate's own distance compensation (Size x SystemDlcTheme.distanceScale);
+        // curveScale is ModuleNametags.scale sampled at this distance, i.e. the second, independent knob.
+        val screenScale = anim.scaleValue * pixelsPerBlock * curveScale
         if (screenScale <= 0f) {
             return
         }
@@ -461,6 +480,18 @@ object NametagSystemStyle : ValueGroup("System") {
             val mx = cursor + 6f * fMain * fMainP
             drawSystemSlot(mainhandStack, mx, itemY, fMain * fMainP, screenScale)
         }
+
+        // Status effects, in this style's own palette and font, above the plate's top edge (y = -16).
+        // Not part of the SystemDLC source layout - it has no effect row - so it is additive and off
+        // by default (see NametagEffects).
+        drawEffectRow(
+            entity = entity,
+            centerX = 0f,
+            bottomY = -16f - EFFECT_ROW_GAP,
+            tagScale = 1f,
+            poseScale = screenScale,
+            system = true,
+        )
 
         pose().popMatrix()
     }

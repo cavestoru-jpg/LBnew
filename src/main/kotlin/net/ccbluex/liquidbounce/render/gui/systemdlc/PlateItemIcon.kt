@@ -169,7 +169,7 @@ object PlateItemIcon {
      * an undersampling bilinear tap. `getRGB` (used by [toNativeImage]) returns straight ARGB regardless
      * of the premultiplied storage, so the uploaded texture is straight-alpha as the GUI pipeline expects.
      */
-    private fun highQualityScale(source: BufferedImage, px: Int): BufferedImage {
+    internal fun highQualityScale(source: BufferedImage, px: Int): BufferedImage {
         var current = toPremultiplied(source)
         var w = current.width
         var h = current.height

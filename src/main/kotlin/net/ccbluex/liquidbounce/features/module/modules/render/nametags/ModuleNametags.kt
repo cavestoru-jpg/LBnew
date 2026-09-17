@@ -47,6 +47,7 @@ object ModuleNametags : ClientModule("Nametags", ModuleCategories.RENDER) {
     init {
         tree(NametagTextFormatter)
         tree(NametagEquipment)
+        tree(NametagEffects)
         tree(NametagSystemStyle)
     }
 
@@ -55,15 +56,20 @@ object ModuleNametags : ClientModule("Nametags", ModuleCategories.RENDER) {
      * [NametagStyle.SYSTEM] restyles the plate to the SystemDLC look ([NametagSystemStyle]).
      * Default MUST stay [NametagStyle.DEFAULT] so existing behavior is byte-identical.
      */
-    internal val style by enumChoice("Style", NametagStyle.DEFAULT)
+    private val styleValue = enumChoice("Style", NametagStyle.DEFAULT)
+
+    internal val style by styleValue
 
     internal enum class NametagStyle(override val tag: String) : Tagged {
         DEFAULT("Default"),
         SYSTEM("System"),
     }
 
-    internal val borderWidth by float("BorderWidth", 1f, 0f..8f)
-    internal val backgroundRadius by float("BackgroundRadius", 2f, 0f..16f)
+    private val borderWidthValue = float("BorderWidth", 1f, 0f..8f)
+    internal val borderWidth by borderWidthValue
+
+    private val backgroundRadiusValue = float("BackgroundRadius", 2f, 0f..16f)
+    internal val backgroundRadius by backgroundRadiusValue
 
     /**
      * Vertical shift of the tag relative to the entity, in blocks, added to the default
@@ -74,6 +80,17 @@ object ModuleNametags : ClientModule("Nametags", ModuleCategories.RENDER) {
     internal val verticalOffsetValue = float("VerticalOffset", 0f, -2f..2f)
 
     internal val verticalOffset by verticalOffsetValue
+
+    /**
+     * Distance -> scale curve, applied by BOTH styles.
+     *
+     * For [NametagStyle.DEFAULT] it is the tag's whole scale. For [NametagStyle.SYSTEM] it multiplies
+     * the plate's own distance compensation ([NametagSystemStyle] `Size`), which is a different job:
+     * that one already holds the plate at a constant on-screen size between 8 and 40 blocks
+     * (`SystemDlcTheme.distanceScale` clamps `distance * 0.0025` to `0.02..0.1`), so a flat `1.0`
+     * curve leaves it exactly as the source draws it and a rising curve grows far tags on top of that.
+     * Until 2026-09-17 the SYSTEM plate ignored this curve entirely.
+     */
     internal val scale = curve(
         "Scale",
         mutableListOf(Vector2f(0f, 1f), Vector2f(200f, 1f)),
@@ -104,6 +121,7 @@ object ModuleNametags : ClientModule("Nametags", ModuleCategories.RENDER) {
         nametagPool.recycleAll(nametagsToRender)
         nametagsToRender.clear()
         NametagSystemStyle.reset()
+        NametagEffects.reset()
     }
 
     override fun onEnabled() {
@@ -143,9 +161,10 @@ object ModuleNametags : ClientModule("Nametags", ModuleCategories.RENDER) {
         for (entity in RenderedEntities) {
             val distance = entity.position().cameraDistance().toFloat()
             val scale = scale.transform(distance)
-            // The SYSTEM style computes its own distance scale, so it must not be dropped by the
-            // DEFAULT Scale curve — but DEFAULT still gates exactly as before.
-            if (scale > 0.01f || style == NametagStyle.SYSTEM) {
+            // Both styles read the curve now (see [scale]), so one gate covers both. The curve's y axis
+            // bottoms out at 0.25, so in practice nothing is ever dropped here; the check is kept as the
+            // guard it has always been against a degenerate curve.
+            if (scale > 0.01f) {
                 val nametag = nametagPool.borrow()
                 nametag.update(entity, scale)
                 nametagsToRender += nametag
@@ -181,6 +200,32 @@ object ModuleNametags : ClientModule("Nametags", ModuleCategories.RENDER) {
     ) {
         previewNametag.update(entity, scale)
         with(context) { drawNametag(previewNametag, x, y) }
+    }
+
+    /**
+     * Moves everything only one style draws out of the GUI, per the settings-style rule in AGENTS.md
+     * ("a setting that does not apply right now must not be on screen"). [NametagTextFormatter],
+     * [NametagEquipment], [borderWidth] and [backgroundRadius] are read only by [drawNametag];
+     * [NametagSystemStyle] only by [NametagSystemStyle.render]. Everything else — [scale],
+     * [verticalOffset] and [NametagEffects] — applies to both styles and stays put.
+     *
+     * The listener is attached from an `init` at the END of the object rather than chained onto
+     * [styleValue] at its declaration, because it writes fields declared after it; by the time this
+     * runs every one of them exists. The explicit call covers the INITIAL state, which no change
+     * hook can (AGENTS.md, "Settings style").
+     */
+    private fun syncStyleVisibility(current: NametagStyle) {
+        val system = current == NametagStyle.SYSTEM
+        NametagTextFormatter.notAnOption(system)
+        NametagEquipment.notAnOption(system)
+        borderWidthValue.notAnOption(system)
+        backgroundRadiusValue.notAnOption(system)
+        NametagSystemStyle.notAnOption(!system)
+    }
+
+    init {
+        styleValue.onChanged { syncStyleVisibility(it) }
+        syncStyleVisibility(style)
     }
 
     /**

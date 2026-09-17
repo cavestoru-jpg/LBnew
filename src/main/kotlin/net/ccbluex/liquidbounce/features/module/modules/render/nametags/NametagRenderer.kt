@@ -18,13 +18,18 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.render.nametags
 
+import net.ccbluex.liquidbounce.features.module.modules.render.nametags.NametagEffects.drawEffectRow
 import net.ccbluex.liquidbounce.render.FontManager
 import net.ccbluex.liquidbounce.render.gui.ItemStackListRenderer.drawItemStackList
 import net.ccbluex.liquidbounce.render.drawRoundedRect
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.minecraft.client.gui.GuiGraphicsExtractor
+import net.minecraft.client.gui.render.GuiRenderer.DEFAULT_ITEM_SIZE
 
 private const val NAMETAG_PADDING: Int = 15
+
+/** Clearance between the effect row's bottom and the topmost thing the tag already draws. */
+private const val EFFECT_ROW_GAP = 2f
 
 private const val FONT_SIZE = FontManager.DEFAULT_FONT_SIZE
 private const val BACKGROUND_X_OFFSET = 0.1f * FONT_SIZE
@@ -33,11 +38,10 @@ private const val BACKGROUND_Y_OFFSET_BOTTOM = 1.1f
 private const val BACKGROUND_X_PADDING = 0.2f * FONT_SIZE
 
 internal fun GuiGraphicsExtractor.drawNametag(nametag: NametagRenderState, posX: Float, posY: Float) {
-    if (nametag.entity == null) {
-        return
-    }
+    val entity = nametag.entity ?: return
 
-    if (!nametag.equipments.equipment.isEmpty) {
+    val hasEquipment = !nametag.equipments.equipment.isEmpty
+    if (hasEquipment) {
         drawItemStackList(nametag.equipments.stacksView)
             .centerX(posX)
             .centerY(posY - NAMETAG_PADDING * nametag.scale)
@@ -50,6 +54,25 @@ internal fun GuiGraphicsExtractor.drawNametag(nametag: NametagRenderState, posX:
     val fontRenderer = ModuleNametags.fontRenderer
     val fontScale = fontRenderer.scaleToVanillaFont
     val scale = fontScale * nametag.scale
+
+    // Status effects sit above the topmost thing the tag already draws: the equipment strip when there
+    // is one (centred at -NAMETAG_PADDING, one DEFAULT_ITEM_SIZE row tall), else the text plate's own
+    // top edge. Nothing is pushed here — the row is drawn in GUI space, so its poseScale is 1.
+    // NOTE: with Enchantment on, its labels stack upwards out of the item row and can reach into this
+    // band; the two are alternative readings of the same strip and were not meant to be stacked.
+    val contentTop = if (hasEquipment) {
+        posY - (NAMETAG_PADDING + DEFAULT_ITEM_SIZE * 0.5f) * nametag.scale
+    } else {
+        posY - fontRenderer.height * (0.5f - BACKGROUND_Y_OFFSET_TOP) * scale
+    }
+    drawEffectRow(
+        entity = entity,
+        centerX = posX,
+        bottomY = contentTop - EFFECT_ROW_GAP * nametag.scale,
+        tagScale = nametag.scale,
+        poseScale = 1f,
+        system = false,
+    )
 
     pose().pushMatrix()
     pose().translate(posX, posY)
