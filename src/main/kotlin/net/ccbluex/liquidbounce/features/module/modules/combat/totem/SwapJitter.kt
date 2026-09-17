@@ -190,13 +190,28 @@ class SwapJitter(owner: EventListener) :
 
         val tick = mc.player?.tickCount ?: return false
 
-        if (armedTick == NOT_ARMED || rolledForTicks != ticks) {
+        // A NEGATIVE elapsed means `tickCount` restarted under us. Respawning, changing dimension
+        // or reconnecting builds a new `LocalPlayer` whose count starts at 0 again, which leaves
+        // `armedTick` sitting in the future - and then `elapsed >= rolledTicks` cannot become true
+        // until the new player has ticked all the way past the OLD one's count.
+        //
+        // Reported 2026-09-17 and found in the log this had just been added for: `roll=0 left=881`
+        // (contradictory on its face - a zero roll holds nothing) and `roll=3 left=4002`, a hold of
+        // over three minutes that no amount of waiting could satisfy. `TotemStaging.intentHeldTicks`
+        // and both of `SwapQuiet`'s tick reads already guard this with a range test; this was the
+        // one place that did not.
+        val elapsed = tick - armedTick
+
+        if (armedTick == NOT_ARMED || rolledForTicks != ticks || elapsed < 0) {
             armedTick = tick
             rolledTicks = Random.nextInt(ticks)
             rolledForTicks = ticks
+
+            // Freshly armed, so nothing has elapsed: only a zero draw is satisfied right away.
+            return rolledTicks == 0
         }
 
-        return tick - armedTick >= rolledTicks
+        return elapsed >= rolledTicks
     }
 
     /**
@@ -209,7 +224,16 @@ class SwapJitter(owner: EventListener) :
             }
 
             val tick = mc.player?.tickCount ?: return -1
-            return (rolledTicks - (tick - armedTick)).coerceAtLeast(0)
+            val elapsed = tick - armedTick
+
+            // Same restart as in [allows]. Reporting the raw difference is what produced the
+            // nonsense `left=4002` in the log; -1 says "nothing valid is held" and the next
+            // [allows] re-draws.
+            if (elapsed < 0) {
+                return -1
+            }
+
+            return (rolledTicks - elapsed).coerceAtLeast(0)
         }
 
     /**
