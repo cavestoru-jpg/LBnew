@@ -21,6 +21,7 @@ package net.ccbluex.liquidbounce.injection.mixins.minecraft.entity;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.ModifyReturnValue;
 import com.mojang.authlib.GameProfile;
+import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandFakeGameMode;
 import net.ccbluex.liquidbounce.features.module.modules.exploit.disabler.ModuleDisabler;
 import net.ccbluex.liquidbounce.features.module.modules.exploit.disabler.disablers.DisablerVulcanScaffold;
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleNoFov;
@@ -29,6 +30,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.player.PlayerSkin;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -56,6 +58,24 @@ public abstract class MixinAbstractClientPlayer extends Player {
             return 0.10000000149011612D;
         }
         return original;
+    }
+
+    /**
+     * Client-side game mode spoof, see {@link CommandFakeGameMode}. {@code gameMode()} returns the tab list
+     * entry - the mode the SERVER announced - and {@code Player.isCreative()} / {@code isSpectator()} are built
+     * on it, so faking {@code MultiPlayerGameMode.localPlayerMode} alone would leave the two disagreeing.
+     * <p>
+     * Only the local player is redirected, by identity rather than by UUID, so a fake player sharing our profile
+     * still reports its own mode.
+     */
+    @ModifyReturnValue(method = "gameMode", at = @At("RETURN"))
+    private GameType injectSpoofedGameMode(GameType original) {
+        GameType spoofed = CommandFakeGameMode.getSpoofedMode();
+        if (spoofed == null) {
+            return original;
+        }
+
+        return Minecraft.getInstance().player == (Object) this ? spoofed : original;
     }
 
     @Inject(method = "getSkin", at = @At("TAIL"), cancellable = true)

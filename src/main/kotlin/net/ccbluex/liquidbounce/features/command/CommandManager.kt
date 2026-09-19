@@ -51,6 +51,7 @@ import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandGoto
 import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandNav
 import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandStop
 import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandPing
+import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandFakeGameMode
 import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandRemoteView
 import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandSay
 import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandServerInfo
@@ -144,6 +145,7 @@ object CommandManager : Collection<Command> by commandSet {
             CommandValue,
             CommandPing,
             CommandRemoteView,
+            CommandFakeGameMode,
             CommandXRay,
             CommandTargets,
             CommandConfig,

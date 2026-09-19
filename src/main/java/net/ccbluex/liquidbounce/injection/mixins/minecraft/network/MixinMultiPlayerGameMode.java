@@ -21,6 +21,7 @@ package net.ccbluex.liquidbounce.injection.mixins.minecraft.network;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import net.ccbluex.liquidbounce.event.EventManager;
 import net.ccbluex.liquidbounce.event.events.*;
+import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandFakeGameMode;
 import net.ccbluex.liquidbounce.features.module.modules.combat.aimbot.ModuleAutoBow;
 import net.ccbluex.liquidbounce.utils.client.SilentHotbar;
 import net.minecraft.client.multiplayer.MultiPlayerGameMode;
@@ -35,6 +36,7 @@ import net.minecraft.world.phys.EntityHitResult;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.ModifyVariable;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
@@ -126,6 +128,25 @@ public abstract class MixinMultiPlayerGameMode {
     @Inject(method = "releaseUsingItem", at = @At("HEAD"))
     private void stopUsingItem(Player player, CallbackInfo callbackInfo) {
         ModuleAutoBow.onStopUsingItem();
+    }
+
+    /**
+     * Client-side game mode spoof, see {@link CommandFakeGameMode}. Swapping the argument at HEAD makes the
+     * whole method run on the faked mode: {@code localPlayerMode}, {@code updatePlayerAbilities} and the
+     * {@code GameModeChangeEvent} injected at RETURN below all see it, while the hook keeps the mode the
+     * server really sent.
+     * <p>
+     * {@code ordinal = 0} rather than a parameter name, so the second overload - whose two arguments are both
+     * {@link GameType} - resolves to {@code mode} without depending on the local variable table.
+     */
+    @ModifyVariable(method = "setLocalMode(Lnet/minecraft/world/level/GameType;)V", at = @At("HEAD"), argsOnly = true, ordinal = 0)
+    private GameType hookLocalMode(GameType gameMode) {
+        return CommandFakeGameMode.onLocalModeSet(gameMode);
+    }
+
+    @ModifyVariable(method = "setLocalMode(Lnet/minecraft/world/level/GameType;Lnet/minecraft/world/level/GameType;)V", at = @At("HEAD"), argsOnly = true, ordinal = 0)
+    private GameType hookLocalModeWithPrevious(GameType gameMode) {
+        return CommandFakeGameMode.onLocalModeSet(gameMode);
     }
 
     @Inject(method = "setLocalMode(Lnet/minecraft/world/level/GameType;)V", at = @At("RETURN"))
