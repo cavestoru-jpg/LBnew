@@ -792,16 +792,51 @@ CLAIM to be verified, not a result.
   and must never save non-finite or partially calibrated weights. Eval must reproduce the one-tick
   pending action/click pair, seed both Kotlin and DJL RNGs, and keep discriminator windows
   non-overlapping.
-- `anglesmooth/impl/CloneVrockAngleSmooth.kt` — "CloneVrock": a `CloneAngleSmooth` subclass whose
-  only difference is its defaults (Temperature 0 = deterministic mean of the learned mixture,
-  DriveClicks on). Same model files, same session, same one-tick action buffer, same GCD grid.
-  It exists to trade the sampled Clone's detectability for hit rate the way the Rockstar
-  "neuro" aim assist does (one deterministic delta per tick, no sampling). `CloneAngleSmooth`
-  is `open` and takes its name/aliases/defaults as constructor parameters for this — add
-  variants that way, never by copying the class, so every `is CloneAngleSmooth` gate in KillAura
-  (forced NORMAL timing, model-driven clicks, fake-swing-on-miss) covers them automatically.
-  `CommandClone.liveClone()` reads the *selected* clone variant for `.clone eval`; scoring while
-  CloneVrock is active reports the deterministic policy, not the sampled one.
+- `utils/aiming/learned/` + `anglesmooth/impl/LearnedAngleSmooth.kt` +
+  `command/commands/deeplearn/CommandAi.kt` — **Learned**: replays the player's OWN recorded hand
+  movement (2026-09-19, the user's ask: delete CloneVrock and "make us this rotation" from three
+  `troll.xyz.ai` files - `AiTrainer.java`, `LearnedRotation.java`, `AiHumanizer.java`). It REPLACED
+  `CloneVrockAngleSmooth.kt`, deleted the same day (`CloneAngleSmooth` keeps its `open` ctor
+  parameters, harmless; `CommandClone.liveClone()` still reads the selected Clone). What is a port and
+  what is not - do NOT describe the whole thing as a port:
+  - PORTED as written: `LearnedRotation` (data model; JSON field names byte-for-byte the original's, so
+    a `<name>.json` from that client loads here), `AimDataset` + `AiTrainer` (recording: per-tick camera
+    deltas plus context flags, 15-minute cap, 20-second autosave, `dataset_<stamp>.json` v2 format),
+    `LearnedRotationBuilder` (flick / micro / phrase classification, v32 robotic-profile filter, dedupe,
+    subsample, v23 handwriting stats, attack profile), `AiHumanizer` (constants as written).
+  - RECONSTRUCTED: the playback. The original's engine lived in its `KillauraModule`, which the user did
+    NOT supply. `LearnedAngleSmooth` is built only from the sentences the supplied files' comments say
+    about it (cumulative profile of a recorded flick stretched onto the live target, micro segments for
+    the settle, |yaw| <= 60 / |pitch| <= 24 clamps, GCD quantization, phrases played 1:1 with a fallback
+    to flicks); every decision those sentences do not settle is labelled GUESS in the KDoc of the method
+    that makes it.
+  Storage: `<config>/learned/datasets/`, `<config>/learned/rotations/`. Commands: `.ai start | stop |
+  status | create <name> | list | select <name> | delete <name> | reload`; `create` also selects the
+  result in KillAura through `RotationsValueGroup.selectAngleSmooth`, as the original did.
+  Invariants, do NOT regress:
+  - Output is whole mouse counts, `isNormalized = true`, post-processors suppressed while a library is
+    selected (the recorded microstructure IS the humanization); a pause is exactly zero on the wire -
+    `AiHumanizer.jitter` touches non-zero steps only.
+  - The profile replay maps the REMAINING share of the curve's signed cumulative profile onto the
+    CURRENT residual every tick - that is what tracks a moving target while keeping the recorded
+    per-tick shape. `FRACTION_CAP` / `ARRIVED_EPSILON` keep an overshooting profile from blowing a
+    small residual into a snap; the sub-count carry in `quantize` keeps a slow phrase's settle from
+    rounding to nothing. Neither is a cleanup candidate.
+  - Recording drops every tick with `RotationManager.currentRotation != null` (a module is steering),
+    the same signal `ModuleCloneRecorder` uses; the first tick after a start or a world change only
+    rebases the reference angles (a respawn would otherwise record a 180-degree "movement").
+  - `LearnedRotations.register` scans the folder synchronously on the first selector: the saved config
+    sets the selector by name right after construction and an unknown name is thrown away. The
+    ClickGUI is only `sync()`ed once a selector exists, so the scan cannot touch `ModuleClickGui`
+    during module construction.
+  - Raw on-target micros are capped at 1.5 degrees of net drift and abandoned once the residual passes
+    2 degrees; a target switch, a skipped tick or a library swap abandons any replay in flight.
+  - The attack profile (`attackSyncRate`, `attackDelayMin/Max`) is computed and printed by `.ai create`
+    but NOT wired into KillAura's clicker - that half of the original engine was never seen.
+  - Combat-only registration; unlike Clone there is no forced `RotationTiming` - SNAP timings cut a
+    swing short, and which timing to run is the user's choice.
+  - NOT Grim-audited (no clone on disk). What goes on the wire is recorded human deltas on the grid,
+    but the tick timing of a replay against the original engine is unverified.
 
 ## CrystalAura: the doctrine it was built under
 

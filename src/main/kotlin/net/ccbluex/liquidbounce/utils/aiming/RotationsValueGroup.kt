@@ -29,10 +29,10 @@ import net.ccbluex.liquidbounce.utils.aiming.features.processors.ShortStopRotati
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.AngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.AccelerationAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.CloneAngleSmooth
-import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.CloneVrockAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.InterpolationAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.IntpolAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.GrimSnapAngleSmooth
+import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.LearnedAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.LinearAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.NaturalAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.SigmoidAngleSmooth
@@ -71,10 +71,17 @@ open class RotationsValueGroup(
             // return, so it is safe for non-combat callers too.
             SlothAngleSmooth(it),
             if (combatSpecific) CloneAngleSmooth(it) else null,
-            // The same clone run at its mean instead of sampled — see CloneVrockAngleSmooth.
-            if (combatSpecific) CloneVrockAngleSmooth(it) else null
+            // "Learned": replays the player's own recorded hand movement (.ai start / .ai create).
+            // Combat only: the libraries are cut out of PvP recordings and need a live entity.
+            if (combatSpecific) LearnedAngleSmooth(it) else null
         ).toTypedArray()
     }
+
+    /**
+     * Switches the smoother by name (tag or alias), as `.ai create` does to put KillAura on the
+     * rotation it just built. False when no mode carries [name].
+     */
+    fun selectAngleSmooth(name: String): Boolean = runCatching { angleSmooth.setByString(name) }.isSuccess
 
     /**
      * True when the active smoother wants a randomized (fanned) aim anchor rather than the single

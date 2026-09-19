@@ -43,6 +43,7 @@ import net.ccbluex.liquidbounce.features.command.commands.client.CommandToggle
 import net.ccbluex.liquidbounce.features.command.commands.client.CommandValue
 import net.ccbluex.liquidbounce.features.command.commands.client.client.CommandClient
 import net.ccbluex.liquidbounce.features.command.commands.client.marketplace.CommandMarketplace
+import net.ccbluex.liquidbounce.features.command.commands.deeplearn.CommandAi
 import net.ccbluex.liquidbounce.features.command.commands.deeplearn.CommandClone
 import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandCenter
 import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandCoordinates
@@ -167,6 +168,7 @@ object CommandManager : Collection<Command> by commandSet {
             CommandTps,
             CommandServerInfo,
             CommandClone,
+            CommandAi,
             CommandAimLearn,
             CommandTranslate,
             CommandAutoTranslate,

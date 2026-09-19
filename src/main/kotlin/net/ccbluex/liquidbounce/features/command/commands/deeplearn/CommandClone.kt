@@ -753,11 +753,11 @@ object CommandClone : Command.Factory {
     private fun liveNoiseCorrelation(): Float = liveClone()?.noiseCorrelation ?: 0f
 
     /**
-     * The clone smoother the client is actually running. Clone and CloneVrock are both a
-     * [CloneAngleSmooth] with their own Temperature, so the *selected* one has to be read — taking
-     * whichever the menu lists first scored a CloneVrock session at the sampled Clone's setting.
-     * Falls back to the first registered one when neither is selected, so a report is still
-     * possible from outside combat.
+     * The clone smoother the client is actually running, read from the *selected* mode so a report
+     * scores the Temperature that is deployed rather than a default nobody chose. Falls back to the
+     * first registered [CloneAngleSmooth] when none is selected, so a report is still possible from
+     * outside combat. (CloneVrock, the second variant this used to disambiguate, was removed on
+     * 2026-09-19.)
      */
     private fun liveClone(): CloneAngleSmooth? =
         (KillAuraRotationsValueGroup.activeAngleSmooth as? CloneAngleSmooth)
