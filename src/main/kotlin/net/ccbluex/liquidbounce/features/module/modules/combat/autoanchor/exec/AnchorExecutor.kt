@@ -38,6 +38,9 @@ import net.minecraft.world.entity.Entity
 import net.minecraft.world.item.Item
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.Items
+import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.scan.blockDistanceSq
+import java.util.Locale
+import kotlin.math.sqrt
 
 /**
  * What [AnchorExecutor.execute] did with one tick's [AnchorPlan].
@@ -124,6 +127,9 @@ data class AnchorExecReport(val move: AnchorMove, val sent: Boolean, val reason:
  * a main-hand `UseItemOn`, and the offhand can never carry one (the block takes the click before the item does, so
  * an offhand placement is a different interaction entirely).
  */
+/** Range the miss classifier probes with: beyond any legal `Anchor.Range`, so only the aim decides. */
+private const val MISS_PROBE_RANGE = 8.0
+
 class AnchorExecutor(private val settings: AnchorSettings) : MinecraftShortcuts {
 
     private val range: Double
@@ -157,13 +163,51 @@ class AnchorExecutor(private val settings: AnchorSettings) : MinecraftShortcuts 
         val hit = byAim(AuraRotation.outgoing) { rotation ->
             RayTests.hitsBlock(view.eye, rotation, plan.clickPos, range, rayIgnore, settings.throughBlocks)
                 ?.takeIf { plan.face == null || it.direction == plan.face }
-        } ?: return AnchorExecReport(move, sent = false, reason = "ray misses")
+        } ?: return AnchorExecReport(move, sent = false, reason = missReason(view, plan, rayIgnore))
 
         // `useItemOn` sends the packet inside `startPrediction` whatever the interaction returns, so from here on
         // the tick's one block interaction is spent and `sent` is true even for a client-side refusal.
         val result = interactBlock(hit, InteractionHand.MAIN_HAND, SwingMode.DO_NOT_HIDE)
         val reason = if (result is InteractionResult.Success) null else "not consumed ($result)"
         return AnchorExecReport(move, sent = true, reason = reason)
+    }
+
+    /**
+     * Why the ray refused, worked out only on the failure path - so it costs nothing while the module is working,
+     * and answers the one question the old flat `ray misses` could not.
+     *
+     * `RayTests.hitsBlock` returns null for four different reasons and they call for four different fixes, which
+     * is why they are separated here rather than left to guesswork:
+     *
+     * - the block's NEAREST corner is already past `Anchor.Range`, so no rotation could ever reach it. The search
+     *   admits a cell on that same box distance (`AnchorSearch.range`), so seeing this means the world moved
+     *   between PLAN and EXECUTE - usually the player did.
+     * - the aim is simply not on the block yet. Normal for a tick or two with `RotationMode.SMOOTH`, and the
+     *   cycle's own `Cycle.MaxTicks` prices it.
+     * - the aim IS on the block, but the point it lands on is past `Range`. This is the gap the box distance
+     *   cannot see: the nearest corner is in reach and the face we can actually aim at is not.
+     * - something stands in between and `ThroughBlocks` is off.
+     */
+    private fun missReason(view: AnchorView, plan: AnchorPlan, rayIgnore: (Entity) -> Boolean): String {
+        val pos = plan.clickPos
+        val corner = sqrt(blockDistanceSq(pos.x, pos.y, pos.z, view.eye))
+        if (corner >= range) {
+            return String.format(Locale.ROOT, "out of range: nearest corner %.2f > Range %.1f", corner, range)
+        }
+
+        // The same ray with neither limit in the way: it separates "the aim is elsewhere" from the two cases
+        // where the aim is right and something else refuses.
+        val unlimited = byAim(AuraRotation.outgoing) { rotation ->
+            RayTests.hitsBlock(view.eye, rotation, pos, MISS_PROBE_RANGE, rayIgnore, throughBlocks = true)
+                ?.takeIf { plan.face == null || it.direction == plan.face }
+        } ?: return "aim is not on it"
+
+        val hit = unlimited.location.distanceTo(view.eye)
+        return if (hit > range) {
+            String.format(Locale.ROOT, "hit point out of range: %.2f > Range %.1f", hit, range)
+        } else {
+            "occluded (ThroughBlocks is off)"
+        }
     }
 
     /**
