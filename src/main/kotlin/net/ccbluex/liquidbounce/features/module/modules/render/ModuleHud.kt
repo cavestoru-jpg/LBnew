@@ -20,10 +20,12 @@ package net.ccbluex.liquidbounce.features.module.modules.render
 
 import net.ccbluex.liquidbounce.config.ConfigSystem
 import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
+import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.config.types.group.ValueGroup
 import net.ccbluex.liquidbounce.event.EventManager
 import net.ccbluex.liquidbounce.event.events.BrowserReadyEvent
 import net.ccbluex.liquidbounce.event.events.DisconnectEvent
+import net.ccbluex.liquidbounce.event.events.GameTickEvent
 import net.ccbluex.liquidbounce.event.events.ScreenEvent
 import net.ccbluex.liquidbounce.event.events.SpaceSeperatedNamesChangeEvent
 import net.ccbluex.liquidbounce.event.handler
@@ -36,6 +38,7 @@ import net.ccbluex.liquidbounce.integration.backend.browser.BrowserSettings
 import net.ccbluex.liquidbounce.integration.screen.CustomScreenType
 import net.ccbluex.liquidbounce.integration.screen.impl.CustomOverlay
 import net.ccbluex.liquidbounce.integration.theme.ThemeManager
+import net.ccbluex.liquidbounce.integration.theme.component.HudComponent
 import net.ccbluex.liquidbounce.integration.theme.component.components.arraylist.ArrayListComponent
 import net.ccbluex.liquidbounce.integration.theme.component.components.minimap.MinimapHudComponent
 import net.ccbluex.liquidbounce.integration.theme.component.components.targethud.TargetHudComponent
@@ -49,10 +52,86 @@ import net.minecraft.client.gui.screens.LevelLoadingScreen
 /**
  * Module HUD
  *
- * The client in-game dashboard.
+ * The client in-game dashboard, and the SINGLE entry point for every HUD look this fork ships.
+ *
+ * The themes used to be separate modules (`HellhitHud`, `Hud2`, `HudTest`) that could all be on
+ * at once — which is exactly what happened, and two arraylists then drew over each other. They
+ * are now driven from [theme] here: switching it enables the one that was picked and disables
+ * the rest, so at most one HUD can ever be on screen.
+ *
+ * The legacy browser (JCEF) HUD is deliberately NOT an option any more. Its overlay is never
+ * opened; the plumbing stays only because the theme/interop layer still references it.
  */
 
 object ModuleHud : ClientModule("HUD", ModuleCategories.RENDER, state = true, hide = true) {
+
+    /** The HUD looks this client can draw. One at a time, always. */
+    @Suppress("unused")
+    enum class Theme(override val tag: String) : Tagged {
+        MURSULTAN("Mursultan"),
+        HELLHIT("Hellhit"),
+        GLASS("Glass"),
+
+        /** The stock LiquidBounce look: the native Watermark / ArrayList / TargetHUD / Minimap. */
+        LIQUIDBOUNCE("LiquidBounce"),
+        NONE("None"),
+    }
+
+    private val theme by enumChoice("Theme", Theme.MURSULTAN).onChanged { applyTheme(it) }
+
+    /** The Mursultan theme's own settings (watermark, coords, module list, binds, scale). */
+    private val mursultan = tree(MursultanHud(this))
+
+    val usesMursultanTheme: Boolean
+        get() = running && theme == Theme.MURSULTAN && mursultan.enabled
+
+    /**
+     * Makes the world match [selected]: exactly one theme module on, the others off.
+     *
+     * **Never call this from an object initializer.** It touches sibling module objects (which
+     * would have to be class-initialized mid-way through this one's own initialization) and, in
+     * the first cut, [overlay] — a field declared further down this file, so it was still null.
+     * That threw inside the static initializer and every later access to this object died with
+     * `NoClassDefFoundError`, taking the whole client down at `ThemeManager.load`.
+     *
+     * Writes only what differs, so the per-tick enforcement below is free.
+     */
+    private fun applyTheme(selected: Theme) {
+        val wantHellhit = selected == Theme.HELLHIT
+        val wantGlass = selected == Theme.GLASS
+        if (ModuleHellhitHud.enabled != wantHellhit) ModuleHellhitHud.enabled = wantHellhit
+        if (ModuleHud2.enabled != wantGlass) ModuleHud2.enabled = wantGlass
+
+        // The stock look is not only the browser overlay: Watermark, ArrayList, TargetHUD and
+        // Minecraft's Minimap are NATIVE components mounted under [components] and draw on their
+        // own. Leaving them on is what put the rainbow TargetHUD and a second arraylist on top of
+        // every other theme (reported 2026-09-20). They follow the theme like everything else.
+        val wantStock = selected == Theme.LIQUIDBOUNCE
+        for (component in components.inner) {
+            if (component is HudComponent && component.enabled != wantStock) {
+                component.enabled = wantStock
+            }
+        }
+
+        // ...and they leave the GUI with it. Showing Watermark / TabGui / ArrayList / Notifications
+        // / Hotbar / Scoreboard with all their alignment trees under a theme that force-disables
+        // them every tick is pure noise: the switches flip straight back. `notAnOption` is the
+        // config system's own way to take a setting out of the GUI without touching what it
+        // stores, so the whole tree comes back intact the moment the stock theme is picked.
+        components.notAnOption(!wantStock)
+    }
+
+    /**
+     * Keeps the theme modules in step with [theme] at runtime.
+     *
+     * The change hook alone is not enough: it does not fire when a loaded config already equals
+     * the default, and nothing stops another GUI from toggling a theme module directly. This is
+     * two comparisons per tick and writes only on a real mismatch.
+     */
+    @Suppress("unused")
+    private val themeEnforcer = handler<GameTickEvent> {
+        applyTheme(theme)
+    }
 
     override val running
         get() = this.enabled && !isDestructed
@@ -115,14 +194,15 @@ object ModuleHud : ClientModule("HUD", ModuleCategories.RENDER, state = true, hi
         if (isHidingNow) {
             chat(markAsError(message("hidingAppearance")))
         }
-
-        if (isVisible) {
-            overlay.open()
-        }
+        // No overlay.open(): the browser HUD is not a theme any more.
+        applyTheme(theme)
+        overlay.close()
     }
 
     override fun onDisabled() {
         overlay.close()
+        // the HUD is off as a whole - no theme module may keep drawing
+        applyTheme(Theme.NONE)
     }
 
     @Suppress("unused")
@@ -138,8 +218,8 @@ object ModuleHud : ClientModule("HUD", ModuleCategories.RENDER, state = true, hi
             return@handler
         }
 
-        // Otherwise, open the tab and set its visibility
-        overlay.visible = event.screen !is DisconnectedScreen && event.screen !is LevelLoadingScreen
+        // The browser HUD is disabled outright - keep its overlay down whatever the screen is.
+        overlay.close()
     }
 
     @Suppress("unused")
@@ -147,11 +227,9 @@ object ModuleHud : ClientModule("HUD", ModuleCategories.RENDER, state = true, hi
         overlay.close()
     }
 
+    /** Kept for the browser-settings callback; the overlay is never reopened. */
     fun reopen() {
         overlay.close()
-        if (enabled && isVisible) {
-            overlay.open()
-        }
     }
 
 }
