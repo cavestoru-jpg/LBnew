@@ -262,7 +262,14 @@ class MursultanHud(owner: ClientModule) :
 
         /** Inter's cap height as a share of the em — the visual height of a row of digits. */
         const val DIGIT_CAP_FACTOR = 0.74f
-        const val COUNT_PX = 5.5f
+
+        /**
+         * Digit size on a count plate, in GUI units: the Glass theme's own `fontSize * 0.68`
+         * at its default 12. It is NOT a reference pixel — the cells around it are whole
+         * multiples of the 16 px sprite, so running this through the reference divisor made the
+         * digits a quarter of their size and, as reported, illegible next to the icons.
+         */
+        const val COUNT_PX = 8.16f
 
         /** Durability bar: Glass's own ramp, red at empty to green at full. */
         val BAR_EMPTY = Color4b(224, 99, 95, 255)
@@ -1033,14 +1040,16 @@ class MursultanHud(owner: ClientModule) :
             return
         }
 
-        drawScale = es
+        // GUI units for every metric, reference pixels for the position only — see drawCounters
+        val ms = armorScale
+        drawScale = ms
         density = mc.window.guiScale.toFloat().coerceAtLeast(1f)
         dragAnchor(DragTarget.ARMOR, es)
 
-        val cell = cellSize(armorItemScale, es)
-        val gap = CELL_GAP * es
+        val cell = cellSize(armorItemScale, ms)
+        val gap = CELL_GAP * ms
         val w = pieces.size * cell + (pieces.size - 1) * gap
-        val h = cell + if (armorDurability) BAR_GAP * es + BAR_H * es else 0f
+        val h = cell + if (armorDurability) BAR_GAP * ms + BAR_H * ms else 0f
 
         val screenW = mc.window.guiScaledWidth.toFloat()
         val x = (if (armorX < 0f) screenW / 2f else armorX * es) - w / 2f
@@ -1050,7 +1059,7 @@ class MursultanHud(owner: ClientModule) :
             val cx = x + index * (cell + gap)
             drawItemCell(ctx, stack, cx, y, cell, armorItemScale, fade)
             if (armorDurability) {
-                drawDurabilityBar(ctx, stack, cx, y + cell + BAR_GAP * es, cell, es, fade)
+                drawDurabilityBar(ctx, stack, cx, y + cell + BAR_GAP * ms, cell, ms, fade)
             }
         }
 
@@ -1106,38 +1115,45 @@ class MursultanHud(owner: ClientModule) :
             return
         }
 
-        drawScale = es
+        // The cells are whole multiples of a 16 px sprite, so every metric around them lives in
+        // GUI units too — the reference-pixel divisor applies to the POSITION only.
+        val ms = armorScale
+        drawScale = ms
         density = mc.window.guiScale.toFloat().coerceAtLeast(1f)
         dragAnchor(DragTarget.COUNTERS, es)
 
-        val cell = cellSize(counterItemScale, es)
-        val gap = CELL_GAP * es
-        val countPx = COUNT_PX * es
-        val plateH = countPx * DIGIT_CAP_FACTOR + PLATE_PAD_Y * 2f * es
+        val cell = cellSize(counterItemScale, ms)
+        val gap = CELL_GAP * ms
+        val countPx = COUNT_PX * ms
+        val plateH = countPx * DIGIT_CAP_FACTOR + PLATE_PAD_Y * 2f * ms
         val w = visible.size * cell + (visible.size - 1) * gap
-        val h = cell + COUNT_GAP * es + plateH
+        val h = cell + COUNT_GAP * ms + plateH
 
         val screenW = mc.window.guiScaledWidth.toFloat()
         val x = (if (countersX < 0f) screenW / 2f else countersX * es) - w / 2f
         val y = countersY * es
 
+        val ascent = WatermarkFont.TEXT.ascent(countPx, density)
         for ((slot, index) in visible.withIndex()) {
             val cx = x + slot * (cell + gap)
             drawItemCell(ctx, ItemStack(tracked[index].item), cx, y, cell, counterItemScale, fade)
 
             val label = counts[index].toString()
-            val lw = WatermarkFont.BRAND.width(label, countPx, density)
-            val plateW = lw + PLATE_PAD_X * 2f * es
+            val lw = WatermarkFont.TEXT.width(label, countPx, density)
+            // a single digit would leave a sliver of a plate — never narrower than it is tall
+            val plateW = maxOf(lw + PLATE_PAD_X * 2f * ms, plateH)
             val px = cx + (cell - plateW) / 2f
-            val py = y + cell + COUNT_GAP * es
+            val py = y + cell + COUNT_GAP * ms
             ctx.drawRoundedRect(
-                px, py, px + plateW, py + plateH, PLATE_RADIUS * es,
+                px, py, px + plateW, py + plateH, PLATE_RADIUS * ms,
                 Palette.plate.alphaF(fade), Palette.border.alphaF(fade), 1f,
             )
-            val lh = WatermarkFont.BRAND.lineHeight(countPx, density)
+            // the plate hugs the digits' CAP band, so the baseline sits a padding above its
+            // bottom edge rather than in the middle of a line box digits never fill
             val argb = Palette.value.alphaF(fade).argb
-            WatermarkFont.BRAND.submit(
-                ctx, label, px + (plateW - lw) / 2f, py + (plateH - lh) / 2f, countPx, density,
+            WatermarkFont.TEXT.submit(
+                ctx, label, px + (plateW - lw) / 2f,
+                py + plateH - PLATE_PAD_Y * ms - ascent, countPx, density,
             ) { argb }
         }
 
