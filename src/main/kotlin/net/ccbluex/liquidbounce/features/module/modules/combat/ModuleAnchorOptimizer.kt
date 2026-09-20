@@ -188,14 +188,6 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
      */
     private const val INTENT_WINDOW_TICKS = 40
 
-    /**
-     * How long after another module's block interaction this one keeps standing down; four client ticks.
-     *
-     * The same value `ModuleAutoAnchor` uses for the symmetric gate, so neither module can sneak a click into
-     * a window the other still considers its own.
-     */
-    private const val FOREIGN_ACTION_WINDOW_MS = 200L
-
     /** Margin added to the round trip before a detonated cell may be clicked again; see [detonatedAnchors]. */
     private const val DETONATION_GHOST_MARGIN_MS = 100L
 
@@ -1098,12 +1090,21 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         // whichever arrives second. KillAura acts on the same tick head, so yield fully while it
         // holds a live target (the same rule the crystal module follows).
         if (ModuleKillAura.running && ModuleKillAura.targetTracker.target != null) return "KillAura holds a target"
-        // The other half of the mutual stand-down with AutoAnchor (see [lastActionMs] / [isRotating] there):
-        // both modules want the tick's single `UseItemOn`, and `PacketOrderI` flags the second one.
-        if (ModuleAutoAnchor.running &&
-            (ModuleAutoAnchor.isRotating ||
-                System.currentTimeMillis() - ModuleAutoAnchor.lastActionMs < FOREIGN_ACTION_WINDOW_MS)
-        ) {
+        // The other half of the mutual stand-down with AutoAnchor: both modules want the tick's single
+        // `UseItemOn`, and `PacketOrderI` flags the second one.
+        //
+        // The test is `isActing` - WORKING - and not `isRotating`. This is the same correction the aura chain
+        // took on 2026-09-11 and it is what the KDoc on this module's OWN `isRotating` already demanded: a flag
+        // that is true for as long as a module merely has something in reach is a permanent stand-down, not an
+        // arbitration. Here it was worse than permanent-in-practice: AutoAnchor's `isRotating` compared against
+        // an `Int.MIN_VALUE` sentinel and overflowed, so it read TRUE from the moment that module was enabled
+        // until it first asked for a rotation - and a module standing down never asks. This gate therefore held
+        // for whole sessions. The overflow was fixed on 2026-09-20; reading the right flag is the other half.
+        //
+        // `isActing` subsumes the 200 ms wall-clock window this used to OR in - it is already "a packet within
+        // the last ~5 ticks, or a cycle still in flight", which is strictly wider - and it carries the `running`
+        // test itself, so the constant that held that window is gone with it.
+        if (ModuleAutoAnchor.isActing) {
             return "AutoAnchor owns the tick"
         }
         // Another module is enforcing a silent hotbar slot: MixinMultiPlayerGameMode makes every
