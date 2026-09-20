@@ -185,6 +185,9 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
      * merely switched on. `isActing` is true only while a cycle is actually in progress - a packet sent within the
      * last few ticks, or a placement still in flight - so an aura that has nothing to do gets out of the way.
      *
+     * Read on BOTH halves of the chain: the rotation requests below, and the attack itself in `gameHandler`.
+     * Gating only the rotation left the packet order inverted - see the comment on `canAttack`.
+     *
      * Abstaining rather than filing a losing request is deliberate, and is what this module already did for
      * CrystalAura alone. A lower-priority request would be arbitrated away by `RequestHandler` anyway, but
      * abstaining is deterministic where a priority comparison is not: `ModuleAutoAnchor` requests at the same
@@ -303,7 +306,16 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
         // `ModuleMainHandTotem` is read on the same line and for the same reason: while it holds a totem in the
         // main hand the aura would be swinging a totem, which wastes the hit and announces the module. Rotation,
         // target and sprint keep running exactly as they do for the swap window.
-        val canAttack = sprintAllowsAttack && !HandSwapGate.holdsAttacks && !ModuleMainHandTotem.isBusy
+        // And the aura chain ([anAuraIsWorking]), for the same reason and on the same line. Until 2026-09-20 the
+        // chain gated only this module's ROTATION requests, so at the packet level it ran backwards: the attack
+        // leaves from this tick handler (priority 0), which is after AutoAnchor's PLAN (the rotation pipeline runs
+        // at FIRST_PRIORITY) and before its EXECUTE at the return of `handleKeybinds` - so the anchor saw
+        // `foreignEntitySeen` and gave up the tick to the module it is documented to outrank. Block and entity
+        // interaction in one tick window is also what `MultiActionsF` reads.
+        val canAttack = sprintAllowsAttack &&
+            !HandSwapGate.holdsAttacks &&
+            !ModuleMainHandTotem.isBusy &&
+            !anAuraIsWorking
 
         attackTarget(crosshairTarget, rotation, canAttack)
     }
