@@ -15,21 +15,51 @@ build/deploy workflow changes.
   `origin main` AUTOMATICALLY — no second confirmation (see the Git section).
 - Custom ("ours") modules: see the map below. Ports come from source trees
   in `C:\Users\caves\Music\` (paths in the Porting section).
-- Grim-safety is a HARD requirement for anything that sends packets. Grim
-  clone: `C:\Users\caves\Music\lb+b\New folder\Grim` - **GONE as of 2026-09-14**, the whole
-  `Music\lb+b` tree is missing. Re-clone before any audit; both anticheats are public:
-  `git clone --depth 1 https://github.com/GrimAnticheat/Grim` and
-  `git clone --depth 1 --branch 3.0 https://github.com/Bram1903/TotemGuard`. On Windows set
-  `git config core.longpaths true` in the TotemGuard clone or its test-plugin path fails checkout
-  with `Filename too long`. Ask the user where to keep the clones - a scratchpad copy dies with the
-  session and the next audit starts from scratch. Per-module invariants: Porting
-  section; audit workflow: "Adding a new module" section.
+- Grim-safety is a HARD requirement for anything that sends packets. **Clones live at
+  `C:\Users\caves\Music\Grim` (HEAD `8eb5f28`) and `C:\Users\caves\Music\TotemGuard` (branch `3.0`),
+  re-cloned 2026-09-20 at the user's direction.** The older `Music\lb+b\New folder\Grim` path is gone; do
+  not look for it. If they disappear again: `git clone --depth 1 https://github.com/GrimAnticheat/Grim`
+  and `git -c core.longpaths=true clone --depth 1 --branch 3.0 https://github.com/Bram1903/TotemGuard`
+  (without `core.longpaths` the TotemGuard test-plugin path fails checkout with `Filename too long`).
+  Per-module invariants: Porting section; audit workflow: "Adding a new module" section.
+- **READ THE NEXT SECTION BEFORE CITING A CHECK.** Most of the checks this file's KDocs treat as hard
+  constraints are `experimental` and OFF on a default server.
 - Language: the user chats in Russian; code, comments, docs and commit
   messages stay in English.
 - Honesty: every claim cited `file:line`, "done" = compiled + invariants
   re-checked, mandatory final-report format — see "Truthfulness & reporting
   protocol" below. Subagent reports are claims to re-verify — see "Agent
   usage protocol". Both apply to every model and every subagent.
+
+## Which Grim checks are actually live (read from the clone, 2026-09-20)
+
+`@CheckData(..., experimental = true)` makes a check a NO-OP unless the server opted in:
+`Check.java:141` / `:157` return early on `experimental && !player.isExperimentalChecks()`, and every shipped
+config ships `experimental-checks: false` (`common/src/main/resources/config/en.yml:199-200`, same in de/es/fr/
+it/ja/nl), with the code default also false (`ExperimentalChecksFeature.java:30`,
+`config.getBooleanElse("experimental-checks", false)`).
+
+Classified from the clone at `8eb5f28`:
+
+- **LIVE by default:** `MultiActionsC`, `AirLiquidPlace`, `AirLiquidBreak`, `RotationPlace`, `BadPacketsA`,
+  `FarPlace`, `PositionBreakB`, `WrongBreak`, `FastBreak`.
+- **EXPERIMENTAL, off by default:** `PacketOrderI`, `PacketOrderJ`, `PacketOrderO`, `MultiActionsB`,
+  `MultiActionsE`, `MultiActionsF`, `MultiActionsG`, `DuplicateRotPlace`, `MultiPlace`, `NoSwingBreak`.
+
+This matters because the SECOND list is what most of this client's cross-module arbitration is built on:
+"one attack and one use per tick, a dig owns its whole tick" is `PacketOrderI`; "a block interaction and an
+entity interaction may not share a window" is `MultiActionsF`; "take the aim once per cycle" is
+`DuplicateRotPlace`. All three are opt-in. The KDocs across `combat/` state them as live constraints; that
+wording is wrong and was never corrected after the checks were made experimental upstream.
+
+Do NOT read this as licence to delete the arbitration - a server can flip one switch, and the user's rule is
+that Grim-safety is hard. Read it as the cost model: a change that only buys safety against an experimental
+check is worth far less than one that buys safety against `RotationPlace`, `AirLiquidPlace` or `AirLiquidBreak`,
+and should be priced accordingly before it adds complexity.
+
+One detail worth keeping: `MultiActionsF`'s entity side is `INTERACT_ENTITY`, `ATTACK` and `SPECTATE_ENTITY`
+(`MultiActionsF.java:57-59`) - a SWING is not in the set, and neither is it in `PacketOrderI`'s. Claims in this
+repo that a stray swing pairs with a block interaction are unfounded.
 
 ## Truthfulness & reporting protocol (all models, all agents)
 
