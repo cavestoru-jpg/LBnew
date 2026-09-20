@@ -37,12 +37,19 @@ import net.minecraft.world.phys.Vec3
  *   `net/minecraft/world/level/block/RespawnAnchorBlock.java:168` and passes BOTH as the explosion centre and into
  *   `damageSources().badRespawnPointExplosion(boomPos)` (`:169`). Using the same function the damage model uses is
  *   what makes the exact double comparisons below legitimate.
+ * @param timeoutTicks how long this detonation gets before it is written off, FROZEN at the click. The window is
+ *   ping-derived (`ModuleAutoAnchor.detonateTimeout`) or a setting, and both can shrink while the click is in
+ *   flight; re-reading it live meant `tick - detonatedTick > newTimeout` could be true for a click that had only
+ *   just gone out, so a ping that improved - or a user lowering the setting mid-fight - declared every pending
+ *   cell a DUD at once. Three of those in a row set the dud latch, which stands the whole module down until the
+ *   world changes. A promise made at the click is kept.
  */
 data class PendingDetonation(
     val pos: BlockPos,
     val detonatedTick: Int,
     val detonatedAt: Long,
     val centre: Vec3,
+    val timeoutTicks: Int,
 )
 
 /**
@@ -152,6 +159,12 @@ class AnchorLedger(private val clock: () -> Long = System::currentTimeMillis) {
     var latched: Boolean = false
         private set
 
+    /**
+     * The detonation window of the CURRENT tick, handed in by [onTickStart] and stamped into every
+     * [PendingDetonation] written during that tick. Never read for an entry already in the map.
+     */
+    private var detonateTimeoutTicks = 0
+
     /** Cells whose detonation has not been accounted for yet, keyed by `BlockPos.asLong()`. */
     private val pending = Long2ObjectOpenHashMap<PendingDetonation>()
 
@@ -186,12 +199,13 @@ class AnchorLedger(private val clock: () -> Long = System::currentTimeMillis) {
     fun onTickStart(tick: Int, detonateTimeoutTicks: Int, dudTicks: Int, dudLimit: Int, blastShadowTicks: Int) {
         this.tick = tick
         this.blastShadowTicks = blastShadowTicks
+        this.detonateTimeoutTicks = detonateTimeoutTicks
         expireBlasts()
-        expirePending(detonateTimeoutTicks, dudLimit)
+        expirePending(dudLimit)
         // Measured from the CLICK, so the window has to cover the pending phase too - otherwise a cell that duds
         // after a long `detonateTimeout` would be swept out of the grace memory in the very same call that put it
         // there, and the late-explosion retraction of [onExplosion] could never fire.
-        expireDetonations(settled, detonateTimeoutTicks + DETONATION_GRACE_TICKS)
+        expireDetonations(settled)
         expireDuds(dudTicks)
         expireLastHurt()
     }
@@ -214,7 +228,7 @@ class AnchorLedger(private val clock: () -> Long = System::currentTimeMillis) {
         shadowBlast(AnchorMath.anchorCenter(immutable), AnchorMath.POWER)
         pending.put(
             immutable.asLong(),
-            PendingDetonation(immutable, tick, clock(), AnchorMath.anchorCenter(immutable)),
+            PendingDetonation(immutable, tick, clock(), AnchorMath.anchorCenter(immutable), detonateTimeoutTicks),
         )
         for ((victimId, damage) in predictedLastHurt) {
             if (damage > 0f) {
@@ -446,21 +460,23 @@ class AnchorLedger(private val clock: () -> Long = System::currentTimeMillis) {
         blasts.removeIf { isExpired(it.armedTick, it.ticks) }
     }
 
-    private fun expirePending(timeoutTicks: Int, dudLimit: Int) {
+    /** Every window is the one [PendingDetonation.timeoutTicks] froze at the click - see there. */
+    private fun expirePending(dudLimit: Int) {
         val iterator = pending.long2ObjectEntrySet().fastIterator()
         while (iterator.hasNext()) {
             val entry = iterator.next()
-            if (isExpired(entry.value.detonatedTick, timeoutTicks)) {
+            if (isExpired(entry.value.detonatedTick, entry.value.timeoutTicks)) {
                 markDud(entry.longKey, entry.value, dudLimit)
                 iterator.remove()
             }
         }
     }
 
-    private fun expireDetonations(map: Long2ObjectOpenHashMap<PendingDetonation>, timeoutTicks: Int) {
+    private fun expireDetonations(map: Long2ObjectOpenHashMap<PendingDetonation>) {
         val iterator = map.long2ObjectEntrySet().fastIterator()
         while (iterator.hasNext()) {
-            if (isExpired(iterator.next().value.detonatedTick, timeoutTicks)) {
+            val entry = iterator.next().value
+            if (isExpired(entry.detonatedTick, entry.timeoutTicks + DETONATION_GRACE_TICKS)) {
                 iterator.remove()
             }
         }

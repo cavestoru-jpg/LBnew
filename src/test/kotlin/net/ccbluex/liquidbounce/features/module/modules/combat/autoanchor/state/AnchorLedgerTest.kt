@@ -147,6 +147,29 @@ class AnchorLedgerTest {
         assertFalse(ledger.latched)
     }
 
+    /**
+     * The window is FROZEN at the click. `detonateTimeout` defaults to `pingTicks + extra` and the user can also
+     * lower it mid-fight; re-reading it live meant a shrinking window expired a click that had only just gone out,
+     * turning it into a dud - and `dudLimit` of those latch the whole module off.
+     */
+    @Test
+    fun `a shrinking detonate timeout cannot retroactively dud a fresh click`() {
+        val ledger = ledgerAt(0)
+        ledger.markDetonated(cell, emptyMap())
+
+        // The ping improves: the live window is now shorter than the age this click has already reached.
+        val shrunk = 0
+        ledger.onTickStart(detonateTimeout, shrunk, dudTicks, dudLimit, shadowTicks)
+        assertTrue(ledger.isDetonating(cell), "still inside the window it was promised")
+        assertEquals(0, ledger.dudStreak)
+        assertFalse(ledger.latched)
+
+        // And it still expires on its own terms, one tick past the window it was written with.
+        ledger.onTickStart(detonateTimeout + 1, shrunk, dudTicks, dudLimit, shadowTicks)
+        assertFalse(ledger.isDetonating(cell))
+        assertEquals(1, ledger.dudStreak)
+    }
+
     /** The dud mark is a window, not a life sentence: it expires after `CycleSettings.dudTicks`. */
     @Test
     fun `a dud mark expires after dudTicks`() {
