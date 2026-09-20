@@ -142,12 +142,20 @@ internal const val CLEAR_IMPOSSIBLE = -1
  * ### Per-tick worst case
  * The cube is [cellReach] = `min(Place.Range, max(Mine.Range, BasePlace.Range) + 1)`, at most 11 cells per axis
  * with the defaults. Every cell pays one box distance, then — while any target is in range — one `sqrt` per target,
- * then at most two `getBlockState` plus one `BlockPlaceContext`, then the bound arithmetic. Unlike
- * `BasePlaceSearch`, whose `isBaseCell` prunes to the handful of existing obsidian cells, almost every solid cell
- * near the victim survives [clearMask], so the heap can hold hundreds of entries; what bounds the expensive part is
- * the [refine] cutoff, and since the heap is drained in descending bound the FIRST poll is usually admissible and
- * immediately raises the cutoff to the true optimum. The degenerate case — nothing admissible anywhere — drains the
- * whole heap, exactly as `BasePlaceSearch` does.
+ * then at most two `getBlockState` plus one `BlockPlaceContext`, then the bound arithmetic. Almost every solid
+ * cell near the victim survives [clearMask], so the heap can hold hundreds of entries; what bounds the expensive
+ * part is the [refine] cutoff, and since the heap is drained in descending bound the FIRST poll is usually
+ * admissible and immediately raises the cutoff to the true optimum.
+ *
+ * This paragraph used to add "unlike `BasePlaceSearch`, whose `isBaseCell` prunes to the handful of existing
+ * obsidian cells". That was wrong and it mattered, because it was the sentence a reader went to when pricing the
+ * other search. `isBaseCell` is "the block above is air AND the cell is replaceable", and `isReplaceable` starts
+ * with `state.isAir` - so every air cell with air above qualifies, which in the open is most of the cube. The
+ * claim describes `PlaceSearch`, which looks for pedestals to place ON; `BasePlaceSearch` looks for cells to put
+ * obsidian INTO. Both heaps are large.
+ *
+ * The degenerate case - nothing admissible anywhere - used to drain the whole heap in both searches. Fixed on
+ * 2026-09-20: the cutoff now starts at the acceptance floor rather than at zero, with [MAX_REFINED] behind it.
  *
  * ### Deliberate deviations
  * - Only the FIRST cell gets a look-point search ([aimable]), not the whole plan. A dig runs over many ticks and
