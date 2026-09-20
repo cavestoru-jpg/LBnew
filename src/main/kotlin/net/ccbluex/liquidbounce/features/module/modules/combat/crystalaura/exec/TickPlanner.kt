@@ -311,6 +311,21 @@ class TickPlanner(
      * That fallback keys on the wire, not on the outgoing rotation, and it has to: PLAN runs before
      * `RotationManager.update()` (RotationManager.kt:319-324), so the only rotation it can compare two candidates
      * with is the one already sent. "Already hits" therefore stays "hits without a re-aim", exactly as before.
+     *
+     * And because it keys on the wire, the tick files NO look point. The base's aim used to be requested here on
+     * the grounds that it is "worth starting now", which was sound while the executor's placement fallback was the
+     * full wire: whatever the rotation moved to, `wire` was still a candidate and the placement still landed. It
+     * is not sound against Grim's real candidate set for a placement - `(yaw, pitch)` and `(lastYaw, pitch)` only,
+     * no `(lastYaw, lastPitch)` (`RotationPlace.java:39-53`, which is why [ActionExecutor.byPlaceAim] exists) - so
+     * steering towards the base moves the pitch off the one the placement was verified with and the executor, now
+     * correctly, refuses to send it. The tick would deliver neither action, which is precisely the plan-that-
+     * cannot-execute the module's doctrine forbids.
+     *
+     * With no look point the module HOLDS (`ModuleCrystalAura.requestRotation` -> `AuraRotation.hold`, which
+     * re-files `wire` itself), so `outgoing == wire` and EXECUTE reproduces PLAN's verification exactly. The base
+     * is not abandoned: it is re-proposed every tick and takes the aim on the first tick with no wire-ready
+     * placement to spend it on - speculative aiming gets the spare ticks, never a tick with a verified action in
+     * it.
      */
     @Suppress("LongParameterList")
     private fun resolve(
@@ -335,9 +350,7 @@ class TickPlanner(
             val withoutBase = draft.withoutBase(crystalSlot)
             val placeHit = useHit(eye, wire, withoutBase, rayIgnore)
             if (placeHit != null) {
-                // The base's aim is still worth starting now, so it stays the look point of the tick.
-                val baseLook = useLook(eye, wire, draft, rayIgnore)
-                return plan(withoutBase, withoutBase.hasAttack, true, baseLook, placeHit)
+                return plan(withoutBase, withoutBase.hasAttack, true, look = null, placeHit = placeHit)
             }
         }
 
