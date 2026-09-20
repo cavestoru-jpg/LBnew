@@ -185,6 +185,57 @@ class MineSearchTest {
     }
 
     /**
+     * Fire over a standing base. `EndCrystalItem.useOn` wants TRUE AIR above (`:30-32`) and fire is not air, so
+     * the cell is in the way; it is also `instabreak()` (`Blocks.java:1202-1212`), so `isDiggable` takes it and
+     * the whole plan is one instant dig with no obsidian placement. This is the state an anchor blast leaves
+     * behind - `RespawnAnchorBlock.explode` passes `fire = true` - so it is a position the aura meets constantly.
+     */
+    @Test
+    fun `fire over a base is cleared, not treated as air`() {
+        val fire = Blocks.FIRE.defaultBlockState()
+        assertFalse(fire.isAir, "the premise: fire is not air, so a crystal cannot go into it")
+
+        val mask = mask(scene(0 to obsidian, 1 to fire))
+        assertEquals(CLEAR_ABOVE, mask)
+        assertEquals(0, mask and CLEAR_BASE, "the obsidian already under it is the base")
+    }
+
+    /**
+     * Fire and soul fire are `instabreak()` and carry no fluid, so [isDiggable] must accept them; a snow layer is
+     * `strength(0.1F)` and likewise diggable at any depth. The refusals are only air, fluids and hardness -1.
+     */
+    @Test
+    fun `fire and snow are diggable`() {
+        val fake = scene()
+        for (state in listOf(
+            Blocks.FIRE.defaultBlockState(),
+            Blocks.SOUL_FIRE.defaultBlockState(),
+            Blocks.SNOW.defaultBlockState().setValue(SnowLayerBlock.LAYERS, 1),
+            Blocks.SNOW.defaultBlockState().setValue(SnowLayerBlock.LAYERS, 5),
+        )) {
+            assertTrue(isDiggable(fake, BASE, state), "$state must be diggable")
+        }
+    }
+
+    /**
+     * The trap this harness's own [replaceable] falls into, pinned so nobody "simplifies" the production code
+     * down to it. `Blocks.SNOW` carries `replaceable()` (`Blocks.java:1915-1927`), so the CONTEXT-LESS
+     * `canBeReplaced()` says yes at every depth - but `SnowLayerBlock.canBeReplaced(state, context)` answers
+     * `layers == 1` for anything that is not a snow item (`SnowLayerBlock.java:119-126`). Production asks the
+     * context form (`BasePlaceSearch.isReplaceable`, `MineSearch.isReplaceable`, `AnchorView.isReplaceable`, all
+     * through `canBeReplacedWith(pos, stack)`); the context-less one would have obsidian placed into a five-layer
+     * snow, where vanilla instead puts it in the cell beyond the clicked face.
+     */
+    @Test
+    fun `deep snow is replaceable only to the context-less test`() {
+        val deep = Blocks.SNOW.defaultBlockState().setValue(SnowLayerBlock.LAYERS, 5)
+        assertTrue(deep.canBeReplaced(), "the context-less property - this is the trap, not the rule")
+
+        val one = Blocks.SNOW.defaultBlockState().setValue(SnowLayerBlock.LAYERS, 1)
+        assertTrue(one.canBeReplaced(), "and it cannot tell the two apart")
+    }
+
+    /**
      * Nothing to mine: an air cell with air above it is what `BasePlaceSearch` places obsidian into, and an
      * obsidian cell with air above it is what `PlaceSearch` puts a crystal on. Both are [CLEAR_NONE], so
      * `MineSearch` never competes with them.
