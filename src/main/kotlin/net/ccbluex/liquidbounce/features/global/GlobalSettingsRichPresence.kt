@@ -81,6 +81,13 @@ object GlobalSettingsRichPresence : ToggleableValueGroup(
         enabled = true,
     ) {
         val asset by enumChoice("Asset", PresenceAsset.LOGO)
+
+        /**
+         * Overrides [asset] when set. Discord accepts either a key of an image uploaded to the
+         * application, or a plain `https://` link to a png/jpg, which it fetches and proxies —
+         * the only way to show an image that is not on CCBlueX's Discord app.
+         */
+        val customImage by text("CustomImage", "")
         val parts by multiEnumChoice(
             "Parts",
             RichPresencePart.PROTOCOL_VERSION,
@@ -93,6 +100,9 @@ object GlobalSettingsRichPresence : ToggleableValueGroup(
         enabled = false,
     ) {
         val asset by enumChoice("Asset", PresenceAsset.LOGO)
+
+        /** See [LargeImageConfig.customImage]. */
+        val customImage by text("CustomImage", "")
         val parts by multiEnumChoice(
             "Parts",
             RichPresencePart.CLIENT_BRANCH,
@@ -198,12 +208,12 @@ object GlobalSettingsRichPresence : ToggleableValueGroup(
             setStartTimestamp(timestamp)
 
             if (largeImage.enabled) {
-                largeImage.asset.assetValue?.let { assetValue ->
+                imageOf(largeImage.customImage, largeImage.asset)?.let { assetValue ->
                     setLargeImageWithTooltip(assetValue, buildText(largeImage.parts))
                 }
             }
             if (smallImage.enabled) {
-                smallImage.asset.assetValue?.let { assetValue ->
+                imageOf(smallImage.customImage, smallImage.asset)?.let { assetValue ->
                     setSmallImageWithTooltip(assetValue, buildText(smallImage.parts))
                 }
             }
@@ -232,6 +242,10 @@ object GlobalSettingsRichPresence : ToggleableValueGroup(
 
         return pieces.joinToString(separatorText)
     }
+
+    /** A custom key or URL wins over the built-in asset; blank falls back to it. */
+    private fun imageOf(custom: String, asset: PresenceAsset): String? =
+        custom.trim().ifBlank { null } ?: asset.assetValue
 
     private inline fun IPCClient.sendRichPresence(builderAction: RichPresence.Builder.() -> Unit) =
         sendRichPresence(RichPresence.Builder().apply(builderAction).build())
