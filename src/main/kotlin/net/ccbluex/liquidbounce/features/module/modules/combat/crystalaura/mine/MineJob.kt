@@ -437,10 +437,11 @@ class MineJob(
         if (cell == null || !canDig() || !stillValid(view, cell) || !MiningClaim.claim(this, cell, CLAIM_TICKS)) {
             return abort(0)
         }
-        if (settings.interrupt && auraOffers) return abort(INTERRUPT_COOLDOWN_TICKS)
-        // A dig of somebody else's went live after we claimed the cell and before we sent our own `START`; see
-        // [canStart]. Nothing is owed - `flow.started` is false - so this ends the job without a packet.
-        if (foreignDigInProgress()) return abort(INTERRUPT_COOLDOWN_TICKS)
+        // Two ways to lose the tick with the same verdict. `Interrupt` is the setting: the aura offered a crystal
+        // and outranks the dig. [foreignDigInProgress] is a dig of somebody else's that went live after we claimed
+        // the cell and before we sent our own `START`; nothing is owed for it - `flow.started` is false - so the
+        // job ends without a packet. See [canStart] for why `MiningClaim` does not cover that case.
+        if (settings.interrupt && auraOffers || foreignDigInProgress()) return abort(INTERRUPT_COOLDOWN_TICKS)
 
         val move = flow.tick(settings.maxTicks, PACING_MS)
         if (move != MineMove.DIG && move != MineMove.HOLD) return abort(INTERRUPT_COOLDOWN_TICKS)
