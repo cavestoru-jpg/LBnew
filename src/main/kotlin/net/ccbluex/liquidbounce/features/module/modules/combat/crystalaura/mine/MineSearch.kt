@@ -308,12 +308,27 @@ class MineSearch(
      * Drains [heap] in descending bound, admitting and scoring each cell and keeping plans at or above [floor],
      * until the next bound is below the BEST effective damage found so far (see the class KDoc). The survivors are
      * returned in [BY_RANK] order.
+     *
+     * Two things bound the drain, and the first is what makes the second almost never bind.
+     *
+     * The cutoff STARTS at [floor], not at zero. `DamageCalculator.upperBound` dominates the effective damage of
+     * the same centre (its KDoc proves each stage monotone, with one named data-pack exception), so a cell whose
+     * bound is already below the floor can never satisfy `effective >= floor` and can never be accepted. Cutting
+     * it changes no result - it was never going to enter `scored`, so it could not have served as a look-point
+     * fallback either. Starting at zero meant the whole heap was drained on every tick where nothing cleared the
+     * floor, at ~45 exposure rays a cell, which is the COMMON case here rather than a pathological one.
+     *
+     * [MAX_REFINED] then caps what is left: cells whose bound clears the floor but which are refused by `admit`
+     * or score below it after the rays. Found by audit 2026-09-20; `scan/PlaceSearch.refine` had the cap already
+     * and this copy did not, and the class KDoc of `mine/MineSearch` had described the defect for both.
      */
     private fun refine(heap: PriorityQueue<Cell>, floor: Float): List<Scored> {
         val scored = ArrayList<Scored>()
-        var bestEffective = 0f
+        var bestEffective = floor
+        var drained = 0
         var next = heap.poll()
-        while (next != null && next.bound >= bestEffective) {
+        while (next != null && next.bound >= bestEffective && drained < MAX_REFINED) {
+            drained++
             val target = admit(next)
             if (target != null && target.candidate.damage.effective >= floor) {
                 scored += Scored(next, target)
@@ -430,6 +445,13 @@ class MineSearch(
 
         /** Rays one `LookPoints.forFace` call may trace in [MineSearch.aimable]. */
         const val LOOK_BUDGET = 16
+
+        /**
+         * Cells one [refine] may price before it gives up, after the floor cutoff has done its work. A backstop,
+         * not the primary bound - see [refine].
+         */
+        const val MAX_REFINED = 64
+
 
         /** `new ItemStack(Items.OBSIDIAN)` (`ItemStack.java:245`, `Items.java:415`): the item in hand. */
         val OBSIDIAN_STACK: ItemStack by lazy { ItemStack(Items.OBSIDIAN) }

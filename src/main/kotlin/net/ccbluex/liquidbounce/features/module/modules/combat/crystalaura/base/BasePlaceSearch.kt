@@ -392,12 +392,27 @@ class BasePlaceSearch(
      * [LOOK_CANDIDATES] cells — a cell whose bound already lost to the best effective damage is never evaluated and
      * can therefore no longer serve as the fallback of a cell the look point search fails on, which is the one
      * behavioural difference to the old cutoff (the best plan itself is unaffected: the bound is an upper bound).
+     *
+     * Two things bound the drain, and the first is what makes the second almost never bind.
+     *
+     * The cutoff STARTS at [floor], not at zero. `DamageCalculator.upperBound` dominates the effective damage of
+     * the same centre (its KDoc proves each stage monotone, with one named data-pack exception), so a cell whose
+     * bound is already below the floor can never satisfy `effective >= floor` and can never be accepted. Cutting
+     * it changes no result - it was never going to enter `scored`, so it could not have served as a look-point
+     * fallback either. Starting at zero meant the whole heap was drained on every tick where nothing cleared the
+     * floor, at ~45 exposure rays a cell, which is the COMMON case here rather than a pathological one.
+     *
+     * [MAX_REFINED] then caps what is left: cells whose bound clears the floor but which are refused by `admit`
+     * or score below it after the rays. Found by audit 2026-09-20; `scan/PlaceSearch.refine` had the cap already
+     * and this copy did not, and the class KDoc of `mine/MineSearch` had described the defect for both.
      */
     private fun refine(heap: PriorityQueue<Cell>, floor: Float): List<ScoredCell> {
         val scored = ArrayList<ScoredCell>()
-        var bestEffective = 0f
+        var bestEffective = floor
+        var drained = 0
         var next = heap.poll()
-        while (next != null && next.bound >= bestEffective) {
+        while (next != null && next.bound >= bestEffective && drained < MAX_REFINED) {
+            drained++
             val entry = admit(next)
             if (entry != null && entry.candidate.damage.effective >= floor) {
                 scored += entry
@@ -503,6 +518,13 @@ class BasePlaceSearch(
 
         /** Cells that get the look point search, best damage first. */
         const val LOOK_CANDIDATES = 4
+
+        /**
+         * Cells one [refine] may price before it gives up, after the floor cutoff has done its work. A backstop,
+         * not the primary bound - see [refine].
+         */
+        const val MAX_REFINED = 64
+
 
         /** Ray budget of one `LookPoints.forFace` call. */
         const val LOOK_BUDGET = 32
