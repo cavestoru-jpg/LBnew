@@ -438,6 +438,9 @@ class MineJob(
             return abort(0)
         }
         if (settings.interrupt && auraOffers) return abort(INTERRUPT_COOLDOWN_TICKS)
+        // A dig of somebody else's went live after we claimed the cell and before we sent our own `START`; see
+        // [canStart]. Nothing is owed - `flow.started` is false - so this ends the job without a packet.
+        if (foreignDigInProgress()) return abort(INTERRUPT_COOLDOWN_TICKS)
 
         val move = flow.tick(settings.maxTicks, PACING_MS)
         if (move != MineMove.DIG && move != MineMove.HOLD) return abort(INTERRUPT_COOLDOWN_TICKS)
@@ -463,7 +466,14 @@ class MineJob(
         foreignDig: Boolean,
     ): String {
         if (foreignDig) return surrender()
-        if (plan.move == MineMove.ABORT) return sendAbort()
+        // An `ABORT` is a dig packet like any other and `PacketOrderI` counts it - AGENTS.md states the rule for
+        // this module as "a dig owns its whole tick, ABORT included" - so it may not join a tick somebody else
+        // already clicked in. It used to be sent regardless of [allowDig], which is the one dig packet in this
+        // class that skipped the gate. Surrendering instead of deferring is what keeps this stateless: releasing
+        // the claim hands vanilla's own teardown back, and `continueAttack` sends the correct `ABORT` for
+        // whatever is really in progress on its next pass - at vanilla's own position in the tick, which is a
+        // shape a legitimate client produces constantly.
+        if (plan.move == MineMove.ABORT) return if (allowDig) sendAbort() else surrender()
 
         return if (plan.move == MineMove.HOLD) "pacing" else dig(plan, view, rayIgnore, allowDig)
     }
@@ -494,6 +504,11 @@ class MineJob(
 
         val cell = plan.pos
         if (cell == null || !canDig() || !MiningClaim.isHeldBy(this)) return "dig gate closed"
+        // Asked again here and not only in PLAN: vanilla's own `continueAttack` is the LAST statement of
+        // `handleKeybinds` and EXECUTE is at its return, so the player's dig can go live between the two. Sending
+        // our `START` on top of it is the retarget path - their `ABORT` and our `START` from one call. See
+        // [canStart].
+        if (foreignDigInProgress()) return "another dig is live"
 
         val hit = byAim(AuraRotation.outgoing) { rotation ->
             RayTests.hitsBlock(view.eye, rotation, cell, digRange, rayIgnore, throughBlocks)
@@ -605,12 +620,28 @@ class MineJob(
         return MinePlan(MineMove.ABORT, null, null, null, null, null)
     }
 
-    /** A new job may start: a plan, nothing offered by the aura, no cooldown, the gates open, the dig is ours. */
+    /**
+     * A new job may start: a plan, nothing offered by the aura, no cooldown, the gates open, the dig is ours and
+     * nobody else's is live.
+     *
+     * [foreignDigInProgress] is not covered by [MiningClaim]: the PLAYER's own mouse takes no claim, and neither
+     * does anything else that calls `startDestroyBlock` directly. Starting on top of one is not merely rude -
+     * `doBreak` on a different cell takes vanilla's RETARGET path, which sends the `ABORT` for their cell and our
+     * `START` from the same call (`MultiPlayerGameMode.java:167-175`): two dig packets in one tick, which is
+     * `PacketOrderI` and `MultiBreak` at once, and their dig is destroyed as well.
+     */
     private fun canStart(target: MineTarget, auraOffers: Boolean): Boolean {
-        if (target.cells.isEmpty() || auraOffers || cooldown > 0) return false
+        if (target.cells.isEmpty() || auraOffers || cooldown > 0 || foreignDigInProgress()) return false
 
         return canDig() && MiningClaim.claim(this, target.cells[0], CLAIM_TICKS)
     }
+
+    /**
+     * Somebody else's client-side dig is live: vanilla is destroying a block and this job has not sent the `START`
+     * that would make it ours. The mirror of the check at the head of [plan], which catches the opposite desync
+     * (we believe we started, vanilla is not destroying).
+     */
+    private fun foreignDigInProgress(): Boolean = interaction.isDestroying && !flow.started
 
     /**
      * The gates a vanilla client applies before it may continue an attack on a block: alive, not a spectator, no
