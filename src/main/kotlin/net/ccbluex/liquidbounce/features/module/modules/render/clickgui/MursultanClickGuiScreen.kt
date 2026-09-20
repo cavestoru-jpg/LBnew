@@ -32,6 +32,7 @@ import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.ModuleCategory
+import net.ccbluex.liquidbounce.lang.LanguageManager
 import net.ccbluex.liquidbounce.features.global.GlobalManager
 import net.ccbluex.liquidbounce.features.module.ModuleManager
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleClickGui
@@ -55,7 +56,6 @@ import net.minecraft.client.gui.screens.Screen
 import net.minecraft.client.input.CharacterEvent
 import net.minecraft.client.input.KeyEvent
 import net.minecraft.client.input.MouseButtonEvent
-import net.minecraft.network.chat.Component
 import net.minecraft.util.ARGB
 import org.lwjgl.glfw.GLFW
 import java.util.Collections
@@ -426,13 +426,16 @@ class MursultanClickGuiScreen :
     /**
      * A translated string, falling back to [fallback] when the key carries no translation.
      *
-     * `Component.translatable` hands the KEY back when nothing is loaded for it, which would put
-     * `liquidbounce.mursultan.section.functions` on screen instead of a caption.
+     * Resolved through [LanguageManager], NOT `Component.translatable`: the client's translations
+     * live in its own registry, driven by the ClientLanguage setting, and vanilla's `Language`
+     * has never heard of them - it hands the key straight back. That is why the sidebar stayed
+     * English with the client set to Russian: every key missed and every caption took its
+     * hard-coded fallback.
+     *
+     * [ClientLanguage.getOrDefault] already falls back to en_us before the fallback here.
      */
-    private fun tr(key: String, fallback: String): String {
-        val resolved = Component.translatable(key).string
-        return if (resolved == key) fallback else resolved
-    }
+    private fun tr(key: String, fallback: String): String =
+        LanguageManager.getLanguage()?.getOrDefault(key, fallback) ?: fallback
 
     /** Display name of a category in the client's language. */
     private fun categoryName(category: ModuleCategory): String =
@@ -1464,11 +1467,10 @@ class MursultanClickGuiScreen :
     ) {
         var cy = y
         if (ctx != null && MursultanClickGuiSettings.descriptions) {
-            // Component.translatable returns the KEY itself when nothing is loaded for it,
-            // which is how "liquidbounce.module.elytraTarget.description" ended up on screen.
+            // Through the client's own registry, or a description never resolves and the raw
+            // "liquidbounce.module.elytraTarget.description" ends up on screen.
             val key = module.descriptionKey
-            val resolved = if (key != null) Component.translatable(key).string else ""
-            val text = if (resolved == key) "" else resolved
+            val text = if (key != null) tr(key, "") else ""
             if (text.isNotBlank()) {
                 val lineH = lineHeight(WatermarkFont.TEXT, FONT_CAPTION)
                 drawText(
