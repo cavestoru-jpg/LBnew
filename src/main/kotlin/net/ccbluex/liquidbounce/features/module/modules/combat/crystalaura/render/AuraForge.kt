@@ -179,6 +179,15 @@ object AuraForge {
     fun peakHeat(nowMs: Long): Float = if (collectSites(nowMs) > 0) frameHeat[0] else 0f
 
     /**
+     * Whether the core would actually DRAW at [nowMs] - `peakHeat` above the threshold [draw] itself applies.
+     *
+     * A site stays in the table down to [DEAD_HEAT] so its slot is not recycled under a still-fading ember, but
+     * `draw` returns immediately below that, so `peakHeat > 0` is not the same question. The caller that decides
+     * whether the frame has any geometry at all needs the second one.
+     */
+    fun hasVisibleCore(nowMs: Long): Boolean = peakHeat(nowMs) > DEAD_HEAT
+
+    /**
      * Drops every site and frees the scene snapshot. Called from `AuraRenderer.reset`, i.e. on world change and
      * on disable - a forge belongs to the world it was lit in.
      */

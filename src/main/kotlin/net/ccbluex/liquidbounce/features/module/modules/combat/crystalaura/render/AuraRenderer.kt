@@ -201,8 +201,11 @@ object AuraRenderer {
 
         val forge = forgeSettings(settings)
         val shockwaves = settings.shockwave && hasLiveShockwave(now)
-        val forgeLit = forge.core && AuraForge.peakHeat(now) > 0f
-        val hasGeometry = shockwaves || forgeLit || hasPlanResidual() || AuraTargetRenderer.hasResidual()
+        // `hasVisibleCore`, not `peakHeat > 0`: a site lingers in the table down to the dead-heat floor so its
+        // slot is not recycled under a fading ember, but `AuraForge.draw` returns below that floor.
+        val forgeLit = forge.core && AuraForge.hasVisibleCore(now)
+        val hasGeometry = shockwaves || forgeLit || hasPlanResidual(visuals, settings) ||
+            AuraTargetRenderer.hasResidual()
 
         val geometry: WorldRenderEnvironment.(SoftStyle) -> Unit = { style ->
             drawPlan(visuals, settings, style, now)
@@ -296,7 +299,23 @@ object AuraRenderer {
     }
 
     /** True while a box is still visible after the plan is gone. */
-    private fun hasPlanResidual(): Boolean = placeBox.visible || baseBox.visible
+    /**
+     * Whether [drawPlan] would put anything on screen - the exact conjunction that method applies, and no wider.
+     *
+     * Two corrections over the old form, which was `placeBox.visible || baseBox.visible`:
+     *
+     * `settings.box` is part of it. `drawPlan` draws nothing without it, but the two box tweens are retargeted in
+     * [update] regardless, so with `Box` off and a live plan the frame was declared non-empty and the whole glow
+     * pipeline ran - a full-window clear, three downsamples, two upsamples and a composite - to blur a silhouette
+     * with nothing in it.
+     *
+     * [AuraVisuals.attackBox] is part of it too. `drawPlan` draws it and no term of the predicate covered it, so
+     * an attack-only plan - a crystal to detonate, nothing to place - could be dropped entirely: with the ring
+     * gone (a point-blank crystal that fails `MinDamage` leaves `killZoneRadius` at 0), no live shockwave and the
+     * forge off, the whole lambda was skipped and the crystal about to be hit was simply not drawn.
+     */
+    private fun hasPlanResidual(visuals: AuraVisuals?, settings: RenderSettings): Boolean =
+        settings.box && (placeBox.visible || baseBox.visible || visuals?.attackBox != null)
 
     /**
      * Damage figures over the planned placement: the effective damage to the target, coloured by profit, then the
