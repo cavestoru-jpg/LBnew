@@ -34,6 +34,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.aura.render.pulse
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.AnchorRenderSettings
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.ModuleAutoAnchor
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.calc.AnchorMath
+import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.calc.VictimState
 import net.ccbluex.liquidbounce.render.WorldRenderEnvironment
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.engine.type.Vec3f
@@ -115,6 +116,10 @@ object AnchorRenderer {
     /** Wall clock of the last detonation; the ribbon flashes briefly on it. */
     private var lastBlastAt = 0L
 
+    /** One memo per ring; the two ask different questions and a single slot would thrash between them. */
+    private val targetMemo = RadiusMemo()
+    private val selfMemo = RadiusMemo()
+
     /**
      * Records a detonation we actually sent, at [center] - the anchor's own block centre.
      *
@@ -149,6 +154,8 @@ object AnchorRenderer {
         damageAnim.snap(0f)
         selfDamageAnim.snap(0f)
         textPop.snap(1f)
+        targetMemo.reset()
+        selfMemo.reset()
         AuraBlastDome.release(this)
     }
 
@@ -167,23 +174,24 @@ object AnchorRenderer {
         update(visuals, settings)
 
         val hasGeometry = cellAlpha.value > 0f || targetRingAlpha.value > 0f || selfRingAlpha.value > 0f
+        val geometry: WorldRenderEnvironment.(SoftStyle) -> Unit = { style ->
+            drawCell(settings, style, now)
+            drawRings(settings, style, event.partialTicks)
+        }
+
         if (hasGeometry) {
-            val geometry: WorldRenderEnvironment.(SoftStyle) -> Unit = { style ->
-                drawCell(settings, style, now)
-                drawRings(settings, style, event.partialTicks)
-            }
-
             renderEnvironmentForWorld(event.matrixStack) { geometry(softStyle(settings, 1f)) }
+        }
 
-            if (settings.glow) {
-                AuraGlow.render(event, glowSettings(settings), hasGeometry = true) {
-                    geometry(softStyle(settings, settings.glowGain))
-                }
-            }
+        // Called EVERY frame, with or without geometry: that call is what drives `AuraGlow`'s idle release of the
+        // targets it shares with the crystal aura. Passing `true` from inside an `if (hasGeometry)` - which is
+        // what this used to do - made that release unreachable and pinned a window-sized target for the session.
+        AuraGlow.render(event, glowSettings(settings), hasGeometry = hasGeometry && settings.glow) {
+            geometry(softStyle(settings, settings.glowGain))
         }
 
         if (settings.dome) {
-            AuraBlastDome.render(event, domeSettings(settings))
+            AuraBlastDome.render(event, this, domeSettings(settings))
         }
     }
 
@@ -245,13 +253,13 @@ object AnchorRenderer {
     private fun updateRings(visuals: AnchorVisuals?, settings: AnchorRenderSettings) {
         val targetState = visuals?.targetState?.takeIf { settings.dangerRings }
         if (targetState != null) {
-            targetRadius.target = AnchorDanger.reachRadius(targetState, visuals.minDamage)
+            targetRadius.target = targetMemo.radiusFor(targetState, visuals.minDamage)
         }
         targetRingAlpha.target = if (targetState != null && targetRadius.target > 0f) 1f else 0f
 
         val selfState = visuals?.selfState?.takeIf { settings.selfDanger }
         if (selfState != null) {
-            selfRadius.target = AnchorDanger.reachRadius(selfState, visuals.maxSelfDamage)
+            selfRadius.target = selfMemo.radiusFor(selfState, visuals.maxSelfDamage)
         }
         selfRingAlpha.target = if (selfState != null && selfRadius.target > 0f) 1f else 0f
     }
@@ -486,6 +494,39 @@ object AnchorRenderer {
     }
 
     // ---- Helpers ----
+
+    /**
+     * One remembered answer from [AnchorDanger.reachRadius].
+     *
+     * `update` runs per FRAME and the bisection is 25 evaluations of the damage pipeline, each allocating a
+     * `Vec3` and a `DamageResult` - two rings put ~50 of each through the young generation every frame, for a
+     * number that cannot have changed. The answer is a pure function of the victim state and the threshold, and
+     * the state is rebuilt exactly once per PLAN tick, so comparing it by IDENTITY gives precisely one recompute
+     * per tick. A `VictimState` is a data class of `val`s, so a kept reference cannot go stale underneath us.
+     */
+    private class RadiusMemo {
+
+        private var state: VictimState? = null
+        private var threshold = Float.NaN
+        private var radius = 0f
+
+        fun radiusFor(state: VictimState, threshold: Float): Float {
+            if (this.state === state && this.threshold == threshold) {
+                return radius
+            }
+
+            radius = AnchorDanger.reachRadius(state, threshold)
+            this.state = state
+            this.threshold = threshold
+            return radius
+        }
+
+        fun reset() {
+            state = null
+            threshold = Float.NaN
+            radius = 0f
+        }
+    }
 
     /** The cell corner the tweens currently show, in world space. */
     private fun drawnCell(): Vec3 =

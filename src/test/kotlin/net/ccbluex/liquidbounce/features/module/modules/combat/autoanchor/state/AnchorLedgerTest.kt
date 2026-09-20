@@ -368,9 +368,13 @@ class AnchorLedgerTest {
         val cell = BlockPos(0, 64, 0)
         ledger.markDetonated(cell, emptyMap())
 
-        ledger.advanceTo(3)
-        assertTrue(ledger.isBlastShadowed(cell, stoneResistance), "still inside the window")
+        // The budget is INCLUSIVE, the same shape `isExpired` gives every other window in the ledger: armed at
+        // tick 1 with 3 ticks means shadowed through tick 4 and clear at 5. The boundary moved by one tick when
+        // the absolute deadline became (armedTick, ticks) - towards holding the gate a tick longer, which is the
+        // safe direction for a gate whose job is to refuse clicks.
         ledger.advanceTo(4)
+        assertTrue(ledger.isBlastShadowed(cell, stoneResistance), "still inside the window")
+        ledger.advanceTo(5)
         assertFalse(ledger.isBlastShadowed(cell, stoneResistance), "the window has passed")
     }
 
@@ -422,5 +426,46 @@ class AnchorLedgerTest {
         // radius 5 * 1.3 / 0.3 - 0.3 = 21.3666...
         assertTrue(ledger.isBlastShadowed(probe, 21.3f), "just under the ceiling")
         assertFalse(ledger.isBlastShadowed(probe, 21.4f), "just over it")
+    }
+
+    /**
+     * The defect this pins: [AnchorLedger.reset] used to leave `blasts` alone while setting `tick = 0`, and a
+     * shadow carried an ABSOLUTE deadline. A five-minute fight then left spheres demanding tick ~6000 while the
+     * clock restarted at 1, so every cell inside them stayed un-clickable for thousands of ticks - in the nether,
+     * most of the ground. Found by audit 2026-09-20.
+     */
+    @Test
+    fun `reset forgets the blast shadows, and a restarted clock does not resurrect them`() {
+        shadowTicks = 4
+        val ledger = ledgerAt(1)
+        val cell = BlockPos(0, 64, 0)
+        ledger.markDetonated(cell, emptyMap())
+        assertTrue(ledger.isBlastShadowed(cell, stoneResistance), "armed")
+
+        // A long session, then a module toggle or a world change.
+        ledger.advanceTo(6000)
+        ledger.reset()
+        ledger.advanceTo(1)
+
+        assertFalse(ledger.isBlastShadowed(cell, stoneResistance), "the shadow must not survive the reset")
+    }
+
+    /**
+     * The budget travels with the entry, so a window that shrinks after the fact cannot expire a live shadow
+     * early - early is the dangerous direction for a safety gate.
+     */
+    @Test
+    fun `a shrinking shadow budget does not cut a live shadow short`() {
+        shadowTicks = 6
+        val ledger = ledgerAt(1)
+        val cell = BlockPos(0, 64, 0)
+        ledger.markDetonated(cell, emptyMap())
+
+        shadowTicks = 1
+        ledger.advanceTo(4)
+        assertTrue(ledger.isBlastShadowed(cell, stoneResistance), "still inside the budget it was armed with")
+
+        ledger.advanceTo(8)
+        assertFalse(ledger.isBlastShadowed(cell, stoneResistance), "past it")
     }
 }

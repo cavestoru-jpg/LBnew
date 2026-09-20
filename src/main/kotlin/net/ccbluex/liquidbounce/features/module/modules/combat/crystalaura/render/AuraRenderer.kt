@@ -160,7 +160,10 @@ object AuraRenderer {
         textPop.snap(1f)
         textColor.snap(Color4b.WHITE)
         AuraTargetRenderer.reset()
-        AuraGlow.release()
+        // `AuraGlow` is deliberately NOT released here. Its targets are shared with AutoAnchor, and releasing
+        // them on this module's reset - which runs on enable, on disable and on every world change - tore down a
+        // window-sized target the other aura was drawing into. Its own idle clock hands them back once NEITHER
+        // aura has drawn for a while, which is the condition that actually means unused (`AuraGlow.releaseIfIdle`).
         AuraForge.release()
         AuraBlastDome.release(this)
     }
@@ -194,27 +197,28 @@ object AuraRenderer {
         val forgeLit = forge.core && AuraForge.peakHeat(now) > 0f
         val hasGeometry = shockwaves || forgeLit || hasPlanResidual() || AuraTargetRenderer.hasResidual()
 
-        if (hasGeometry) {
-            val geometry: WorldRenderEnvironment.(SoftStyle) -> Unit = { style ->
-                drawPlan(visuals, settings, style, now)
-                AuraTargetRenderer.draw(this, settings, style, event.partialTicks, now)
-                AuraForge.draw(this, forge, style, now)
-                if (shockwaves) {
-                    drawShockwaves(settings, style, now)
-                }
-            }
-
-            val worldStyle = softStyle(settings, 1f)
-            renderEnvironmentForWorld(event.matrixStack) { geometry(worldStyle) }
-
-            if (settings.glow) {
-                val glowStyle = softStyle(settings, settings.glowGain)
-                AuraGlow.render(event, glowSettings(settings), hasGeometry = true) { geometry(glowStyle) }
+        val geometry: WorldRenderEnvironment.(SoftStyle) -> Unit = { style ->
+            drawPlan(visuals, settings, style, now)
+            AuraTargetRenderer.draw(this, settings, style, event.partialTicks, now)
+            AuraForge.draw(this, forge, style, now)
+            if (shockwaves) {
+                drawShockwaves(settings, style, now)
             }
         }
 
+        if (hasGeometry) {
+            renderEnvironmentForWorld(event.matrixStack) { geometry(softStyle(settings, 1f)) }
+        }
+
+        // Called EVERY frame, with or without geometry: that call is what drives `AuraGlow`'s idle release of the
+        // targets it shares with AutoAnchor. Passing `true` from inside an `if (hasGeometry)` - which is what this
+        // used to do - made that release unreachable and pinned a window-sized target for the session.
+        AuraGlow.render(event, glowSettings(settings), hasGeometry = hasGeometry && settings.glow) {
+            geometry(softStyle(settings, settings.glowGain))
+        }
+
         if (settings.dome) {
-            AuraBlastDome.render(event, domeSettings(settings))
+            AuraBlastDome.render(event, this, domeSettings(settings))
         }
         AuraForge.render(event, forge, now)
     }

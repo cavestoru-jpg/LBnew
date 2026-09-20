@@ -73,7 +73,7 @@ data class DomeSettings(
  * AuraBlastDome.add(this, crystal.position(), maxRadius = 6f, durationMs = 700L)
  *
  * // every frame, from the module's WorldRenderEvent handler
- * AuraBlastDome.render(event, DomeSettings(strength = settings.shockwaveStrength))
+ * AuraBlastDome.render(event, this, DomeSettings(strength = settings.shockwaveStrength))
  * ```
  * [render] is a no-op while no dome is live, and allocates nothing until the first [add].
  *
@@ -192,22 +192,27 @@ object AuraBlastDome {
      * frame was built with.
      */
     @Suppress("UNUSED_PARAMETER", "UnusedParameter")
-    fun render(event: WorldRenderEvent, settings: DomeSettings) = renderPostWorld(settings)
+    fun render(event: WorldRenderEvent, owner: Any, settings: DomeSettings) = renderPostWorld(owner, settings)
 
     /**
      * [render] without the event, for a caller that hooks the world's completion directly rather
      * than going through `WorldRenderEvent`.
      */
-    fun renderPostWorld(settings: DomeSettings) {
+    fun renderPostWorld(owner: Any, settings: DomeSettings) {
         if (broken) {
             return
         }
 
         val now = System.currentTimeMillis()
-        collectLiveDomes(now)
+        val anyLive = collectLiveDomes(now, owner)
 
         if (frameDomes.isEmpty()) {
-            onIdleFrame()
+            // Only when NOBODY has a live dome. Both auras call this every frame, so an owner filter alone would
+            // let the idle one hand back the scene target the other is drawing into - and would count the idle
+            // frames twice over.
+            if (!anyLive) {
+                onIdleFrame()
+            }
             return
         }
 
@@ -250,20 +255,36 @@ object AuraBlastDome {
         }
     }
 
-    /** Moves the domes that are still alive at [now] into [frameDomes], dropping the rest. */
-    private fun collectLiveDomes(now: Long) {
+    /**
+     * Expires every dome that has run out at [now] and collects [owner]'s survivors into [frameDomes].
+     *
+     * The expiry is global and the collection is not, on purpose. Each aura draws only its OWN blasts, with its
+     * own `DomeSettings`: before 2026-09-20 the draw path ignored the owner entirely, so with both auras enabled
+     * every dome was refracted twice per frame - the second pass sampling a target the first had already
+     * displaced - and each was drawn once with the other module's amplitude and ripple count. The owner was
+     * already carried for [release]; it simply was not read here.
+     *
+     * @return whether ANY dome survived, whoever owns it - what [renderPostWorld] needs to decide that the shared
+     *   scene target is genuinely idle.
+     */
+    private fun collectLiveDomes(now: Long, owner: Any): Boolean {
         frameDomes.clear()
+        var live = false
         synchronized(domes) {
             val iterator = domes.iterator()
             while (iterator.hasNext()) {
                 val dome = iterator.next()
                 if (now - dome.startTime >= dome.durationMs) {
                     iterator.remove()
-                } else {
+                    continue
+                }
+                live = true
+                if (dome.owner === owner) {
                     frameDomes.add(dome)
                 }
             }
         }
+        return live
     }
 
     private fun onIdleFrame() {

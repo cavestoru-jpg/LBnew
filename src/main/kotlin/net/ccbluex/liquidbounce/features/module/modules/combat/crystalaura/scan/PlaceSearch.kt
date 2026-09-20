@@ -357,11 +357,22 @@ internal class ExplosionRanker<K : Any>(
     /** Steps 2 and 3 for one result: the first element of [ranked], null when nothing passes both acceptances. */
     fun best(): Ranked<K>? = ranked().firstOrNull()
 
+    /**
+     * The branch-and-bound drain, capped at [MAX_REFINED] cells.
+     *
+     * `bestEffective` only ever RISES on an acceptance, so on a tick where nothing is accepted the cutoff stays
+     * at `0` and the loop empties the whole heap at 45 rays a cell - the target behind cover with many candidate
+     * cells around, which is exactly the situation the module sits in when it has a target and cannot act. The
+     * anchor aura has carried this cap since it was written (`autoanchor/scan/AnchorSearch.refine`); it was
+     * missing here until an audit found it on 2026-09-20.
+     */
     private fun refine(): List<Scored<K>> {
         val finalists = ArrayList<Scored<K>>()
         var bestEffective = 0f
+        var drained = 0
         var next = heap.poll()
-        while (next != null && next.ub >= bestEffective) {
+        while (next != null && next.ub >= bestEffective && drained < MAX_REFINED) {
+            drained++
             val victim = victimOf(next.target)
             val damage = calc.damage(next.center, victim, sourceOf(next.target))
             if (acceptsTarget(damage, victim)) {
@@ -402,6 +413,13 @@ internal class ExplosionRanker<K : Any>(
          * near-tied cells on the far side of the victim, hence 8.
          */
         const val MAX_FINALISTS = 8
+
+        /**
+         * Cells one [refine] may price before it gives up. The cutoff alone does not bound the work when nothing
+         * is accepted; 64 is far above what survives the cutoff in an ordinary scene, so this binds only in that
+         * pathological case.
+         */
+        const val MAX_REFINED = 64
 
         val BY_BOUND: Comparator<Bound<*>> = compareByDescending { it.ub }
 

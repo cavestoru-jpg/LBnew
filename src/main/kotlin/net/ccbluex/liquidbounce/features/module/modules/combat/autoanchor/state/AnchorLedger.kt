@@ -56,7 +56,8 @@ private class Blast(
     val centre: Vec3,
     val radiusSq: Double,
     val maxResistance: Float,
-    val expireTick: Int,
+    val armedTick: Int,
+    val ticks: Int,
 )
 
 /**
@@ -319,6 +320,10 @@ class AnchorLedger(private val clock: () -> Long = System::currentTimeMillis) {
         settled.clear()
         duds.clear()
         lastHurt.clear()
+        // Blasts belong to the world they went off in, exactly like the detonations above. Forgetting them here is
+        // also what keeps [expireBlasts] honest across the `tick = 0` on the line above: an entry armed at tick
+        // 6000 in the previous session would otherwise sit unexpired while the clock climbs back up to it.
+        blasts.clear()
     }
 
     /** Moves a pending entry into the grace memory that only the damage attribution and late explosions read. */
@@ -430,11 +435,15 @@ class AnchorLedger(private val clock: () -> Long = System::currentTimeMillis) {
         val reach = radius.toDouble() + BLAST_SLACK
         // The highest resistance this blast could ever break through; see [isBlastShadowed].
         val ceiling = radius * MAX_POWER_FACTOR / RESISTANCE_COST - RESISTANCE_BIAS
-        blasts.add(Blast(centre, reach * reach, ceiling, tick + blastShadowTicks))
+        // The tick it was ARMED plus its own budget, never an absolute deadline: the clock restarts at 0 on every
+        // [reset], and a deadline stamped before that would outlive the session it belonged to. The budget travels
+        // with the entry for the other half of the same reason - a window that shrinks after the fact would expire
+        // a live shadow early, and this one is a safety gate, so early is the dangerous direction.
+        blasts.add(Blast(centre, reach * reach, ceiling, tick, blastShadowTicks))
     }
 
     private fun expireBlasts() {
-        blasts.removeIf { it.expireTick <= tick }
+        blasts.removeIf { isExpired(it.armedTick, it.ticks) }
     }
 
     private fun expirePending(timeoutTicks: Int, dudLimit: Int) {

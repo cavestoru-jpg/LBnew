@@ -331,27 +331,6 @@ class AnchorSearch(
     /** The best cycle available right now, or null. */
     fun best(): AnchorCandidate? = candidates().firstOrNull()
 
-    /**
-     * Evaluates one explicit [pos] with the acceptance rules of [best], for the per-tick re-validation a sequencer
-     * owes its running cycle: the cell still holds what we expect, it is still in range and affordable, it is still
-     * unobstructed, and the target is still worth it.
-     *
-     * The one rule NOT applied here is [newAnchorFloor]: it compares a candidate against the rest of the tick's
-     * ranking, which a single-cell evaluation does not have. A cycle already under way is not competing for the
-     * decision any more, so re-validating it against a margin it only had to clear at the start would abandon it
-     * for no gain.
-     */
-    fun evaluate(pos: BlockPos): AnchorCandidate? {
-        val distSq = blockDistanceSq(pos.x, pos.y, pos.z, view.eye)
-        if (distSq >= cellReachSq) return null
-
-        val cell = classify(pos, distSq, bounds.bound(AnchorMath.anchorCenter(pos))) ?: return null
-        if (!admit(cell)) return null
-
-        val ranker = ranker(cell.pos)
-        ranker.offer(key = cell, center = cell.center, distSq = distSq)
-        return ranker.best()?.let(::toCandidate)
-    }
 
     /**
      * `LivingEntity.lastHurt` the detonation of an anchor at [pos] would leave on each tracked victim, by entity id
@@ -807,8 +786,14 @@ internal class ExplosionRanker<K : Any>(
     private fun refine(): List<Scored<K>> {
         val finalists = ArrayList<Scored<K>>()
         var bestEffective = 0f
+        var drained = 0
         var next = heap.poll()
-        while (next != null && next.ub >= bestEffective) {
+        // Capped for the same reason `AnchorSearch.refine` is: `bestEffective` rises only on an acceptance, so a
+        // tick that accepts nothing would empty the heap at 45 rays a cell. Nothing reaches this today - the only
+        // caller was a `evaluate` that no code called, removed 2026-09-20 - and the cap is here so that wiring it
+        // up later cannot reintroduce the unbounded drain the crystal aura carried until that same audit.
+        while (next != null && next.ub >= bestEffective && drained < MAX_REFINED_BY_RANKER) {
+            drained++
             val victim = next.target.state
             val damage = calc.damage(next.center, victim, sourceOf(next.target))
             if (acceptsTarget(damage, victim)) {
@@ -850,6 +835,12 @@ internal class ExplosionRanker<K : Any>(
  * that is too small silently returns nothing although a self-safe cycle exists.
  */
 internal const val MAX_FINALISTS = 8
+
+/**
+ * Cells one [ExplosionRanker.refine] may price before it gives up - the ranker's own copy of
+ * `AnchorSearch.MAX_REFINED`, which lives in that class's companion and is not visible here.
+ */
+internal const val MAX_REFINED_BY_RANKER = 64
 
 internal val BY_BOUND: Comparator<Bound<*>> = compareByDescending { it.ub }
 

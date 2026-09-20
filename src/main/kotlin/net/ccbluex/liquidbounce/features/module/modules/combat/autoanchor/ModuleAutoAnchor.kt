@@ -245,10 +245,15 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
     /**
      * Whether this module is steering the view right now, i.e. it asked `RotationManager` for a rotation in this
      * tick or the one before. The one-tick grace matches the fact that a rotation requested in PLAN only reaches
-     * the wire at the end of that tick.
+     * the wire at the end of that tick.     *
+     * The comparison is `rotatingTick >= tick - 1` and NOT `tick - rotatingTick <= 1`, which is what it used to
+     * be. With the `NEVER` sentinel below, that subtraction overflows: `tick - Int.MIN_VALUE` wraps to a negative
+     * int for every reachable tick (checked on JDK 25 up to `Int.MAX_VALUE - 1`), so the flag read TRUE from the
+     * moment the module was enabled until it first asked for a rotation - and a module that stands down never
+     * asks. Found by audit 2026-09-20; it had `ModuleAnchorOptimizer` paused for whole sessions.
      */
     val isRotating: Boolean
-        get() = running && tick - rotatingTick <= 1
+        get() = running && rotatingTick >= tick - 1
 
     /**
      * Whether this module is WORKING right now - not merely enabled, and not merely aiming.
@@ -261,7 +266,8 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
     val isActing: Boolean
         get() = running && (System.currentTimeMillis() - lastActionMs < ACTING_MS || job.active)
 
-    private var rotatingTick = Int.MIN_VALUE
+    /** Tick of the last rotation request; [NEVER] until the module asks for one. */
+    private var rotatingTick = NEVER
 
     /**
      * Wall clock of the last block interaction this module actually sent, or `0` when it has sent nothing yet.
@@ -875,7 +881,7 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
         search = null
         rayIgnore = ignoreNone
         tick = 0
-        rotatingTick = Int.MIN_VALUE
+        rotatingTick = NEVER
         foreignUseSeen = false
         foreignDigSeen = false
         foreignEntitySeen = false
@@ -899,6 +905,9 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
      * The danger window runs from OUR detonating click to the moment the resulting block updates land, which is
      * one round trip; the margin covers the server's own tick boundary and the jitter in `player.ping`.
      */
+    /** [rotatingTick] before the module has ever asked for a rotation; see [isRotating]. */
+    private const val NEVER = Int.MIN_VALUE
+
     private const val BLAST_SHADOW_MARGIN_TICKS = 2
 
     private const val MS_PER_TICK = 50.0

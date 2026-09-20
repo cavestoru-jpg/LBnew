@@ -97,7 +97,14 @@ data class GlowSettings(
 object AuraGlow {
 
     /** Idle frames tolerated before the targets are handed back — about two seconds at 60 fps. */
-    private const val IDLE_FRAMES_BEFORE_RELEASE = 120
+    /**
+     * How long the shared targets are kept after the last aura actually drew into them, in milliseconds.
+     *
+     * A WALL CLOCK and not a frame counter, because two auras call [render] every frame and a counter cannot tell
+     * "this caller has nothing" from "nobody has anything" without knowing where a frame begins. Two seconds is
+     * the old 120-frame intent at 60 fps.
+     */
+    private const val IDLE_MS = 2000L
 
     /**
      * Offscreen silhouette; allocated on the first frame that actually draws something.
@@ -128,7 +135,8 @@ object AuraGlow {
     /** Sticky: set once the effect has thrown, never cleared, so it cannot throw every frame. */
     private var broken = false
 
-    private var idleFrames = 0
+    /** Wall clock of the last frame any caller really drew geometry; 0 until the first one. */
+    private var lastDrawMs = 0L
 
     /**
      * Draws [geometry] into an offscreen target, blurs it and composites it back onto the main
@@ -147,11 +155,11 @@ object AuraGlow {
         geometry: WorldRenderEnvironment.() -> Unit,
     ) {
         if (broken || !hasGeometry || settings.alpha <= 0f) {
-            onIdleFrame()
+            releaseIfIdle()
             return
         }
 
-        idleFrames = 0
+        lastDrawMs = System.currentTimeMillis()
 
         runCatching {
             val silhouette = silhouetteHolder.initAndGet()
@@ -179,7 +187,7 @@ object AuraGlow {
         // Safe from ANY consumer, unlike `AuraBlastDome.release`: this frees GPU resources only, and the holders
         // rebuild them on the next use, so a second aura mid-frame loses a target and not an effect. Nothing here
         // is per-caller state, which is why no owner is taken.
-        idleFrames = 0
+        lastDrawMs = 0L
         runCatching {
             silhouetteHolder.close()
             blurPyramid.close()
@@ -191,15 +199,23 @@ object AuraGlow {
      * plans constantly, and reallocating a window-sized target for every gap would be worse than
      * holding it), then handed back once the pause looks permanent.
      */
-    private fun onIdleFrame() {
+    /**
+     * Nothing to draw for THIS caller. Hands the shared targets back once [IDLE_MS] has passed since ANY caller
+     * last drew, which is the only condition under which they are genuinely unused.
+     *
+     * Before 2026-09-20 this was unreachable: both call sites passed `hasGeometry = true` as a literal from
+     * inside their own `if (hasGeometry)` block, so the guard in [render] never took this branch and the
+     * window-sized silhouette target plus the blur pyramid stayed allocated for the rest of the session. The
+     * callers now call [render] every frame, with or without geometry, and this is what that buys.
+     */
+    private fun releaseIfIdle() {
         if (silhouetteHolder.raw == null) {
             return
         }
-
-        idleFrames++
-        if (idleFrames >= IDLE_FRAMES_BEFORE_RELEASE) {
-            release()
+        if (System.currentTimeMillis() - lastDrawMs < IDLE_MS) {
+            return
         }
+        release()
     }
 
     private fun blurAndComposite(settings: GlowSettings, mask: RenderTarget) {

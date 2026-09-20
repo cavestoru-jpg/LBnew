@@ -240,13 +240,19 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
      * or the one before.
      *
      * `ModuleKillAura` and `ModuleElytraTarget` read this to keep their own aim out of the way; the one-tick grace
-     * matches the fact that a rotation requested in PLAN only reaches the wire at the end of that tick.
+     * matches the fact that a rotation requested in PLAN only reaches the wire at the end of that tick.     *
+     * The comparison is `rotatingTick >= tick - 1` and NOT `tick - rotatingTick <= 1`, which is what it used to
+     * be. With the `NEVER` sentinel below, that subtraction overflows: `tick - Int.MIN_VALUE` wraps to a negative
+     * int for every reachable tick (checked on JDK 25 up to `Int.MAX_VALUE - 1`), so the flag read TRUE from the
+     * moment the module was enabled until it first asked for a rotation - and a module that stands down never
+     * asks. Found by audit 2026-09-20; it had `ModuleAnchorOptimizer` paused for whole sessions.
      */
     val isRotating: Boolean
-        get() = running && tick - rotatingTick <= 1
+        get() = running && rotatingTick >= tick - 1
 
     /** Tick of the last rotation request or hold; see [isRotating]. */
-    private var rotatingTick = Int.MIN_VALUE
+    /** Tick of the last rotation request; [NEVER] until the module asks for one. */
+    private var rotatingTick = NEVER
 
     /**
      * Wall clock of the last packet this module actually sent (attack, placement or dig), or `0` when it has sent
@@ -915,7 +921,12 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
         // server-side yet, and the click would sit between the swap and its close packet ([HandSwapGate]). The gate
         // is read HERE rather than trusted to reject inside `interactBlock`, because `useItemOn` counts as spent
         // whatever it returns - a silent rejection down there would book a placement that never left.
-        val allowUse = !foreignDigSeen && !foreignEntitySeen && !HandSwapGate.holdsUses
+        // `foreignUseSeen` belongs here for the same reason the other two do: `PacketOrderI` counts every
+        // place/use/attack/interact in one tick window, so a use of ours after somebody else's is the violation
+        // whether the first one was a dig or a use. It was missing until an audit found it on 2026-09-20 - the
+        // anchor aura had it from the start - and what stood in for it was the order modules happen to be
+        // registered in, which is not a gate.
+        val allowUse = !foreignUseSeen && !foreignDigSeen && !foreignEntitySeen && !HandSwapGate.holdsUses
         val attacksBefore = attackPackets
         ownSend = true
         val report = try {
@@ -1085,6 +1096,9 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
         breakSearch = null
         rayIgnore = ignoreNone
         tick = 0
+        // Must go with the clock: `tick` restarts at 0 here, so a rotatingTick left over from the previous world
+        // would read as "asked for a rotation in the future" and pin [isRotating] true until the clock caught up.
+        rotatingTick = NEVER
         calmTicks = 0
         attackTicks.fill(Int.MIN_VALUE)
         attackCursor = 0
@@ -1156,5 +1170,8 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
     private const val ACTING_MS = 250L
 
     /** A wire float never lands exactly on 6.0f; this is far tighter than the gap to the next power. */
+    /** [rotatingTick] before the module has ever asked for a rotation; see [isRotating]. */
+    private const val NEVER = Int.MIN_VALUE
+
     private const val EXPLOSION_RADIUS_EPSILON = 1.0E-3f
 }
