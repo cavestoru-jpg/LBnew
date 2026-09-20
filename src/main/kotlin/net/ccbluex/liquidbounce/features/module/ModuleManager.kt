@@ -244,6 +244,7 @@ import net.ccbluex.liquidbounce.features.module.modules.render.ModuleFreeCam
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleFreeLook
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleFullBright
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleHoleESP
+import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleDonutTweek
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleHudTheme
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleItemChams
@@ -773,6 +774,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             { ModuleFreeLook },
             { ModuleFullBright },
             { ModuleHoleESP },
+            { ModuleDonutTweek },
             { ModuleHud },
             { ModuleHudTheme },
             { ModuleHats },
