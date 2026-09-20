@@ -73,6 +73,9 @@ import net.minecraft.network.protocol.Packet
 import net.minecraft.network.protocol.game.ServerboundAttackPacket
 import net.minecraft.network.protocol.game.ServerboundInteractPacket
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket
+import net.minecraft.network.protocol.game.ServerboundClientTickEndPacket
+import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket
+import net.minecraft.network.protocol.game.ServerboundMoveVehiclePacket
 import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket
 import net.minecraft.network.protocol.game.ServerboundUseItemPacket
 import net.minecraft.world.entity.Entity
@@ -324,7 +327,10 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
     /** The level the current state belongs to; weak, so a level we saw is never kept alive by us ([guardLevel]). */
     private var levelRef: WeakReference<ClientLevel>? = null
 
-    /** Foreign click packets seen in this tick, reset in PLAN and read in EXECUTE ([observeOutgoing]). */
+    /**
+     * Foreign click packets of the current Grim tick window, set and cleared in [observeOutgoing] and read
+     * in EXECUTE. The window ends at [isTickDelimiter], never in PLAN - see there for why.
+     */
     private var foreignUseSeen = false
     private var foreignDigSeen = false
     private var foreignEntitySeen = false
@@ -432,9 +438,6 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
         ledger.onTickStart(tick, attackTimeout, pingTicks + PLACE_TIMEOUT_EXTRA)
         intake.drainInto(ledger, player.id)
         tracePreviousTick()
-        foreignUseSeen = false
-        foreignDigSeen = false
-        foreignEntitySeen = false
 
         val reason = standDownReason()
         if (reason != null) {
@@ -730,6 +733,12 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
         // Our own sends are not foreign clicks. The aura never needed the filter (it reads the flags before it
         // sends anything), but the AutoMine job emits dig packets from the same EXECUTE step and would otherwise
         // set `foreignDigSeen` for the rest of the tick and suppress itself on the next one.
+        if (isTickDelimiter(packet)) {
+            foreignUseSeen = false
+            foreignDigSeen = false
+            foreignEntitySeen = false
+            return
+        }
         if (ownSend) return
 
         when (packet) {
@@ -751,6 +760,28 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
         is ServerboundPlayerActionPacket -> isDigAction(packet.action)
         else -> false
     }
+
+    /**
+     * The end of a Grim tick window: the movement packet of the tick, or `CLIENT_TICK_END` on a tick that sent
+     * none (`GrimProcessor.java:80-91`, quoted in the class KDoc). `ServerboundClientTickEndPacket` is sent
+     * unconditionally by every unpaused tick with a connection (`Minecraft.java:1925-1927`), after
+     * `handleKeybinds` and after `level.tick()`'s movement send, so one of the two always arrives and always
+     * after EXECUTE.
+     *
+     * This is where the foreign-click flags are cleared, and it has to be here rather than in PLAN. PLAN is not a
+     * boundary: it runs inside `RotationManager`'s `GameTickEvent` handler, and other modules act from that same
+     * event - `ModuleAnchorOptimizer` emits its whole cycle from `RotationUpdateEvent` by design, and the
+     * catlean placer behind `ModuleAutoWeb` places there too. Handler order between modules is undefined, so
+     * whenever one of them ran first, a reset in PLAN ERASED a click that really was in this tick's window and
+     * EXECUTE then read the window as clean - two block interactions in one window, which is exactly the
+     * `PacketOrderI` violation the flags exist to prevent. Clearing on the delimiter makes the window structural:
+     * the flags cover precisely the packets between two tick boundaries, whoever sent them and in whatever order
+     * the handlers ran.
+     */
+    private fun isTickDelimiter(packet: Packet<*>): Boolean =
+        packet is ServerboundMovePlayerPacket ||
+            packet is ServerboundMoveVehiclePacket ||
+            packet is ServerboundClientTickEndPacket
 
     /**
      * Only the three dig actions belong to vanilla's attack loop. `SWAP_ITEM_WITH_OFFHAND` and `DROP_ITEM` /
