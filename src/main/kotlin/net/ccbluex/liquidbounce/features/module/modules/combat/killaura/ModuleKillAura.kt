@@ -32,6 +32,7 @@ import net.ccbluex.liquidbounce.event.tickHandler
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoWeapon
+import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAnchorOptimizer
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoWeb
 import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.ModuleCriticals.CriticalsSelectionMode
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.ModuleCrystalAura
@@ -312,9 +313,14 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
         // at FIRST_PRIORITY) and before its EXECUTE at the return of `handleKeybinds` - so the anchor saw
         // `foreignEntitySeen` and gave up the tick to the module it is documented to outrank. Block and entity
         // interaction in one tick window is also what `MultiActionsF` reads.
+        // `ModuleAnchorOptimizer` is NOT part of [anAuraIsWorking] and must not be: it requests at
+        // `IMPORTANT_FOR_PLAYER_LIFE` (40) against our 30, so it already wins the aim on priority, and abstaining
+        // from the rotation for it would only buy a reset tick each time it stops. What it does need is this -
+        // the packet. Its click and our attack in one window is `MultiActionsF` all the same.
         val canAttack = sprintAllowsAttack &&
             !HandSwapGate.holdsAttacks &&
             !ModuleMainHandTotem.isBusy &&
+            !ModuleAnchorOptimizer.isActing &&
             !anAuraIsWorking
 
         attackTarget(crosshairTarget, rotation, canAttack)

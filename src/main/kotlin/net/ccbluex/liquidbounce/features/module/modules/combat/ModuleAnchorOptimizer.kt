@@ -191,6 +191,18 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
     /** Margin added to the round trip before a detonated cell may be clicked again; see [detonatedAnchors]. */
     private const val DETONATION_GHOST_MARGIN_MS = 100L
 
+    /**
+     * [nextActionTick] before anything has been scheduled - "the next action is due now".
+     *
+     * It must never be subtracted from: `Int.MIN_VALUE - clock` WRAPS for every `clock > 0`, and
+     * `coerceAtLeast(0)` does not catch a positive. That is what [ticksUntilAction] did until
+     * 2026-09-20, and under `RotationTiming = Snap` it was a self-sustaining clinch - see there.
+     */
+    private const val NEVER_SCHEDULED = Int.MIN_VALUE
+
+    /** How long after a click of ours [isActing] stays up - the same 250 ms `ModuleAutoAnchor` uses. */
+    private const val ACTING_MS = 250L
+
     // ── Reach ────────────────────────────────────────────────────────────────
 
     private val range by float("Range", 4.5f, 1.0f..6.0f)
@@ -289,7 +301,7 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
     private var activeAnchor: BlockPos? = null
     private var aimAnchor: BlockPos? = null
     private var aimPoint: Vec3? = null
-    private var nextActionTick = Int.MIN_VALUE
+    private var nextActionTick = NEVER_SCHEDULED
 
     /**
      * Wall clock of the last block interaction this module actually sent, or `0` when it has sent nothing yet.
@@ -302,6 +314,20 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
     @Volatile
     var lastActionMs: Long = 0L
         private set
+
+    /**
+     * Whether this module is WORKING right now - a click of ours went out less than [ACTING_MS] ago.
+     *
+     * Read by `ModuleKillAura` on its `canAttack` line ONLY, never on its rotation request. This module already
+     * outranks the aura chain by PRIORITY (`IMPORTANT_FOR_PLAYER_LIFE` 40 against KillAura's 30), so the aim needs
+     * no abstention - and abstaining there would cost a reset tick every time we stop, which is the mistake
+     * `ModuleAutoWeb`'s entry in AGENTS.md warns about: a module that keeps requesting at its own priority has its
+     * plan already at the head of the queue when ours lapses.
+     *
+     * A wall clock and not a tick flag, because handler order between modules is undefined.
+     */
+    val isActing: Boolean
+        get() = running && System.currentTimeMillis() - lastActionMs < ACTING_MS
 
     /**
      * Whether this module is steering the view towards an anchor right now, i.e. it has a target it is aiming at.
@@ -395,7 +421,7 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         resetSequence()
         committedAnchor = null
         clock = 0
-        nextActionTick = Int.MIN_VALUE
+        nextActionTick = NEVER_SCHEDULED
         lastSwapTick = Int.MIN_VALUE
         // Only placements made from now on are ours: with no previous scan recorded, the first scan
         // establishes the baseline and nothing standing around at enable time can look placed.
@@ -584,9 +610,23 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         runAction(anchor)
     }
 
-    /** Ticks until the schedule allows the next interaction; 0 once it is due. Read by GrimSnap. */
+    /**
+     * Ticks until the schedule allows the next interaction; 0 once it is due. Read by Snap and GrimSnap.
+     *
+     * The [NEVER_SCHEDULED] branch is load-bearing, not defensive. Without it the subtraction wrapped:
+     * `Int.MIN_VALUE - clock` is POSITIVE for every `clock > 0`, and `coerceAtLeast(0)` only clamps below, so
+     * from the second tick after every enable this answered `Int.MAX_VALUE`. Under `RotationTiming = Snap`
+     * that made [shouldSubmitAim] (`ticksUntilAction() <= 1`) permanently false, so the aim was never filed;
+     * the raytrace gate in `interactWithAnchor` never opened; and [nextActionTick] is written ONLY there - so
+     * nothing could ever give it a real value again. The module sat silent for the whole session unless the
+     * player happened to look at the anchor by hand. GrimSnap escaped it by accident, because it writes a real
+     * value on a new anchor before reading this.
+     *
+     * Zero is the right answer for the sentinel, and it agrees with the scheduler: `clock < nextActionTick` is
+     * false at `Int.MIN_VALUE`, i.e. the action is already due.
+     */
     internal fun ticksUntilAction(): Int =
-        (nextActionTick - clock).coerceAtLeast(0)
+        if (nextActionTick == NEVER_SCHEDULED) 0 else (nextActionTick - clock).coerceAtLeast(0)
 
     /**
      * Whether the silent aim is fed to [RotationManager] this tick.
@@ -1089,10 +1129,15 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         }
         // Grim MultiActionsG: actions from a vehicle.
         if (player.vehicle != null) return "in a vehicle"
-        // Grim MultiActionsF: a block click and an entity attack inside one tick window flag
-        // whichever arrives second. KillAura acts on the same tick head, so yield fully while it
-        // holds a live target (the same rule the crystal module follows).
-        if (ModuleKillAura.running && ModuleKillAura.targetTracker.target != null) return "KillAura holds a target"
+        // NO KillAura clause here any more (2026-09-20, the user's decision). It used to be
+        // `ModuleKillAura.running && ModuleKillAura.targetTracker.target != null`, and that is a permanent
+        // stand-down, not an arbitration: `targetTracker.target` is taken from `range.scanRange` whenever the
+        // closest enemy is beyond interaction range (`ModuleKillAura.kt:540-543`) and is kept for as long as it
+        // "still qualifies", so with KillAura enabled and anybody in scan range this module did nothing and asked
+        // for no aim for the WHOLE engagement - despite being the one feature here documented as outranking the
+        // chain. It was the exact shape the comment below condemns, one clause above it.
+        // The yield now runs the other way: KillAura withholds its ATTACK while [isActing], and only the attack -
+        // its rotation keeps being filed at 30, which we outrank at 40.
         // The other half of the mutual stand-down with AutoAnchor: both modules want the tick's single
         // `UseItemOn`, and `PacketOrderI` flags the second one.
         //
