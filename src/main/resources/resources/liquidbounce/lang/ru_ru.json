@@ -648,5 +648,20 @@
   "liquidbounce.module.skyShader.description": "Заменяет небо процедурным полноэкранным шейдером (туманность, сияние, звёзды, плазма или неон).",
   "liquidbounce.module.totemPopESP.description": "Оставляет тающего призрака там, где игрок спопал тотем.",
   "liquidbounce.tooltip.clickToCopy": "Кликни для копирования",
-  "liquidbounce.unsupportedDeepLearning": "Движок нейросети не инициализирован. Твоя система, возможно, не поддерживается."
+  "liquidbounce.unsupportedDeepLearning": "Движок нейросети не инициализирован. Твоя система, возможно, не поддерживается.",
+  "liquidbounce.mursultan.section.functions": "ФУНКЦИИ",
+  "liquidbounce.mursultan.section.management": "УПРАВЛЕНИЕ",
+  "liquidbounce.mursultan.search": "Поиск",
+  "liquidbounce.mursultan.interface": "Интерфейс",
+  "liquidbounce.mursultan.accent": "Акцентный цвет",
+  "liquidbounce.mursultan.scale": "МАСШТАБ",
+  "liquidbounce.mursultan.descriptions": "Описания модулей",
+  "liquidbounce.mursultan.category.combat": "Бой",
+  "liquidbounce.mursultan.category.movement": "Движение",
+  "liquidbounce.mursultan.category.player": "Игрок",
+  "liquidbounce.mursultan.category.render": "Визуалы",
+  "liquidbounce.mursultan.category.world": "Мир",
+  "liquidbounce.mursultan.category.misc": "Разное",
+  "liquidbounce.mursultan.category.exploit": "Эксплойты",
+  "liquidbounce.mursultan.category.fun": "Веселье"
 }

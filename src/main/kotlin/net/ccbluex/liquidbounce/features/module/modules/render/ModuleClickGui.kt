@@ -38,6 +38,7 @@ import net.ccbluex.liquidbounce.features.module.ModuleManager
 import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.ClickGuiSearchAware
 import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.HellhitClickGuiScreen
 import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.LeetClickGuiScreen
+import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.MursultanClickGuiScreen
 import net.ccbluex.liquidbounce.integration.interop.protocol.rest.v1.game.isTyping
 import net.ccbluex.liquidbounce.integration.screen.CustomScreenType
 import net.ccbluex.liquidbounce.integration.screen.ScreenManager
@@ -63,26 +64,50 @@ object ModuleClickGui :
      * Which renderer to use for the ClickGUI:
      * [Renderer.NATIVE] — Leet-style single-window screen drawn with the client's own GL stack,
      * [Renderer.HELLHIT] — Hellhit-style drop-down panels, also native,
+     * [Renderer.MURSULTAN] — Mursultan-style single window (sidebar + card masonry), native,
      * [Renderer.BROWSER] — the classic JCEF web theme.
      */
     @Suppress("unused")
     enum class Renderer(override val tag: String) : Tagged {
         NATIVE("Native"),
         HELLHIT("Hellhit"),
+        MURSULTAN("Mursultan"),
         SYSTEM("System"),
         BROWSER("Browser"),
     }
+
+    /**
+     * Declared BEFORE [renderer]: the change hook below touches it, and a hook firing against a
+     * field the constructor has not reached yet reads null.
+     */
+    @Suppress("UnusedPrivateProperty")
+    private val scaleValue = float("Scale", 1f, 0.5f..2f).onChanged {
+        EventManager.callEvent(ClickGuiScaleChangeEvent(it))
+        EventManager.callEvent(ClickGuiValueChangeEvent(this))
+    }
+
+    @Suppress("UnusedPrivateProperty")
+    private val scale by scaleValue
 
     private val renderer by enumChoice("Renderer", Renderer.NATIVE).onChanged {
         // The module config is normally written only by the graceful-shutdown hook;
         // persist this one immediately so a crash or killed process cannot revert it.
         ConfigSystem.store(ModuleManager.modulesConfig)
+        syncScaleVisibility(it)
     }
 
-    @Suppress("UnusedPrivateProperty")
-    private val scale by float("Scale", 1f, 0.5f..2f).onChanged {
-        EventManager.callEvent(ClickGuiScaleChangeEvent(it))
-        EventManager.callEvent(ClickGuiValueChangeEvent(this))
+    /**
+     * The Mursultan renderer scales itself (its own stepped percent chips, stored outside the
+     * module config), so this slider does nothing there — and a setting that does nothing must
+     * not be on screen. Every other renderer listens to [ClickGuiScaleChangeEvent], so it stays.
+     */
+    private fun syncScaleVisibility(current: Renderer) {
+        scaleValue.notAnOption(current == Renderer.MURSULTAN)
+    }
+
+    init {
+        // a change hook cannot cover the INITIAL state, nor a saved value equal to the default
+        syncScaleVisibility(Renderer.NATIVE)
     }
 
     @Suppress("UnusedPrivateProperty", "unused")
@@ -96,6 +121,7 @@ object ModuleClickGui :
             screen is CustomStandaloneMinecraftScreen && screen.screenType == CustomScreenType.CLICK_GUI ||
             screen is LeetClickGuiScreen ||
             screen is HellhitClickGuiScreen ||
+            screen is MursultanClickGuiScreen ||
             screen is net.ccbluex.liquidbounce.features.module.modules.render.clickgui.systemdlc.SystemClickGuiScreen
 
     val isInSearchBar: Boolean
@@ -159,6 +185,13 @@ object ModuleClickGui :
             Renderer.HELLHIT -> {
                 mc.execute {
                     mc.setScreen(HellhitClickGuiScreen())
+                }
+                super.onEnabled()
+                return
+            }
+            Renderer.MURSULTAN -> {
+                mc.execute {
+                    mc.setScreen(MursultanClickGuiScreen())
                 }
                 super.onEnabled()
                 return
