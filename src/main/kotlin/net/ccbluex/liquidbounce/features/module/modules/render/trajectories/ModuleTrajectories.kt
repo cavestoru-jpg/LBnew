@@ -56,6 +56,20 @@ object ModuleTrajectories : ClientModule("Trajectories", ModuleCategories.RENDER
 
     private val trajectoryTypes by multiEnumChoice("TrajectoryTypes", TrajectoryType.entries, canBeNone = false)
 
+    /**
+     * Colours of the hypothetical shot: the arc, the patch where it meets a block and the box
+     * around an entity it would hit. The defaults are what the module used to hard-code.
+     */
+    private val lineColor by color("LineColor", Color4b.WHITE)
+    private val blockHitColor by color("BlockHitColor", Color4b(0, 160, 255, 150))
+    private val entityHitColor by color("EntityHitColor", Color4b.RED.alpha(100))
+
+    /**
+     * Whether projectiles already in flight take those colours too. Off, they keep the per-type
+     * colours (red arrow, purple pearl, orange rocket) that tell them apart at a glance.
+     */
+    private val colorFlyingProjectiles by boolean("ColorFlyingProjectiles", false)
+
     private val show by multiEnumChoice(
         "Show",
         Show.OTHER_PLAYERS,
@@ -118,9 +132,9 @@ object ModuleTrajectories : ClientModule("Trajectories", ModuleCategories.RENDER
                 simulationResults += trajectoryRenderer to trajectoryRenderer.drawTrajectoryForProjectile(
                     maxSimulatedTicks,
                     event.partialTicks,
-                    trajectoryColor = color,
-                    blockHitColor = color,
-                    entityHitColor = color,
+                    trajectoryColor = if (colorFlyingProjectiles) lineColor else color,
+                    blockHitColor = if (colorFlyingProjectiles) blockHitColor else color,
+                    entityHitColor = if (colorFlyingProjectiles) entityHitColor else color,
                 )
             }
 
@@ -207,9 +221,9 @@ object ModuleTrajectories : ClientModule("Trajectories", ModuleCategories.RENDER
             simulationResults += renderer to renderer.drawTrajectoryForProjectile(
                 maxSimulatedTicks,
                 partialTicks,
-                trajectoryColor = Color4b.WHITE,
-                blockHitColor = Color4b(0, 160, 255, 150),
-                entityHitColor = Color4b.RED.alpha(100),
+                trajectoryColor = lineColor,
+                blockHitColor = blockHitColor,
+                entityHitColor = entityHitColor,
             )
         }
     }
