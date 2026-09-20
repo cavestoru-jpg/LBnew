@@ -53,9 +53,12 @@ vec3 hueOf(vec3 c) {
 /**
  * How much of a texel the silhouette covers.
  *
- * Vanilla writes its entity-outline target as the flat outline colour with the model texture's
- * alpha, so alpha is the real mask while brightness only says which colour ModuleESP picked — a
- * dark tint would otherwise read as empty space and cut the model out of its own outline. The
+ * Vanilla's entity-outline target is cleared to zero and `core/rendertype_outline.fsh` discards
+ * every texel whose model texture is fully transparent, writing `vec4(vertexColor.rgb,
+ * ColorModulator.a)` everywhere else — and `RenderType.draw` passes a ColorModulator of
+ * (1,1,1,1), so alpha is a flat 1.0 inside the silhouette and 0.0 outside it. Alpha is
+ * therefore the real mask while brightness only says which colour ModuleESP picked — a dark
+ * tint would otherwise read as empty space and cut the model out of its own outline. The
  * colour channels are still folded in for the box source, which writes opaque colour instead.
  */
 float coverage(vec4 c) {

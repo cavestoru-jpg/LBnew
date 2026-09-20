@@ -121,7 +121,35 @@ public abstract class MixinLevelRenderer {
         ModuleSaturation.applyWorld();
     }
 
-    @Inject(method = "lambda$addMainPass$0", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/OutlineBufferSource;endOutlineBatch()V", shift = At.Shift.BEFORE))
+    /**
+     * AFTER {@code endOutlineBatch()}, not before it. Upstream had {@code Shift.BEFORE} and that
+     * handed every listener an incomplete entity-outline target.
+     * <p>
+     * {@link net.minecraft.client.renderer.OutlineBufferSource} is
+     * {@code MultiBufferSource.immediate(new ByteBufferBuilder(1536))} with no fixed buffers, so
+     * every outline batch shares one builder. {@code BufferSource.getBuffer} draws the pending
+     * batch when the shared render type changes ({@code MultiBufferSource.java:59-61}); the final
+     * one waits for {@code endBatch} ({@code :72-77}), and {@code LevelRenderer.java:710} is its
+     * only call site in the whole client. One instruction earlier the target is therefore always
+     * short exactly one batch, whichever it happens to be.
+     * <p>
+     * Which one is scene-dependent but not random. The outline render type is keyed on
+     * {@code (first texture, cull)} ({@code RenderType.java:41-43}), NOT on the entity, so players
+     * sharing a skin share a batch. Player bodies use {@code RenderTypes::entityTranslucent}
+     * ({@code PlayerModel.java:36}), which blends ({@code RenderPipelines.java:320-328}) and so
+     * lands in the translucent list sorted {@code -lengthSquared()}, nearest LAST
+     * ({@code ModelFeatureRenderer.java:48}); capes ({@code entitySolid}) and armour/elytra
+     * ({@code armorCutoutNoCull}) do not blend and are drawn in the earlier solid pass. In a plain
+     * fight the pending batch was therefore the nearest player's BODY - unless a translucent
+     * model-part, item or block submit in the same or a higher order bucket took its place
+     * ({@code FeatureRenderDispatcher.java:70-89} walks {@code submitsPerOrder} ascending).
+     * <p>
+     * Unrelated hazard worth knowing while here: {@code GameRenderer.java:378} and {@code :763}
+     * run the same {@code FeatureRenderDispatcher} again after {@code renderLevel} and never call
+     * {@code endOutlineBatch}, so outline geometry submitted during the hand or HUD passes leaks
+     * into the NEXT frame's target. Vanilla submits outline colour 0 there.
+     */
+    @Inject(method = "lambda$addMainPass$0", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/OutlineBufferSource;endOutlineBatch()V", shift = At.Shift.AFTER))
     private void onRenderGlow(CallbackInfo ci) {
         var entityOutlineFb = entityOutlineTarget();
         if (!this.shouldShowEntityOutlines() || entityOutlineFb == null) {
