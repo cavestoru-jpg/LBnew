@@ -655,7 +655,13 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
     private fun standDown() {
         plan = null
         minePlan = null
-        miner.reset()
+        // `stop`, not `reset`: a stand-down is a pause we expect to return from, and `reset` would also clear the
+        // miner's restart cooldown - see `MineJob.stop`.
+        miner.stop()
+        // The victim goes with the plan. `ModuleAutoCity` reads this field and PREFERS it over its own nearest
+        // enemy, with no liveness or range test of its own, so leaving it set meant that while a screen was open
+        // or a totem was swapping it kept mining the surround of whoever we last aimed at - dead or gone.
+        target = null
         visuals = null
         restoreNormalSlot()
         SilentHotbar.resetSlot(this)

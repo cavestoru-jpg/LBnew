@@ -505,9 +505,25 @@ class MineJob(
         return observe(hit, destroying)
     }
 
-    /** Drops the job and its claim; called from the module's own reset (disable, world change, level mismatch). */
-    fun reset() {
+    /**
+     * Ends the job and gives the claim back, KEEPING the restart cooldown - for a pause the module expects to
+     * come back from, i.e. `standDown()`.
+     *
+     * The distinction matters because a stand-down is not rare: `ModuleAutoTotem.isSwapping` raises one on every
+     * totem swap, which in a crystal fight is constant. Going through [reset] there cleared `cooldown`, so the
+     * dig was not merely abandoned - the `INTERRUPT_COOLDOWN_TICKS` guard went with it and a fresh `START` left as
+     * soon as the window closed, restarting the same block from zero progress over and over.
+     *
+     * The claim is still released. Holding it through a stand-down would keep `cancelsBreaking` true, which
+     * suppresses EVERY `stopDestroyBlock` in the client, including the one that would end somebody else's dig.
+     */
+    fun stop() {
         endJob()
+    }
+
+    /** Drops the job, its claim and its cooldown; called from the module's own reset (disable, world, level). */
+    fun reset() {
+        stop()
         cooldown = 0
     }
 
