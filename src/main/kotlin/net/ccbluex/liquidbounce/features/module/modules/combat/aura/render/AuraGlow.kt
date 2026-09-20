@@ -122,7 +122,7 @@ object AuraGlow {
     )
 
     /** Dual-Kawase pyramid built from the silhouette; level 0 holds the finished blur. */
-    private val blurPyramid = KawaseBlurPyramid("LiquidBounce Aura Glow Kawase")
+    private val blurPyramid = KawaseBlurPyramid("LiquidBounce Aura Glow Kawase", shared = true)
 
     private val glowUbo by lazy(LazyThreadSafetyMode.NONE) {
         ClientUniformDefine.AURA_GLOW.createSingleBuffer()
@@ -229,9 +229,11 @@ object AuraGlow {
         // way the Halo ESP does it: a wider glow costs another halving, not a bigger kernel.
         val radius = settings.radius.coerceIn(0f, 1f)
         val levels = (1 + Math.round(radius * 4f)).coerceIn(1, 5)
-        blurPyramid.configure(width, height, levels, 0.5f + radius * 3.5f)
+        // The pyramid may hold MORE levels than this caller asked for - it is shared and grows to the deepest
+        // request - so walk the returned depth, not `blurPyramid.size`.
+        val depth = blurPyramid.configure(width, height, levels, 0.5f + radius * 3.5f)
 
-        for (i in 0 until blurPyramid.size) {
+        for (i in 0 until depth) {
             val src = if (i == 0) mask else blurPyramid.level(i - 1)
             blurPyramid.level(i).createRenderPass({ "AuraGlow KawaseDown L$i" }).use { pass ->
                 pass.setPipeline(ClientRenderPipelines.HawenKawaseDown)
@@ -241,7 +243,7 @@ object AuraGlow {
             }
         }
 
-        for (i in (blurPyramid.size - 1) downTo 1) {
+        for (i in (depth - 1) downTo 1) {
             blurPyramid.level(i - 1).createRenderPass({ "AuraGlow KawaseUp L${i - 1}" }).use { pass ->
                 pass.setPipeline(ClientRenderPipelines.HawenKawaseUp)
                 pass.bindTexture("texture0", blurPyramid.level(i).colorTextureView, linearSampler)

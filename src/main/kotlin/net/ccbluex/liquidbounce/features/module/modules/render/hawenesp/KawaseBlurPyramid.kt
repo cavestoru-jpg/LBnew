@@ -36,6 +36,12 @@ import net.ccbluex.liquidbounce.utils.render.writeStd140
  */
 class KawaseBlurPyramid(
     private val baseName: String,
+    /**
+     * Whether more than one caller configures this instance. A shared pyramid grows to the deepest depth any of
+     * them asks for and never shrinks, so two callers with different depths cannot thrash the allocation against
+     * each other; each then walks the depth [configure] hands back. Leave it false for a pyramid one object owns.
+     */
+    private val shared: Boolean = false,
 ) : AutoCloseable {
 
     private val targets = ArrayList<RenderTarget>()
@@ -46,15 +52,23 @@ class KawaseBlurPyramid(
 
     fun configure(baseWidth: Int, baseHeight: Int, levels: Int, offset: Float): Int {
         val want = levels.coerceAtLeast(1)
-        val needRealloc = baseWidth != this.baseWidth ||
-            baseHeight != this.baseHeight ||
-            targets.size != want
+        val resized = baseWidth != this.baseWidth || baseHeight != this.baseHeight
+        // A [shared] pyramid grows and never shrinks, and the depth is RETURNED rather than implied by [size].
+        // Reallocating whenever the request merely DIFFERS destroys every level and every UBO and builds them
+        // again; with two auras drawing at different `GlowRadius` values that happened twice per FRAME, forever.
+        // Allocating the deepest request seen and letting each caller walk only its own prefix costs some idle
+        // VRAM instead, which the owner's idle release reclaims.
+        //
+        // A single-owner pyramid keeps the exact fit: nobody else can want a different depth, so shrinking is
+        // free and holding unused levels would be pure waste.
+        val needRealloc = resized || if (shared) targets.size < want else targets.size != want
+        val allocate = if (resized || !shared) want else maxOf(want, targets.size)
 
         if (needRealloc) {
             close()
             this.baseWidth = baseWidth
             this.baseHeight = baseHeight
-            for (i in 0 until want) {
+            for (i in 0 until allocate) {
                 val w = (baseWidth shr (i + 1)).coerceAtLeast(1)
                 val h = (baseHeight shr (i + 1)).coerceAtLeast(1)
                 val target = TextureTarget("$baseName-L$i", w, h, false)
@@ -77,7 +91,10 @@ class KawaseBlurPyramid(
             writeLevelUniforms(offset)
         }
 
-        return targets.size
+        // The caller's own depth, never the allocated one - they differ only for a [shared] pyramid. Safe to
+        // write the uniforms here for two callers with different offsets: each configures immediately before its
+        // own passes, so no draw is in flight - which is the race `writeLevelUniforms` warns about below.
+        return want
     }
 
     /**
