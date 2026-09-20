@@ -472,7 +472,7 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
             lastActionMs = System.currentTimeMillis()
             if (current.move == AnchorMove.DETONATE) {
                 bookDetonation(current.cell)
-                AnchorRenderer.recordBlast(AnchorMath.anchorCenter(current.cell))
+                AnchorRenderer.recordBlast(AnchorMath.anchorCenter(current.cell), render.dome)
             }
         }
         if (report.reason != null || report.sent) {

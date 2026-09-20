@@ -129,9 +129,13 @@ object AnchorRenderer {
      * and `RespawnAnchorBlock.explode` has already removed the block by then - so the dome starts inside a cell
      * that is, at that instant, empty.
      */
-    fun recordBlast(center: Vec3) {
+    fun recordBlast(center: Vec3, dome: Boolean) {
         lastBlastAt = System.currentTimeMillis()
-        AuraBlastDome.add(this, center, AnchorMath.DOUBLE_RADIUS, DOME_MS)
+        // Gated on the setting for the same reason the crystal aura's is: a dome takes one of `MAX_DOMES` GLOBAL
+        // slots and keeps the shared scene target alive, so booking one with `Dome` off costs the OTHER aura.
+        if (dome) {
+            AuraBlastDome.add(this, center, AnchorMath.DOUBLE_RADIUS, DOME_MS)
+        }
     }
 
     /**
@@ -190,9 +194,8 @@ object AnchorRenderer {
             geometry(softStyle(settings, settings.glowGain))
         }
 
-        if (settings.dome) {
-            AuraBlastDome.render(event, this, domeSettings(settings))
-        }
+        // Always called, with `draw` carrying the setting; see the twin comment in the crystal aura's renderer.
+        AuraBlastDome.render(event, this, domeSettings(settings), draw = settings.dome)
     }
 
     /** The damage figures and, when the module is standing down, the reason - both over the cell. */

@@ -192,19 +192,23 @@ object AuraBlastDome {
      * frame was built with.
      */
     @Suppress("UNUSED_PARAMETER", "UnusedParameter")
-    fun render(event: WorldRenderEvent, owner: Any, settings: DomeSettings) = renderPostWorld(owner, settings)
+    fun render(event: WorldRenderEvent, owner: Any, settings: DomeSettings, draw: Boolean = true) =
+        renderPostWorld(owner, settings, draw)
 
     /**
      * [render] without the event, for a caller that hooks the world's completion directly rather
      * than going through `WorldRenderEvent`.
      */
-    fun renderPostWorld(owner: Any, settings: DomeSettings) {
+    fun renderPostWorld(owner: Any, settings: DomeSettings, draw: Boolean = true) {
         if (broken) {
             return
         }
 
+        // Called even with [draw] false - a caller whose `Dome` setting is off still has to reach the idle check,
+        // or the shared scene target is never handed back. That is the same trap `AuraGlow` fell into: an effect
+        // whose release lives behind its own "am I drawing?" branch can never release.
         val now = System.currentTimeMillis()
-        val anyLive = collectLiveDomes(now, owner)
+        val anyLive = collectLiveDomes(now, owner, draw)
 
         if (frameDomes.isEmpty()) {
             // Only when NOBODY has a live dome. Both auras call this every frame, so an owner filter alone would
@@ -267,7 +271,7 @@ object AuraBlastDome {
      * @return whether ANY dome survived, whoever owns it - what [renderPostWorld] needs to decide that the shared
      *   scene target is genuinely idle.
      */
-    private fun collectLiveDomes(now: Long, owner: Any): Boolean {
+    private fun collectLiveDomes(now: Long, owner: Any, collect: Boolean): Boolean {
         frameDomes.clear()
         var live = false
         synchronized(domes) {
@@ -279,7 +283,7 @@ object AuraBlastDome {
                     continue
                 }
                 live = true
-                if (dome.owner === owner) {
+                if (collect && dome.owner === owner) {
                     frameDomes.add(dome)
                 }
             }

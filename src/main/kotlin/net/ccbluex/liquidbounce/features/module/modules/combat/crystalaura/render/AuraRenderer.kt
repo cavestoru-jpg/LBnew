@@ -132,7 +132,7 @@ object AuraRenderer {
     private const val DOME_MS = 520L
 
     /** Starts one ripple at [center]; called by the module when an attack packet really went out. */
-    fun recordShockwave(center: Vec3) {
+    fun recordShockwave(center: Vec3, dome: Boolean) {
         val now = System.currentTimeMillis()
         shockwaveCenters[shockwaveCursor] = center
         shockwaveStarts[shockwaveCursor] = now
@@ -141,7 +141,14 @@ object AuraRenderer {
 
         // The same detonation also drives the screen-space dome. Its radius is the crystal's real blast radius,
         // so the refraction covers exactly the volume the explosion damaged (`ExplosionMath.DOUBLE_RADIUS`).
-        AuraBlastDome.add(this, center, ExplosionMath.DOUBLE_RADIUS, DOME_MS)
+        //
+        // Gated on the SETTING, unlike the ripple and the forge above. Those record into this object's own arrays
+        // and cost nothing unread; a dome takes one of `MAX_DOMES` GLOBAL slots and keeps the shared scene target
+        // alive. With `Dome` off this module used to go on evicting AutoAnchor's domes and pinning that target -
+        // one module's disabled setting reaching into another module's picture.
+        if (dome) {
+            AuraBlastDome.add(this, center, ExplosionMath.DOUBLE_RADIUS, DOME_MS)
+        }
 
         // And the same detonation heats the forge at that block: one hit is a flicker, a sustained cycle pins the
         // site at full heat (`render/AuraForge.kt`, `record`).
@@ -217,9 +224,9 @@ object AuraRenderer {
             geometry(softStyle(settings, settings.glowGain))
         }
 
-        if (settings.dome) {
-            AuraBlastDome.render(event, this, domeSettings(settings))
-        }
+        // Always called, with `draw` carrying the setting: the shared scene target's idle release lives behind
+        // this call, so gating the CALL - which is what this used to do - made it unreachable with `Dome` off.
+        AuraBlastDome.render(event, this, domeSettings(settings), draw = settings.dome)
         AuraForge.render(event, forge, now)
     }
 

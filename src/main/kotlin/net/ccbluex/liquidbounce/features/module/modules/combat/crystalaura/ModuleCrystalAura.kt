@@ -1066,7 +1066,7 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
      */
     private fun recordShockwave(plan: TickPlan) {
         val center = plan.attack?.crystal?.position() ?: plan.phantomAttack?.center ?: return
-        AuraRenderer.recordShockwave(center)
+        AuraRenderer.recordShockwave(center, render.dome)
     }
 
     private fun recentAttacks(): Int {
