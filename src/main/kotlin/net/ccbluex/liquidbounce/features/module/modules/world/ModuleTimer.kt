@@ -26,6 +26,7 @@ import net.ccbluex.liquidbounce.event.waitTicks
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.ModuleScaffold
+import net.ccbluex.liquidbounce.features.module.modules.world.timer.TimerSlowBoost
 import net.ccbluex.liquidbounce.utils.client.Timer
 import net.ccbluex.liquidbounce.utils.client.notification
 import net.ccbluex.liquidbounce.utils.combat.CombatManager
@@ -43,7 +44,7 @@ import kotlin.math.ceil
  */
 object ModuleTimer : ClientModule("Timer", ModuleCategories.WORLD, disableOnQuit = true) {
 
-    val modes = choices("Mode", Classic, arrayOf(Classic, Pulse, Boost)).apply { tagBy(this) }
+    val modes = choices("Mode", Classic, arrayOf(Classic, Pulse, Boost, TimerSlowBoost)).apply { tagBy(this) }
 
     object Classic : Mode("Classic") {
 
