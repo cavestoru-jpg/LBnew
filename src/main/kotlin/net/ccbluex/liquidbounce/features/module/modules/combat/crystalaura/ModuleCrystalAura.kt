@@ -255,8 +255,14 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
     private var rotatingTick = NEVER
 
     /**
-     * Wall clock of the last packet this module actually sent (attack, placement or dig), or `0` when it has sent
-     * nothing yet.
+     * Wall clock of the last action packet this module actually put on the wire, or `0` when it has sent nothing
+     * yet.
+     *
+     * Stamped in [observeOutgoing] from the PACKET, not from the executor's report, and that is the whole point:
+     * `attackEntity` reports an attack it never sent when another module cancels `AttackEntityEvent`, and the
+     * AutoMine job's dig packets leave through a different path that reported nothing at all - so the field used
+     * to over-report attacks and under-report digs at once, in a window `ModuleSpeedMine` uses to keep its own
+     * digs out of ours. A dig is exactly the packet that had to be in it.
      *
      * `ModuleSpeedMine` reads it to keep its own dig packets out of the tick window the aura just acted in:
      * `PacketOrderI` flags a dig that shares a tick with a place, use or attack
@@ -701,6 +707,7 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
         // Counted for OURS as well - [executeTick] brackets `ActionExecutor.execute` with it to tell a real attack
         // from one another module cancelled through `AttackEntityEvent`.
         if (packet is ServerboundAttackPacket) attackPackets++
+        if (ownSend && isActionPacket(packet)) lastActionMs = System.currentTimeMillis()
         // Our own sends are not foreign clicks. The aura never needed the filter (it reads the flags before it
         // sends anything), but the AutoMine job emits dig packets from the same EXECUTE step and would otherwise
         // set `foreignDigSeen` for the rest of the tick and suppress itself on the next one.
@@ -712,6 +719,18 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
             is ServerboundPlayerActionPacket -> if (isDigAction(packet.action)) foreignDigSeen = true
             else -> {}
         }
+    }
+
+    /**
+     * Whether [packet] is one of the clicks `PacketOrderI` groups per tick window - the set [lastActionMs] means by
+     * "an action". Exactly the classes [observeOutgoing] already watches for foreign clicks, read from the other
+     * side: what makes somebody else's tick unusable to us makes ours unusable to them.
+     */
+    private fun isActionPacket(packet: Packet<*>): Boolean = when (packet) {
+        is ServerboundUseItemOnPacket, is ServerboundUseItemPacket,
+        is ServerboundAttackPacket, is ServerboundInteractPacket -> true
+        is ServerboundPlayerActionPacket -> isDigAction(packet.action)
+        else -> false
     }
 
     /**
@@ -944,9 +963,6 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
         // (`utils/combat/CombatExtensions.kt:255-258`), yet the report still claims the attack; only the packet
         // counter can tell. The ledger's own mark needs no undo - it self-heals through the attack timeout.
         val cancelled = report.attacked && attackPackets == attacksBefore
-        if (report.attacked || report.placed || report.basePlaced) {
-            lastActionMs = System.currentTimeMillis()
-        }
         if (report.attacked && !cancelled) {
             breakChrono.reset()
             recordAttack()
@@ -1093,6 +1109,9 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
         ledger.reset()
         intake.reset()
         miner.reset()
+        // A new world is a new tick window; without this the modules reading it keep yielding to a burst that
+        // happened before the disconnect for the rest of `ACTING_MS`.
+        lastActionMs = 0L
         plan = null
         target = null
         minePlan = null

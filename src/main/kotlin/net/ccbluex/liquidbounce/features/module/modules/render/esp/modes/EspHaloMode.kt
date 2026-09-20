@@ -138,7 +138,16 @@ object EspHaloMode : EspMode("Halo", requiresTrueSight = true) {
         RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR)
     }
 
-    /** Model source: vanilla has just flushed the silhouettes into its outline target. */
+    /**
+     * Model source: vanilla has just flushed the silhouettes into its outline target.
+     *
+     * "Just flushed" is load-bearing and is why `MixinLevelRenderer.onRenderGlow` injects AFTER
+     * `OutlineBufferSource.endOutlineBatch()`. The outline buffer is one shared `ByteBufferBuilder`
+     * whose last batch is only drawn by that call, so one instruction earlier the mask was always
+     * short one batch - in a plain fight the nearest player's BODY, since player models are
+     * translucent and sorted nearest-last. The full derivation and its limits are in that mixin's
+     * KDoc. Moving the injection back to BEFORE regresses this mode, not just its edges.
+     */
     @Suppress("unused")
     private val outlineHandler = handler<DrawOutlinesEvent> { event ->
         if (event.type != DrawOutlinesEvent.OutlineType.MINECRAFT_GLOW ||

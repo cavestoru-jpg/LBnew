@@ -469,6 +469,9 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         detonatedAnchors.clear()
         pendingPlacements.clear()
         ledgerWorld = null
+        // A new world is a new tick window; the auras reading this clock would otherwise keep yielding to a burst
+        // that happened before the disconnect.
+        lastActionMs = 0L
     }
 
     /** Drops every owned position whose block is no longer an anchor (exploded, broken, reverted). */

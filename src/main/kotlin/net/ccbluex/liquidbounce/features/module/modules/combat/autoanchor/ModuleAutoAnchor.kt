@@ -874,6 +874,9 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
         intake.reset()
         job.reset()
         detonated.clear()
+        // A new world is a new tick window; without this the modules reading it keep yielding to a burst that
+        // happened before the disconnect for the rest of `ACTING_MS`.
+        lastActionMs = 0L
         plan = null
         target = null
         scored = null
