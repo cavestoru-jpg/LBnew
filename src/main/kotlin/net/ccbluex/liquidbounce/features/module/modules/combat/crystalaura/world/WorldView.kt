@@ -255,6 +255,26 @@ class WorldView(
  * `EnchantmentHelper.isImmuneToDamage` (data-driven immunity effects) is not mirrored — no vanilla enchantment
  * grants immunity to explosions.
  *
+ * ### Teams
+ * `ServerPlayer.hurtServer` has a second refusal the base `Player` does not:
+ * `if (entity instanceof Player player && !this.canHarmPlayer(player)) return false` — `this` the VICTIM, the
+ * argument the ATTACKER (`ServerPlayer.java:986-999`). It applies to us because the causing entity of a crystal
+ * we detonate IS us: `EndCrystal.hurtServer` builds `damageSources().explosion(this, source.getEntity())` when
+ * the incoming source has an entity (`EndCrystal.java:96-98`), `explosion(entity, cause)` puts the cause in
+ * `causingEntity` (`DamageSources.java:270-272`) and `DamageSource.getEntity()` returns exactly that
+ * (`DamageSource.java:67-69`). So a victim we cannot harm takes ZERO from our crystal, and both [skipOf] and
+ * [selfSkip] ask vanilla's own `Player.canHarmPlayer` (`Player.java:723-731`) in the server's direction.
+ *
+ * Only the TEAM half is modelled, and that is a client-side fact: `Team.isAlliedTo` is object identity
+ * (`Team.java:17-19`) over the scoreboard the server syncs, and the victim's own team decides - a victim with no
+ * team can always be harmed, whatever team WE are on. The other half, `ServerPlayer.canHarmPlayer`'s
+ * `level().isPvpAllowed()` (`ServerPlayer.java:1003-1009`), is a server flag the client is never told; when it is
+ * off the real damage is 0 and we predict more, which wastes a crystal on a target and refuses a placement on
+ * ourselves - conservative in both directions, so there is nothing to guess at.
+ *
+ * NOT true of `ModuleAutoAnchor`: `badRespawnPointExplosion(boomPos)` carries no entity at all, so
+ * `canHarmPlayer` is never consulted and a team does not protect against an anchor. Do not copy this across.
+ *
  * ### I-frame latency
  * A target's `invulnerableTime` was set to 20 when its damage event reached us, one-way latency after the server
  * hit, and the explosion we trigger lands one-way latency after we act; when it lands the server's counter is
@@ -433,7 +453,7 @@ private class VictimCapture(
      */
     private fun selfSkip(): Boolean =
         player.isCreative || player.isSpectator || player.abilities.invulnerable || player.isInvulnerable ||
-            player.isDeadOrDying
+            player.isDeadOrDying || !player.canHarmPlayer(player)
 
     /**
      * Skip guards for a remote victim: `isDeadOrDying()`; the `invulnerable` flag unless we are the creative
@@ -449,6 +469,9 @@ private class VictimCapture(
         }
         if (entity !is Player) {
             return false
+        }
+        if (!entity.canHarmPlayer(player)) {
+            return true
         }
         val gameMode = network.getPlayerInfo(entity.uuid)?.gameMode
         return gameMode == GameType.CREATIVE || gameMode == GameType.SPECTATOR
