@@ -195,6 +195,9 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
      * manager defers a chain [net.ccbluex.liquidbounce.utils.inventory.HandSwapGate] does not allow,
      * and abandons the cycle on `requiresUpdate` — and a gate that stands two modules down must
      * never be able to stick.
+     *
+     * It bounds ONE arming, which is not the same thing: a chain dropped over and over is re-offered
+     * and re-armed faster than this expires. [MAX_SWAP_RUN_MS] is the bound on that.
      */
     private const val PENDING_SWAP_MS = 500L
 
@@ -205,6 +208,32 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
      * never. This is the bound that covers that case.
      */
     private const val CONFIRM_SWAP_MS = 1000L
+
+    /**
+     * How long an unbroken RUN of scheduled-but-never-sent clicks may hold phase 1 of [isSwapping].
+     *
+     * [PENDING_SWAP_MS] bounds ONE arming and nothing more. `equip` offers the same chain every 300 ms
+     * ([tasksDelay]) for as long as the totem is still missing, and every offer that passes the
+     * Constraints tree re-stamps [swapScheduledMs] - so a chain that is admitted and then repeatedly
+     * DROPPED (`InventoryManager` defers what `HandSwapGate` refuses, and abandons a cycle on
+     * `requiresUpdate`) re-arms a 500 ms window every 300 ms and the gate never lapses. Both auras then
+     * stand fully down, search and click alike, for as long as that lasts. The dead man's switch was
+     * documented as covering this and it does not; this is the bound that does.
+     *
+     * Degradation, not failure: when the run is exhausted only phase 1 is dropped. A click that does
+     * eventually leave is still covered by `HandSwapGate` on the wire and by [CONFIRM_SWAP_MS]
+     * afterwards - we lose the cover for the ticks `InventoryManager` spends opening the inventory,
+     * which is the phase that only exists because no packet marks it.
+     */
+    private const val MAX_SWAP_RUN_MS = 1500L
+
+    /**
+     * How long phase 1 stays down after an exhausted run before a fresh one may start. Same duty-cycle
+     * shape as `combat/totem/SwapQuiet`'s `RETRY_COOLDOWN_TICKS`, and for the same reason: the caller
+     * re-requests on its own clock, so without a cooldown the next tick simply starts another full run
+     * and the bound buys nothing.
+     */
+    private const val SWAP_RUN_COOLDOWN_MS = 1000L
 
     private val inventoryConstraints = tree(PlayerInventoryConstraints())
 
@@ -325,6 +354,13 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
     private var swapSentMs = 0L
 
     /**
+     * Wall clock the current unbroken run of armings started at, or 0 when none is open. Cleared by a
+     * click that actually leaves ([observeOwnSwap]) and by [reset]; bounded by [MAX_SWAP_RUN_MS].
+     */
+    @Volatile
+    private var swapRunStartedMs = 0L
+
+    /**
      * Whether a totem swap of ours is in flight, in ANY of its three phases — the flag the block
      * modules stand down on so the totem does not ghost.
      *
@@ -332,7 +368,7 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
      *    opens the inventory and waits out `StartDelay` before it clicks. Nothing covers this today:
      *    [net.ccbluex.liquidbounce.utils.inventory.HandSwapGate] arms on the OUTGOING packet, so for
      *    those ticks our menu is open server-side with no swap on the wire yet. Bounded by
-     *    [PENDING_SWAP_MS].
+     *    [PENDING_SWAP_MS] per arming and by [MAX_SWAP_RUN_MS] per unbroken run of them.
      * 2. **On the wire.** `HandSwapGate` owns this tick, and keeps owning it while the server still
      *    has the menu open — this flag simply stays up with it.
      * 3. **Sent, unconfirmed.** [OffhandSyncTracker.isUnconfirmed]: agreement is answered with
@@ -358,7 +394,8 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
             }
 
             val now = System.currentTimeMillis()
-            val pending = swapScheduledMs != 0L && now - swapScheduledMs < PENDING_SWAP_MS
+            val pending = swapScheduledMs != 0L && now - swapScheduledMs < PENDING_SWAP_MS &&
+                now - swapRunStartedMs < MAX_SWAP_RUN_MS
             val unconfirmed = swapSentMs != 0L && now - swapSentMs < CONFIRM_SWAP_MS &&
                 OffhandSyncTracker.isUnconfirmed
 
@@ -390,6 +427,7 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
         tasksDelay.reset(0)
         swapScheduledMs = 0L
         swapSentMs = 0L
+        swapRunStartedMs = 0L
         crystalPositions.clear()
         packetQueue.clear()
         incomingDamage.reset()
@@ -456,6 +494,8 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
         if (touchesOffhand) {
             swapScheduledMs = 0L
             swapSentMs = System.currentTimeMillis()
+            // The run did what it was for; the next arming starts a fresh budget.
+            swapRunStartedMs = 0L
         }
     }
 
@@ -725,7 +765,15 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
             return
         }
 
-        swapScheduledMs = System.currentTimeMillis()
+        val now = System.currentTimeMillis()
+        // The run budget of [MAX_SWAP_RUN_MS]: a run that has been going that long without a single
+        // click reaching the wire stops holding phase 1, and a new one may only start once the
+        // cooldown after it has passed. `swapScheduledMs` is still stamped throughout, so the moment a
+        // click does leave, [observeOwnSwap] hands over to phase 3 as usual.
+        if (swapRunStartedMs == 0L || now - swapRunStartedMs >= MAX_SWAP_RUN_MS + SWAP_RUN_COOLDOWN_MS) {
+            swapRunStartedMs = now
+        }
+        swapScheduledMs = now
         swapSentMs = 0L
     }
 
