@@ -715,6 +715,35 @@ CLAIM to be verified, not a result.
   Grim rules stay in the engine.
 - `world/automine/` — legit ore AutoMine (NOT AutoCity — different module,
   see the AutoCity KDoc for the distinction).
+- `world/timer/TimerSlowBoost.kt` — **SlowBoost**, a fourth mode of the upstream `ModuleTimer`
+  (2026-09-21, the user supplied godweer's `TimerSpooky` / `TimerGrimSP` and asked for the
+  principle). Slow phase banks Grim timer credit, boost phase spends it; the bank only exists
+  because our `ServerboundPongPacket`s are withheld. Audited against the clone at `8eb5f28`
+  (paths in the KDoc). Invariants, do NOT regress:
+  - **The credit is MIRRORED from the packet stream, not assumed from the timer setting.**
+    `balanceNanos` adds 50 ms per outgoing tick packet — flying, or `ClientTickEnd` on a tick that
+    sent no flying (`GrimProcessor.java:70-91`) — and is floored at `now - Budget`, which is
+    `limitFallBehind` (`Timer.java:95-97`). Every deliberate difference from Grim's accounting
+    errs on the side of counting MORE (teleport-confirm flyings are counted here, excluded there),
+    so the modelled credit is always ≤ the real one. Keep that direction when touching it.
+  - **The ceiling is `TimerLimit`, not `Timer`.** Freezing the transaction clock makes `Timer`
+    unbounded, but `TimerLimit.limitFallBehind` floors it at `now - ping-abuse-limit-threshold`
+    (1000 ms default, `TimerLimit.java:38-46`, `:51`) plus 120 ms drift. Hence `Budget` maxes at
+    1100 ms. Raising it past 1120 flags on a default config.
+  - Pongs are QUEUED and replayed in order, never dropped — a gap is what `TransactionOrder` flags
+    (`GrimPlayer.java:429-430`). `MAX_HOLD_NANOS` (20 s) bounds one withholding run against the
+    60 s `max-transaction-time` kick (`GrimPlayer.java:571-573`).
+  - The phase machine is on `GameRenderTaskQueueEvent` (per FRAME) on purpose: at ChargeSpeed 0.05
+    a tick is a real second, and the port's tick-driven machine overshoots both phases by that
+    much. Do not move it to a tick handler.
+  - `disable()` files an explicit 1.0 request: a lapsed request expires in two TICKS, which at 0.05
+    is two real seconds of a frozen game after a mode switch.
+  - Stands down in vehicles (`VehicleTimer` counts packets this model does not) and on any
+    `ClientboundPlayerPositionPacket` (a setback may BE the timer flag — flush, drop the bank).
+  - HONEST SCOPE, in the KDoc: average speed over a cycle is 1.0x by construction — this buys a
+    ~1.4 s burst, not distance. NOT playtested. Withholding transactions also stalls Grim's lag
+    compensation, so a crystal/anchor aura clicking a block someone ELSE placed during a cycle can
+    read as air to `AirLiquidPlace`.
 - `render/ModuleCrystalView.kt` — crystal model tweaks (size / yTranslate /
   spin / bounce; author ccetl), added with the crystal rework.
 - `world/speedmine/ModuleSpeedMine.kt` — HellHit SpeedMine port. Cross-module dig arbitration
