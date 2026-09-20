@@ -649,6 +649,25 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
      */
     private fun standDownReason(): String? = when {
         mc.screen != null || mc.overlay != null -> "a screen is open, so vanilla skips handleKeybinds and EXECUTE"
+        else -> totemWindow()
+    }
+
+    /**
+     * The totem half of [standDownReason], split out because EXECUTE must ask it AGAIN.
+     *
+     * PLAN runs inside `RotationManager`'s `GameTickEvent` handler at `FIRST_PRIORITY` (1000), while
+     * `InventoryManager`'s scheduler is a plain `tickHandler` - `suspendHandler<GameTickEvent>` with no priority
+     * (`event/SuspendHandlers.kt:57-66`), i.e. 0 - and `EventHookRegistry` orders descending. So the swap of a
+     * tick is SCHEDULED after our PLAN of the same tick has already decided there was no window, and
+     * `ModuleAutoTotem.isSwapping` goes up between the two. `HandSwapGate` does not cover it either: it arms on
+     * the outgoing packet, which is later still.
+     *
+     * The other two phases arm later than PLAN for the same reason - the click on the wire, and
+     * `OffhandSyncTracker.isUnconfirmed` after it - so PLAN alone sees the window only when it is left over from
+     * an earlier tick. The screen check is deliberately NOT here: a screen that opened after PLAN means vanilla
+     * skipped `handleKeybinds`, so EXECUTE never runs at all.
+     */
+    private fun totemWindow(): String? = when {
         ModuleAutoTotem.isSwapping -> "AutoTotem has a totem swap in flight"
         // Same stand-down, the other totem feature: while `ModuleMainHandTotem` holds a totem in the MAIN hand
         // there is no weapon there to place or detonate with, and its staging click is a container click that an
@@ -920,6 +939,16 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
 
     /** The EXECUTE step (class KDoc); a plan is executed at most once. */
     private fun executeTick() {
+        // Re-read, because the window can arm between PLAN and here - see [totemWindow]. The plan is DROPPED
+        // rather than held: it is this tick's geometry, and a plan kept across a tick is a stale one.
+        // The dig job is only paused (nothing is sent), not ended, so the totem swap does not cost the progress.
+        totemWindow()?.let { reason ->
+            plan = null
+            minePlan = null
+            AuraDebug.log(this, debug) { "stand down at EXECUTE: $reason" }
+            return
+        }
+
         val mine = minePlan
         minePlan = null
         if (mine != null) {

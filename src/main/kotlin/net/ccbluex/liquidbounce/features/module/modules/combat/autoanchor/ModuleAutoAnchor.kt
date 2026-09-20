@@ -450,6 +450,14 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
 
     /** The EXECUTE step (class KDoc); a plan is executed at most once and performs at most one interaction. */
     private fun executeTick() {
+        // Re-read, because the window can arm between PLAN and here - see [totemWindow]. The plan is DROPPED
+        // rather than held: it is this tick's geometry, and the flow re-enters at the first missing step anyway.
+        totemWindow()?.let { reason ->
+            plan = null
+            debugLog { "stand down at EXECUTE: $reason" }
+            return
+        }
+
         val current = plan ?: return
         plan = null
         val view = lastView ?: return
@@ -521,15 +529,39 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
         !anchor.anyDimension && ledger.latched -> "dud latch: detonations here produce no explosion"
         player.isSecondaryUseActive -> "sneaking: the server skips the block interaction"
         player.offhandItem.`is`(Items.GLOWSTONE) -> "glowstone in the offhand: useItemOn returns PASS, no detonation"
-        // A totem swap of [ModuleAutoTotem]'s is in flight and every move of ours consumes an inventory slot
-        // server-side, which bumps the open menu's state id and turns that click into a full resync - the ghost
-        // totem (`ModuleAutoTotem.isSwapping`, `utils/inventory/OffhandSyncTracker.kt`). Stand-down, not just a
-        // click hold: the hotbar switch is a packet of ours too, and it would sit between `InventoryManager`'s
-        // inventory open and its click.
+        // The two totem windows, which EXECUTE asks about again - see [totemWindow].
+        else -> totemWindow() ?: chainReason()
+    }
+
+    /**
+     * The totem half of [standDownReason], split out because EXECUTE must ask it AGAIN.
+     *
+     * A totem swap of [ModuleAutoTotem]'s means every move of ours consumes an inventory slot server-side, which
+     * bumps the open menu's state id and turns the totem's own click into a full resync - the ghost totem
+     * (`ModuleAutoTotem.isSwapping`, `utils/inventory/OffhandSyncTracker.kt`). Stand-down, not just a click hold:
+     * the hotbar switch is a packet of ours too, and it would sit between `InventoryManager`'s inventory open and
+     * its click. Same for [ModuleMainHandTotem]: a totem held in the MAIN hand is neither glowstone nor an anchor,
+     * and its staging click carries a state id our interactions would resync away.
+     *
+     * Why EXECUTE cannot trust PLAN's answer: PLAN runs inside `RotationManager`'s `GameTickEvent` handler at
+     * `FIRST_PRIORITY` (1000), while `InventoryManager`'s scheduler is a plain `tickHandler`, i.e. priority 0
+     * (`event/SuspendHandlers.kt:57-66`), and `EventHookRegistry` orders descending - so a swap is scheduled
+     * AFTER our PLAN of the same tick, and the other two phases (the click on the wire, then
+     * `OffhandSyncTracker.isUnconfirmed`) are later still.
+     *
+     * The rest of [standDownReason] is deliberately not re-asked here. The dimension, the latch, the sneak and
+     * the offhand glowstone cannot flip mid-tick in a way that matters, and the packet-order half of the aura
+     * chain is already covered structurally at EXECUTE by `foreignUseSeen` - which sees CrystalAura's own
+     * interaction of this tick whatever order the two handlers ran in.
+     */
+    private fun totemWindow(): String? = when {
         ModuleAutoTotem.isSwapping -> "AutoTotem has a totem swap in flight"
-        // Same stand-down, the other totem feature: a totem held in the MAIN hand is not glowstone and not an
-        // anchor, and MainHandTotem's staging click carries a state id our interactions would resync away.
         ModuleMainHandTotem.isBusy -> "MainHandTotem holds the main hand"
+        else -> null
+    }
+
+    /** The aura chain and the block-interaction yield (class KDoc). */
+    private fun chainReason(): String? = when {
         // The aura chain (class KDoc). Subsumes the packet-order window for this module: `isActing` already
         // covers "sent something in the last few ticks", which is what `PacketOrderI` cares about.
         ModuleCrystalAura.isActing -> "CrystalAura is working"
