@@ -517,12 +517,31 @@ CLAIM to be verified, not a result.
   - PLAN on `RotationUpdateEvent` (tick head), EXECUTE on `InputHandleEvent` (vanilla's click
     position). PLAN owns the intent, EXECUTE owns the verdict.
   - Every action is re-verified immediately before the packet against `AuraRotation.outgoing` —
-    the rotation THIS tick's movement packet will carry — and, failing that, against
-    `AuraRotation.wire`. Both are exact and both are Grim raytrace candidates; a rotation
-    requested in PLAN therefore serves the action of the SAME tick. This is what vanilla does
-    (`MouseHandler.turnPlayer` runs after the tick loop) and what Grim evaluates (interactions
-    are drained post-flying). Never widen a tolerance to make an action land: one post-flying
-    miss arms `RotationPlace`'s `flagBuffer`, which then CANCELS placements for 10 interactions.
+    the rotation THIS tick's movement packet will carry — so a rotation requested in PLAN serves
+    the action of the SAME tick. This is what vanilla does (`MouseHandler.turnPlayer` runs after
+    the tick loop) and what Grim evaluates (interactions are drained post-flying). Never widen a
+    tolerance to make an action land: one post-flying miss arms `RotationPlace`'s `flagBuffer`,
+    which then CANCELS placements for 10 interactions.
+    **The SECOND candidate differs by action class and this is not cosmetic.** Attacks and digs
+    go through `ActionExecutor.byAim`, which falls back to the full previous rotation
+    (`RotationBreak`/`Reach` do add `(lastYaw, lastPitch)` for 1.9+). A PLACEMENT goes through
+    `byPlaceAim`, because `RotationPlace` builds only `(yaw, pitch)` and `(lastYaw, pitch)` —
+    there is NO `(lastYaw, lastPitch)` candidate for a placement, so the fallback is the hybrid
+    and the old pitch alone never helps. Consequence to keep in mind when planning: a tick that
+    steers the aim somewhere else invalidates a placement verified against the wire, which is why
+    `TickPlanner`'s base→placement fallback files no look point at all.
+  - `lastActionMs` is stamped in `observeOutgoing` from the PACKET, never from an executor report:
+    `attackEntity` reports an attack another module cancelled through `AttackEntityEvent`, and the
+    AutoMine job's dig packets report nothing. `ModuleSpeedMine` reads that clock.
+  - The foreign-click flags (`foreignUseSeen` / `DigSeen` / `EntitySeen`) are cleared on the packet
+    that ENDS a Grim tick window — the movement packet, or `ClientTickEnd` on a tick that sent none
+    — and never in PLAN. PLAN is not a boundary: `ModuleAnchorOptimizer` emits its whole cycle from
+    `RotationUpdateEvent` and the catlean placer places there too, so a reset in PLAN erased real
+    clicks of this window whenever those modules' handlers ran first. Same rule in `AutoAnchor`.
+  - The totem windows (`ModuleAutoTotem.isSwapping`, `ModuleMainHandTotem.isBusy`) are re-read at
+    EXECUTE, not only in PLAN: `InventoryManager`'s scheduler is a plain `tickHandler` (priority 0)
+    and PLAN runs at `FIRST_PRIORITY`, so a swap of this tick arms AFTER PLAN decided there was
+    none. Same rule in `AutoAnchor`.
   - At most one attack and one use per tick, attack first. Digging is a THIRD mutually exclusive
     class — `PacketOrderI` flags any place/use/attack/interact in a tick carrying any dig packet,
     ABORT included — so a dig owns its whole tick.
@@ -540,7 +559,22 @@ CLAIM to be verified, not a result.
     `doBreak(immediate = true)` (two dig packets in one call). Aborts go through
     `stopDestroyBlock()` (face `DOWN`, sequence 0 — `PositionBreakB`). Never retarget while the
     client is still destroying: vanilla's own retarget path sends the ABORT with the NEW face.
-    `MiningClaim` arbitrates with every other digger.
+    `MiningClaim` arbitrates with every other digger that TAKES one - which the player's own mouse does not, so
+    `MineJob` additionally refuses to start, and refuses its `START`, while `interaction.isDestroying` is true
+    without our own `START` behind it (`foreignDigInProgress`, 2026-09-20). Without that, `doBreak` on another
+    cell takes vanilla's retarget path and emits their `ABORT` and our `START` from one call.
+
+  - `Player.canHarmPlayer` is modelled in `WorldView.skipOf` / `selfSkip` (2026-09-20): a crystal WE
+    detonate carries US as the causing entity (`EndCrystal.hurtServer` → `explosion(this,
+    source.getEntity())`), so `ServerPlayer.hurtServer` refuses the hit outright for an allied
+    victim with friendly fire off — for the target AND for ourselves. Only the team half is
+    knowable client-side; the server's `isPvpAllowed()` is not, and when it is off we over-predict,
+    which is conservative in both directions. **Do NOT copy this into `AutoAnchor`**:
+    `badRespawnPointExplosion` carries no entity, so `canHarmPlayer` is never consulted there.
+  - `Place.AssumeArmor = Full` SUBSTITUTES our armour/toughness for the victim's, it does not floor
+    them: a `maxOf` cannot fix the case the setting exists for (equipment reported as empty, and 0
+    loses every `max`). A victim genuinely better armoured than us is over-predicted; that is the
+    accepted cost.
 
   Known model limits (documented in the KDocs, not bugs to "fix"): a remote victim's Resistance
   amplifier is NEVER synced — hence `Place.AssumeResistance`. Absorption is unavailable for
@@ -1329,6 +1363,53 @@ Hawen reference implementation (Java, decompiled) lives in
 `glsl/*.java` embedded GLSL). Note: hawen renders real entity models into the
 FBO; this port uses bounding boxes instead.
 
+### Halo mode and the entity-outline target (2026-09-19)
+
+`esp/modes/EspHaloMode.kt` (`Silhouette = Model`, the default) does NOT draw its own mask - it
+reads vanilla's entity-outline target at `DrawOutlinesEvent(MINECRAFT_GLOW)`, fired from
+`MixinLevelRenderer.onRenderGlow`. That injection MUST stay AFTER
+`OutlineBufferSource.endOutlineBatch()`. It was upstream's `Shift.BEFORE` until this date and that
+was a real bug, read out of the 26.1.2 sources and then re-audited by a second agent told to refute
+it:
+
+- `OutlineBufferSource` is `MultiBufferSource.immediate(new ByteBufferBuilder(1536))` with NO fixed
+  buffers, so every outline batch shares one builder. `BufferSource.getBuffer` draws the pending
+  batch when the shared render type changes (`MultiBufferSource.java:59-61`); the final one waits
+  for `endBatch` (`:72-77`), and `LevelRenderer.java:710` is its only call site in the client. One
+  instruction earlier the target is always short exactly one batch.
+- **The outline render type is keyed on `(first texture, cull)`** (`RenderType.java:41-43`), NOT on
+  the entity. Players sharing a skin share a batch, and one render type is not one batch - it is
+  one batch per contiguous run of submits.
+- Player bodies use `RenderTypes::entityTranslucent` (`PlayerModel.java:36`), which blends
+  (`RenderPipelines.java:320-328`), so they land in the translucent list and are sorted
+  `-lengthSquared()`, farthest first, NEAREST LAST (`ModelFeatureRenderer.java:48`). Capes
+  (`RenderTypes.entitySolid`, `CapeLayer.java:63-64`) and armour/elytra (`armorCutoutNoCull`) do
+  not blend, so they are drawn in the solid pass, before every body.
+- So in a plain fight the missing silhouette was the NEAREST player's body. Not universally: the
+  distance sort is per ORDER BUCKET and `FeatureRenderDispatcher.java:70-89` walks
+  `submitsPerOrder` (`SubmitNodeStorage.java:33`) ascending, and a translucent model-part, item or
+  block submit after the models takes the pending slot instead.
+- **Why it read as an elytra/cape bug in game.** An elytra means no chestplate AND it suppresses
+  the cape submit outright (`CapeLayer.java:57` requires no WINGS layer). So for such a player the
+  torso silhouette comes only from the skin, i.e. from exactly the batch that was being dropped,
+  while a chestplate would have covered the same area from the solid pass. The halo showed helmet,
+  wings and legs with a hole where the body is.
+- Elytra trivia worth keeping: `WingsLayer.java` passes `order = 0` while armour's short overload
+  defaults to `1` (`EquipmentLayerRenderer.java:54`), and `getPlayerElytraTexture` falls back to
+  the DEFAULT elytra texture, so every elytra wearer without a custom elytra or cape shares ONE
+  outline batch.
+
+Two things this does NOT fix, both documented rather than defects:
+
+- Halo composites inside the main pass, while vanilla blends its glow in `doEntityOutline` after
+  the whole level render (`GameRenderer.java:473`). So the halo sits UNDER translucent terrain
+  (`LevelRenderer.java:721`) and translucent particles (`:728`). Moving it later is what the
+  module's KDoc refuses, because that buries nametags, tracers and target renderers drawn in
+  `WorldRenderEvent`.
+- `GameRenderer.java:378` and `:763` run the same `FeatureRenderDispatcher` again after
+  `renderLevel` and never call `endOutlineBatch`, so anything submitted with a non-zero outline
+  colour during the hand or HUD passes leaks into the NEXT frame's target. Vanilla passes 0 there;
+  do not be the first to pass something else.
 ## Native ClickGUI ("Leet" design)
 
 Native (OpenGL, no JCEF browser) ClickGUI. Everything lives in ONE file:

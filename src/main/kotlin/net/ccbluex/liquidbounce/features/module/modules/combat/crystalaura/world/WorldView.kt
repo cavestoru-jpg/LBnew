@@ -404,9 +404,12 @@ private class VictimCapture(
     }
 
     /**
-     * `getArmorValue()` (`LivingEntity.java:1880` reads it for `getDamageAfterArmorAbsorb`), floored at ours when
-     * [ArmorAssumption.FULL] hides the victim's equipment. See [ArmorAssumption] for why the two channels are
-     * separate settings.
+     * `getArmorValue()` (`LivingEntity.java:1880` reads it for `getDamageAfterArmorAbsorb`), SUBSTITUTED by ours
+     * when [ArmorAssumption.FULL] is on. Not floored: a `maxOf` would be useless against the case the setting
+     * exists for, a server that reports the victim's equipment as empty, because 0 loses every `max` - and it
+     * would also be unable to correct a server reporting a decoy value higher than the truth. The cost is the
+     * honest one: a victim genuinely better armoured than us is over-predicted. See [ArmorAssumption] for why the
+     * two channels are separate settings.
      */
     private fun armorOf(entity: LivingEntity): Int {
         if (entity === player || assumeArmor != ArmorAssumption.FULL) return entity.armorValue
