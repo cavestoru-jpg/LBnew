@@ -94,6 +94,10 @@ internal const val CLEAR_IMPOSSIBLE = -1
  *   the cell fails `isEmptyBlock` and the whole dig was wasted. [isDiggable] therefore refuses any cell whose
  *   `getFluidState()` (`BlockBehaviour.java:859-861`) is non-empty — which is also the water / lava / bubble-column
  *   half of Grim's list, since only an empty fluid legacy-blocks to air (`EmptyFluid.java:56-59`).
+ * - **Fluid NEIGHBOURS**, which is a different rule and was missing until 2026-09-20 (reported in game: the
+ *   miner digs in water where no crystal can go). A DRY cell next to water passes [isDiggable] and is genuinely
+ *   air the instant it breaks - and water, five fluid ticks later. Only the cell that must hold the crystal cares,
+ *   so the test lives in [clearMask] rather than in [isDiggable]: see [fluidWouldFlowInto].
  * - **Falling blocks.** `FallingBlock.updateShape` schedules a tick `getDelayAfterPlace() = 2` ticks out and
  *   `FallingBlock.tick` spawns the entity as soon as `isFree(level.getBlockState(pos.below()))`
  *   (`net/minecraft/world/level/block/FallingBlock.java:33-65`; `isFree` = air, fire tag, liquid or replaceable).
@@ -489,9 +493,10 @@ class MineSearch(
  *
  * The two cells follow `EndCrystalItem.useOn` (`net/minecraft/world/item/EndCrystalItem.java:22-57`):
  * `base.above()` must end as TRUE AIR (`:30-32`), [base] itself must end as obsidian or bedrock (`:27`), which it
- * does either by already being one or by taking the obsidian we place into it. The final test is the falling-block
- * hazard of `FallingBlock.tick` (`net/minecraft/world/level/block/FallingBlock.java:48-54`) on the single cell
- * above the topmost cell we clear.
+ * does either by already being one or by taking the obsidian we place into it. "Ends as air" is asked of the
+ * above-cell as a lasting property, not a momentary one - a cleared cell that water reaches is worth nothing, so
+ * [fluidWouldFlowInto] refuses it. The final test is the falling-block hazard of `FallingBlock.tick`
+ * (`net/minecraft/world/level/block/FallingBlock.java:48-54`) on the single cell above the topmost cell we clear.
  */
 internal fun clearMask(
     level: BlockGetter,
@@ -504,7 +509,14 @@ internal fun clearMask(
     val aboveState = level.getBlockState(scratch)
     var mask = CLEAR_NONE
     if (!aboveState.isAir) {
-        if (!clearable(scratch, aboveState)) return CLEAR_IMPOSSIBLE
+        // Two refusals with one verdict: we cannot break it, or breaking it buys nothing because becoming air is
+        // not enough for THIS cell - it has to STAY air until the crystal goes in. `clearable` runs first, so the
+        // short circuit also keeps it from seeing a `scratch` the neighbour walk has moved.
+        if (!clearable(scratch, aboveState) ||
+            fluidWouldFlowInto(level, base.x, base.y + 1, base.z, scratch)
+        ) {
+            return CLEAR_IMPOSSIBLE
+        }
         mask = CLEAR_ABOVE
     }
     val baseState = level.getBlockState(base)
@@ -516,6 +528,54 @@ internal fun clearMask(
     scratch.set(base.x, base.y + if ((mask and CLEAR_ABOVE) != 0) 2 else 1, base.z)
     return if (fallsWhenUnsupported(level.getBlockState(scratch))) CLEAR_IMPOSSIBLE else mask
 }
+
+/**
+ * Whether vanilla's fluid spread would fill the cell at ([x], [y], [z]) once we have cleared it to air.
+ *
+ * [isDiggable] only refuses a block that carries a fluid ITSELF - the waterlogging case, where the break leaves
+ * `fluidState.createLegacyBlock()` instead of air. It says nothing about a DRY block standing next to water, and
+ * that is the one the crystal aura actually meets: water poured on the ground is the standard answer to a crystal
+ * player. Breaking such a cell leaves air for a moment and water a few fluid ticks later
+ * (`WaterFluid.getTickDelay` = 5, `WaterFluid.java:113-115`), and `EndCrystalItem.useOn` needs `pos.above()` to be
+ * TRUE AIR (`:30-32`). The dig was spent on a base that can never take a crystal, and `MineJob.stillValid` only
+ * notices afterwards, when it finds an already-broken cell that is no longer air.
+ *
+ * The rule is `FlowingFluid.getNewLiquid` (`FlowingFluid.java:164-198`) evaluated for an air cell:
+ * - a non-empty fluid of the same type DIRECTLY ABOVE returns `getFlowing(8, true)` unconditionally (`:193-194`),
+ *   so any fluid overhead fills us;
+ * - otherwise the amount is `max(horizontal neighbour amounts) - getDropOff` (`:196-197`), and water's drop-off is
+ *   1 (`WaterFluid.java:108-110`). So a horizontal neighbour of [SPREADING_AMOUNT] or more reaches us and one of
+ *   amount 1 does not.
+ *
+ * Two deliberate simplifications, both of which can only ever refuse MORE cells, never admit a wrong one:
+ * `canPassThroughWall` (`FlowingFluid.java:201`) is not modelled, so a fluid blocked by geometry is assumed to
+ * reach us; and the drop-off is taken as water's 1 even for lava, whose overworld drop-off is 2. The
+ * two-sources-make-a-source branch (`:182-189`) needs no separate term - two sources means a horizontal
+ * neighbour of amount 8.
+ *
+ * Applied ONLY to the cell that must end as air. The base cell below it takes the obsidian, and water there is
+ * harmless: it is replaceable, so the placement removes it. And it is deliberately NOT applied to an above-cell
+ * that is ALREADY air - a steady-state world would have flooded that cell long ago, so the check there would
+ * refuse sound bases over a `canPassThroughWall` we do not model.
+ */
+@Suppress("LongParameterList")
+internal fun fluidWouldFlowInto(
+    level: BlockGetter,
+    x: Int,
+    y: Int,
+    z: Int,
+    scratch: BlockPos.MutableBlockPos,
+): Boolean {
+    if (!level.getBlockState(scratch.set(x, y + 1, z)).fluidState.isEmpty) return true
+
+    return level.getBlockState(scratch.set(x - 1, y, z)).fluidState.amount >= SPREADING_AMOUNT ||
+        level.getBlockState(scratch.set(x + 1, y, z)).fluidState.amount >= SPREADING_AMOUNT ||
+        level.getBlockState(scratch.set(x, y, z - 1)).fluidState.amount >= SPREADING_AMOUNT ||
+        level.getBlockState(scratch.set(x, y, z + 1)).fluidState.amount >= SPREADING_AMOUNT
+}
+
+/** Smallest horizontal neighbour amount that survives water's drop-off of 1 - see [fluidWouldFlowInto]. */
+internal const val SPREADING_AMOUNT = 2
 
 /** `blockState.is(Blocks.OBSIDIAN) || blockState.is(Blocks.BEDROCK)` (`EndCrystalItem.java:27`). */
 internal fun isCrystalBase(state: BlockState): Boolean = state.`is`(Blocks.OBSIDIAN) || state.`is`(Blocks.BEDROCK)

@@ -24,6 +24,7 @@ import net.ccbluex.liquidbounce.test.MinecraftBootstrap
 import net.minecraft.core.BlockPos
 import net.minecraft.core.registries.BuiltInRegistries
 import net.minecraft.world.level.block.Blocks
+import net.minecraft.world.level.block.LiquidBlock
 import net.minecraft.world.level.block.SlabBlock
 import net.minecraft.world.level.block.SnowLayerBlock
 import net.minecraft.world.level.block.state.BlockState
@@ -81,6 +82,61 @@ class MineSearchTest {
         replaceable = { _, state -> state.canBeReplaced() },
         clearable = { pos, state -> isDiggable(fake, pos, state) },
     )
+
+    /**
+     * [scene] plus horizontal neighbours, each given as `(dx, dy, dz) to state` relative to [BASE]. Water is
+     * `LEVEL` 0 for a source and 1..7 for flowing, where the fluid amount is `8 - level`
+     * (`LiquidBlock.java:74-82`), so `LEVEL = 7` is the thinnest water there is - amount 1, which cannot spread
+     * one cell further.
+     */
+    private fun sceneWith(
+        column: List<Pair<Int, BlockState>>,
+        vararg neighbours: Pair<Triple<Int, Int, Int>, BlockState>,
+    ): FakeBlockGetter {
+        val fake = scene(*column.toTypedArray())
+        for ((offset, state) in neighbours) {
+            val (dx, dy, dz) = offset
+            fake.set(BASE.x + dx, BASE.y + dy, BASE.z + dz, state)
+        }
+        return fake
+    }
+
+    private fun water(level: Int): BlockState =
+        Blocks.WATER.defaultBlockState().setValue(LiquidBlock.LEVEL, level)
+
+    /**
+     * The reason this rule exists: water poured on the ground is the standard answer to a crystal player, and a
+     * DRY cell beside it passes `isDiggable` and really is air the instant it breaks. Five fluid ticks later it is
+     * water, `EndCrystalItem.useOn` refuses it and the whole dig was spent for nothing.
+     */
+    @Test
+    fun `a crystal cell water would flow into is refused`() {
+        val column = listOf(0 to stone, 1 to stone)
+        val source = sceneWith(column, Triple(1, 1, 0) to water(0))
+        assertEquals(CLEAR_IMPOSSIBLE, mask(source), "a water source beside the crystal cell")
+
+        val flowing = sceneWith(column, Triple(0, 1, 1) to water(6))
+        assertEquals(CLEAR_IMPOSSIBLE, mask(flowing), "flowing water of amount 2 beside it")
+
+        val overhead = sceneWith(column, Triple(0, 2, 0) to water(0))
+        assertEquals(CLEAR_IMPOSSIBLE, mask(overhead), "water directly above it pours straight down")
+    }
+
+    /**
+     * The limits of the same rule, so it cannot be widened by accident. Amount 1 is the last flowing water there
+     * is and `getNewLiquid` gives `1 - 1 = 0`, i.e. nothing; and water beside the BASE cell is harmless, because
+     * that cell takes the obsidian and water is replaceable.
+     */
+    @Test
+    fun `water that cannot reach the crystal cell does not refuse the base`() {
+        val column = listOf(0 to stone, 1 to stone)
+
+        val thin = sceneWith(column, Triple(1, 1, 0) to water(7))
+        assertEquals(CLEAR_ABOVE or CLEAR_BASE, mask(thin), "amount 1 does not survive the drop-off")
+
+        val besideBase = sceneWith(column, Triple(1, 0, 0) to water(0))
+        assertEquals(CLEAR_ABOVE or CLEAR_BASE, mask(besideBase), "water beside the obsidian cell is harmless")
+    }
 
     private fun waterlogged(): BlockState = Blocks.OAK_SLAB.defaultBlockState()
         .setValue(SlabBlock.TYPE, SlabType.TOP)

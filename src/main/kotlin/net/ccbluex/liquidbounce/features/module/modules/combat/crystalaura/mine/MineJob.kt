@@ -661,10 +661,20 @@ class MineJob(
         return !player.getItemInHand(InteractionHand.MAIN_HAND).has(DataComponents.PIERCING_WEAPON)
     }
 
+    /** Reused by [stillValid]'s neighbour walk; holds nothing between calls. */
+    private val scratch = BlockPos.MutableBlockPos()
+
     /**
      * Re-validation of the running plan against the live world: the cell is still inside `Mine.Range` of the eye,
      * it is still something that can be mined away into air ([isDiggable] - which refuses air, any non-empty fluid
-     * and hardness `-1`), and every cell this job already cleared is still air.
+     * and hardness `-1`), every cell this job already cleared is still air, and nothing has appeared that would
+     * flood the cell the crystal needs ([fluidWouldFlowInto], the rule [clearMask] admitted the plan under).
+     *
+     * That last term is what turns a wasted dig into an abandoned one. The already-cleared-cells test only fires
+     * once water has ARRIVED, which for a cell we are still digging is never - so a bucket emptied next to us
+     * mid-dig used to cost the whole remaining dig and then fail at the placement. It is asked only when the plan
+     * really clears that cell; when it is already air, `clearMask` does not apply the rule either and neither may
+     * we, or a `canPassThroughWall` we do not model would abort sound jobs.
      *
      * The plan's WORTH is deliberately not re-scored here. `MineSearch` prices a mined base against the best
      * placement available right now, and re-running it every tick while the aura is barred from placing would
@@ -675,7 +685,15 @@ class MineJob(
         if (blockDistanceSq(cell.x, cell.y, cell.z, view.eye) >= digRangeSq) return false
         if (!isDiggable(world, cell, view.state(cell))) return false
 
-        val cells = target?.cells ?: return false
+        val plan = target ?: return false
+        val crystalCell = plan.base.above()
+        if (plan.cells.first() == crystalCell &&
+            fluidWouldFlowInto(world, crystalCell.x, crystalCell.y, crystalCell.z, scratch)
+        ) {
+            return false
+        }
+
+        val cells = plan.cells
         return (0 until flow.cell).all { view.state(cells[it]).isAir }
     }
 
