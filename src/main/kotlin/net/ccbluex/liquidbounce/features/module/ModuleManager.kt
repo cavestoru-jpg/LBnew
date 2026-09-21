@@ -287,6 +287,7 @@ import net.ccbluex.liquidbounce.features.module.modules.render.ModuleTrueSight
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleHellhitHud
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud2
 import net.ccbluex.liquidbounce.features.module.modules.render.hudtest.ModuleHudTest
+import net.ccbluex.liquidbounce.features.module.modules.render.hud3.ModuleHud3
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleVoidESP
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleXRay
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleZoom
@@ -820,6 +821,7 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             { ModuleHud2 },
             { ModuleHellhitHud },
             { ModuleHudTest },
+            { ModuleHud3 },
             { ModuleXRay },
             { ModuleDebug },
             { ModuleZoom },

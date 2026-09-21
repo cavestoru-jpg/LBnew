@@ -102,6 +102,8 @@ public abstract class MixinGui {
         if (net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud2.shouldHideVanillaEffects()
                 || net.ccbluex.liquidbounce.features.module.modules.render.ModuleHellhitHud.shouldHideVanillaEffects()
                 || net.ccbluex.liquidbounce.features.module.modules.render.hudtest.ModuleHudTest
+                        .shouldHideVanillaEffects()
+                || net.ccbluex.liquidbounce.features.module.modules.render.hud3.ModuleHud3
                         .shouldHideVanillaEffects()) {
             ci.cancel();
         }
