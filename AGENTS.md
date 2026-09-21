@@ -744,6 +744,66 @@ CLAIM to be verified, not a result.
     ~1.4 s burst, not distance. NOT playtested. Withholding transactions also stalls Grim's lag
     compensation, so a crystal/anchor aura clicking a block someone ELSE placed during a cycle can
     read as air to `AirLiquidPlace`.
+- `render/hud3/` — **Hud3**, a native HUD reproducing the "Shard" design (2026-09-21, the user's
+  ask: port it 1:1 and fix the crooked circle in potions). NOT measured off a screenshot — read out
+  of the Figma file over the REST API (`peW5mqUNF4v3xOKGZXRtt3`, page `1:4`, frame `1:117`,
+  components on page `1:2`), so every size/colour/radius/gap in the package cites the node id it
+  came from. Architecture copies `render/hudtest/` (native-pixel space, `WatermarkFont` atlas text,
+  `WatermarkGlass` region blur, anchor+offset draggable panels). Seven panels: Watermark `<3:489>`,
+  Keybinds `<3:486>`, Potions `<3:488>`, TargetHud `<3:802>`, Armor `<3:485>`, ItemList `<3:487>`,
+  Notifications `<3:179>`. Invariants, do NOT regress:
+  - **Its own `Hud3Input`, not HudTest's.** Drag state is per-HUD; one shared object would let a
+    grab in one module move the other's panel while both are enabled.
+  - **The pill rim is `strokeAlign = OUTSIDE`, 1.5 px.** A node's stated size is its FILL box and
+    the rim grows outside it, so `Hud3Panel.frame` keeps `RIM` of slack against the screen edges or
+    a cornered panel loses its rim and reads as a flat edge.
+  - **Both rings are real angular arcs (`Hud3Shapes.arc`) and that is the ONE deliberate departure
+    from the file.** The design fakes them with `cornerRadius = 180` plus, for the potion timer, a
+    LINEAR gradient on the stroke (`<9:830>`); a linear gradient cuts a circle along a straight
+    chord, cannot express a countdown, and the second row's ring (`<9:825>`) has no gradient at all.
+    Arc angles are generated high-to-low to match this repo's contour winding convention — emitting
+    them the other way inverts every quad.
+  - **Progress is a hard cut, not a fade.** The design's bars and ring put both gradient stops at
+    the SAME position (`<3:434>`, `<3:163>`), i.e. a step to 15 % alpha. `progressBar`/`progressRing`
+    draw two solids; do not "restore" a gradient.
+  - Bottom-edge bars are inset by `bottomEdgeInset` because the design clips them with
+    `clipsContent`; without it the first bar pokes out of the rounded corner.
+  - Armour order is boots→helmet, read off the design's own render, NOT the vanilla HUD's order; the
+    neutral grey bar means UNDAMAGED (that reading is what reconciles all four samples: 100 % grey,
+    65 % green, 45 % amber, 25 % red).
+  - Item sprites go through `HudTestItemIcons.draw` in GUI space (outside the pose); the skin head
+    is local-space INSIDE the pose. Mixing the two up silently misplaces them.
+  - **`Scale` defaults to 2, not 1** (2026-09-21, reported as "too small" and "the font feels low
+    quality" - one cause, two symptoms). A local unit is a PHYSICAL pixel and the design was drawn
+    in physical pixels on a 1080p frame, so at 1 the HUD is half the size of everything the game
+    draws at gui scale 2 and its 10 px labels bake a 10 px glyph atlas. Offsets, gaps and paddings
+    are all in the same units, so the layout scales as a whole. Do not "restore" 1.
+  - Text is `SFProDisplay-Medium.otf`, which the design asks for and the repo bundles. There is NO
+    SF Pro Regular in the tree, so the design's Regular runs are drawn in Medium — the only
+    typographic deviation. `Typeface` (module-level, SfPro default) can switch the whole HUD to
+    Inter: SF Pro **Display** is cut for large sizes and rasterizes softer at 8-10 px than Inter,
+    which was drawn for interface text that size. Inter reuses `WatermarkFont.TEXT` so no second
+    atlas set is baked. `Hud3Theme.font` is a GETTER for that reason - never cache it.
+  - **Stacks sort by the width of the LEFT pill, descending, and sort AFTER `take(maxRows)`**
+    (2026-09-21, the user asked to order effects and binds "by length"; it is also the order the
+    design's own stacks are in). Two traps: sorting by the whole row's width reshuffles the stack
+    mid-countdown, because a timer loses a character at every digit boundary (`10:00` -> `9:59`);
+    and sorting before the `take` turns a display request into a filter, silently dropping
+    short-named modules and the effect about to expire. Selection stays name order for binds and
+    infinite-then-longest-remaining for effects.
+  - `Keybinds.OnlyEnabled` defaults ON (2026-09-21, the user's request).
+  - Icons are the design's OWN vectors exported at 4x and flattened to white alpha masks in
+    `textures/hud3/`, tinted by vertex colour (same convention as the ClickGUI rail). `command.png`
+    had its baked 45 % opacity renormalized out, so the opacity lives in the tint like every other.
+  - Registered in `MixinGui#extractEffects`' existing OR chain so the Potions panel does not double
+    up with the vanilla corner effect icons.
+  - HONEST SCOPE: **NOT playtested.** Layout arithmetic was verified headlessly — fed the design's
+    own text widths, every panel formula reproduces the file's own card size exactly (24/24) — and
+    SF Pro was verified to load through `Font.createFont(TRUETYPE_FONT)`. Nothing about the on-screen
+    result is verified. Perf note: the design is made of many small pills, so a panel costs ~2 GUI
+    elements per pill rather than one batch per card the way HudTest does.
+  OVERLAP: third native HUD next to `ModuleHud2` / `ModuleHudTest` and a fourth display of the same
+  data next to the web `ModuleHud` — enable one.
 - `render/ModuleCrystalView.kt` — crystal model tweaks (size / yTranslate /
   spin / bounce; author ccetl), added with the crystal rework.
 - `world/speedmine/ModuleSpeedMine.kt` — HellHit SpeedMine port. Cross-module dig arbitration
