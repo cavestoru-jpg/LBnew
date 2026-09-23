@@ -1378,6 +1378,50 @@ $z.Dispose()
   enforced against EVERY digger in the client (WrongBreak), and it defers its own packets while
   `ModuleCrystalAura.lastActionMs` puts the aura inside this tick window — a wall clock, because
   handler order between modules is undefined and a per-tick flag cannot see it (PacketOrderI).
+  **The tool in the hand is the whole module** (2026-09-22, reported as "SpeedMine stops working on
+  stone at some point while wood keeps working"). Four defects of one family were fixed that day;
+  all four made the dig be TIMED for one item while the SERVER held another. Do NOT regress:
+  - The STOP is checked against the server's own acceptance test BEFORE it is sent:
+    `getDestroyProgress(held) * (ticksSpentDestroying + 1) >= 0.7F`
+    (`ServerPlayerGameMode.handleBlockBreakAction`, STOP branch), evaluated against
+    `player.mainHandItem` — which IS the server's view, because `MixinInventory` redirects
+    `getSelectedItem` to `SilentHotbar.serversideSlot`. A STOP that fails it is not merely wasted:
+    the server arms `hasDelayedDestroy` and finishes the block at the FULL vanilla time, and while
+    that flag is up the next premature STOP on ANY other block is dropped outright
+    (`if (!this.hasDelayedDestroy)`), so one wrong STOP costs several blocks. The symptom is
+    "SpeedMine does nothing", never an error.
+  - That gate is what covers the case the module cannot see by itself: our hotbar switch goes out
+    through `ensureHasSentCarriedItem`, which announces `SilentHotbar.serversideSlot`, so while
+    ANOTHER module holds a silent slot our tool never reaches the server at all.
+  - `switchTo` RETURNS whether the stack really reached the hand (a container swap is skipped while
+    moving — MultiActionsC). `breakBlock` and the insta-break START both refuse to fire on false;
+    the insta path marking `instaCompleted` on a swap that did not happen meant no STOP was ever
+    sent and the block never broke.
+  - `toolSlot`'s durability filter exempts non-damageable stacks (`maxDamage <= 0`), like
+    `InventoryUtils.kt:104` does. Without it, a block with no applicable tool (stone, no pickaxe)
+    returned null, because every candidate ties at speed 1.0 and the tie-break returns the HELD
+    slot — obsidian, a crystal, an empty slot, all `maxDamage == 0`.
+  - A null tool means "dig with the held item", NOT "do nothing". `MineAction.update` used to
+    `return` there, accumulating no progress and sending no STOP; since `attackHandler` cancels
+    `BlockAttackEvent` unconditionally, vanilla's own dig never starts either, so the block was
+    simply unbreakable while the module was on.
+  - The FastBreak budget moves only once every gate has passed. Charging it before a deferral
+    charges every retry of the same dig again.
+  - `Debug` names every refusal (claim holder, the 300 ms pacing, the budget, the aura's window, a
+    refused swap, a STOP the server would reject) and prints per break: timed-for stack, the stack
+    the server sees, and the achieved share of 0.70. Read it before theorising.
+  Read from `FastBreak.java` the same day, because the KDocs state it less precisely: the check keeps
+  TWO balances. `blockDelayBalance` is the FINISH→START one and is NOT a hard 275 ms rule — a start
+  `>= 275 ms` after the last finish decays it by 0.9, anything earlier adds `300 - delay`, and it
+  flags above 1000 (both balances clamped to ±max(1000, ping)). Vanilla's own `destroyDelay = 5`
+  puts the next START 6 ticks (300 ms) later, which is exactly what the module's 300 ms gate
+  reproduces — so the gate is vanilla's shape, not an excess of caution, and cannot be lowered for
+  speed. `blockBreakBalance` is the dig-duration one the module mirrors. **Consequence worth stating
+  plainly: at `Factor = 1.0` the module is not faster than vanilla on any multi-tick block by
+  construction.** The whole margin is the server's 0.7 threshold, i.e. `Factor <= 1/(0.7 - d)`,
+  about 1.4 for a block of several ticks; above that the new gate makes it wait instead of burning
+  the block. Also `maximumBlockDamage` is the MAX over every ANIMATION/flying packet of the dig
+  (`FastBreak.onPreViaPacketReceive`), so Grim credits the best tool held at any point.
 - `ModuleAnchorOptimizer.kt` (+ shared `utils/combat/autoanchor/` helpers) — fully automatic
   respawn-anchor charge/detonate cycle, Grim-audited 2026-08-26 against the clone (swarm audit,
   checks quoted from source). Invariants, do NOT regress: everything (swap, place, swing, restore)
