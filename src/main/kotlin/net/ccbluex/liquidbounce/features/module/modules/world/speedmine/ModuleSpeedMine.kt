@@ -43,6 +43,7 @@ import net.ccbluex.liquidbounce.utils.block.SwingMode
 import net.ccbluex.liquidbounce.utils.block.doPlacement
 import net.ccbluex.liquidbounce.utils.client.RestrictedSingleUseAction
 import net.ccbluex.liquidbounce.utils.client.SilentHotbar
+import net.ccbluex.liquidbounce.utils.client.chat
 import net.ccbluex.liquidbounce.utils.collection.blockSortedSetOf
 import net.ccbluex.liquidbounce.utils.entity.anyHorizontal
 import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
@@ -51,6 +52,7 @@ import net.ccbluex.liquidbounce.utils.inventory.InventoryItemSlot
 import net.ccbluex.liquidbounce.utils.inventory.ItemSlot
 import net.ccbluex.liquidbounce.utils.inventory.Slots
 import net.ccbluex.liquidbounce.utils.inventory.findBestToolToMineBlock
+import net.ccbluex.liquidbounce.utils.item.durability
 import net.ccbluex.liquidbounce.utils.item.getEnchantment
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.ccbluex.liquidbounce.utils.raytracing.raytraceBlock
@@ -163,6 +165,16 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
 
     // Damage mode
     private val speed by float("Speed", 0.5f, 0f..1f)
+
+    /**
+     * Names, in chat, every gate that refuses a dig and every break that goes out.
+     *
+     * The first thing to read when the module looks dead on one block type and alive on another:
+     * the tool the dig is timed against, the item actually in the hand, and which of the gates
+     * ([MiningClaim], the 300 ms FINISH->START pacing, the FastBreak budget, the crystal aura's
+     * tick window, a refused tool swap) turned it away.
+     */
+    private val debug by boolean("Debug", false)
 
     // Render
     private val render by boolean("Render", true)
@@ -399,6 +411,15 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         stopRequests.clear()
 
         actions.removeIf { it.update() }
+
+        if (debug && actions.isNotEmpty()) {
+            debugLog("state") {
+                actions.joinToString(separator = "; ") { action ->
+                    "${action.pos.toShortString()} prog=${"%.2f".format(action.progress)} " +
+                        "tool=${describeSlot(toolSlot(action.pos))}"
+                } + " held=${player.mainHandItem.hoverName.string}"
+            }
+        }
     }
 
     @Suppress("unused")
@@ -465,8 +486,20 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             // the next STOP mismatches the last START. MiningClaim is where every digger in
             // this client says so; a refused claim means somebody else is mid-dig and this
             // START waits for the next click.
-            if (!MiningClaim.claim(this, pos)) return
-            if (now - lastStopMs < 300L) return
+            if (!MiningClaim.claim(this, pos)) {
+                debugLog("claim") {
+                    val holder = MiningClaim.holder
+                    val name = (holder as? ClientModule)?.name ?: holder?.javaClass?.simpleName ?: "?"
+                    "no start at ${pos.toShortString()}: $name is digging ${MiningClaim.position?.toShortString()}"
+                }
+                return
+            }
+            if (now - lastStopMs < 300L) {
+                debugLog("pace") {
+                    "no start at ${pos.toShortString()}: ${now - lastStopMs} ms since the last STOP, need 300"
+                }
+                return
+            }
 
             // Grim FastBreak decays the balance by 0.9 on a START that lands >= 275 ms after
             // the last FINISH — mirror it so the module's budget estimate tracks Grim's.
@@ -572,8 +605,29 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         }
         val pool = if (inventoryTool) Slots.HotbarAndInventory else Slots.Hotbar
         return pool.findBestToolToMineBlock(state, ignoreDurability = true)
-            ?.takeIf { it.itemStack.maxDamage - it.itemStack.damageValue > durabilityThreshold }
+            // `maxDamage` is 0 for everything that cannot take damage - a block stack, a crystal, an
+            // empty slot - so the bare `maxDamage - damageValue > threshold` this used to be
+            // rejected every one of them and returned null. That is not a rare case: for a block no
+            // tool applies to (stone with no pickaxe in the kit) every candidate ties at destroy
+            // speed 1.0 and `findBestToolToMineBlock` breaks the tie by proximity, i.e. returns the
+            // HELD slot - obsidian, crystals, an empty slot. The null then froze the whole dig in
+            // [MineAction.update]. Same exemption the repo's own filter carries
+            // (`InventoryUtils.kt:104`: `stack.durability > 2 || stack.maxDamage <= 0`).
+            ?.takeIf { it.itemStack.maxDamage <= 0 || it.itemStack.durability > durabilityThreshold }
     }
+
+    /**
+     * The stack the dig is timed against: the tool that will be put in the hand for it, or whatever
+     * is held when there is none.
+     *
+     * The server reads `getDestroyProgress` off the item in the main hand at the moment it processes
+     * the STOP and multiplies by the elapsed ticks (`ServerPlayerGameMode.handleBlockBreakAction`,
+     * STOP branch: `getDestroyProgress(player, level, pos) * (ticksSpentDestroying + 1) >= 0.7F`).
+     * So the client's own progress must be simulated against that same stack - simulating a tool the
+     * server will not see puts the STOP under 0.7, and the block is then finished by the server's
+     * own `hasDelayedDestroy` at the FULL vanilla time.
+     */
+    private fun stackOf(tool: ItemSlot?): ItemStack = tool?.itemStack ?: player.mainHandItem
 
     private fun strengthOf(pos: BlockPos, state: BlockState, tool: ItemStack?, onGround: Boolean): Float {
         val hardness = state.getDestroySpeed(world, pos)
@@ -582,7 +636,10 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         }
         val item = tool ?: player.mainHandItem
         val suitable = if (!state.requiresCorrectToolForDrops() || item.isCorrectToolForDrops(state)) 30f else 100f
-        return digSpeed(state, tool, onGround) / hardness / suitable
+        // `item`, not `tool`: the two differ only on the null path, and reading the fallback for
+        // `suitable` while `digSpeed` saw null mixed the held item's tool-correctness with a bare
+        // hand's speed.
+        return digSpeed(state, item, onGround) / hardness / suitable
     }
 
     /**
@@ -626,12 +683,14 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
      * @param from Original slot index for [SwitchMode.Alternative] swap-back.
      *        -1 means "use the tool slot itself".
      */
-    private fun switchTo(tool: ItemSlot?, from: Int = -1) {
+    private fun switchTo(tool: ItemSlot?, from: Int = -1): Boolean {
         when (tool) {
-            is HotbarItemSlot -> tool.hotbarIndex?.let { idx ->
+            is HotbarItemSlot -> {
+                // A null hotbarIndex is the offhand, which cannot become the main hand.
+                val idx = tool.hotbarIndex ?: return false
                 if (idx == player.inventory.selectedSlot) {
                     // Already in hand: nothing to swap, no slot sync needed at all.
-                    return@let
+                    return true
                 }
                 player.inventory.selectedSlot = idx
                 // All modes sync through the vanilla carried-item tracker: it sends
@@ -639,6 +698,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                 // no duplicate packets go out (Grim BadPacketsA). Normal keeps the
                 // visible slot change above; Silent semantics stay as they are.
                 withInternalSwap { interaction.ensureHasSentCarriedItem() }
+                return true
             }
 
             is InventoryItemSlot -> {
@@ -646,7 +706,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                 // flagged (1.21.2+: knownInput.moving() suffices) — skip the swap while
                 // the player moves and dig with the held item.
                 if (player.isSprinting || player.input.keyPresses.anyHorizontal) {
-                    return
+                    return false
                 }
                 swappedTool = tool
                 val sourceSlot = if (from != -1) {
@@ -656,13 +716,15 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                 } else {
                     tool
                 }
-                InventoryAction.Click.performSwap(
+                return InventoryAction.Click.performSwap(
                     from = sourceSlot,
                     to = HotbarItemSlot(player.inventory.selectedSlot),
                 ).performAction()
             }
 
-            else -> {}
+            // Null tool means "dig with whatever is held": nothing to put in the hand, nothing to
+            // wait for.
+            else -> return true
         }
     }
 
@@ -694,6 +756,39 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
     private fun send(packet: ServerboundPlayerActionPacket) = network.send(packet)
 
     private fun sendSwing() = player.swing(InteractionHand.MAIN_HAND)
+
+    /** One clock per [key], so a gate that refuses once is not drowned by one that refuses every tick. */
+    private val debugAt = HashMap<String, Long>()
+
+    /**
+     * Rate-limited [debug] chat line. The message is built lazily, so the setting off costs one
+     * boolean read.
+     */
+    private inline fun debugLog(key: String, message: () -> String) {
+        if (!debug) {
+            return
+        }
+        val now = System.currentTimeMillis()
+        if (now - (debugAt[key] ?: 0L) < DEBUG_INTERVAL_MS) {
+            return
+        }
+        debugAt[key] = now
+        chat(message(), this)
+    }
+
+    /** Unthrottled [debug] line, for one-shot verdicts a per-tick state line must not swallow. */
+    private inline fun debugLine(message: () -> String) {
+        if (debug) {
+            chat(message(), this)
+        }
+    }
+
+    private fun describeSlot(slot: ItemSlot?): String = when (slot) {
+        null -> "none (dig with the held item)"
+        is HotbarItemSlot -> "${slot.itemStack.hoverName.string}@hotbar${slot.hotbarIndex}"
+        is InventoryItemSlot -> "${slot.itemStack.hoverName.string}@inventory"
+        else -> slot.itemStack.hoverName.string
+    }
 
     private fun timingPriority(): Priority = when (timing) {
         Timing.VANILLA -> Priority.IMPORTANT_FOR_USAGE_1
@@ -864,10 +959,12 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                 val swapForInsta = !heldInsta && pickSlot != null &&
                     mine.swapTiming == SwapTiming.ALWAYS &&
                     mine.vanillaProgress(pos, instaState, pickSlot.itemStack) >= 1.0f
-                if (heldInsta || swapForInsta) {
-                    if (swapForInsta) {
-                        mine.switchTo(pickSlot, -1)
-                    }
+                // A refused container swap (Grim MultiActionsC, see switchTo) would leave the
+                // server evaluating this START against the HELD item, which does not insta-break:
+                // the server starts an ordinary dig while this action marks itself instaCompleted
+                // and never sends a STOP, so the block would never break. Fall through to the
+                // normal dig instead.
+                if ((heldInsta || swapForInsta) && (!swapForInsta || mine.switchTo(pickSlot, -1))) {
                     // Grim NoSwingBreak: ANIMATION immediately before the START (the packet
                     // path bypasses the client swing cooldown).
                     SwingMode.HIDE_CLIENT.swing(InteractionHand.MAIN_HAND)
@@ -1023,11 +1120,16 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             val tool = mine.toolSlot(pos)
 
             if (mineBreaks > 0 && mine.doubleMine && pos != mine.lastClickedBlock) {
+                mine.debugLog("evict") { "drop ${pos.toShortString()}: DoubleMine keeps the last clicked block" }
                 cancel()
                 return true
             }
 
             if (!mine.canBreak(pos)) {
+                mine.debugLog("drop") {
+                    val gone = mine.world.getBlockState(pos).isAir
+                    "drop ${pos.toShortString()}: ${if (gone) "the block is gone" else "out of reach or unbreakable"}"
+                }
                 cancel()
                 return true
             }
@@ -1065,13 +1167,19 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                 return false
             }
 
-            if (tool == null) {
-                return false
-            }
+            // No tool anywhere - no pickaxe in the kit, or the best one is under
+            // `DurabilityThreshold` - used to `return false` right here, which accumulated no
+            // progress and therefore never sent a STOP. Since [attackHandler] cancels
+            // `BlockAttackEvent` unconditionally, vanilla's own dig never starts either
+            // (`MultiPlayerGameMode.continueDestroyBlock` falls through to `startDestroyBlock`,
+            // which the mixin answers with `false`), so the block was simply unbreakable for as
+            // long as the module was on. [start] already promises the opposite ("the dig proceeds
+            // with the held item"); this is where that promise was broken.
+            val digStack = mine.stackOf(tool)
 
             if (mine.player.isUsingItem && mine.pauseEat == OnEating.GRIM) {
                 prevProgress = progress
-                progress += mine.strengthOf(pos, mine.world.getBlockState(pos), tool.itemStack, mine.player.onGround())
+                progress += mine.strengthOf(pos, mine.world.getBlockState(pos), digStack, mine.player.onGround())
                 return false
             }
 
@@ -1118,7 +1226,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                 }
             } else {
                 prevProgress = progress
-                progress += mine.strengthOf(pos, mine.world.getBlockState(pos), tool.itemStack, mine.player.onGround())
+                progress += mine.strengthOf(pos, mine.world.getBlockState(pos), digStack, mine.player.onGround())
             }
             return false
         }
@@ -1129,10 +1237,13 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             (!mine.cev(pos) || !mine.awaitAutoCrystal) &&
             (pos == mine.lastClickedBlock || mine.actions.size <= 1)
 
-        private fun breakBlock(tool: ItemSlot, prevSlot: Int, dir: Direction) {
+        private fun breakBlock(tool: ItemSlot?, prevSlot: Int, dir: Direction) {
             // Grim PacketOrderI / MultiActionsF (experimental): the crystal aura's attack/place
             // shares this tick-window — defer the whole break; update() retries next tick.
-            if (mine.auraBusy()) return
+            if (mine.auraBusy()) {
+                mine.debugLog("aura") { "hold ${pos.toShortString()}: the crystal aura owns this tick window" }
+                return
+            }
 
             // Grim FastBreak (STABLE), finish branch of FastBreak.java: the server predicts
             // the dig time as ceil(1/damage) ticks (predictedMs = ceil(1/damage) * 50) and
@@ -1142,22 +1253,73 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             // exceed 800 (margin below the threshold) — this paces sustained mining with
             // factor > 1 to the fastest flag-free rate.
             val state = mine.world.getBlockState(pos)
-            val vanillaDamage = mine.vanillaProgress(pos, state, tool.itemStack)
-            if (vanillaDamage > 0f && vanillaDamage < 1f) {
-                val predictedMs = ceil(1.0 / vanillaDamage) * 50.0
-                val realMs = (System.currentTimeMillis() - lastStartAt).toDouble()
-                val diff = predictedMs - realMs
-                if (diff > 25) {
-                    if (mine.estFastBreakBalance + diff > 800) {
-                        return
-                    }
-                    mine.estFastBreakBalance += diff.toFloat()
+            val vanillaDamage = mine.vanillaProgress(pos, state, mine.stackOf(tool))
+            val fastBreakDiff = if (vanillaDamage > 0f && vanillaDamage < 1f) {
+                ceil(1.0 / vanillaDamage) * 50.0 - (System.currentTimeMillis() - lastStartAt)
+            } else {
+                null
+            }
+            if (fastBreakDiff != null && fastBreakDiff > 25 && mine.estFastBreakBalance + fastBreakDiff > 800) {
+                mine.debugLog("budget") {
+                    "hold ${pos.toShortString()}: FastBreak budget " +
+                        "${mine.estFastBreakBalance.toInt()} + ${fastBreakDiff.toInt()} ms over 800"
+                }
+                return
+            }
+
+            // The server evaluates the STOP against the item in the main hand AT THAT MOMENT
+            // (`ServerPlayerGameMode.handleBlockBreakAction`, STOP branch), so a swap that was
+            // refused - a container click is skipped while moving, Grim MultiActionsC - means the
+            // dig was timed for a tool the server will not see. Sending anyway is worse than
+            // waiting: the STOP lands under 0.7, the server arms `hasDelayedDestroy` and finishes
+            // the block at the full vanilla time, which reads in game as "SpeedMine does nothing".
+            if (!mine.switchTo(tool, -1)) {
+                mine.debugLog("swap") { "hold ${pos.toShortString()}: tool swap refused (moving)" }
+                return
+            }
+
+            // The server's own acceptance test, run before the packet instead of after it
+            // (`ServerPlayerGameMode.handleBlockBreakAction`, STOP branch):
+            //
+            //     getDestroyProgress(player, level, pos) * (ticksSpentDestroying + 1) >= 0.7F
+            //
+            // evaluated against the item the SERVER believes is in the main hand at that moment.
+            // `player.mainHandItem` IS that item: `MixinInventory` redirects `getSelectedItem` to
+            // `SilentHotbar.serversideSlot`, so this also covers the case the switch above cannot
+            // see - our hotbar switch never reaching the wire because ANOTHER module holds a silent
+            // slot, which makes `ensureHasSentCarriedItem` announce that module's slot and not ours
+            // (AGENTS.md, "Slot changes").
+            //
+            // A STOP that fails this test is not merely wasted. The server arms `hasDelayedDestroy`
+            // and finishes the block itself at the FULL vanilla time, and while that flag is up the
+            // next premature STOP on any other block is dropped outright (`if (!this.hasDelayedDestroy)`,
+            // same method), so one wrong STOP costs more than one block. Waiting a tick costs 50 ms.
+            val serverDamage = mine.vanillaProgress(pos, state, mine.player.mainHandItem)
+            val elapsedTicks = ((System.currentTimeMillis() - lastStartAt) / MS_PER_TICK).toInt()
+            // A zero reading means the block is not breakable at all by this hand, which is not
+            // something waiting can fix: fall through rather than spin on a gate that can never open.
+            if (serverDamage > 0f && serverDamage * (elapsedTicks + 1) < SERVER_BREAK_THRESHOLD) {
+                mine.debugLog("early") {
+                    "hold ${pos.toShortString()}: the server would refuse this STOP - " +
+                        "${mine.player.mainHandItem.hoverName.string} in hand server-side gives " +
+                        "${"%.3f".format(serverDamage * (elapsedTicks + 1))} after $elapsedTicks ticks, " +
+                        "needs 0.70 (timed for ${mine.stackOf(tool).hoverName.string})"
+                }
+                return
+            }
+
+            // Only now, past every gate: a break that was deferred costs the server nothing and
+            // must cost the budget nothing either. Moving the estimate up where it used to sit
+            // would charge every retry of the same dig again and inflate the mirror into a
+            // permanent refusal.
+            if (fastBreakDiff != null) {
+                if (fastBreakDiff > 25) {
+                    mine.estFastBreakBalance += fastBreakDiff.toFloat()
                 } else {
                     mine.estFastBreakBalance *= 0.9f
                 }
             }
 
-            mine.switchTo(tool, -1)
             mine.hotBarLock.set(true)
 
             // Grim NoSwingBreak: this window's ANIMATION precedes the STOP — and the NCP_AIR
@@ -1173,6 +1335,14 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             // next START off this timestamp.
             mine.lastStopMs = System.currentTimeMillis()
             mine.lastBlockActionMs = mine.lastStopMs
+            mine.debugLine {
+                val real = mine.lastStopMs - lastStartAt
+                "break ${pos.toShortString()} after $real ms, timed for " +
+                    "${mine.stackOf(tool).hoverName.string}, server sees " +
+                    "${mine.player.mainHandItem.hoverName.string} " +
+                    "(${"%.2f".format(serverDamage * (elapsedTicks + 1))} of 0.70), " +
+                    "budget ${mine.estFastBreakBalance.toInt()}"
+            }
             // The FINISH is out: no live dig pos from here on (Grim WrongBreak arbitration).
             digActive = false
 
@@ -1260,6 +1430,17 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             }
         }
     }
+
+    /** Rate limit of the per-key [debug] lines. */
+    private const val DEBUG_INTERVAL_MS = 500L
+
+    /**
+     * The share of a dig the server really requires, `ServerPlayerGameMode.handleBlockBreakAction`:
+     * `destroyProgress >= 0.7F` on the STOP. This, not 1.0, is the margin the module lives on.
+     */
+    private const val SERVER_BREAK_THRESHOLD = 0.7f
+
+    private const val MS_PER_TICK = 50L
 
     enum class Mode(override val tag: String) : Tagged {
         PACKET("Packet"),
