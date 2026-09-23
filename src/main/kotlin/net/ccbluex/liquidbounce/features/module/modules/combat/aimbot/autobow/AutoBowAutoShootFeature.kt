@@ -20,32 +20,38 @@
 package net.ccbluex.liquidbounce.features.module.modules.combat.aimbot.autobow
 
 import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
+import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.events.GameTickEvent
 import net.ccbluex.liquidbounce.event.events.KeybindIsPressedEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.modules.combat.aimbot.ModuleAutoBow
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
-import net.ccbluex.liquidbounce.utils.math.fastCos
-import net.ccbluex.liquidbounce.utils.math.fastSin
-import net.ccbluex.liquidbounce.utils.math.toRadians
+import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
+import net.ccbluex.liquidbounce.utils.aiming.projectiles.ArrowBallistics
 import net.ccbluex.liquidbounce.utils.combat.shouldBeAttacked
-import net.ccbluex.liquidbounce.utils.entity.PlayerSimulationCache
-import net.ccbluex.liquidbounce.utils.entity.SimulatedArrow
-import net.ccbluex.liquidbounce.utils.entity.SimulatedPlayerCache
 import net.ccbluex.liquidbounce.utils.entity.rotation
 import net.ccbluex.liquidbounce.utils.entity.useItem
 import net.ccbluex.liquidbounce.utils.entity.usingItemOrNull
 import net.ccbluex.liquidbounce.utils.math.geometry.Line
-import net.ccbluex.liquidbounce.utils.render.trajectory.HeldItemTrajectoryResolver
-import net.minecraft.client.player.AbstractClientPlayer
 import net.minecraft.world.InteractionHand
 import net.minecraft.world.entity.Entity
 import net.minecraft.world.item.BowItem
 import net.minecraft.world.item.CrossbowItem
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.TridentItem
-import net.minecraft.world.phys.Vec3
+import kotlin.math.ceil
+import kotlin.math.max
 
+/**
+ * Releases the drawn bow (throws the trident, fires the charged crossbow) once it is charged and,
+ * with [AutoBowAimbotFeature] on, once the rotation that will carry the shot actually hits.
+ *
+ * Runs on [GameTickEvent] at default priority — after RotationManager's FIRST_PRIORITY handler has
+ * run the aimbot and `update()` — and releases the bow by reporting the use key unpressed to
+ * `handleKeybinds`. That release leaves BEFORE this tick's movement packet, so the rotation that
+ * steers it is [RotationManager.serverRotation], the one already on the wire. A crossbow fires
+ * from a use packet that carries [RotationManager.currentRotation] instead.
+ */
 object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot", true) {
 
     private val charged by int("Charged", 15, 3..20, suffix = "ticks")
@@ -57,9 +63,34 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
         suffix = "ticks"
     )
     private val delayBetweenShots by float("DelayBetweenShots", 0.0F, 0.0F..5.0F, suffix = "s")
-    private val aimThreshold by float("AimThreshold", 1.5F, 1.0F..4.0F, suffix = "°")
+
+    // Declared before AimCheck, whose change hook toggles its visibility.
+    private val aimThresholdValue = float("AimThreshold", 1.5F, 0.1F..4.0F, suffix = "°")
+    private val aimThreshold by aimThresholdValue
+
+    /**
+     * What makes the aim good enough to release while the aimbot has a target.
+     */
+    private val aimCheck by enumChoice("AimCheck", AimCheck.HIT)
+        .onChanged { syncAimThresholdVisibility(it) }
+
+    /**
+     * Holds a bow shot until it also hits with one tick more or less of charge. The server counts
+     * the draw with its own ticks, so jitter can shift the charge by one, and below full power
+     * that moves the arrow by about a metre at 30 blocks. From 21 ticks on the power is saturated
+     * and this never holds. Needs the aimbot and [AimCheck.HIT].
+     */
+    val safeCharge by boolean("SafeCharge", true)
+
     private val requiresHypotheticalHit by boolean("RequiresHypotheticalHit", false)
     private val usePrechargedCrossbow by boolean("UsePrechargedCrossbow", false)
+
+    init {
+        syncAimThresholdVisibility(aimCheck)
+    }
+
+    private fun syncAimThresholdVisibility(current: AimCheck) =
+        aimThresholdValue.notAnOption(current != AimCheck.ANGLE)
 
     private var currentChargeRandom: Int? = null
 
@@ -86,74 +117,44 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
     private val tickHandler = handler<GameTickEvent> {
         forceUncharged = false
 
-        val usingItemHand = player.usingItemHand
-            ?: if (usePrechargedCrossbow) {
-                InteractionHand.entries.find { player.getItemInHand(it).isChargedCrossbow } ?: return@handler
-            } else {
-                return@handler
-            }
-
-        val usingItemStack = player.usingItemOrNull ?: player.getItemInHand(usingItemHand)
-
-        when (usingItemStack.item) {
-            is CrossbowItem -> {
-                val pullTime = CrossbowItem.getChargeDuration(usingItemStack, player)
-                val isChargedNow = usingItemStack.isChargedCrossbow
-                if (!isChargedNow && player.ticksUsingItem < pullTime) {
-                    return@handler
-                }
-            }
-
-            is BowItem -> {
-                if (player.ticksUsingItem < charged + getChargedRandom()) {
-                    return@handler
-                }
-            }
-
-            is TridentItem -> {
-                if (player.ticksUsingItem <= TridentItem.THROW_THRESHOLD_TIME) {
-                    return@handler
-                }
-            }
-
-            else -> return@handler
-        }
-
-        if (!ModuleAutoBow.lastShotTimer.hasElapsed((delayBetweenShots * 1000.0F).toLong())) {
+        if (ticksUntilGatesOpen() != 0) {
             return@handler
         }
 
+        val stack = usingItemStack()
+
         if (requiresHypotheticalHit) {
-            val hypotheticalHit = getHypotheticalHit()
+            val hypotheticalHit = getHypotheticalHit(stack)
 
             if (hypotheticalHit == null || !hypotheticalHit.shouldBeAttacked()) {
                 return@handler
             }
         } else if (AutoBowAimbotFeature.enabled) {
-            if (AutoBowAimbotFeature.targetTracker.target == null) {
-                return@handler
+            val target = AutoBowAimbotFeature.targetTracker.target ?: return@handler
+
+            val aimed = when (aimCheck) {
+                AimCheck.HIT -> AutoBowAimbotFeature.shotHits(target, stack, shotRotation(stack), safeCharge)
+                AimCheck.ANGLE -> {
+                    val targetRotation = RotationManager.activeRotationTarget ?: return@handler
+                    RotationManager.serverRotation.angleTo(targetRotation.rotation) <= aimThreshold
+                }
             }
 
-            val targetRotation = RotationManager.activeRotationTarget ?: return@handler
-
-            val aimDifference = RotationManager.serverRotation.angleTo(targetRotation.rotation)
-
-            if (aimDifference > aimThreshold) {
+            if (!aimed) {
                 return@handler
             }
         }
 
-        if (usingItemStack.item is CrossbowItem) {
-            val isChargedNow = usingItemStack.isChargedCrossbow
-            if (isChargedNow) {
-                useItem(usingItemHand)
+        if (stack.item is CrossbowItem) {
+            if (stack.isChargedCrossbow) {
+                useItem(usingItemHand() ?: return@handler)
                 ModuleAutoBow.lastShotTimer.reset()
             } else {
                 forceUncharged = true
             }
         } else {
             forceUncharged = true
-            if (usingItemStack.item is BowItem) {
+            if (stack.item is BowItem) {
                 updateChargeRandom()
             }
         }
@@ -166,71 +167,90 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
         }
     }
 
-    private fun getHypotheticalHit(): Entity? {
-        player.usingItemHand ?: return null
-        val rotation = RotationManager.serverRotation
-        val yaw = rotation.yaw
-        val pitch = rotation.pitch
+    /**
+     * Ticks until every gate except the aim opens — the charge threshold and the delay between
+     * shots: 0 when they are open now, null when nothing this feature releases is held. The
+     * aimbot plans its rotation for that tick.
+     *
+     * For a crossbow that is still loading the charge gate is the load finishing (this feature
+     * then releases the use key to complete it; that is not a shot).
+     */
+    fun ticksUntilGatesOpen(): Int? {
+        usingItemHand() ?: return null
 
-        val trajectoryInfo = HeldItemTrajectoryResolver
-            .resolveHeldItemPrimaryShot(player, player.activeItem, false)
-            ?.trajectoryInfo
-            ?: return null
+        val stack = usingItemStack()
+        val ticksUsingItem = player.ticksUsingItem
 
-        val velocity = trajectoryInfo.initialVelocity
-
-        val vX = -yaw.toRadians().fastSin() * pitch.toRadians().fastCos() * velocity
-        val vY = -pitch.toRadians().fastSin() * velocity
-        val vZ = yaw.toRadians().fastCos() * pitch.toRadians().fastCos() * velocity
-
-        val arrow = SimulatedArrow(
-            world,
-            player.eyePosition,
-            Vec3(vX, vY, vZ),
-            collideEntities = false
-        )
-
-        val entities = findAndBuildSimulatedEntities()
-
-        for (i in 0 until 40) {
-            val lastPos = arrow.pos
-
-            arrow.tick()
-
-            entities.forEach { (entity, simulatedPos) ->
-                val predictedPos = if (entity is AbstractClientPlayer && simulatedPos != null) {
-                    simulatedPos.getSnapshotAt(i).pos
-                } else {
-                    entity.position().add(entity.deltaMovement.scale(i.toDouble()))
-                }
-
-                val entityBox = entity.boundingBox
-                    .inflate(0.3)
-                    .move(predictedPos.subtract(entity.position()))
-
-                if (entityBox.clip(lastPos, arrow.pos).isPresent) {
-                    return entity
-                }
+        val chargeTicks = when (stack.item) {
+            is CrossbowItem -> if (stack.isChargedCrossbow) {
+                0
+            } else {
+                CrossbowItem.getChargeDuration(stack, player) - ticksUsingItem
             }
+
+            is BowItem -> charged + getChargedRandom() - ticksUsingItem
+            is TridentItem -> TridentItem.THROW_THRESHOLD_TIME + 1 - ticksUsingItem
+            else -> return null
         }
 
-        return null
+        val remainingDelay = (delayBetweenShots * 1000.0F).toLong() - ModuleAutoBow.lastShotTimer.elapsed
+        val delayTicks = if (remainingDelay >= 0L) {
+            // Chronometer.hasElapsed is strict, so a remainder of exactly 0 ms is still closed.
+            ceil((remainingDelay + 1L) / MILLISECONDS_PER_TICK).toInt()
+        } else {
+            0
+        }
+
+        return max(max(chargeTicks, delayTicks), 0)
     }
 
-    private fun findAndBuildSimulatedEntities(): List<Pair<Entity, SimulatedPlayerCache?>> {
-        return world.entitiesForRendering().filter { entity ->
-            entity != player &&
-                entity.shouldBeAttacked() &&
-                Line(player.eyePosition, player.rotation.directionVector)
-                    .distanceToSqr(entity.position()) < 10.0 * 10.0
-        }.map { entity ->
-            val simulation = if (entity is AbstractClientPlayer) {
-                PlayerSimulationCache.getSimulationForOtherPlayers(entity)
+    /**
+     * The rotation a shot released now leaves with: the one on the wire for a bow or trident, the
+     * one the use packet carries for a crossbow (`useItem`'s default).
+     */
+    private fun shotRotation(stack: ItemStack): Rotation = if (stack.item is CrossbowItem) {
+        RotationManager.currentRotation ?: player.rotation
+    } else {
+        RotationManager.serverRotation
+    }
+
+    private fun usingItemHand(): InteractionHand? {
+        return player.usingItemHand
+            ?: if (usePrechargedCrossbow) {
+                InteractionHand.entries.find { player.getItemInHand(it).isChargedCrossbow }
             } else {
                 null
             }
-            Pair(entity, simulation)
+    }
+
+    private fun usingItemStack(): ItemStack {
+        return player.usingItemOrNull ?: usingItemHand()?.let { player.getItemInHand(it) } ?: ItemStack.EMPTY
+    }
+
+    /**
+     * The attackable entity a shot released now would hit first, flown by [AutoBowResolver] with
+     * the aimbot's prediction settings.
+     */
+    private fun getHypotheticalHit(stack: ItemStack): Entity? {
+        val info = AutoBowResolver.shotInfo(stack, player.ticksUsingItem) ?: return null
+        val rotation = shotRotation(stack)
+        val line = Line(player.eyePosition, rotation.directionVector)
+
+        val candidates = world.entitiesForRendering().filter { entity ->
+            entity != player &&
+                entity.shouldBeAttacked() &&
+                line.distanceToSqr(entity.position()) < 10.0 * 10.0
+        }.map { entity ->
+            entity to AutoBowAimbotFeature.predictionFor(entity, 0)
         }
+
+        return AutoBowResolver.firstHit(
+            rotation,
+            ArrowBallistics.Physics.of(info),
+            AutoBowResolver.currentShooter(info),
+            candidates,
+            collideBlocks = true
+        )
     }
 
     private inline val ItemStack.isChargedCrossbow
@@ -241,4 +261,22 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
         super.onDisabled()
     }
 
+    private const val MILLISECONDS_PER_TICK = 50.0
+
+}
+
+/**
+ * What [AutoBowAutoShootFeature] requires of the aim before releasing.
+ */
+enum class AimCheck(override val tag: String) : Tagged {
+    /**
+     * The rotation that will carry the shot, flown the way the server flies it, hits the
+     * predicted target.
+     */
+    HIT("Hit"),
+
+    /**
+     * The rotation on the wire is within `AimThreshold` degrees of the aimbot's current request.
+     */
+    ANGLE("Angle"),
 }

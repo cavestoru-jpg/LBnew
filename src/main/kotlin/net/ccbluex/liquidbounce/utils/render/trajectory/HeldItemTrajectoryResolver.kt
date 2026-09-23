@@ -51,19 +51,25 @@ object HeldItemTrajectoryResolver {
      * @see net.minecraft.world.item.enchantment.EnchantmentHelper.processProjectileCount
      * @see net.minecraft.world.item.enchantment.EnchantmentHelper.processProjectileSpread
      * @see net.minecraft.world.item.CrossbowItem.createProjectile
+     *
+     * @param bowUsageDurationTicks when set, overrides the player's current bow use duration —
+     * used to solve for the charge the bow will have at the moment of release instead of the
+     * charge it has now. Ignored for every other item.
      */
     fun resolveHeldItemShots(
         player: Player,
         stack: ItemStack,
         alwaysShowBow: Boolean,
         includeMultiShot: Boolean = true,
+        bowUsageDurationTicks: Int? = null,
     ): List<TrajectoryShotDescriptor>? {
         return when (stack.item) {
             is BowItem -> {
-                val useTime = if (alwaysShowBow && player.ticksUsingItem < 1) {
+                val currentDuration = bowUsageDurationTicks ?: player.ticksUsingItem
+                val useTime = if (alwaysShowBow && currentDuration < 1) {
                     40
                 } else {
-                    player.ticksUsingItem
+                    currentDuration
                 }
 
                 val trajectoryInfo = TrajectoryInfo.bowWithUsageDuration(useTime) ?: return null
@@ -111,8 +117,15 @@ object HeldItemTrajectoryResolver {
         player: Player,
         stack: ItemStack,
         alwaysShowBow: Boolean,
+        bowUsageDurationTicks: Int? = null,
     ): TrajectoryDescriptor? {
-        return resolveHeldItemShots(player, stack, alwaysShowBow, includeMultiShot = false)
+        return resolveHeldItemShots(
+            player,
+            stack,
+            alwaysShowBow,
+            includeMultiShot = false,
+            bowUsageDurationTicks = bowUsageDurationTicks
+        )
             ?.firstOrNull()
             ?.let { TrajectoryDescriptor(it.trajectoryInfo, it.trajectoryType) }
     }
