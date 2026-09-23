@@ -457,6 +457,52 @@ CLAIM to be verified, not a result.
       At 2 HP with no crystal, anchor or sworded opponent nearby the module does NOTHING, because
       that is literally what "only when we predict death from those three" means. Anything not
       modelled (bows, other players' explosives, poison) will not trigger it.
+- `combat/aimbot/autobow/` — **AutoBow** (BowAimbot + AutoShoot + FastCharge). Reworked 2026-09-21,
+  then again 2026-09-23 after the user reported misses on a STANDING target with prediction off. The
+  resolver is now our own (`AutoBowResolver` + `utils/aiming/projectiles/ArrowBallistics.kt`); the shared
+  `SituationalProjectileAngleCalculator` (Cydhranian/Polynomial) is NOT used by AutoBow any more and was
+  left untouched for Trajectories/ProjectileAimbot. Why the old one missed (all read from 26.1.2):
+  it aimed at a surface point of the hitbox inflated by 0.5 (`PointFinding.kt:179-195`: the face centre
+  nearest the box centre - laterally off-axis up to ~0.57 at a diagonal), below 5 blocks it used snowball
+  physics aimed at the feet (`PolynomialProjectileAngleCalculator` reads `TrajectoryInfo.GENERIC`), it
+  solved with `round(flightTicks)` (+-0.2-0.4 m at 30-60 blocks), and ignored the `eyeY - 0.1` spawn and
+  the shooter's inherited motion. Invariants, do NOT regress:
+  - Physics (`ArrowBallistics`): move by v, THEN v *= 0.99, THEN v.y -= 0.05 (`AbstractArrow.tick`). The
+    closed form is exact at whole ticks; the solver scans flight time for the FIRST root of
+    `|requiredVelocity(t) - inherited| = speed` (the direct shot) and bisects. `ArrowBallisticsTest`
+    checks it against a vanilla-order stepper (< 1 cm, moving targets and inherited motion included).
+  - Entity margin is `clamp((tickCount - 2) / 20, 0, 0.3)` (`ProjectileUtil.computeMargin`) and
+    `tickCount` is incremented BEFORE `tick` (`ServerLevel.tickNonPassenger`): ZERO margin for the first
+    two ticks. So the aim point is the hitbox CENTRE (`AimHeight`, default 0.5), never a surface point.
+  - Spawn: `eyeY - 0.1` (`AbstractArrow.java:133`), crossbow firework `eyeY - 0.15`
+    (`CrossbowItem.java:147`). Bow/trident inherit `getKnownMovement()` = the position delta of the last
+    movement packet, y dropped on ground (`Projectile.java:157-163`); crossbow inherits nothing.
+  - Timing: `Minecraft.tick` runs `handleKeybinds` (release, `Minecraft.java:1938`/`:2111`) BEFORE
+    `tickEntities` (movement packet, `:1949`). The aimbot files from `RotationUpdateEvent` (before
+    `RotationManager.update()`), so the rotation is on THIS tick's packet and steers a bow released NEXT
+    tick. Hence: bow/trident solve with release delay >= 1, the charge `ticksUsingItem + delay`, and the
+    shooter one tick ahead (`nextTickShooter`: vertical from a one-tick `SimulatedPlayer`, horizontal =
+    last movement, because `SimulatedPlayer` lacks the item-use slowdown of `LocalPlayer.java:681-682`).
+    A charged crossbow fires from a use packet carrying THIS tick's `currentRotation`
+    (`handleUseItem` snaps to it) -> delay 0, current shooter.
+  - With AutoShoot ON the rotation is filed only when `releaseDelay <= rotations.calculateTicks + 1`
+    (one tick with an instant smoother): the aim appears on the last packet before the release. With
+    AutoShoot OFF it is a continuous assist. Do not "fix" the asymmetry.
+  - AutoShoot `AimCheck = Hit` (default) releases only if the rotation that will CARRY the shot
+    (`serverRotation` for bow/trident, `currentRotation` for crossbow) hits the predicted target when
+    flown by `AutoBowResolver.firstHit`. `Angle` is the old `AimThreshold` behaviour (threshold shown only
+    in that mode). `SafeCharge` (default on): a bow shot must also hit with charge +-1, because the server
+    counts the draw in its own ticks (`ServerGamePacketListenerImpl.tickPlayer` -> `doTick`); at 15 ticks
+    one tick is ~+-1 m at 30 blocks. From 21 ticks the power is saturated and it never holds. The aimbot
+    applies the same test when choosing the release tick, so it does not rotate early and then wait.
+  - Prediction (`Predict` is a toggle group per the Settings style rule; there is no `Off` mode): starts
+    from `entity.interpolation.position()` (latest server position; `position()` trails it by ~2 ticks of
+    motion), lead = release delay + OUR ping in ticks (`PingCompensation`; the target's ping is irrelevant,
+    the arrow is flown server-side) + `LeadTicks`, capped by `MaxTicks`. `Simulation` falls back to linear
+    for a player that `isUsingItem` (same slowdown gap). Simulations are cached per tick and shared by the
+    aimbot solve and the AutoShoot check.
+  - Not modelled: vanilla's random spread (triangle 0.0172275 per axis, `Projectile.getMovementToShoot`),
+    water drag, the arrow's first-tick alignment to the server tick (~0.5 tick, tune with `LeadTicks`).
 - `combat/ModuleAutoWeb.kt` — catlean AutoWeb on the `CatleanPlaceModule` placer, webbing the
   target's own cells. 2026-09-06, aim arbitration with KillAura: the placer's rotation priority
   is `placeRotationPriority` (open, default `IMPORTANT_FOR_USAGE_2` = a TIE with KillAura, which is
@@ -990,6 +1036,37 @@ CLAIM to be verified, not a result.
     swing short, and which timing to run is the user's choice.
   - NOT Grim-audited (no clone on disk). What goes on the wire is recorded human deltas on the grid,
     but the tick timing of a replay against the original engine is unverified.
+- `combat/ModuleAimbot.kt` `Mode = BoostSens` — ours (2026-09-23, the user's ask: boost the sensitivity
+  while the mouse moves towards the enemy, slow it while it moves away). `Rotate` is the upstream
+  behaviour and stays the DEFAULT. Invariants, do NOT regress:
+  - The mode never rotates: no `RotationManager` target, no `setRotation`, `targetRotation` stays null.
+    It only rewrites `MouseRotationEvent.cursorDeltaX/Y`, at `CRITICAL_MODIFICATION` priority so the
+    camera, `RotationManager`'s mouse pass-through and FreeLook-style consumers (all at 0) see the
+    scaled delta. `EventHookRegistry` orders descending (`event/EventHookRegistry.kt:29`).
+  - Direction is decided PER AXIS against the aim point, re-projected every frame
+    (`entity.getPosition(partialTicks) + aimOffset` vs `player.getEyePosition(partialTicks)`): the
+    tick-time rotation lags a strafing target by up to a tick, which flips the towards/away sign
+    exactly where it matters, next to the target.
+  - The boost is clamped so it can bring the crosshair onto the aim point but not throw it past; the
+    player's own delta is never cut. Past the point the same movement reads as "away" and is slowed,
+    so an unclamped boost feels like hitting a wall.
+  - Output is snapped to whole mouse counts (`(sens * 0.6F + 0.2F)^3 * 8.0`, vanilla
+    `MouseHandler.turnPlayer`) with the remainder carried per axis, so every turn is one a real mouse at
+    this sensitivity could produce. An axis with a zero delta is left untouched - adding the carry to
+    it could round to a whole count and turn an axis the player never moved.
+  - Skipped under FreeLook, Zoom, spyglass scoping and cinematic camera: the first turns a detached
+    camera, the next two use vanilla's finer scoping grid, the last is off-grid by design.
+  - `FOV` (default 60) bounds both the target pick and the effect, fading out over its outer 30%
+    (`EDGE_FADE`). With the TargetTracker's own FOV at 180 the mode would otherwise slow every look
+    away from the nearest player on the server.
+  - Visibility per the Settings style rule: `BoostSens` group only in BoostSens, `AngleSmooth` and
+    `Ignore` only in Rotate. `Mode` is declared ABOVE them deliberately (top of the GUI); safe because
+    `onChanged` fires only from `set` (`config/types/Value.kt:268-270`) and `ChoiceListValue`'s `init`
+    does not call it (`config/types/list/ChoiceListValue.kt:42-44`).
+  - Grim, read from the clone at `8eb5f28`: the only registered rotation-delta checks are
+    `AimModulo360` (>320 degree yaw snap) and `AimDuplicateLook` (a rotation packet that does not
+    rotate) (`manager/CheckManager.java:159-161`); neither is reachable by scaling a mouse delta.
+    `Baritone` (the GCD-based one) is not registered. No packets are sent by this mode.
 
 ## CrystalAura: the doctrine it was built under
 
