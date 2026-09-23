@@ -618,9 +618,17 @@ private fun LivingEntity.getArmorAndProtection(source: DamageSource): ArmorAndPr
     var protection = 0
     var blastProtection = 0
 
-    val registry = this.level().registryAccess().lookupOrThrow(Registries.ENCHANTMENT)
-    val protectionHolder = registry.getOrThrow(Enchantments.PROTECTION)
-    val blastProtectionHolder = registry.getOrThrow(Enchantments.BLAST_PROTECTION)
+    // NOT `getOrThrow`. A server is free to send a registry without these entries, and one in this
+    // user's rotation does: on 2026-09-23 the client's own log has 18 copies of
+    // `IllegalStateException: Missing element ResourceKey[minecraft:enchantment /
+    // minecraft:protection]` thrown from here, each one killing the handler that asked - the HUD's
+    // `TargetIntel` there, but the same call is on the totem features' damage path
+    // (`combat/totem/IncomingDamage`, `player/offhand/Totem`), where a thrown handler is a totem
+    // that does not swap. A missing entry means no item on that server can carry the enchantment,
+    // so level 0 is not a degraded answer, it is the right one.
+    val registry = this.level().registryAccess().lookup(Registries.ENCHANTMENT).orElse(null)
+    val protectionHolder = registry?.get(Enchantments.PROTECTION)?.orElse(null)
+    val blastProtectionHolder = registry?.get(Enchantments.BLAST_PROTECTION)?.orElse(null)
 
     for (slot in ARMOR_SLOTS) {
         val stack = this.getItemBySlot(slot)
@@ -628,8 +636,12 @@ private fun LivingEntity.getArmorAndProtection(source: DamageSource): ArmorAndPr
 
         armor += stack.armorValue.toInt()
         toughness += stack.armorToughness.toFloat()
-        protection += EnchantmentHelper.getItemEnchantmentLevel(protectionHolder, stack)
-        blastProtection += EnchantmentHelper.getItemEnchantmentLevel(blastProtectionHolder, stack)
+        if (protectionHolder != null) {
+            protection += EnchantmentHelper.getItemEnchantmentLevel(protectionHolder, stack)
+        }
+        if (blastProtectionHolder != null) {
+            blastProtection += EnchantmentHelper.getItemEnchantmentLevel(blastProtectionHolder, stack)
+        }
     }
 
     return ArmorAndProtection(armor, toughness, protection, blastProtection)
