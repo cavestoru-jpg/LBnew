@@ -109,6 +109,18 @@ open class FakePlayer @JvmOverloads constructor(
         /* nope */
     }
 
+    /**
+     * The fake player has no collision: other entities can't push it...
+     */
+    override fun isPushable() = false
+
+    /**
+     * ...and it doesn't push other entities (including the local player).
+     */
+    override fun pushEntities() {
+        /* nope */
+    }
+
     override fun remove(reason: RemovalReason) {
         super.remove(reason)
     }
