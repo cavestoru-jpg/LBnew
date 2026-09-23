@@ -38,6 +38,7 @@ import net.ccbluex.liquidbounce.render.withPositionRelativeToCamera
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
 import net.ccbluex.liquidbounce.utils.aiming.RotationsValueGroup
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
+import net.ccbluex.liquidbounce.utils.aiming.utils.raytraceBlockRotation
 import net.ccbluex.liquidbounce.utils.block.MiningClaim
 import net.ccbluex.liquidbounce.utils.block.SwingMode
 import net.ccbluex.liquidbounce.utils.block.doPlacement
@@ -575,6 +576,42 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         }
         return player.eyePosition.distanceTo(Vec3.atCenterOf(pos)) <= player.blockInteractionRange() + 0.5 ||
             (doubleMine && pos != lastClickedBlock)
+    }
+
+    /**
+     * Where to look to dig [pos].
+     *
+     * This used to be `Vec3.atCenterOf(pos).add(0.0, 0.5, 0.0)`, i.e. `(x+0.5, y+1.0, z+0.5)` — the
+     * centre of the block's TOP FACE, half a block above its middle and exactly on the boundary
+     * plane with the cell above. Reported 2026-09-22 as "it rotates to the wrong place", and it is
+     * worse than cosmetic: a point on the surface plane is a grazing hit, so with anything standing
+     * on top of the block the ray reaches THAT block first and [faceOf] — which raytraces the same
+     * rotation — misses and falls back to the approximate eye-facing direction, putting a face in
+     * the dig packets that the aim does not support. It was also the only aim of this shape in the
+     * tree.
+     *
+     * [raytraceBlockRotation] is what every other block-aiming feature here uses, including the
+     * sibling miner (`ModulePacketMine.rotate`): it searches the block's own outline shape for a
+     * point actually VISIBLE from the eyes and prefers the rotation closest to looking at the
+     * centre. `wallsRange` is kept equal to the range so an occluded block is still aimed at rather
+     * than refused — the module never checked visibility before and this change is about WHERE it
+     * looks, not about what it agrees to mine. The block centre is the fallback when the search
+     * finds nothing (an empty shape), because it is at least inside the block.
+     */
+    private fun digRotation(pos: BlockPos, state: BlockState): Rotation {
+        val reach = player.blockInteractionRange()
+        val traced = raytraceBlockRotation(
+            eyes = player.eyePosition,
+            pos = pos,
+            state = state,
+            range = reach,
+            wallsRange = reach,
+        )
+        if (traced == null) {
+            debugLog("aim") { "no visible point on ${pos.toShortString()}, aiming at its centre" }
+            return Rotation.lookingAt(point = pos.center, from = player.eyePosition)
+        }
+        return traced.rotation
     }
 
     private fun faceOf(pos: BlockPos): Direction {
@@ -1194,10 +1231,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                         (!mine.await || !mine.unconfirmedBreaks.containsKey(pos) || instantRemining)
                     if (canBreakNow) {
                         if (mine.rotate) {
-                            val rotation = Rotation.lookingAt(
-                                point = Vec3.atCenterOf(pos).add(0.0, 0.5, 0.0),
-                                from = mine.player.eyePosition
-                            )
+                            val rotation = mine.digRotation(pos, state)
                             // The break runs once the rotation is on the wire: the dig
                             // direction is raytraced inside doBreak against the applied
                             // rotation (Grim PositionBreakA). The async (drained
