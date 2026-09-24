@@ -872,6 +872,29 @@ CLAIM to be verified, not a result.
     (catlean compares a `BlockState` to a `Block`); `Step` uses `yRot % 90`, whose sign follows the dividend, so a
     negative yaw never takes the diagonal branch.
   - NOT playtested.
+- `movement/ModuleNoPush.kt` — **NoPush**, catlean's module (`su.catlean.NoPush`, obfuscated `su.catlean.bu`),
+  which REPLACED the upstream one on 2026-09-24 at the user's request. Four toggles, all on by default: `Blocks`,
+  `Entities`, `Liquids`, `FishingHook`. The upstream `PushBy` list (what MAY push - the inverse) and `Sinking` are
+  gone, and so is the `NoPushBy` enum; the mixins call `ModuleNoPush.ignores*()`. Invariants, do NOT regress:
+  - Read from the bytecode, not the decompile. The decompile reads `bu.n` backwards: its predicate is not the
+    `ch.E()` (false) the handlers use but a true one - `bu.n` is vanilla `FlowingFluid.isSolidFace` verbatim, which
+    only the real branch can be.
+  - `Liquids` is NOT "zero the current". It is vanilla `FlowingFluid.getFlow` minus the horizontal term, with the
+    `FALLING` column term kept (`ModuleNoPush.liquidFlow`): a waterfall still pulls down. Applied only to the local
+    player's own pass (`MixinEntityFluidInteraction`, `@WrapOperation` on `getFlow` in `update`). catlean hooks the
+    shared `FlowingFluid.getFlow`, which `FluidRenderer` also calls (`FluidRenderer.java:132`) - that would mesh all
+    water as still water. Do not "restore" the global hook.
+  - `Entities` is catlean's hook, in `MixinEntity`: both `push(DDD)` calls of `Entity.push(Entity)` run with zeros
+    when the receiver is the local player. The upstream `ClientLevel.getPushableEntities` hook was removed with it.
+    Client-side only the local player is pushable (`EntitySelector.java:36`) and it is reached as
+    `player.push(other)` (`LivingEntity.doPush`, `:3203-3205`); `LivingEntity.push(Entity)` only adds a sleep
+    check before `super`.
+  - `FishingHook` skips `pullEntity` (existing `MixinFishingHook`) instead of dropping catlean's whole entity event
+    31: `FishingHook.handleEntityEvent` does nothing else with that id (`:488-494`).
+  - Grim: `Liquids` flags `Simulation` in moving water - Grim applies the full vanilla current
+    (`predictionengine/EntityFluidInteraction.java:81`). Entity pushes are an uncertainty allowance there
+    (`PredictionEngine.java:490`), not verified to cover an ignored push. NOT playtested; the two new/changed
+    mixin injections were checked against the 26.1.2 sources only, not applied in a running game.
 - `render/hud3/` — **Hud3**, a native HUD reproducing the "Shard" design (2026-09-21, the user's
   ask: port it 1:1 and fix the crooked circle in potions). NOT measured off a screenshot — read out
   of the Figma file over the REST API (`peW5mqUNF4v3xOKGZXRtt3`, page `1:4`, frame `1:117`,
