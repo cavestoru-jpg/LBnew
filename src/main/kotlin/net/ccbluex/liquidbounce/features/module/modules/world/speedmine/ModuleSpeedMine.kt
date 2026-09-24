@@ -848,6 +848,21 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         return digSpeed(state, tool, player.onGround(), applyFactor = false) / hardness / suitable
     }
 
+    /**
+     * Mining Fatigue's speed factor, vanilla's own table (`Player.getDestroySpeed`, `Player.java:594-601`).
+     *
+     * This was `0.3^(amplifier + 1)`, which matches levels I and II only and is TEN times too fast from level III on
+     * (0.027 against 0.0027). Under Mining Fatigue III the STOP gate in [MineAction] therefore believed a STOP would
+     * pass long before the server would take it: the server refused it and armed `hasDelayedDestroy`, and a rebreak
+     * resent it after every ack for as long as the fatigue lasted.
+     */
+    private fun miningFatigueScale(amplifier: Int): Float = when (amplifier) {
+        0 -> 0.3f
+        1 -> 0.09f
+        2 -> 0.0027f
+        else -> 8.1E-4f
+    }
+
     private fun digSpeed(state: BlockState, tool: ItemStack?, onGround: Boolean, applyFactor: Boolean = true): Float {
         var speedValue = 1f
         if (tool != null && !tool.isEmpty) {
@@ -860,7 +875,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             }
         }
         player.getEffect(MobEffects.HASTE)?.let { speedValue *= 1f + (it.amplifier + 1) * 0.2f }
-        player.getEffect(MobEffects.MINING_FATIGUE)?.let { speedValue *= 0.3f.pow(it.amplifier + 1) }
+        player.getEffect(MobEffects.MINING_FATIGUE)?.let { speedValue *= miningFatigueScale(it.amplifier) }
         if (player.isUnderWater) {
             speedValue *= player.getAttribute(Attributes.SUBMERGED_MINING_SPEED)?.value?.toFloat() ?: 0.2f
         }
