@@ -18,8 +18,9 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.render
 
+import net.ccbluex.liquidbounce.config.types.group.Mode
+import net.ccbluex.liquidbounce.config.types.group.ModeValueGroup
 import net.ccbluex.liquidbounce.LiquidBounce
-import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
 import net.ccbluex.liquidbounce.event.events.ModuleToggleEvent
 import net.ccbluex.liquidbounce.event.events.NotificationEvent
 import net.ccbluex.liquidbounce.event.events.OverlayRenderEvent
@@ -27,7 +28,6 @@ import net.ccbluex.liquidbounce.event.events.PacketEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.misc.HideAppearance
 import net.ccbluex.liquidbounce.features.module.ClientModule
-import net.ccbluex.liquidbounce.features.module.MinecraftShortcuts
 import net.ccbluex.liquidbounce.features.module.ModuleManager
 import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.MursultanClickGuiSettings
 import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.MursultanIcons
@@ -62,7 +62,7 @@ import kotlin.math.sqrt
 
 /**
  * The **Mursultan** HUD theme: the in-game half of the Mursultan design language, mounted as a
- * theme of [ModuleHud] (see [ModuleHud.Theme]).
+ * mode of [ModuleHud.theme].
  *
  * Reproduced from reference captures of the original client (2026-09-20), measured by sampling
  * pixels rather than by eye, the same way the ClickGUI was. **Every constant below is in the
@@ -86,9 +86,7 @@ import kotlin.math.sqrt
  * way the separate HUD modules used to.
  */
 @Suppress("TooManyFunctions")
-class MursultanHud(owner: ClientModule) :
-    ToggleableValueGroup(owner, "Mursultan", true),
-    MinecraftShortcuts {
+class MursultanHud(override val parent: ModeValueGroup<*>) : Mode("Mursultan") {
 
     private val watermark by boolean("Watermark", true)
     private val info by boolean("Info", true)
@@ -577,9 +575,21 @@ class MursultanHud(owner: ClientModule) :
         editFrame(ctx, target)
     }
 
+    /**
+     * The render handler stops being called the moment another theme is picked or the HUD is
+     * switched off, so the reset it does for a hidden HUD has to happen here as well - otherwise
+     * the fade-in would not replay and a drag could come back stuck to the cursor.
+     */
+    override fun disable() {
+        shownSince = 0L
+        dragging = null
+        bounds.clear()
+        super.disable()
+    }
+
     @Suppress("unused")
     private val renderHandler = handler<OverlayRenderEvent> { event ->
-        if (!ModuleHud.usesMursultanTheme || HideAppearance.isHidingNow || mc.options.hideGui) {
+        if (HideAppearance.isHidingNow || mc.options.hideGui) {
             shownSince = 0L
             dragging = null
             bounds.clear()

@@ -18,6 +18,9 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.render
 
+import net.ccbluex.liquidbounce.utils.client.clientLogger
+import net.ccbluex.liquidbounce.config.types.group.Mode
+import net.ccbluex.liquidbounce.config.types.group.ModeValueGroup
 import com.google.common.base.Suppliers
 import com.mojang.blaze3d.platform.NativeImage
 import com.mojang.blaze3d.systems.RenderSystem
@@ -32,8 +35,6 @@ import net.ccbluex.liquidbounce.event.events.NotificationEvent
 import net.ccbluex.liquidbounce.event.events.OverlayRenderEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.misc.HideAppearance
-import net.ccbluex.liquidbounce.features.module.ClientModule
-import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.ModuleManager
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAimbot
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoClicker
@@ -91,7 +92,13 @@ import kotlin.random.Random
  * [WatermarkGlass].
  */
 @Suppress("LargeClass")
-object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
+object ModuleHud2 : Mode("Glass", aliases = listOf("Hud2")) {
+
+    override val parent: ModeValueGroup<*>
+        get() = ModuleHud.theme
+
+    /** What `ClientModule.logger` used to give this, back when it was the `Hud2` module. */
+    private val logger = clientLogger("Hud/Glass")
 
     private const val CORNER_SEGMENTS = 10
     private const val SHADOW_RINGS = 5
@@ -280,10 +287,10 @@ object ModuleHud2 : ClientModule("Hud2", ModuleCategories.RENDER) {
 
     private var enabledAt = 0L
 
-    override fun onEnabled() {
+    override fun enable() {
         enabledAt = System.currentTimeMillis()
         TargetHud.resetPresence()
-        super.onEnabled()
+        super.enable()
     }
 
     // --- Shared helpers ------------------------------------------------------------------------

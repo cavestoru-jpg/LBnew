@@ -48,7 +48,7 @@ object TargetIntel {
      * Health the way the nametag renders it: [getActualHealth] (BELOW_NAME scoreboard, else synced
      * health) plus absorption, but never absorption on top of a scoreboard value — that already
      * folds everything in. Mirrors `NametagTextFormatter.HEALTH`. This is the single definition the
-     * HUD, ModuleHud2 and TargetHudComponent all call so the number is identical everywhere.
+     * HUD looks all call so the number is identical everywhere.
      */
     fun LivingEntity.nametagHealth(): Float =
         getActualHealth() + if (hasHealthScoreboard()) 0f else absorptionAmount

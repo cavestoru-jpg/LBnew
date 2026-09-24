@@ -213,13 +213,6 @@ class MursultanClickGuiScreen :
         /** Virtual entry under the MANAGEMENT caption: the GUI's own settings. */
         val GUI_CATEGORY = ModuleCategory("gui")
 
-        /**
-         * HUD implementations are no longer modules the user picks between — `ModuleHud.Theme`
-         * drives them (see that module's KDoc). Listing them here would just offer three ways to
-         * turn two HUDs on at once, which is how they ended up drawing over each other.
-         */
-        val HIDDEN_MODULES = setOf("HellhitHud", "Hud2", "HudTest", "HudTheme")
-
         // - UI state, persisted across openings -
         var selectedCategory: ModuleCategory = ModuleCategories.COMBAT
         var searchQuery = ""
@@ -861,7 +854,7 @@ class MursultanClickGuiScreen :
         groupCache.getOrPut(category.tag) { buildGroups(category) }
 
     private fun buildGroups(category: ModuleCategory): List<CardGroup> {
-        val modules = ModuleManager.filter { it.category === category && it.name !in HIDDEN_MODULES }
+        val modules = ModuleManager.filter { it.category === category }
         val categoryKey = category.tag.lowercase()
         val buckets = LinkedHashMap<String, MutableList<ClientModule>>()
         for (module in modules.sortedBy { it.name }) {
@@ -883,7 +876,7 @@ class MursultanClickGuiScreen :
         val query = searchQuery.trim().lowercase()
         return searchCache.getOrPut(query) {
             val found = ModuleManager
-                .filter { it.name.contains(query, ignoreCase = true) && it.name !in HIDDEN_MODULES }
+                .filter { it.name.contains(query, ignoreCase = true) }
                 .sortedBy { it.name }
             if (found.isEmpty()) emptyList() else listOf(CardGroup("Search", found))
         }

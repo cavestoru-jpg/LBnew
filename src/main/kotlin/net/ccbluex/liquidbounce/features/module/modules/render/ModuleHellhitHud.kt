@@ -18,6 +18,8 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.render
 
+import net.ccbluex.liquidbounce.config.types.group.Mode
+import net.ccbluex.liquidbounce.config.types.group.ModeValueGroup
 import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
 import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.events.AttackEntityEvent
@@ -94,7 +96,10 @@ enum class PotionStyle(override val tag: String) : Tagged {
 }
 
 @Suppress("LargeClass", "TooManyFunctions")
-object ModuleHellhitHud : ClientModule("HellhitHud", ModuleCategories.RENDER) {
+object ModuleHellhitHud : Mode("Hellhit", aliases = listOf("HellhitHud")) {
+
+    override val parent: ModeValueGroup<*>
+        get() = ModuleHud.theme
 
     // ------------------------------------------------------------------ *
     // Palette (mirror of the Hellhit ClickGUI's private Palette) + accent

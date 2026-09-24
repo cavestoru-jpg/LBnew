@@ -18,14 +18,15 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.render.hud3
 
+import net.ccbluex.liquidbounce.config.types.group.Mode
+import net.ccbluex.liquidbounce.config.types.group.ModeValueGroup
+import net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud
 import net.ccbluex.liquidbounce.event.events.AttackEntityEvent
 import net.ccbluex.liquidbounce.event.events.MouseButtonEvent
 import net.ccbluex.liquidbounce.event.events.NotificationEvent
 import net.ccbluex.liquidbounce.event.events.OverlayRenderEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.misc.HideAppearance
-import net.ccbluex.liquidbounce.features.module.ClientModule
-import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAimbot
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura
 import net.ccbluex.liquidbounce.features.module.modules.render.WatermarkGlass
@@ -88,7 +89,10 @@ import org.lwjgl.glfw.GLFW
  * OVERLAP: this is a third native HUD next to `ModuleHud2` and `ModuleHudTest`, and a fourth
  * display of the same information next to the web `ModuleHud`. Enable one.
  */
-object ModuleHud3 : ClientModule("Hud3", ModuleCategories.RENDER) {
+object ModuleHud3 : Mode("Hud3", aliases = listOf("Shard")) {
+
+    override val parent: ModeValueGroup<*>
+        get() = ModuleHud.theme
 
     /**
      * The face the whole HUD is set in — read back through [Hud3Theme.font].
@@ -132,10 +136,10 @@ object ModuleHud3 : ClientModule("Hud3", ModuleCategories.RENDER) {
     private var lastAttacked: LivingEntity? = null
     private var lastAttackAt = 0L
 
-    override fun onDisabled() {
+    override fun disable() {
         Hud3Input.endDrag()
         notifications.clear()
-        super.onDisabled()
+        super.disable()
     }
 
     /**

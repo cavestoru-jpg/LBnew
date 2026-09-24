@@ -18,6 +18,9 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.render.hudtest
 
+import net.ccbluex.liquidbounce.config.types.group.Mode
+import net.ccbluex.liquidbounce.config.types.group.ModeValueGroup
+import net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud
 import net.ccbluex.liquidbounce.event.events.AttackEntityEvent
 import net.ccbluex.liquidbounce.event.events.KeyboardKeyEvent
 import net.ccbluex.liquidbounce.event.events.MouseButtonEvent
@@ -25,8 +28,6 @@ import net.ccbluex.liquidbounce.event.events.NotificationEvent
 import net.ccbluex.liquidbounce.event.events.OverlayRenderEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.misc.HideAppearance
-import net.ccbluex.liquidbounce.features.module.ClientModule
-import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAimbot
 import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura
 import net.ccbluex.liquidbounce.features.module.modules.render.WatermarkGlass
@@ -54,7 +55,10 @@ import org.lwjgl.glfw.GLFW
  * Panels are placed by anchor plus an offset in native pixels and can be dragged while a screen
  * (the chat or a container) is open, which is also the only time their buttons accept clicks.
  */
-object ModuleHudTest : ClientModule("HudTest", ModuleCategories.RENDER) {
+object ModuleHudTest : Mode("HudTest") {
+
+    override val parent: ModeValueGroup<*>
+        get() = ModuleHud.theme
 
     private val blur by boolean("Blur", true)
     private val blurStrength by int("BlurStrength", 7, 1..10)
@@ -88,16 +92,16 @@ object ModuleHudTest : ClientModule("HudTest", ModuleCategories.RENDER) {
     private var lastAttacked: LivingEntity? = null
     private var lastAttackAt = 0L
 
-    override fun onEnabled() {
+    override fun enable() {
         HudTestMediaBridge.start()
-        super.onEnabled()
+        super.enable()
     }
 
-    override fun onDisabled() {
+    override fun disable() {
         HudTestMediaBridge.stop()
         HudTestSettingsPopover.close()
         HudTestInput.endDrag()
-        super.onDisabled()
+        super.disable()
     }
 
     /**

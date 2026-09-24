@@ -222,8 +222,8 @@ object SystemDraw {
     /**
      * Runs [block] with a scissor clip pushed over the rect ([x], [y], [w], [h]) and pops it afterwards
      * (even if [block] throws). The rect is transformed by the current pose and intersected with any
-     * enclosing scissor via [getBoundsXYWH], then pushed with the [withPush] scissor helper — the exact
-     * pattern MinimapHudComponent uses (`getBounds` + `scissorStack.withPush`, MinimapHudComponent.kt:206).
+     * enclosing scissor via [getBoundsXYWH], then pushed with the [withPush] scissor helper
+     * (`getBounds` + `scissorStack.withPush`).
      */
     inline fun scissor(
         ctx: GuiGraphicsExtractor,

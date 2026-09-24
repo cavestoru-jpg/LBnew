@@ -246,7 +246,6 @@ import net.ccbluex.liquidbounce.features.module.modules.render.ModuleFullBright
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleHoleESP
 import net.ccbluex.liquidbounce.features.module.modules.misc.ModuleDonutTweek
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud
-import net.ccbluex.liquidbounce.features.module.modules.render.ModuleHudTheme
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleItemChams
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleItemESP
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleItemColor
@@ -284,10 +283,6 @@ import net.ccbluex.liquidbounce.features.module.modules.render.ModuleTotemPopESP
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleTracers
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleTriangular
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleTrueSight
-import net.ccbluex.liquidbounce.features.module.modules.render.ModuleHellhitHud
-import net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud2
-import net.ccbluex.liquidbounce.features.module.modules.render.hudtest.ModuleHudTest
-import net.ccbluex.liquidbounce.features.module.modules.render.hud3.ModuleHud3
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleVoidESP
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleXRay
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleZoom
@@ -777,7 +772,6 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             { ModuleHoleESP },
             { ModuleDonutTweek },
             { ModuleHud },
-            { ModuleHudTheme },
             { ModuleHats },
             { ModuleItemESP },
             { ModuleItemColor },
@@ -818,10 +812,6 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             { ModuleTriangular },
             { ModuleTrueSight },
             { ModuleVoidESP },
-            { ModuleHud2 },
-            { ModuleHellhitHud },
-            { ModuleHudTest },
-            { ModuleHud3 },
             { ModuleXRay },
             { ModuleDebug },
             { ModuleZoom },

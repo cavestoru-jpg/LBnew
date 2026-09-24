@@ -338,7 +338,7 @@ class HellhitClickGuiScreen :
             }
             // client/meta modules living in Render, and packet tricks from Player
             for (name in listOf(
-                "ClickGUI", "HUD", "Hud2", "HellhitHud", "HudTheme", "Rotations", "Debug", "Blink",
+                "ClickGUI", "HUD", "Rotations", "Debug", "Blink",
             )) {
                 put(name, "Utility")
             }
