@@ -895,6 +895,47 @@ CLAIM to be verified, not a result.
     (`predictionengine/EntityFluidInteraction.java:81`). Entity pushes are an uncertainty allowance there
     (`PredictionEngine.java:490`), not verified to cover an ignored push. NOT playtested; the two new/changed
     mixin injections were checked against the 26.1.2 sources only, not applied in a running game.
+- `render/ModuleHud.kt` — **HUD**, the ONLY HUD module (2026-09-24, the user's ask: merge every HUD into
+  one, cut the browser HUD and the browser part of the client, and the very first native HUD). Every look
+  is a `Mode` of `HUD -> Theme`: `Mursultan` (`MursultanHud`, default), `Hellhit` (`ModuleHellhitHud`),
+  `Glass` (`ModuleHud2`, alias `Hud2`), `HudTest` (`ModuleHudTest`), `Hud3` (`ModuleHud3`, alias `Shard`),
+  `None`. The object names kept their `Module*` prefix to spare the mixins a rename; none of them is a
+  `ClientModule` any more. Invariants, do NOT regress:
+  - A look that is not selected has no running handler: `Mode.running` needs the mode selected and
+    `EventManager.kt:349` skips a listener that is not running. That is the whole exclusivity mechanism -
+    do not bring back a per-tick "switch the other HUD modules off" enforcer.
+  - `ClientModule.onToggled` -> `ToggleableValueGroup.updateChildState` -> the active mode's `enable()` /
+    `disable()`; a mode switch goes through `ModeValueGroup.setAndUpdate`. So per-look setup and teardown
+    live in `enable()` / `disable()` (HudTest's media bridge, Hud3's drag/toast reset, Hud2's presence
+    reset). `MursultanHud.disable()` resets its fade/drag because its render handler no longer sees the
+    deselected state.
+  - `override val parent get() = ModuleHud.theme` must stay a GETTER: `ModuleHud.theme`'s initializer
+    instantiates the modes, so reading it from a mode's own init would read null.
+  - Settings of the former modules do NOT carry over from an older config (they were saved under the old
+    module names). A saved `Theme` from the old enum fails to deserialize into the mode group, is logged
+    and falls back to the default - harmless.
+  - `Blur` (the background blur under translucent HUD pixels, `render/engine/BlurEffectRenderer`) is a
+    generic GUI effect and stays on the module.
+  REMOVED the same day, do not resurrect from history without asking: the stock LiquidBounce look (native
+  `WatermarkHudComponent` / `ArrayListComponent` / `TargetHudComponent` / `MinimapHudComponent`,
+  `ModuleHudTheme`, `render/hud/HudStyle|HudFills|HudFillMode|HudLogo`), and the ENTIRE browser (JCEF)
+  integration: `integration/backend` (MCEF), `integration/interop` (HTTP server + REST API),
+  `integration/theme` (web themes, web HUD components, `HudComponentTweak` and its mixin hooks),
+  `integration/screen/impl` (browser screens/overlay), the Browser ClickGUI renderer with `Scale` /
+  `Snapping` / `Cache` and `ModuleClickGui.sync()`, `.client browser|integration|theme`, `src-theme/`, the
+  mcef and node-gradle dependencies, `MixinGLX`, `MixinLocatorBarRenderer`, the web-only events
+  (browserReady, virtualScreen, componentsUpdate, clientPlayerData/Inventory/Effect, targetChange,
+  themeColorChange, clickGuiScaleChange/ValueChange, spaceSeperatedNamesChange, accountManagerMessage), the
+  `WebSocketEvent` marker, `interopGson` and `@ProtocolExclude`. What survived and moved:
+  `integration/screen/native/model/ActiveServerList.kt` (native multiplayer), `api/core/OkHttpProgressInterceptor.kt`
+  (marketplace + DJL downloads, same contract as MCEF's), `ClientRenderPipelines.Composite` (ex-`JCEF`:
+  `SMOOTH_TEXTURE` + `Blit`, used by the HUD blur, FragEffects, Saturation and the loading overlay).
+  `ScreenManager` now only swaps TITLE / MULTIPLAYER / SINGLEPLAYER for the native screens;
+  `InterfaceMode` is NATIVE (default; a stored `BROWSER` fails `valueOf` and migrates to it) or VANILLA.
+  `MixinScreen.init()V` keeps an EMPTY injector on purpose: `MixinLevelLoadingScreen` overrides it to add
+  its button, and the call only reaches that override through the inherited injection.
+  Marketplace `Theme` items are kept for API deserialization but are neither listable nor subscribable,
+  and old theme subscriptions are skipped by `updateAll`.
 - `render/hud3/` — **Hud3**, a native HUD reproducing the "Shard" design (2026-09-21, the user's
   ask: port it 1:1 and fix the crooked circle in potions). NOT measured off a screenshot — read out
   of the Figma file over the REST API (`peW5mqUNF4v3xOKGZXRtt3`, page `1:4`, frame `1:117`,
@@ -953,8 +994,28 @@ CLAIM to be verified, not a result.
     SF Pro was verified to load through `Font.createFont(TRUETYPE_FONT)`. Nothing about the on-screen
     result is verified. Perf note: the design is made of many small pills, so a panel costs ~2 GUI
     elements per pill rather than one batch per card the way HudTest does.
-  OVERLAP: third native HUD next to `ModuleHud2` / `ModuleHudTest` and a fourth display of the same
-  data next to the web `ModuleHud` — enable one.
+  - **Motion (2026-09-24, the user's ask: animations everywhere).** Everything that moves is ours - the
+    design is a still frame - and lives in `Hud3Motion.kt`: `Hud3Smooth` (half-life follow, first update
+    lands exactly), `Hud3Presence` (keyed list with enter/exit; a leaving entry keeps its place right
+    after its old present predecessor; `layout()` weights each entry's pitch by its presence, so stacks
+    close smoothly), `Hud3Pulse`. The `Animations` group (toggle + `Speed`) scales every duration; OFF
+    makes every transition land on its first frame. Invariants, do NOT regress:
+    - A panel keeps drawing its LAST content while it fades out. Before this, `render` returned the
+      moment there was nothing new, so the fade-out was computed and never drawn. A switched-off panel
+      is still rendered until `isOnScreen` goes false - which is why every panel ANDs `enabled` into
+      what it considers present.
+    - Item sprites in motion go through `HudTestItemIcons.drawTransient` (vanilla item rendering at any
+      scale); only an item at rest uses the crisp resampled `draw`. That path bakes one texture per
+      DEVICE SIZE, so a pop that changes size every frame would bake a texture every frame and churn the
+      96-entry cache. `hud3Item` makes the choice; do not call `draw` with an animated size.
+    - Text is never scaled (every distinct px bakes a glyph atlas). Flashes are colour lerps.
+    - Card positions follow their placement (`POSITION_HALF_LIFE_MS`), so a drag trails the cursor by a
+      few frames; a panel not drawn for `BOUNDS_TTL_MS` resets and lands where it is placed.
+    - Expiring effects blink from 200 ticks, vanilla's own threshold (`Gui.java:506`, `endsWithin(200)`).
+    - The target ring has a damage trail (holds 320 ms, then drains) and refills from empty on a target
+      switch; the avatar's red flash follows `hurtTime / hurtDuration` (`LivingEntity.java:461-462`,
+      `:1843-1844`).
+    - NOT playtested.
 - `render/ModuleCrystalView.kt` — crystal model tweaks (size / yTranslate /
   spin / bounce; author ccetl), added with the crystal rework.
 - `world/speedmine/ModuleSpeedMine.kt` — HellHit SpeedMine port. Cross-module dig arbitration
@@ -1130,9 +1191,8 @@ CLAIM to be verified, not a result.
     the same signal `ModuleCloneRecorder` uses; the first tick after a start or a world change only
     rebases the reference angles (a respawn would otherwise record a 180-degree "movement").
   - `LearnedRotations.register` scans the folder synchronously on the first selector: the saved config
-    sets the selector by name right after construction and an unknown name is thrown away. The
-    ClickGUI is only `sync()`ed once a selector exists, so the scan cannot touch `ModuleClickGui`
-    during module construction.
+    sets the selector by name right after construction and an unknown name is thrown away.
+    (`ModuleClickGui.sync()`, which this used to guard, went with the browser ClickGUI on 2026-09-24.)
   - Raw on-target micros are capped at 1.5 degrees of net drift and abandoned once the residual passes
     2 degrees; a target switch, a skipped tick or a library swap abandons any replay in flight.
   - The attack profile (`attackSyncRate`, `attackDelayMin/Max`) is computed and printed by `.ai create`
@@ -1231,7 +1291,6 @@ given, the audit usually wins — but verify its citations, because line numbers
 
 - Fabric mod fork of **LiquidBounce** (Minecraft `26.1.2`, Fabric, Kotlin).
 - Sources: `src/main/kotlin` (most code) and `src/main/java`.
-- `src-theme/` — web (Svelte) HUD/ClickGUI theme sources.
 - Navigation engine: `utils/navigation/pathing/` (`NavService`; the old
   `pathfinder` package is gone). It has its own suite under `src/test`.
 - Client shaders (GLSL) live under
@@ -1256,12 +1315,9 @@ support `&&`; chain with `;` or `if ($?) { ... }`.
   `generateGitProperties` ("No Git repository found"). The user's decision is
   to skip it: always add `-x generateGitProperties`. Working command:
   `.\gradlew.bat build -x detekt -x test -x generateGitProperties --console=plain`
-- **Node for the theme:** Node 24 (`C:\Program Files\nodejs`, installed
-  2026-09-02) builds `src-theme` fine (vite 6.4.2 needs `^18 || ^20 || >=22`).
-  A shell started before the install has a stale PATH — prepend it by hand:
-  `$env:Path = "C:\Program Files\nodejs;" + $env:Path`. Only if node is truly
-  unavailable, `-x bundleTheme` still yields a jar with the previously bundled
-  theme zip from `src-theme/resources/resources/liquidbounce/themes/`.
+- **No Node any more.** The web theme (`src-theme`, built by node-gradle) was removed with the browser
+  integration on 2026-09-24; the build needs only the JDK. Old notes about `-x bundleTheme` and
+  prepending Node to PATH are obsolete.
 - **Fast compile check (no resources, no jar):**
   `.\gradlew.bat compileKotlin --console=plain`
 - **Produce the deployable jar:**
@@ -1432,7 +1488,7 @@ can nest them).
   (`config/types/group/ValueGroup.kt:94`).
 - **Persistence is safe.** The file writer is built with `includeNotAnOption = true`
   (`gson/serializer/ValueGroupSerializer.kt:44-46`), so a hidden setting keeps its saved number and
-  gets it back. Only the interop/web serializer drops them.
+  gets it back.
 - The hook fires on a config LOAD as well as a click: `Value.deserializeFrom` ends in `set`
   (`Value.kt:307`) and `set` runs the changed-listeners (`:244`).
 - **An `init` block is still required**, and forgetting it is the bug to expect: a change hook cannot
@@ -1757,10 +1813,11 @@ Two things this does NOT fix, both documented rather than defects:
   do not be the first to pass something else.
 ## Native ClickGUI ("Leet" design)
 
-Native (OpenGL, no JCEF browser) ClickGUI. Everything lives in ONE file:
+Native (OpenGL) ClickGUI. Everything lives in ONE file:
 `features/module/modules/render/clickgui/LeetClickGuiScreen.kt` (~2400 lines).
-Opened by `ModuleClickGui.kt` when its `Renderer` value is `Native` (default);
-`Browser` opens the legacy JCEF web UI. **Style guide: `LEET_STYLE.md` in the
+Opened by `ModuleClickGui.kt` when its `Renderer` value is `Native` (default); the other
+renderers are Hellhit, Mursultan and System, all native (the Browser one was removed
+2026-09-24). **Style guide: `LEET_STYLE.md` in the
 same directory — read it before any native-GUI UI work** (colors, geometry,
 widgets, animation system, input model, measure/draw contract, checklist).
 
@@ -1817,7 +1874,7 @@ widgets, animation system, input model, measure/draw contract, checklist).
   lists -> read-only `N items` badge.
 - Setting descriptions are NOT rendered (they don't exist in practice).
 - Do NOT filter modules by `hidden` — that flag only hides from the on-screen
-  ArrayList (HUD/HudTheme/Hud2 must appear in the GUI).
+  ArrayList (HUD must appear in the GUI).
 
 ### Input & animation invariants
 
@@ -1855,13 +1912,11 @@ widgets, animation system, input model, measure/draw contract, checklist).
 - An UNREGISTERED `ModuleCategory("gui")` sentinel is pinned to the bottom of
   the rail (gear icon, asset tag `settings`). Its content pane renders settings
   of the native GUI itself as a `List<GuiSettingEntry>` (a new setting = one
-  list entry). Because the sentinel is never registered in `ModuleCategories`,
-  the browser GUI (which learns categories from module serialization) never
-  sees it — do NOT register it.
+  list entry). The sentinel is never registered in `ModuleCategories` — do NOT
+  register it.
 - Pane persistence lives in `LeetClickGuiSettings.kt` (same package), stored
   as `clickgui-native.json` in the config root via `fileGson`, lazy-loaded,
-  saved on change. Native-only: no ConfigSystem values, nothing leaks to the
-  browser GUI. First setting: per-category Solar icon style (bold, linear,
+  saved on change. Native-only: no ConfigSystem values. First setting: per-category Solar icon style (bold, linear,
   outline, line-duotone, bold-duotone, broken).
 - Styled icons resolve to `textures/clickgui/<tag>/<style>.png` with the flat
   `<tag>.png` (bold) as fallback; existence is probed once per styled name via
