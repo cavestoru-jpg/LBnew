@@ -538,6 +538,15 @@ CLAIM to be verified, not a result.
       swap is in flight. `requestStop()` on the same branch that bails for lack of quiet. Shots are held
       from the schedule until the crossbow appears in the hotbar AND for that landing tick (no slot
       change + use behind a click in one window). 20-tick timeout, 300 ms between pulls.
+  - **Never read `LocalPlayer.usingItemHand` without `isUsingItem`.** It is a public FIELD set in
+    `startUsingItem` (`LocalPlayer.java:552`) and never cleared by `stopUsingItem` (`:570-573`), so after
+    the first use of anything it names a hand for good. `AutoShoot.usingItemHand()` read it unguarded and
+    sent every tick down the in-use path: the hotbar path never ran and the aimbot planned for whatever the
+    stale hand held (2026-09-24, found from the `Debug` log - not one `hotbar:` line). Pulls from the
+    inventory only LOOKED fine because they land in the held slot and fire from the hand.
+  - `AutoBow.Debug` (off by default) writes every change of refusal reason to `latest.log` on three
+    channels: `hotbar:`, `hand:`, `pull:`. Written on change, not per tick, so `MinInterval` is 0. The
+    first thing to read on a "it does not shoot" report.
   - Fired crossbows are tracked by stack IDENTITY until the server's slot update replaces the instance
     (or empties it; 40-tick fallback): `CrossbowItem.performShooting` empties the charge only for a
     `ServerLevel` (`CrossbowItem.java:178-179`), and a second use of the still-"charged" client stack
