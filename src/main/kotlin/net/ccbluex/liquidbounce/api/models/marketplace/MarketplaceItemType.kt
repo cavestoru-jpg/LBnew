@@ -20,7 +20,6 @@ package net.ccbluex.liquidbounce.api.models.marketplace
 
 import com.google.gson.annotations.SerializedName
 import net.ccbluex.liquidbounce.config.types.list.Tagged
-import net.ccbluex.liquidbounce.integration.theme.ThemeManager
 import net.ccbluex.liquidbounce.script.ScriptManager
 
 enum class MarketplaceItemType(
@@ -32,13 +31,17 @@ enum class MarketplaceItemType(
     CONFIG("Config", false, false),
     @SerializedName("Script")
     SCRIPT("Script", true, true),
+    /**
+     * Web themes for the browser (JCEF) interface, which was removed on 2026-09-24. Kept so the
+     * marketplace API's responses still deserialize, but they can no longer be listed or
+     * subscribed to - there is nothing left to load them into.
+     */
     @SerializedName("Theme")
-    THEME("Theme", true, true),
+    THEME("Theme", false, false),
     @SerializedName("Other")
     OTHER("Other", false, false);
 
     suspend fun reload() = when (this) {
-        THEME -> ThemeManager.load()
         SCRIPT -> ScriptManager.reload()
         else -> { }
     }

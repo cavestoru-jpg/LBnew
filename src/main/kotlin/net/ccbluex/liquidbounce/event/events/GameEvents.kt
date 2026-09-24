@@ -24,7 +24,6 @@ import net.ccbluex.liquidbounce.annotations.Tag
 import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.CancellableEvent
 import net.ccbluex.liquidbounce.event.Event
-import net.ccbluex.liquidbounce.integration.interop.protocol.event.WebSocketEvent
 import net.ccbluex.liquidbounce.utils.movement.DirectionalInput
 import net.minecraft.client.CameraType
 import net.minecraft.client.KeyMapping
@@ -56,7 +55,7 @@ object TickPacketProcessEvent : Event()
 class KeyEvent(
     val key: InputConstants.Key,
     val action: Int,
-) : Event(), WebSocketEvent
+) : Event()
 
 // Input events
 @Tag("inputHandle")
@@ -89,7 +88,7 @@ class MouseRotationEvent(
 ) : CancellableEvent()
 
 @Tag("keybindChange")
-object KeybindChangeEvent : Event(), WebSocketEvent
+object KeybindChangeEvent : Event()
 
 @Tag("keybindIsPressed")
 class KeybindIsPressedEvent(
@@ -117,7 +116,7 @@ class AllowAutoJumpEvent(
 @Tag("session")
 class SessionEvent(
     val session: User,
-) : Event(), WebSocketEvent
+) : Event()
 
 @Tag("screen")
 class ScreenEvent(
@@ -127,7 +126,7 @@ class ScreenEvent(
 @Tag("chatSend")
 class ChatSendEvent(
     val message: String,
-) : CancellableEvent(), WebSocketEvent
+) : CancellableEvent()
 
 @Tag("chatReceive")
 class ChatReceiveEvent(
@@ -135,7 +134,7 @@ class ChatReceiveEvent(
     val textData: Component,
     val type: ChatType,
     val applyChatDecoration: UnaryOperator<Component>,
-) : CancellableEvent(), WebSocketEvent {
+) : CancellableEvent() {
     enum class ChatType(override val tag: String) : Tagged {
         CHAT_MESSAGE("ChatMessage"),
         DISGUISED_CHAT_MESSAGE("DisguisedChatMessage"),
@@ -152,13 +151,13 @@ class ServerConnectEvent(
 ) : CancellableEvent()
 
 @Tag("disconnect")
-object DisconnectEvent : Event(), WebSocketEvent
+object DisconnectEvent : Event()
 
 @Tag("overlayMessage")
 class OverlayMessageEvent(
     val text: Component,
     val tinted: Boolean,
-) : Event(), WebSocketEvent
+) : Event()
 
 @Tag("perspective")
 class PerspectiveEvent(

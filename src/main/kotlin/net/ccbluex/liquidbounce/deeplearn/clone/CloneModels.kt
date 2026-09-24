@@ -24,7 +24,6 @@ import net.ccbluex.liquidbounce.config.types.group.ModeValueGroup
 import net.ccbluex.liquidbounce.config.types.group.ValueGroup
 import net.ccbluex.liquidbounce.deeplearn.DeepLearningEngine.modelsFolder
 import net.ccbluex.liquidbounce.event.EventListener
-import net.ccbluex.liquidbounce.features.module.modules.render.ModuleClickGui
 import net.ccbluex.liquidbounce.utils.client.clientLogger
 import java.io.File
 import kotlin.time.measureTime
@@ -128,10 +127,6 @@ object CloneModels : EventListener, ValueGroup("AI") {
 
             runCatching { selector.setByString(previous) }
                 .onFailure { selector.setByString(NONE) }
-        }
-
-        if (selectors.isNotEmpty()) {
-            ModuleClickGui.sync()
         }
     }
 

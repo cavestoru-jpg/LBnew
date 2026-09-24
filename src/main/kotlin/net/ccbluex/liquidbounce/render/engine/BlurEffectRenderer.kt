@@ -109,7 +109,7 @@ object BlurEffectRenderer : MinecraftShortcuts, EventListener {
             .use { pass ->
                 // Blit overlay texture
                 // @see RenderTarget.blitAndBlendToTexture
-                pass.setPipeline(ClientRenderPipelines.JCEF.Blit)
+                pass.setPipeline(ClientRenderPipelines.Composite.Blit)
                 pass.bindTexture("InSampler", overlayTexture, overlaySampler)
                 pass.draw(0, 3)
             }

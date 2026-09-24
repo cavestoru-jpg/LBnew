@@ -23,7 +23,6 @@ import com.mojang.blaze3d.platform.InputConstants
 import net.ccbluex.liquidbounce.annotations.Tag
 import net.ccbluex.liquidbounce.event.CancellableEvent
 import net.ccbluex.liquidbounce.event.Event
-import net.ccbluex.liquidbounce.integration.interop.protocol.event.WebSocketEvent
 import net.minecraft.client.gui.screens.Screen
 
 @Tag("windowResize")
@@ -39,7 +38,7 @@ class MouseButtonEvent(
     val action: Int,
     val mods: Int,
     val screen: Screen? = null
-) : Event(), WebSocketEvent
+) : Event()
 
 @Tag("mouseScroll")
 class MouseScrollEvent(val horizontal: Double, val vertical: Double) : Event()
@@ -58,7 +57,7 @@ class KeyboardKeyEvent(
     val action: Int,
     val mods: Int,
     val screen: Screen? = null
-) : Event(), WebSocketEvent
+) : Event()
 
 @Tag("keyboardChar")
-class KeyboardCharEvent(val codePoint: Int) : Event(), WebSocketEvent
+class KeyboardCharEvent(val codePoint: Int) : Event()

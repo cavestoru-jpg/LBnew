@@ -25,7 +25,6 @@ import net.ccbluex.liquidbounce.features.module.modules.player.cheststealer.feat
 import net.ccbluex.liquidbounce.features.module.modules.render.DoRender;
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleAntiBlind;
 import net.ccbluex.liquidbounce.integration.screen.NativeMenuBackground;
-import net.ccbluex.liquidbounce.integration.theme.ThemeManager;
 import net.ccbluex.liquidbounce.utils.text.RunnableClickEvent;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
@@ -65,22 +64,13 @@ public abstract class MixinScreen implements ScreenAddition {
     @Shadow
     private boolean initialized;
 
-    @Inject(method = "init(II)V", at = @At("TAIL"))
-    private void objInit(CallbackInfo ci) {
-        if (!LiquidBounce.INSTANCE.isInitialized()) {
-            return;
-        }
-
-        ThemeManager.INSTANCE.loadBackgroundAsync();
-    }
-
+    /**
+     * A hook for screen-specific mixins: the call lands on the SUBCLASS mixin's override (e.g.
+     * {@code MixinLevelLoadingScreen} adds its button there), so it has to stay even with no body of
+     * its own. It used to load the browser theme's background, which is gone.
+     */
     @Inject(method = "init()V", at = @At("TAIL"))
     protected void init(CallbackInfo ci) {
-        if (!LiquidBounce.INSTANCE.isInitialized()) {
-            return;
-        }
-
-        ThemeManager.INSTANCE.loadBackgroundAsync();
     }
 
     @Inject(method = "extractTransparentBackground", at = @At("HEAD"), cancellable = true)
@@ -105,16 +95,8 @@ public abstract class MixinScreen implements ScreenAddition {
             }
 
             // native interface: its wallpaper backs every remaining vanilla screen
-            // (connect, level loading, options, ...) instead of the browser theme
+            // (connect, level loading, options, ...)
             if (NativeMenuBackground.draw(context, width, height)) {
-                ci.cancel();
-                return;
-            }
-            if (NativeMenuBackground.blocksThemeBackground()) {
-                return;
-            }
-
-            if (ThemeManager.INSTANCE.drawBackground(context, width, height, mouseX, mouseY, delta)) {
                 ci.cancel();
             }
         }

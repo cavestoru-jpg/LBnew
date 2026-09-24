@@ -20,18 +20,7 @@ package net.ccbluex.liquidbounce.features.module.modules.render
 
 import net.ccbluex.liquidbounce.LiquidBounce
 import net.ccbluex.liquidbounce.config.ConfigSystem
-import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
 import net.ccbluex.liquidbounce.config.types.list.Tagged
-import net.ccbluex.liquidbounce.event.EventManager
-import net.ccbluex.liquidbounce.event.events.BrowserReadyEvent
-import net.ccbluex.liquidbounce.event.events.ClickGuiScaleChangeEvent
-import net.ccbluex.liquidbounce.event.events.ClickGuiValueChangeEvent
-import net.ccbluex.liquidbounce.event.events.DisconnectEvent
-import net.ccbluex.liquidbounce.event.events.GameTickEvent
-import net.ccbluex.liquidbounce.event.events.WorldChangeEvent
-import net.ccbluex.liquidbounce.event.handler
-import net.ccbluex.liquidbounce.event.sequenceHandler
-import net.ccbluex.liquidbounce.event.waitSeconds
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.ModuleManager
@@ -39,20 +28,18 @@ import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.ClickGui
 import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.HellhitClickGuiScreen
 import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.LeetClickGuiScreen
 import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.MursultanClickGuiScreen
-import net.ccbluex.liquidbounce.integration.interop.protocol.rest.v1.game.isTyping
-import net.ccbluex.liquidbounce.integration.screen.CustomScreenType
-import net.ccbluex.liquidbounce.integration.screen.ScreenManager
-import net.ccbluex.liquidbounce.integration.screen.impl.CustomSharedMinecraftScreen
-import net.ccbluex.liquidbounce.integration.screen.impl.CustomStandaloneMinecraftScreen
+import net.ccbluex.liquidbounce.features.module.modules.render.clickgui.systemdlc.SystemClickGuiScreen
 import net.ccbluex.liquidbounce.utils.client.inGame
-import net.ccbluex.liquidbounce.utils.kotlin.EventPriorityConvention.OBJECTION_AGAINST_EVERYTHING
-import net.ccbluex.liquidbounce.utils.kotlin.EventPriorityConvention.READ_FINAL_STATE
+import net.minecraft.client.gui.screens.Screen
 import org.lwjgl.glfw.GLFW
 
 /**
  * ClickGUI module
  *
  * Shows you an easy-to-use menu to toggle and configure modules.
+ *
+ * Every renderer is native. The browser (JCEF) renderer and the settings only it read - `Scale`,
+ * `Snapping`, `Cache` - were removed on 2026-09-24 with the rest of the browser integration.
  */
 
 object ModuleClickGui :
@@ -63,9 +50,9 @@ object ModuleClickGui :
     /**
      * Which renderer to use for the ClickGUI:
      * [Renderer.NATIVE] — Leet-style single-window screen drawn with the client's own GL stack,
-     * [Renderer.HELLHIT] — Hellhit-style drop-down panels, also native,
-     * [Renderer.MURSULTAN] — Mursultan-style single window (sidebar + card masonry), native,
-     * [Renderer.BROWSER] — the classic JCEF web theme.
+     * [Renderer.HELLHIT] — Hellhit-style drop-down panels,
+     * [Renderer.MURSULTAN] — Mursultan-style single window (sidebar + card masonry),
+     * [Renderer.SYSTEM] — the SystemDLC-style window.
      */
     @Suppress("unused")
     enum class Renderer(override val tag: String) : Tagged {
@@ -73,216 +60,49 @@ object ModuleClickGui :
         HELLHIT("Hellhit"),
         MURSULTAN("Mursultan"),
         SYSTEM("System"),
-        BROWSER("Browser"),
     }
 
-    /**
-     * Declared BEFORE [renderer]: the change hook below touches it, and a hook firing against a
-     * field the constructor has not reached yet reads null.
-     */
-    @Suppress("UnusedPrivateProperty")
-    private val scaleValue = float("Scale", 1f, 0.5f..2f).onChanged {
-        EventManager.callEvent(ClickGuiScaleChangeEvent(it))
-        EventManager.callEvent(ClickGuiValueChangeEvent(this))
-    }
-
-    @Suppress("UnusedPrivateProperty")
-    private val scale by scaleValue
-
+    @Suppress("unused")
     private val renderer by enumChoice("Renderer", Renderer.NATIVE).onChanged {
         // The module config is normally written only by the graceful-shutdown hook;
         // persist this one immediately so a crash or killed process cannot revert it.
         ConfigSystem.store(ModuleManager.modulesConfig)
-        syncScaleVisibility(it)
     }
 
-    /**
-     * The Mursultan renderer scales itself (its own stepped percent chips, stored outside the
-     * module config), so this slider does nothing there — and a setting that does nothing must
-     * not be on screen. Every other renderer listens to [ClickGuiScaleChangeEvent], so it stays.
-     */
-    private fun syncScaleVisibility(current: Renderer) {
-        scaleValue.notAnOption(current == Renderer.MURSULTAN)
-    }
-
-    init {
-        // a change hook cannot cover the INITIAL state, nor a saved value equal to the default
-        syncScaleVisibility(Renderer.NATIVE)
-    }
-
+    /** Read by name from the Leet and Mursultan screens when they open. */
     @Suppress("UnusedPrivateProperty", "unused")
-    private val searchBarAutoFocus by boolean("SearchBarAutoFocus", true).onChanged {
-        EventManager.callEvent(ClickGuiValueChangeEvent(this))
-    }
+    private val searchBarAutoFocus by boolean("SearchBarAutoFocus", true)
 
-    /** Whether [screen] is ANY of the client's ClickGUI screens (browser or native). */
-    fun isClickGuiScreen(screen: net.minecraft.client.gui.screens.Screen?): Boolean =
-        screen is CustomSharedMinecraftScreen && screen.screenType == CustomScreenType.CLICK_GUI ||
-            screen is CustomStandaloneMinecraftScreen && screen.screenType == CustomScreenType.CLICK_GUI ||
-            screen is LeetClickGuiScreen ||
+    /** Whether [screen] is any of the client's ClickGUI screens. */
+    fun isClickGuiScreen(screen: Screen?): Boolean =
+        screen is LeetClickGuiScreen ||
             screen is HellhitClickGuiScreen ||
             screen is MursultanClickGuiScreen ||
-            screen is net.ccbluex.liquidbounce.features.module.modules.render.clickgui.systemdlc.SystemClickGuiScreen
+            screen is SystemClickGuiScreen
 
+    /** Whether a ClickGUI's search field owns the keyboard, so module keybinds must not fire. */
     val isInSearchBar: Boolean
         get() {
             val screen = mc.screen
-            // native GUIs report their search focus directly
-            if (screen is ClickGuiSearchAware && screen.isSearchFocused) {
-                return true
-            }
-            if (!isTyping) {
-                return false
-            }
-            return screen is CustomSharedMinecraftScreen && screen.screenType == CustomScreenType.CLICK_GUI ||
-                screen is CustomStandaloneMinecraftScreen && screen.screenType == CustomScreenType.CLICK_GUI
+            return screen is ClickGuiSearchAware && screen.isSearchFocused
         }
-
-    object Snapping : ToggleableValueGroup(this, "Snapping", true) {
-
-        @Suppress("UnusedPrivateProperty", "unused")
-        private val gridSize by int("GridSize", 10, 1..100, "px").onChanged {
-            EventManager.callEvent(ClickGuiValueChangeEvent(ModuleClickGui))
-        }
-
-        init {
-            inner.find { it.name == "Enabled" }?.onChanged {
-                EventManager.callEvent(ClickGuiValueChangeEvent(ModuleClickGui))
-            }
-        }
-    }
-
-    init {
-        tree(Snapping)
-    }
-
-    @Suppress("UnusedPrivateProperty")
-    private val useStandaloneScreen by boolean("Cache", true).onChanged {
-        mc.execute(::onEnabled)
-    }
-
-    // Standalone screen instance for caching
-    private var standaloneScreen: CustomStandaloneMinecraftScreen? = null
-
-    @Suppress("unused")
-    private val browserReadyHandler = handler<BrowserReadyEvent>(priority = READ_FINAL_STATE) {
-        tree(ScreenManager.browserSettings)
-    }
 
     override fun onEnabled() {
         if (!LiquidBounce.isInitialized || !inGame) {
             return
         }
 
-        when (renderer) {
-            Renderer.NATIVE -> {
-                mc.execute {
-                    mc.setScreen(LeetClickGuiScreen())
-                }
-                super.onEnabled()
-                return
-            }
-            Renderer.HELLHIT -> {
-                mc.execute {
-                    mc.setScreen(HellhitClickGuiScreen())
-                }
-                super.onEnabled()
-                return
-            }
-            Renderer.MURSULTAN -> {
-                mc.execute {
-                    mc.setScreen(MursultanClickGuiScreen())
-                }
-                super.onEnabled()
-                return
-            }
-            Renderer.SYSTEM -> {
-                mc.execute {
-                    mc.setScreen(
-                        net.ccbluex.liquidbounce.features.module.modules.render.clickgui.systemdlc
-                            .SystemClickGuiScreen(),
-                    )
-                }
-                super.onEnabled()
-                return
-            }
-            Renderer.BROWSER -> Unit
-        }
-
-        updateStandaloneScreen()
         mc.execute {
-            mc.setScreen(standaloneScreen ?: CustomSharedMinecraftScreen(CustomScreenType.CLICK_GUI))
+            mc.setScreen(
+                when (renderer) {
+                    Renderer.NATIVE -> LeetClickGuiScreen()
+                    Renderer.HELLHIT -> HellhitClickGuiScreen()
+                    Renderer.MURSULTAN -> MursultanClickGuiScreen()
+                    Renderer.SYSTEM -> SystemClickGuiScreen()
+                }
+            )
         }
         super.onEnabled()
-    }
-
-    @Suppress("unused")
-    private val worldChangeHandler = sequenceHandler<WorldChangeEvent>(
-        priority = OBJECTION_AGAINST_EVERYTHING
-    ) { event ->
-        if (event.world == null || !useStandaloneScreen) {
-            return@sequenceHandler
-        }
-
-        waitSeconds(1)
-        if (updateStandaloneScreen()) {
-            standaloneScreen?.sync()
-        }
-    }
-
-    @Suppress("unused")
-    private val disconnectHandler = handler<DisconnectEvent> {
-        standaloneScreen?.close()
-        standaloneScreen = null
-    }
-
-    @Suppress("unused")
-    private val tickHandler = handler<GameTickEvent> {
-        // For some reason, we actually need this.
-        standaloneScreen?.browser?.visible = mc.screen == standaloneScreen
-    }
-
-    fun updateStandaloneScreen(): Boolean {
-        // Standalone Screen Cache
-        if (useStandaloneScreen) {
-            if (standaloneScreen == null) {
-                standaloneScreen = CustomStandaloneMinecraftScreen(CustomScreenType.CLICK_GUI)
-            } else {
-                // Used in [worldChangeHandler] to determine if we need to sync.
-                return true
-            }
-        } else if (standaloneScreen != null) {
-            standaloneScreen?.close()
-            standaloneScreen = null
-        }
-
-        return false
-    }
-
-    fun sync() {
-        if (!LiquidBounce.isInitialized) {
-            return
-        }
-
-        standaloneScreen?.sync()
-    }
-
-    fun invalidate() {
-        val standaloneScreen = standaloneScreen ?: return
-        val wasOpen = mc.screen == standaloneScreen
-
-        // Close and invalidate old cache
-        if (wasOpen) {
-            mc.setScreen(null)
-        }
-        standaloneScreen.close()
-        this.standaloneScreen = null
-        
-        // Only bother updating now if it was open before.
-        if (wasOpen) {
-            updateStandaloneScreen()
-            mc.setScreen(this.standaloneScreen ?: CustomSharedMinecraftScreen(CustomScreenType.CLICK_GUI))
-        }
     }
 
 }

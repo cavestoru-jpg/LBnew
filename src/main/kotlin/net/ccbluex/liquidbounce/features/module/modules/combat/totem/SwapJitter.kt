@@ -123,8 +123,7 @@ class SwapJitter(owner: EventListener) :
      * `hasVisibleSettings` at `:1369`), so flipping it at runtime IS conditional visibility - this
      * config system has no dedicated mechanism for it. Safe for persistence: the config writer is
      * built with `includeNotAnOption = true` (`ValueGroupSerializer.kt:44-46`), so a hidden value
-     * keeps its saved number and gets it back when the mode returns. Only the interop/web
-     * serializer drops them, which is what "hidden" should mean there.
+     * keeps its saved number and gets it back when the mode returns.
      */
     private fun syncCustomVisibility(current: Mode) {
         customTicksValue.notAnOption(current != Mode.CUSTOM)

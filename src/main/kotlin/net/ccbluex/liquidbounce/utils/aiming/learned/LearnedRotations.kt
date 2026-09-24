@@ -23,7 +23,6 @@ import com.google.gson.GsonBuilder
 import net.ccbluex.fastutil.mapToArray
 import net.ccbluex.liquidbounce.config.types.group.Mode
 import net.ccbluex.liquidbounce.config.types.group.ModeValueGroup
-import net.ccbluex.liquidbounce.features.module.modules.render.ModuleClickGui
 import net.ccbluex.liquidbounce.utils.client.clientLogger
 import java.io.File
 
@@ -137,9 +136,6 @@ object LearnedRotations {
             runCatching { selector.setByString(name) }
                 .onFailure { logger.warn("Selector '${selector.name}' has no rotation '$name'.") }
         }
-        if (selectors.isNotEmpty()) {
-            ModuleClickGui.sync()
-        }
         return true
     }
 
@@ -155,10 +151,6 @@ object LearnedRotations {
 
             runCatching { selector.setByString(previous) }
                 .onFailure { selector.setByString(NONE) }
-        }
-
-        if (selectors.isNotEmpty()) {
-            ModuleClickGui.sync()
         }
     }
 

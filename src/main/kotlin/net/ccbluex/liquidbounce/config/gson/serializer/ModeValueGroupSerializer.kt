@@ -55,9 +55,6 @@ class ModeValueGroupSerializer private constructor(
 
     companion object {
         @JvmField
-        val INTEROP_SERIALIZER = ModeValueGroupSerializer(withValueType = true)
-
-        @JvmField
         val FILE_SERIALIZER = ModeValueGroupSerializer(withValueType = false)
     }
 

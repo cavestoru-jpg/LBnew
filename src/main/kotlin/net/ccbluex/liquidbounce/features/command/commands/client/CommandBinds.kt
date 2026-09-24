@@ -30,7 +30,6 @@ import net.ccbluex.liquidbounce.features.command.builder.modules
 import net.ccbluex.liquidbounce.features.command.preset.pagedQuery
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleManager
-import net.ccbluex.liquidbounce.features.module.modules.render.ModuleClickGui
 import net.ccbluex.liquidbounce.utils.client.MessageMetadata
 import net.ccbluex.liquidbounce.utils.text.asText
 import net.ccbluex.liquidbounce.utils.client.bold
@@ -126,7 +125,6 @@ object CommandBinds : Command.Factory {
             )
         }
 
-        ModuleClickGui.sync()
     }
 
     private val removeSubcommand = CommandBuilder
@@ -178,7 +176,6 @@ object CommandBinds : Command.Factory {
             }
 
             module.bindValue.bind(bindKey, action, modifiers)
-            ModuleClickGui.sync()
             chat(
                 regular(
                     command.result("moduleBound", variable(module.name), module.bind.renderText())

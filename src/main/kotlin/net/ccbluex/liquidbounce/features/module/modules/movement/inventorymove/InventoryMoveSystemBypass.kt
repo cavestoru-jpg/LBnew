@@ -29,7 +29,6 @@ import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.MinecraftShortcuts
 import net.ccbluex.liquidbounce.features.module.modules.movement.inventorymove.ModuleInventoryMove.Behaviour
 import net.ccbluex.liquidbounce.integration.screen.NativeClientScreen
-import net.ccbluex.liquidbounce.integration.screen.impl.CustomSharedMinecraftScreen
 import net.ccbluex.liquidbounce.utils.input.InputTracker
 import net.ccbluex.liquidbounce.utils.kotlin.EventPriorityConvention.FINAL_DECISION
 import net.ccbluex.liquidbounce.utils.kotlin.EventPriorityConvention.FIRST_PRIORITY
@@ -111,7 +110,7 @@ import java.util.EnumSet
  *   guaranteed flag; the original reaches the same end through its syncId guard, but sends the
  *   held close unconditionally).
  * - «Бегать в гуи» maps "the client's ClickGuiScreen" to this client's own screens
- *   ([NativeClientScreen] implementors and the browser [CustomSharedMinecraftScreen]) — this
+ *   ([NativeClientScreen] implementors) — this
  *   client has several first-party GUI screens where SystemDLC has one.
  * - The original stops movement while one of its own GUI widgets is focused
  *   (`WidgetState.isWidgetAsBoolean`, InvMove.java:132); the counterpart here is the existing
@@ -177,7 +176,7 @@ internal object InventoryMoveSystemBypass : ValueGroup("System"), EventListener,
      */
     fun allowsMovementOn(screen: Screen): Boolean = when {
         screen is InventoryScreen -> runInInventory
-        screen is NativeClientScreen || screen is CustomSharedMinecraftScreen -> runInGui
+        screen is NativeClientScreen -> runInGui
         else -> false
     }
 

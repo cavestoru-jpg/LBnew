@@ -54,9 +54,11 @@ object MarketplaceManager : Config("marketplace"), EventListener {
     fun isSubscribed(itemId: Int) = subscribedItems.any { it.id == itemId }
 
     suspend fun updateAll(task: Task? = null, command: Command? = null) {
-         subscribedItems.toList().forEach { item ->
-             update(item, task, command)
-         }
+        // A subscription saved before its type stopped being subscribable (the browser themes,
+        // removed 2026-09-24) would otherwise keep downloading on every start for nothing to load it.
+        subscribedItems.toList().filter { it.type.isSubscribable }.forEach { item ->
+            update(item, task, command)
+        }
     }
 
     suspend fun update(item: SubscribedItem, task: Task? = null, command: Command? = null) = runCatching {

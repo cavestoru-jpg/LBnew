@@ -18,6 +18,7 @@
  */
 package net.ccbluex.liquidbounce.integration.screen.native
 
+import net.ccbluex.liquidbounce.utils.client.openVfpProtocolSelection
 import com.mojang.blaze3d.systems.RenderSystem
 import com.mojang.blaze3d.textures.FilterMode
 import net.ccbluex.liquidbounce.config.types.Value
@@ -29,9 +30,8 @@ import net.ccbluex.liquidbounce.features.account.AccountManager
 import net.ccbluex.liquidbounce.features.module.modules.render.WatermarkFont
 import net.ccbluex.liquidbounce.features.spoofer.SpooferManager
 import net.ccbluex.liquidbounce.integration.screen.native.model.AltManagerStatus
-import net.ccbluex.liquidbounce.integration.interop.protocol.rest.v1.game.ActiveServerList
-import net.ccbluex.liquidbounce.integration.interop.protocol.rest.v1.game.servers
-import net.ccbluex.liquidbounce.integration.screen.CustomScreenType
+import net.ccbluex.liquidbounce.integration.screen.native.model.ActiveServerList
+import net.ccbluex.liquidbounce.integration.screen.native.model.servers
 import net.ccbluex.liquidbounce.integration.screen.native.ui.HellhitPalette
 import net.ccbluex.liquidbounce.integration.screen.native.ui.HellhitPalette.alphaF
 import net.ccbluex.liquidbounce.integration.screen.native.ui.HellhitScreen
@@ -559,7 +559,7 @@ internal class HellhitMultiplayerScreen : HellhitScreen("Multiplayer") {
         if (FabricLoader.getInstance().isModLoaded("viafabricplus")) {
             add(
                 Triple("Protocol", false) {
-                    CustomScreenType.VIAFABRICPLUS_PROTOCOL_SELECTION.open()
+                    mc.execute(::openVfpProtocolSelection)
                 },
             )
         }

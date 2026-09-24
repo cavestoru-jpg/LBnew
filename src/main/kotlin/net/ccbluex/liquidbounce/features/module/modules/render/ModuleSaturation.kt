@@ -144,7 +144,7 @@ object ModuleSaturation : ClientModule("Saturation", ModuleCategories.RENDER) {
 
         // The saturation pass writes alpha 1, so the premultiplied blit is an exact copy back.
         mainView.createRenderPass({ "Saturation blit" }).use { pass ->
-            pass.setPipeline(ClientRenderPipelines.JCEF.Blit)
+            pass.setPipeline(ClientRenderPipelines.Composite.Blit)
             pass.bindTexture("InSampler", scratchView, sampler)
             pass.draw(0, 3)
         }

@@ -27,8 +27,6 @@ import net.ccbluex.liquidbounce.config.types.group.ValueGroup
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.utils.client.logger
-import net.ccbluex.liquidbounce.utils.text.toLowerCamelCase
-import net.ccbluex.liquidbounce.utils.render.Alignment
 import java.lang.reflect.Type
 
 class ValueGroupSerializer(
@@ -46,40 +44,12 @@ class ValueGroupSerializer(
         )
 
         /**
-         * This serializer is used to serialize [ValueGroup]s to JSON for interop communication
-         */
-        @JvmField
-        val INTEROP_SERIALIZER = ValueGroupSerializer(
-            withValueType = true, includePrivate = true, includeNotAnOption = false
-        )
-
-        /**
          * This serializer is used to serialize [ValueGroup]s to JSON for public config
          */
         @JvmField
         val PUBLIC_SERIALIZER = ValueGroupSerializer(
             withValueType = false, includePrivate = false, includeNotAnOption = true
         )
-
-        /**
-         * Serialize a [ValueGroup] to a read-only [JsonObject]
-         *
-         * Used for interop communication by [ReadOnlyComponentSerializer]
-         * and [ReadOnlyThemeSerializer].
-         */
-        @JvmStatic
-        fun serializeReadOnly(
-            valueGroup: ValueGroup,
-            context: JsonSerializationContext
-        ): JsonObject = JsonObject().apply {
-            for (v in valueGroup.inner) {
-                add(v.name.toLowerCamelCase(), when (v) {
-                    is Alignment -> context.serialize(v, Alignment::class.java)
-                    is ValueGroup -> serializeReadOnly(v, context)
-                    else -> context.serialize(v.inner)
-                })
-            }
-        }
 
     }
 

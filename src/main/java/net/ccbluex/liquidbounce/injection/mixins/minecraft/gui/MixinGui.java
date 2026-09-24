@@ -20,9 +20,6 @@ package net.ccbluex.liquidbounce.injection.mixins.minecraft.gui;
 
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.ModifyReceiver;
-import com.llamalad7.mixinextras.injector.ModifyReturnValue;
-import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
-import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import net.ccbluex.liquidbounce.event.EventManager;
 import net.ccbluex.liquidbounce.event.events.OverlayMessageEvent;
 import net.ccbluex.liquidbounce.event.events.OverlayRenderEvent;
@@ -34,14 +31,11 @@ import net.ccbluex.liquidbounce.features.module.modules.render.DoRender;
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleAntiBlind;
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleFreeCam;
 import net.ccbluex.liquidbounce.features.module.modules.render.crosshair.ModuleCrosshair;
-import net.ccbluex.liquidbounce.integration.theme.component.HudComponentManager;
-import net.ccbluex.liquidbounce.integration.theme.component.HudComponentTweak;
 import net.minecraft.client.CameraType;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Gui;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
-import net.minecraft.client.multiplayer.MultiPlayerGameMode;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.entity.LivingEntity;
@@ -166,7 +160,7 @@ public abstract class MixinGui {
     @Inject(method = "extractCrosshair", at = @At("HEAD"), cancellable = true)
     private void hookFreeCamRenderCrosshairInThirdPerson(GuiGraphicsExtractor context, DeltaTracker tickCounter, CallbackInfo ci) {
         if ((ModuleFreeCam.INSTANCE.getRunning() && ModuleFreeCam.INSTANCE.shouldDisableCameraInteract())
-                || HudComponentManager.isTweakEnabled(HudComponentTweak.DISABLE_CROSSHAIR) || ModuleCrosshair.INSTANCE.getEnabled()) {
+                || ModuleCrosshair.INSTANCE.getEnabled()) {
             ci.cancel();
         }
     }
@@ -178,64 +172,9 @@ public abstract class MixinGui {
         }
     }
 
-    @Inject(method = "extractScoreboardSidebar", at = @At("HEAD"), cancellable = true)
-    private void renderScoreboardSidebar(CallbackInfo ci) {
-        if (HudComponentManager.isTweakEnabled(HudComponentTweak.DISABLE_SCOREBOARD)) {
-            ci.cancel();
-        }
-    }
-
-    @Inject(method = "extractItemHotbar", at = @At("HEAD"), cancellable = true)
-    private void hookRenderHotbar(CallbackInfo ci) {
-        if (HudComponentManager.isTweakEnabled(HudComponentTweak.TWEAK_HOTBAR)) {
-            ci.cancel();
-        }
-    }
-
-    @Inject(method = "extractPlayerHealth", at = @At("HEAD"), cancellable = true)
-    private void hookRenderStatusBars(CallbackInfo ci) {
-        if (HudComponentManager.isTweakEnabled(HudComponentTweak.DISABLE_STATUS_BAR)) {
-            ci.cancel();
-        }
-    }
-
-    @ModifyReturnValue(method = "nextContextualInfoState", at = @At("RETURN"))
-    private Gui.ContextualInfo tweakExpBar(Gui.ContextualInfo original) {
-        if (HudComponentManager.isTweakEnabled(HudComponentTweak.DISABLE_EXP_BAR) && original == Gui.ContextualInfo.EXPERIENCE) {
-            return Gui.ContextualInfo.EMPTY;
-        }
-        return original;
-    }
-
-    @WrapOperation(method = "extractHotbarAndDecorations", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/multiplayer/MultiPlayerGameMode;hasExperience()Z"))
-    private boolean tweakExpLevelText(MultiPlayerGameMode instance, Operation<Boolean> original) {
-        if (HudComponentManager.isTweakEnabled(HudComponentTweak.DISABLE_EXP_BAR)) {
-            return false;
-        }
-        return original.call(instance);
-    }
-
-    @Inject(method = "extractSelectedItemName", at = @At("HEAD"), cancellable = true)
-    private void hookRenderHeldItemTooltip(CallbackInfo ci) {
-        if (HudComponentManager.isTweakEnabled(HudComponentTweak.DISABLE_HELD_ITEM_TOOL_TIP)) {
-            ci.cancel();
-        }
-    }
-
-    @Inject(method = "setOverlayMessage", at = @At("HEAD"), cancellable = true)
+    @Inject(method = "setOverlayMessage", at = @At("HEAD"))
     private void hookSetOverlayMessage(Component message, boolean tinted, CallbackInfo ci) {
         EventManager.INSTANCE.callEvent(new OverlayMessageEvent(message, tinted));
-
-        if (HudComponentManager.isTweakEnabled(HudComponentTweak.DISABLE_OVERLAY_MESSAGE)) {
-            ci.cancel();
-        }
-    }
-
-    @Inject(method = "extractEffects", at = @At("HEAD"), cancellable = true)
-    private void hookRenderStatusEffectOverlay(CallbackInfo ci) {
-        if (HudComponentManager.isTweakEnabled(HudComponentTweak.DISABLE_STATUS_EFFECT_OVERLAY)) {
-            ci.cancel();
-        }
     }
 
     @ModifyExpressionValue(method = "extractItemHotbar", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/item/ItemStack;isEmpty()Z"))

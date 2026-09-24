@@ -25,10 +25,8 @@ import net.minecraft.client.gui.screens.Screen
 /**
  * Registry of the native Hellhit menu screens.
  *
- * [replacementFor] is consulted by `ScreenManager.handleCurrentMinecraftScreen` when
- * [InterfaceSettings.effectiveMode] is NATIVE — a non-null result replaces the vanilla
- * screen, null falls through to vanilla. `CustomScreenType` itself stays untouched
- * (browser routes keep working in BROWSER mode; upstream-merge friction stays low).
+ * [replacementFor] is consulted by `ScreenManager` when [InterfaceSettings.mode] is NATIVE —
+ * a non-null result replaces the vanilla screen, null falls through to vanilla.
  *
  * Alt/Proxy managers have no vanilla counterpart and are opened directly via
  * [openAltManager]/[openProxyManager] from the native title screen.

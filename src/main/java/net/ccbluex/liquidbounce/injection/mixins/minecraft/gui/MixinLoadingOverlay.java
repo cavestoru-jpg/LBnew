@@ -93,7 +93,7 @@ public abstract class MixinLoadingOverlay {
 
         // TODO: Draw as SVG instead of PNG
         graphics.blit(
-            ClientRenderPipelines.JCEF.SMOOTH_TEXTURE,
+            ClientRenderPipelines.Composite.SMOOTH_TEXTURE,
                 ClientLogoTexture.CLIENT_LOGO,
                 x,
                 y,

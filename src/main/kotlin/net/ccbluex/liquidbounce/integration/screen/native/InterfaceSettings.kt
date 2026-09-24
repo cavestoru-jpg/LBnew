@@ -31,9 +31,6 @@ enum class InterfaceMode {
     /** The native Hellhit-styled screens. */
     NATIVE,
 
-    /** The classic JCEF browser theme. */
-    BROWSER,
-
     /** No replacement at all — plain vanilla screens. */
     VANILLA,
 }
@@ -41,27 +38,24 @@ enum class InterfaceMode {
 /**
  * Persisted interface configuration, stored in `<gameDir>/LiquidBounce/interface.json`.
  *
- * Deliberately NOT a ConfigSystem value: the browser-boot decision is taken inside
- * `LiquidBounce.prepareGuiStage`, which runs BEFORE `ConfigSystem.loadAll` — a module
- * value would not be loaded yet when it matters. Same standalone-JSON pattern as
+ * Deliberately NOT a ConfigSystem value: the title screen is routed before
+ * `ConfigSystem.loadAll` has run, so a module value would not be loaded yet when it matters.
+ * Same standalone-JSON pattern as
  * [net.ccbluex.liquidbounce.features.module.modules.render.clickgui.HellhitClickGuiSettings].
  */
 object InterfaceSettings {
 
     private const val FILE_NAME = "interface.json"
 
-    /**
-     * Set at runtime when the browser backend failed to start or crashed — [effectiveMode]
-     * then falls back to NATIVE so the menus never go blank. Never persisted.
-     */
-    @Volatile
-    var browserUnavailable = false
-
     private val storageFile: File
         get() = File(ConfigSystem.rootFolder, FILE_NAME)
 
-    // Phase 4 flips this default to NATIVE.
-    private var storedMode = InterfaceMode.BROWSER
+    /**
+     * NATIVE by default. A file saved while the browser integration existed can still say
+     * `BROWSER`; `valueOf` rejects it on load and this default stands, which is the intended
+     * migration.
+     */
+    private var storedMode = InterfaceMode.NATIVE
 
     /** Selected menu background of the native title screen (1..3). */
     private var storedMenuBackground = 1
@@ -81,10 +75,6 @@ object InterfaceSettings {
                 save()
             }
         }
-
-    /** The mode that routing actually uses: BROWSER degrades to NATIVE when broken. */
-    val effectiveMode: InterfaceMode
-        get() = if (mode == InterfaceMode.BROWSER && browserUnavailable) InterfaceMode.NATIVE else mode
 
     var menuBackground: Int
         get() {
@@ -124,7 +114,7 @@ object InterfaceSettings {
     }
 
     private data class StoredData(
-        val mode: String = InterfaceMode.BROWSER.name,
+        val mode: String = InterfaceMode.NATIVE.name,
         val menuBackground: Int = 1,
     )
 }

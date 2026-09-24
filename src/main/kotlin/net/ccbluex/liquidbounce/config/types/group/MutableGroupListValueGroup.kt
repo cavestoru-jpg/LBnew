@@ -21,7 +21,6 @@ package net.ccbluex.liquidbounce.config.types.group
 import com.google.gson.JsonObject
 import net.ccbluex.liquidbounce.config.ConfigSystem
 import net.ccbluex.liquidbounce.config.gson.stategies.Exclude
-import net.ccbluex.liquidbounce.config.gson.stategies.ProtocolExclude
 import net.ccbluex.liquidbounce.config.types.ValueType
 
 /**
@@ -35,7 +34,7 @@ import net.ccbluex.liquidbounce.config.types.ValueType
 class MutableGroupListValueGroup<T : ValueGroup>(
     name: String,
     initialCount: Int = 1,
-    @Exclude @ProtocolExclude private val factory: (index: Int) -> T,
+    @Exclude private val factory: (index: Int) -> T,
 ) : ValueGroup(name, valueType = ValueType.GROUP_LIST) {
 
     private val groups = ArrayList<T>()

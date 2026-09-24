@@ -28,7 +28,6 @@ import net.ccbluex.liquidbounce.features.command.dsl.buildCommand
 import net.ccbluex.liquidbounce.features.command.dsl.cast
 import net.ccbluex.liquidbounce.features.command.dsl.castNotRequired
 import net.ccbluex.liquidbounce.features.command.dsl.castVarargNotRequired
-import net.ccbluex.liquidbounce.features.module.modules.render.ModuleClickGui
 import net.ccbluex.liquidbounce.utils.client.MessageMetadata
 import net.ccbluex.liquidbounce.utils.client.chat
 import net.ccbluex.liquidbounce.utils.client.markAsError
@@ -78,7 +77,6 @@ object CommandBind : Command.Factory {
 
             if (keyName.equals("none", true)) {
                 module.bindValue.unbind()
-                ModuleClickGui.sync()
                 chat(
                     regular(command.result("moduleUnbound", variable(module.name))),
                     metadata = MessageMetadata(id = "Bind#${module.name}")
@@ -88,7 +86,6 @@ object CommandBind : Command.Factory {
 
             runCatching {
                 module.bindValue.bind(inputByName(keyName), action, modifiers)
-                ModuleClickGui.sync()
             }.onSuccess {
                 chat(
                     regular(command.result("moduleBound", variable(module.name), module.bind.renderText())),

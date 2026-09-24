@@ -26,7 +26,6 @@ import it.unimi.dsi.fastutil.objects.ObjectArrayList
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import net.ccbluex.liquidbounce.config.gson.stategies.Exclude
-import net.ccbluex.liquidbounce.config.gson.stategies.ProtocolExclude
 import net.ccbluex.liquidbounce.config.types.group.ModeValueGroup
 import net.ccbluex.liquidbounce.config.types.list.ChoiceListValue
 import net.ccbluex.liquidbounce.config.types.list.MultiChoiceListValue
@@ -62,14 +61,14 @@ val VALUE_NAME_ORDER: Comparator<in Value<*>> = compareBy(String.CASE_INSENSITIV
 @Suppress("TooManyFunctions")
 open class Value<T : Any>(
     @SerializedName("name") val name: String,
-    @Exclude @ProtocolExclude val aliases: List<String> = emptyList(),
-    @Exclude @ProtocolExclude private var defaultValue: T,
+    @Exclude val aliases: List<String> = emptyList(),
+    @Exclude private var defaultValue: T,
     @Exclude val valueType: ValueType,
 
     /**
      * If true, the description won't be bound to any [net.ccbluex.liquidbounce.config.types.group.ValueGroup].
      */
-    @Exclude @ProtocolExclude var independentDescription: Boolean = false
+    @Exclude var independentDescription: Boolean = false
 ) {
 
     @SerializedName("value")
@@ -79,15 +78,12 @@ open class Value<T : Any>(
         get() = name.lowercase()
 
     @Exclude
-    @ProtocolExclude
     private val listeners: MutableList<ValueListener<T>> = ObjectArrayList()
 
     @Exclude
-    @ProtocolExclude
     private val changedListeners: MutableList<ValueChangedListener<T>> = ObjectArrayList()
 
     @Exclude
-    @ProtocolExclude
     private val stateFlow = MutableStateFlow(inner)
 
     fun asStateFlow(): StateFlow<T> = stateFlow
@@ -98,7 +94,6 @@ open class Value<T : Any>(
      * @see
      */
     @Exclude
-    @ProtocolExclude
     var doNotInclude = { false }
         private set
 
@@ -106,7 +101,6 @@ open class Value<T : Any>(
      * If true, value will not be included in generated RestAPI config
      */
     @Exclude
-    @ProtocolExclude
     var notAnOption = false
         private set
 
@@ -114,7 +108,6 @@ open class Value<T : Any>(
      * If true, value will always keep [inner] equals [defaultValue]
      */
     @Exclude
-    @ProtocolExclude
     var isImmutable = false
         private set
 
@@ -133,7 +126,6 @@ open class Value<T : Any>(
         }
 
     @Exclude
-    @ProtocolExclude
     var descriptionKey: String? = null
 
     @Exclude
@@ -292,8 +284,7 @@ open class Value<T : Any>(
      *
      * Safe for persistence: the file writer is built with `includeNotAnOption = true`
      * (`gson/serializer/ValueGroupSerializer.kt:44-46`), so a hidden value keeps its saved number
-     * and gets it back when it becomes relevant again. Only the interop/web serializer drops them,
-     * which is what hidden should mean there.
+     * and gets it back when it becomes relevant again.
      */
     fun notAnOption(state: Boolean) = apply {
         notAnOption = state

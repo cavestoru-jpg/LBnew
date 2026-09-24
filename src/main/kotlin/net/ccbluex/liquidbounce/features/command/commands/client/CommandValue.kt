@@ -26,7 +26,6 @@ import net.ccbluex.liquidbounce.features.command.builder.ParameterBuilder
 import net.ccbluex.liquidbounce.features.command.builder.valueGroupKeyPath
 import net.ccbluex.liquidbounce.features.command.builder.valueKeyPath
 import net.ccbluex.liquidbounce.features.command.builder.valueType
-import net.ccbluex.liquidbounce.features.module.modules.render.ModuleClickGui
 import net.ccbluex.liquidbounce.utils.client.MessageMetadata
 import net.ccbluex.liquidbounce.utils.client.chat
 import net.ccbluex.liquidbounce.utils.client.regular
@@ -69,7 +68,6 @@ object CommandValue : Command.Factory {
 
             try {
                 value.setByString(valueString)
-                ModuleClickGui.sync()
             } catch (e: Exception) {
                 throw CommandException(command.result("valueError", valueKey, e.message ?: ""))
             }
@@ -95,7 +93,6 @@ object CommandValue : Command.Factory {
                 ?: throw CommandException(command.result("valueNotFound", valueKey))
 
             value.restore()
-            ModuleClickGui.sync()
             chat(
                 regular(command.result("resetSuccess", variable(valueKey))),
                 metadata = MessageMetadata(id = "CValue#reset${valueKey}")
@@ -118,7 +115,6 @@ object CommandValue : Command.Factory {
             valueGroup.collectValuesRecursively()
                 .filter { !it.name.equals("Bind", true) }
                 .forEach { it.restore() }
-            ModuleClickGui.sync()
             chat(
                 regular(command.result("resetAllSuccess", variable(valueGroupKey))),
                 metadata = MessageMetadata(id = "CValue#resetAll${valueGroupKey}")

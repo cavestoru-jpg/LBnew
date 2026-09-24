@@ -21,7 +21,6 @@ package net.ccbluex.liquidbounce.event.events
 
 import com.google.gson.annotations.SerializedName
 import net.ccbluex.liquidbounce.annotations.Tag
-import net.ccbluex.liquidbounce.config.gson.accessibleInteropGson
 import net.ccbluex.liquidbounce.config.types.Value
 import net.ccbluex.liquidbounce.config.types.group.ValueGroup
 import net.ccbluex.liquidbounce.config.types.list.Tagged
@@ -29,10 +28,6 @@ import net.ccbluex.liquidbounce.event.CancellableEvent
 import net.ccbluex.liquidbounce.event.Event
 import net.ccbluex.liquidbounce.features.chat.packet.AxoUser
 import net.ccbluex.liquidbounce.features.misc.proxy.Proxy
-import net.ccbluex.liquidbounce.integration.interop.protocol.event.WebSocketEvent
-import net.ccbluex.liquidbounce.integration.interop.protocol.rest.v1.game.PlayerData
-import net.ccbluex.liquidbounce.integration.screen.CustomScreenType
-import net.ccbluex.liquidbounce.integration.theme.component.HudComponent
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.utils.block.bed.BedState
 import net.ccbluex.liquidbounce.utils.inventory.InventoryAction
@@ -43,23 +38,6 @@ import net.minecraft.client.multiplayer.ServerData
 import net.minecraft.world.level.GameType
 import net.minecraft.world.level.block.Block
 
-@Tag("themeColorChange")
-class ThemeColorChangeEvent(val themeId: String, val name: String, val value: Color4b) : Event(), WebSocketEvent
-
-@Deprecated(
-    "The `clickGuiScaleChange` event has been deprecated.",
-    ReplaceWith("ClickGuiScaleChangeEvent"),
-    DeprecationLevel.WARNING
-)
-@Tag("clickGuiScaleChange")
-class ClickGuiScaleChangeEvent(val value: Float) : Event(), WebSocketEvent
-
-@Tag("clickGuiValueChange")
-class ClickGuiValueChangeEvent(val configurable: ValueGroup) : Event(), WebSocketEvent
-
-@Tag("spaceSeperatedNamesChange")
-class SpaceSeperatedNamesChangeEvent(val value: Boolean) : Event(), WebSocketEvent
-
 @Tag("clientStart")
 object ClientStartEvent : Event()
 
@@ -67,41 +45,38 @@ object ClientStartEvent : Event()
 object ClientShutdownEvent : Event()
 
 @Tag("clientLanguageChanged")
-class ClientLanguageChangedEvent : Event(), WebSocketEvent
+class ClientLanguageChangedEvent : Event()
 
 @Tag("valueChanged")
-class ValueChangedEvent(val value: Value<*>) : Event(), WebSocketEvent
+class ValueChangedEvent(val value: Value<*>) : Event()
 
 @Tag("moduleActivation")
-class ModuleActivationEvent(val moduleName: String) : Event(), WebSocketEvent
+class ModuleActivationEvent(val moduleName: String) : Event()
 
 @Tag("moduleToggle")
-class ModuleToggleEvent(val moduleName: String, val hidden: Boolean, val enabled: Boolean) : Event(), WebSocketEvent
+class ModuleToggleEvent(val moduleName: String, val hidden: Boolean, val enabled: Boolean) : Event()
 
 @Tag("refreshArrayList")
-object RefreshArrayListEvent : Event(), WebSocketEvent
+object RefreshArrayListEvent : Event()
 
 @Tag("notification")
-class NotificationEvent(val title: String, val message: String, val severity: Severity) : Event(), WebSocketEvent {
+class NotificationEvent(val title: String, val message: String, val severity: Severity) : Event() {
     enum class Severity {
         INFO, SUCCESS, ERROR, ENABLED, DISABLED
     }
 }
 
 @Tag("gameModeChange")
-class GameModeChangeEvent(val gameMode: GameType) : Event(), WebSocketEvent
-
-@Tag("targetChange")
-class TargetChangeEvent(val target: PlayerData?) : Event(), WebSocketEvent
+class GameModeChangeEvent(val gameMode: GameType) : Event()
 
 @Tag("blockCountChange")
-class BlockCountChangeEvent(val nextBlock: Block?, val count: Int?) : Event(), WebSocketEvent
+class BlockCountChangeEvent(val nextBlock: Block?, val count: Int?) : Event()
 
 @Tag("bedStateChange")
-class BedStateChangeEvent(val bedStates: Collection<BedState>) : Event(), WebSocketEvent
+class BedStateChangeEvent(val bedStates: Collection<BedState>) : Event()
 
 @Tag("clientChatStateChange")
-class ClientChatStateChange(val state: State) : Event(), WebSocketEvent {
+class ClientChatStateChange(val state: State) : Event() {
     enum class State {
         @SerializedName("connecting")
         CONNECTING,
@@ -128,7 +103,7 @@ class ClientChatMessageEvent(
     val user: AxoUser,
     val message: String,
     val chatGroup: ChatGroup,
-) : Event(), WebSocketEvent {
+) : Event() {
     enum class ChatGroup(override val tag: String) : Tagged {
         @SerializedName("public")
         PUBLIC_CHAT("PublicChat"),
@@ -139,56 +114,27 @@ class ClientChatMessageEvent(
 }
 
 @Tag("clientChatError")
-class ClientChatErrorEvent(val error: String) : Event(), WebSocketEvent
+class ClientChatErrorEvent(val error: String) : Event()
 
 @Tag("clientChatJwtToken")
-// Do not define as WebSocket event, because it contains sensitive data
 class ClientChatJwtTokenEvent(val jwt: String) : Event()
 
-@Tag("accountManagerMessage")
-class AccountManagerMessageEvent(val message: String) : Event(), WebSocketEvent
-
 @Tag("accountManagerLogin")
-class AccountManagerLoginResultEvent(val username: String? = null, val error: String? = null) : Event(), WebSocketEvent
+class AccountManagerLoginResultEvent(val username: String? = null, val error: String? = null) : Event()
 
 @Tag("accountManagerAddition")
 class AccountManagerAdditionResultEvent(
     val username: String? = null, val error: String? = null
-) : Event(), WebSocketEvent
+) : Event()
 
 @Tag("accountManagerRemoval")
-class AccountManagerRemovalResultEvent(val username: String?) : Event(), WebSocketEvent
+class AccountManagerRemovalResultEvent(val username: String?) : Event()
 
 @Tag("proxyCheckResult")
-class ProxyCheckResultEvent(val proxy: Proxy? = null, val error: String? = null) : Event(), WebSocketEvent
-
-@Tag("browserReady")
-object BrowserReadyEvent : Event()
-
-@Tag("virtualScreen")
-class VirtualScreenEvent(
-    val type: CustomScreenType,
-    @Deprecated("Use `type` instead") val screenName: String = type.routeName,
-    val action: Action
-) : Event(), WebSocketEvent {
-
-    enum class Action {
-        @SerializedName("open")
-        OPEN,
-
-        @SerializedName("close")
-        CLOSE
-    }
-
-}
+class ProxyCheckResultEvent(val proxy: Proxy? = null, val error: String? = null) : Event()
 
 @Tag("serverPinged")
-class ServerPingedEvent(val server: ServerData) : Event(), WebSocketEvent
-
-@Tag("componentsUpdate")
-class ComponentsUpdateEvent(val id: String? = null, val components: List<HudComponent>) : Event(), WebSocketEvent {
-    override val serializer get() = accessibleInteropGson
-}
+class ServerPingedEvent(val server: ServerData) : Event()
 
 @Tag("rotationUpdate")
 object RotationUpdateEvent : Event()
@@ -197,7 +143,7 @@ object RotationUpdateEvent : Event()
 object ResourceReloadEvent : Event()
 
 @Tag("scaleFactorChange")
-class ScaleFactorChangeEvent(val scaleFactor: Int) : Event(), WebSocketEvent
+class ScaleFactorChangeEvent(val scaleFactor: Int) : Event()
 
 @Tag("scheduleInventoryAction")
 class ScheduleInventoryActionEvent(val schedule: MutableList<InventoryAction.Chain> = mutableListOf()) : Event() {
@@ -230,12 +176,9 @@ class ScheduleInventoryActionEvent(val schedule: MutableList<InventoryAction.Cha
 @Tag("selectHotbarSlotSilently")
 class SelectHotbarSlotSilentlyEvent(val requester: Any?, val slot: Int): CancellableEvent()
 
-@Tag("browserUrlChange")
-class BrowserUrlChangeEvent(val index: Int, val url: String) : Event(), WebSocketEvent
-
 @Tag("userLoggedIn")
-object UserLoggedInEvent : Event(), WebSocketEvent
+object UserLoggedInEvent : Event()
 
 @Tag("userLoggedOut")
-object UserLoggedOutEvent : Event(), WebSocketEvent
+object UserLoggedOutEvent : Event()
 

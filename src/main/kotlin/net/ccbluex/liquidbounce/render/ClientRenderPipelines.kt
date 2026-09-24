@@ -44,9 +44,10 @@ object ClientRenderPipelines {
     private val renderPipelines = Object2ObjectOpenHashMap<Identifier, RenderPipeline>()
 
     /**
-     * Blend mode for JCEF compatible blending.
+     * Premultiplied-alpha blending, for compositing a render target that was drawn with
+     * premultiplied colour (the HUD blur overlay, the post effects).
      */
-    private val JCEF_COMPATIBLE_BLEND = BlendFunction.TRANSLUCENT_PREMULTIPLIED_ALPHA
+    private val PREMULTIPLIED_BLEND = BlendFunction.TRANSLUCENT_PREMULTIPLIED_ALPHA
 
     internal inline fun newPipeline(
         name: String,
@@ -59,14 +60,6 @@ object ClientRenderPipelines {
             .build().also { r ->
                 renderPipelines.put(id, r)?.let { error("Duplicated render pipeline: $id") }
             }
-    }
-
-    private inline fun RenderPipeline.Builder.bgraPosTexColorQuads() {
-        withSnippet(RenderPipelines.MATRICES_PROJECTION_SNIPPET)
-        withVertexShader("core/position_tex_color")
-        withFragmentShader(ClientShaders.Fragment.BgraPosTex)
-        withSampler("Sampler0")
-        withVertexFormat(DefaultVertexFormat.POSITION_TEX_COLOR, VertexFormat.Mode.QUADS)
     }
 
     inline fun RenderPipeline.Builder.withUniformBuffer(define: ClientUniformDefine) =
@@ -100,41 +93,27 @@ object ClientRenderPipelines {
         withVertexFormat(DefaultVertexFormat.POSITION_COLOR, mode)
     }
 
-    object JCEF {
+    /**
+     * Texture compositing. These were the browser (JCEF) pipelines; the browser went on 2026-09-24
+     * and these two stayed because the HUD blur, the post effects and the loading overlay use them.
+     */
+    object Composite {
         @JvmField
-        val SMOOTH_TEXTURE = newPipeline("jcef/smooth_texture") {
+        val SMOOTH_TEXTURE = newPipeline("composite/smooth_texture") {
             withSnippet(RenderPipelines.GUI_TEXTURED_SNIPPET)
             withColorTargetState(ColorTargetState(BlendFunction.TRANSLUCENT))
             withDepthStencilState(optional())
-        }
-
-        @JvmField
-        val BLURRED_TEXTURE = newPipeline("jcef/blurred_texture") {
-            withSnippet(RenderPipelines.GUI_TEXTURED_SNIPPET)
-            withColorTargetState(ColorTargetState(JCEF_COMPATIBLE_BLEND))
-        }
-
-        @JvmField
-        val BGRA_TEXTURE = newPipeline("jcef/bgra_texture") {
-            bgraPosTexColorQuads()
-            withColorTargetState(ColorTargetState(JCEF_COMPATIBLE_BLEND))
-        }
-
-        @JvmField
-        val BGRA_BLURRED_TEXTURE = newPipeline("jcef/bgra_blurred_texture") {
-            bgraPosTexColorQuads()
-            withColorTargetState(ColorTargetState(JCEF_COMPATIBLE_BLEND))
         }
 
         /**
          * @see RenderPipelines.ENTITY_OUTLINE_BLIT
          */
         @JvmField
-        val Blit = newPipeline("jcef_blit") {
+        val Blit = newPipeline("composite/blit") {
             screenQuadSnippet()
             withFragmentShader("core/blit_screen")
             withSampler("InSampler")
-            withColorTargetState(ColorTargetState(optional(JCEF_COMPATIBLE_BLEND), ColorTargetState.WRITE_COLOR))
+            withColorTargetState(ColorTargetState(optional(PREMULTIPLIED_BLEND), ColorTargetState.WRITE_COLOR))
             withDepthStencilState(optional())
         }
     }
@@ -850,7 +829,7 @@ object ClientRenderPipelines {
      * it would on any other GPU-side failure.
      */
     fun precompile() {
-        JCEF
+        Composite
         GUI
 
         var failed = 0

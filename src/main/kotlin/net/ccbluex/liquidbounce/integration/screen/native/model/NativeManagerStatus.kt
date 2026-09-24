@@ -21,7 +21,6 @@ package net.ccbluex.liquidbounce.integration.screen.native.model
 import net.ccbluex.liquidbounce.event.EventListener
 import net.ccbluex.liquidbounce.event.events.AccountManagerAdditionResultEvent
 import net.ccbluex.liquidbounce.event.events.AccountManagerLoginResultEvent
-import net.ccbluex.liquidbounce.event.events.AccountManagerMessageEvent
 import net.ccbluex.liquidbounce.event.events.AccountManagerRemovalResultEvent
 import net.ccbluex.liquidbounce.event.events.ProxyCheckResultEvent
 import net.ccbluex.liquidbounce.event.handler
@@ -75,11 +74,6 @@ internal object AltManagerStatus : EventListener {
     @Suppress("unused")
     private val onRemoval = handler<AccountManagerRemovalResultEvent> { event ->
         push(event.username, null, "Removed")
-    }
-
-    @Suppress("unused")
-    private val onMessage = handler<AccountManagerMessageEvent> { event ->
-        note(event.message)
     }
 }
 

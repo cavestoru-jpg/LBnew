@@ -83,7 +83,7 @@ object FragEffectsShader : MinecraftShortcuts {
 
         // The desaturate pass writes alpha 1, so the premultiplied blit is an exact copy back.
         mainView.createRenderPass({ "FragEffects desaturate blit" }).use { pass ->
-            pass.setPipeline(ClientRenderPipelines.JCEF.Blit)
+            pass.setPipeline(ClientRenderPipelines.Composite.Blit)
             pass.bindTexture("InSampler", scratchView, sampler)
             pass.draw(0, 3)
         }

@@ -37,14 +37,10 @@ object NativeMenuBackground {
      */
     @JvmStatic
     fun draw(ctx: GuiGraphicsExtractor, width: Int, height: Int): Boolean {
-        if (InterfaceSettings.effectiveMode != InterfaceMode.NATIVE) {
+        if (InterfaceSettings.mode != InterfaceMode.NATIVE) {
             return false
         }
         MenuBackgrounds.drawLive(ctx, "bg_worlds", width, height)
         return true
     }
-
-    /** In VANILLA mode the browser theme's background must not draw either. */
-    @JvmStatic
-    fun blocksThemeBackground(): Boolean = InterfaceSettings.effectiveMode == InterfaceMode.VANILLA
 }

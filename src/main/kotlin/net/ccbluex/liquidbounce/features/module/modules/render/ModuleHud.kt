@@ -22,25 +22,13 @@ import net.ccbluex.liquidbounce.config.ConfigSystem
 import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
 import net.ccbluex.liquidbounce.config.types.group.Mode
 import net.ccbluex.liquidbounce.config.types.group.NoneMode
-import net.ccbluex.liquidbounce.config.types.group.ValueGroup
-import net.ccbluex.liquidbounce.event.EventManager
-import net.ccbluex.liquidbounce.event.events.BrowserReadyEvent
-import net.ccbluex.liquidbounce.event.events.DisconnectEvent
-import net.ccbluex.liquidbounce.event.events.ScreenEvent
-import net.ccbluex.liquidbounce.event.events.SpaceSeperatedNamesChangeEvent
-import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.misc.HideAppearance.isDestructed
 import net.ccbluex.liquidbounce.features.misc.HideAppearance.isHidingNow
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.render.hud3.ModuleHud3
 import net.ccbluex.liquidbounce.features.module.modules.render.hudtest.ModuleHudTest
-import net.ccbluex.liquidbounce.integration.backend.browser.BrowserSettings
-import net.ccbluex.liquidbounce.integration.screen.CustomScreenType
-import net.ccbluex.liquidbounce.integration.screen.impl.CustomOverlay
-import net.ccbluex.liquidbounce.integration.theme.ThemeManager
 import net.ccbluex.liquidbounce.utils.client.chat
-import net.ccbluex.liquidbounce.utils.client.inGame
 import net.ccbluex.liquidbounce.utils.client.markAsError
 
 /**
@@ -65,7 +53,8 @@ import net.ccbluex.liquidbounce.utils.client.markAsError
  * - [NoneMode] — nothing
  *
  * The stock LiquidBounce look (native Watermark / ArrayList / TargetHUD / Minimap components) was
- * removed on 2026-09-24 at the user's request; it was the first native HUD of this fork.
+ * removed on 2026-09-24 at the user's request; it was the first native HUD of this fork. The
+ * browser (JCEF) HUD went the same day, with the rest of the browser integration.
  *
  * Settings of the looks that used to be modules do NOT carry over from an older config: they were
  * saved under the old module names, and now live under `HUD -> Theme -> <mode>`.
@@ -90,18 +79,14 @@ object ModuleHud : ClientModule("HUD", ModuleCategories.RENDER, state = true, hi
     override val baseKey: String
         get() = "${ConfigSystem.KEY_PREFIX}.module.hud"
 
-    private val isVisible: Boolean
-        get() = !isHidingNow && inGame
-
-    private var overlay = CustomOverlay(
-        screenType = CustomScreenType.HUD,
-        browserSettings = BrowserSettings(60, ::reopen)
-    )
-
     init {
         tree(Blur)
     }
 
+    /**
+     * The background blur under translucent HUD pixels ([net.ccbluex.liquidbounce.render.engine.BlurEffectRenderer]).
+     * It works on whatever the GUI draws, so it is not tied to any one look.
+     */
     object Blur : ToggleableValueGroup(ModuleHud, "Blur", enabled = true) {
         /**
          * The range in which the blending from not-blurred to blurred occurs.
@@ -109,69 +94,13 @@ object ModuleHud : ClientModule("HUD", ModuleCategories.RENDER, state = true, hi
         val alphaBlendRange by floatRange("AlphaBlendRange", 0.0F..0.75F, 0.0F..1.0F)
     }
 
-    @Suppress("unused")
-    private val spaceSeperatedNames by boolean("SpaceSeperatedNames", true).onChange { state ->
-        EventManager.callEvent(SpaceSeperatedNamesChangeEvent(state))
-        state
-    }
-
     val isBlurEffectActive
         get() = Blur.enabled && !(mc.options.hideGui && mc.screen == null)
-
-    val themes = tree(ValueGroup("Themes"))
-
-    /**
-     * Updates [themes] content
-     */
-    fun updateThemes() {
-        // filterIsInstance then forEach to prevent ConcurrentModificationException
-        themes.inner.filterIsInstance<ValueGroup>().forEach {
-            themes.drop(it)
-        }
-        for (theme in ThemeManager.themes) {
-            themes.tree(theme.settings)
-        }
-        themes.walkInit()
-        themes.walkKeyPath()
-    }
 
     override fun onEnabled() {
         if (isHidingNow) {
             chat(markAsError(message("hidingAppearance")))
         }
-        // No overlay.open(): the browser HUD is not a theme any more.
-        overlay.close()
-    }
-
-    override fun onDisabled() {
-        overlay.close()
-    }
-
-    @Suppress("unused")
-    private val browserReadyHandler = handler<BrowserReadyEvent> { event ->
-        tree(overlay.browserSettings)
-    }
-
-    @Suppress("unused")
-    private val screenHandler = handler<ScreenEvent> { event ->
-        // Close the tab when the HUD is not running, is hiding now, or the player is not in-game
-        if (!enabled || !isVisible) {
-            overlay.close()
-            return@handler
-        }
-
-        // The browser HUD is disabled outright - keep its overlay down whatever the screen is.
-        overlay.close()
-    }
-
-    @Suppress("unused")
-    private val disconnectHandler = handler<DisconnectEvent> {
-        overlay.close()
-    }
-
-    /** Kept for the browser-settings callback; the overlay is never reopened. */
-    fun reopen() {
-        overlay.close()
     }
 
 }

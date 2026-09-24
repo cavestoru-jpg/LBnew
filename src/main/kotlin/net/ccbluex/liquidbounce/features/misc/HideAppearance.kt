@@ -31,8 +31,6 @@ import net.ccbluex.liquidbounce.features.command.CommandManager
 import net.ccbluex.liquidbounce.features.global.GlobalSettingsRichPresence
 import net.ccbluex.liquidbounce.features.misc.HideAppearance.isHidingNow
 import net.ccbluex.liquidbounce.features.module.ModuleManager
-import net.ccbluex.liquidbounce.integration.backend.BrowserBackendManager
-import net.ccbluex.liquidbounce.integration.screen.ScreenManager
 import net.ccbluex.liquidbounce.utils.block.ChunkScanner
 import net.ccbluex.liquidbounce.utils.client.Chronometer
 import net.ccbluex.liquidbounce.utils.client.env
@@ -98,12 +96,8 @@ object HideAppearance : EventListener {
     var isDestructed = false
 
     private fun updateClient() {
-        if (isHidingNow) {
-            ScreenManager.restoreOriginalScreen()
-        } else {
-            ScreenManager.update()
-        }
-
+        // The screen manager re-evaluates the open screen every tick, and leaves vanilla alone
+        // while hiding, so there is nothing to re-route here.
         mc.updateTitle()
         mc.window.setIcon(
             mc.vanillaPackResources,
@@ -146,7 +140,6 @@ object HideAppearance : EventListener {
         // the destruct command runs inside the very coroutine [CommandExecutor] cancels on that
         // event — which would abort us mid-teardown before the wipe is scheduled. Each stop is
         // individually failure-safe so one throwing never strands the rest.
-        runCatching { BrowserBackendManager.stop() }
         runCatching { ChunkScanner.stopThread() }
         runCatching { GlobalSettingsRichPresence.shutdownIpc() }
 
