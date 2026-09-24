@@ -21,6 +21,8 @@ package net.ccbluex.liquidbounce.features.module.modules.render.hud3
 import net.ccbluex.liquidbounce.event.EventListener
 import net.ccbluex.liquidbounce.event.events.NotificationEvent
 import net.ccbluex.liquidbounce.event.events.OverlayRenderEvent
+import net.minecraft.client.gui.GuiGraphicsExtractor
+import net.minecraft.client.gui.render.TextureSetup
 import java.util.ArrayDeque
 
 /**
@@ -78,8 +80,16 @@ internal class Hud3Notifications(parent: EventListener) :
         }
     }
 
+    /**
+     * The toasts on screen, keyed by identity. A new one slides in at the top and pushes the rest
+     * down; an expired one slides back out where it was and the stack closes over it; one that was
+     * waiting past [maxVisible] slides in as soon as there is room.
+     */
+    private val shown = Hud3Presence<Toast, Toast>({ it })
+
     fun clear() {
         toasts.clear()
+        shown.clear()
     }
 
     override fun render(event: OverlayRenderEvent, dt: Float) {
@@ -88,54 +98,75 @@ internal class Hud3Notifications(parent: EventListener) :
         val now = System.currentTimeMillis()
 
         toasts.removeIf { now >= it.diesAt }
-        val visible = toasts.take(maxVisible)
-        if (visible.isEmpty()) {
-            fade(false, dt)
-            return
-        }
-        val alpha = fade(true, dt)
+        shown.sync(if (enabled) toasts.take(maxVisible) else emptyList(), dt)
+        val alpha = fade(shown.hasPresent, dt)
         if (alpha <= 0.004f) {
             return
         }
 
-        val widths = FloatArray(visible.size) { index ->
-            Hud3Theme.PAD * 2f + Hud3Theme.ICON_12 + Hud3Theme.GAP +
-                textWidth(visible[index].text, Hud3Theme.PX_10, density)
-        }
-        val width = widths.max()
-        val height = visible.size * Hud3Theme.ROW_26 + (visible.size - 1) * Hud3Theme.STACK_GAP
-        val frame = frame(width, height, alpha)
-
-        val glass = ModuleHud3.glass(ctx)
-        val text = scaled(Hud3Theme.TEXT_NOTIFICATION, alpha)
-
-        ctx.pushFrame(frame)
-        for ((index, toast) in visible.withIndex()) {
-            val y = index * (Hud3Theme.ROW_26 + Hud3Theme.STACK_GAP)
-            val cardWidth = widths[index]
-            val hue = scaled(colorOf(toast.severity), alpha)
-
-            ctx.hud3Pill(0f, y, cardWidth, Hud3Theme.ROW_26, alpha, density, glass)
-            Hud3Icons.draw(
-                ctx, iconOf(toast.severity), Hud3Theme.PAD,
-                y + (Hud3Theme.ROW_26 - Hud3Theme.ICON_12) * 0.5f, Hud3Theme.ICON_12, hue,
-            )
-            ctx.hud3Text(
-                toast.text, Hud3Theme.PAD + Hud3Theme.ICON_12 + Hud3Theme.GAP,
-                textTopCentered(Hud3Theme.PX_10, density, y, Hud3Theme.ROW_26),
-                Hud3Theme.PX_10, density, text,
-            )
-
-            val barY = y + Hud3Theme.ROW_26 - Hud3Theme.BAR_HEIGHT
-            val inset = bottomEdgeInset(Hud3Theme.RADIUS, Hud3Theme.BAR_HEIGHT)
-            ctx.hud3Shapes(0f, barY, cardWidth, barY + Hud3Theme.BAR_HEIGHT, density) {
-                progressBar(
-                    inset, barY, cardWidth - inset * 2f, Hud3Theme.BAR_HEIGHT,
-                    Hud3Theme.BAR_HEIGHT * 0.5f, toast.remaining(now), hue,
-                )
+        val extent = shown.layout(Hud3Theme.ROW_26 + Hud3Theme.STACK_GAP, dt)
+        var width = 0f
+        for (entry in shown.all) {
+            val cardWidth = entry.size.update(widthOf(entry.value, density), dt)
+            if (!entry.leaving) {
+                width = maxOf(width, cardWidth)
             }
         }
+        val height = (extent - Hud3Theme.STACK_GAP).coerceAtLeast(Hud3Theme.ROW_26)
+        val frame = frame(width.coerceAtLeast(Hud3Theme.ROW_26), height, alpha)
+        val glass = ModuleHud3.glass(ctx)
+
+        ctx.pushFrame(frame)
+        for (entry in shown.all) {
+            val presence = entry.eased
+            drawToast(
+                ctx, entry.value, entry.size.value,
+                slideDirection * Hud3Theme.SLIDE * 2f * (1f - presence), entry.offset.value,
+                now, density, alpha * presence, glass,
+            )
+        }
         ctx.popFrame()
+    }
+
+    private fun widthOf(toast: Toast, density: Float): Float =
+        Hud3Theme.PAD * 2f + Hud3Theme.ICON_12 + Hud3Theme.GAP +
+            textWidth(toast.text, Hud3Theme.PX_10, density)
+
+    @Suppress("LongParameterList")
+    private fun drawToast(
+        ctx: GuiGraphicsExtractor,
+        toast: Toast,
+        cardWidth: Float,
+        x: Float,
+        y: Float,
+        now: Long,
+        density: Float,
+        alpha: Float,
+        glass: TextureSetup?,
+    ) {
+        if (alpha <= 0.004f) {
+            return
+        }
+        val hue = scaled(colorOf(toast.severity), alpha)
+        ctx.hud3Pill(x, y, cardWidth, Hud3Theme.ROW_26, alpha, density, glass)
+        Hud3Icons.draw(
+            ctx, iconOf(toast.severity), x + Hud3Theme.PAD,
+            y + (Hud3Theme.ROW_26 - Hud3Theme.ICON_12) * 0.5f, Hud3Theme.ICON_12, hue,
+        )
+        ctx.hud3Text(
+            toast.text, x + Hud3Theme.PAD + Hud3Theme.ICON_12 + Hud3Theme.GAP,
+            textTopCentered(Hud3Theme.PX_10, density, y, Hud3Theme.ROW_26),
+            Hud3Theme.PX_10, density, scaled(Hud3Theme.TEXT_NOTIFICATION, alpha),
+        )
+
+        val barY = y + Hud3Theme.ROW_26 - Hud3Theme.BAR_HEIGHT
+        val inset = bottomEdgeInset(Hud3Theme.RADIUS, Hud3Theme.BAR_HEIGHT)
+        ctx.hud3Shapes(x, barY, x + cardWidth, barY + Hud3Theme.BAR_HEIGHT, density) {
+            progressBar(
+                x + inset, barY, cardWidth - inset * 2f, Hud3Theme.BAR_HEIGHT,
+                Hud3Theme.BAR_HEIGHT * 0.5f, toast.remaining(now), hue,
+            )
+        }
     }
 
     /**

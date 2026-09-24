@@ -23,6 +23,7 @@ import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.EventListener
 import net.ccbluex.liquidbounce.event.events.OverlayRenderEvent
 import net.ccbluex.liquidbounce.utils.client.mc
+import net.minecraft.client.gui.GuiGraphicsExtractor
 
 /**
  * Where a panel sticks when the window is resized. The design's positions were authored on a
@@ -169,28 +170,82 @@ internal abstract class Hud3Panel(
     private var boundsY = 0f
     private var boundsWidth = 0f
     private var boundsHeight = 0f
+    private var boundsUnit = 0f
     private var boundsAt = 0L
 
     /** 0 = fully faded out (and not drawn at all), 1 = fully present. */
     private var visibility = 0f
 
+    /** The drawn position, following the placed one; see [frame]. */
+    private val shownX = Hud3Smooth(Hud3Theme.POSITION_HALF_LIFE_MS)
+    private val shownY = Hud3Smooth(Hud3Theme.POSITION_HALF_LIFE_MS)
+
+    /** 0..1 — how far the card is lifted off the screen while it is being dragged. */
+    private val lift = Hud3Smooth(LIFT_HALF_LIFE_MS)
+
+    /** 0..1 — strength of the edit-mode outline; see [renderEditOutline]. */
+    private val outline = Hud3Smooth(OUTLINE_HALF_LIFE_MS)
+
     /** Physical pixels per local unit of the last drawn frame. */
     val frameDensity: Float get() = scale
 
     /**
-     * Draws the panel for this frame. Implementations bail out early when they have nothing to
-     * show; [dt] is the frame time in seconds and is used for every animation.
+     * Which way a row slides while it enters or leaves: out towards the nearer side edge, so an
+     * arriving row comes in from off-card rather than from inside the panel next to it.
+     */
+    protected val slideDirection: Float get() = if (anchor.fractionX > 0.5f) 1f else -1f
+
+    /**
+     * Draws the panel for this frame. [dt] is the frame time in seconds and is used for every
+     * animation.
+     *
+     * Called for a switched-off panel too, until its fade-out has finished — which is why every
+     * implementation ANDs [enabled] into what it considers present, and keeps drawing its last
+     * content while [fade] runs down instead of returning the moment there is nothing new to show.
      */
     abstract fun render(event: OverlayRenderEvent, dt: Float)
+
+    /** Whether the panel has anything on screen, or is still fading; the module skips it otherwise. */
+    val isOnScreen: Boolean get() = enabled || visibility > 0f
 
     /**
      * Advances the fade towards [present] and returns the eased alpha, or `0` when the panel is
      * fully hidden and should not be drawn at all.
      */
     protected fun fade(present: Boolean, dt: Float): Float {
-        val step = dt * 1000f / Hud3Theme.FADE_MS
+        val step = Hud3Motion.step(Hud3Theme.FADE_MS, dt)
         visibility = (visibility + if (present) step else -step).coerceIn(0f, 1f)
         return Hud3Theme.easeOutCubic(visibility)
+    }
+
+    /**
+     * The edit-mode affordance: while the chat or a container is open every panel shows a faint
+     * accent outline, and the one under the cursor or in the hand a strong one. Drawn in gui space
+     * around the card's last bounds, after the panel itself.
+     */
+    fun renderEditOutline(ctx: GuiGraphicsExtractor, editing: Boolean, mouseX: Float, mouseY: Float, dt: Float) {
+        val fresh = System.currentTimeMillis() - boundsAt < BOUNDS_TTL_MS
+        val target = when {
+            !editing || !fresh || !enabled -> 0f
+            Hud3Input.dragging === this || containsGui(mouseX, mouseY) -> 1f
+            else -> OUTLINE_IDLE
+        }
+        val strength = outline.update(target, dt)
+        if (strength <= 0.004f || boundsUnit <= 0f) {
+            return
+        }
+        val guiScale = mc.window.guiScale.toFloat().coerceAtLeast(1f)
+        val margin = (Hud3Theme.RIM + OUTLINE_GAP) * boundsUnit
+        val x = boundsX - margin
+        val y = boundsY - margin
+        val width = boundsWidth + margin * 2f
+        val height = boundsHeight + margin * 2f
+        ctx.hud3Shapes(x - 2f, y - 2f, x + width + 2f, y + height + 2f, guiScale) {
+            rimOutside(
+                x, y, width, height, Hud3Theme.RADIUS * boundsUnit + margin, OUTLINE_WEIGHT / guiScale,
+                scaled(Hud3Theme.ACCENT, strength * OUTLINE_OPACITY),
+            )
+        }
     }
 
     /**
@@ -224,13 +279,24 @@ internal abstract class Hud3Panel(
             offsetY = ((Hud3Input.mouseY() - Hud3Input.grabY).coerceIn(minY, maxY) - baseY) / unit
         }
 
-        val x = snapToPixel((baseX + offsetX * unit).coerceIn(minX, maxX), guiScale)
-        val y = snapToPixel((baseY + offsetY * unit).coerceIn(minY, maxY), guiScale)
+        // The card FOLLOWS its placement instead of jumping to it: a drag trails the cursor by a
+        // few frames, and a right- or bottom-anchored stack slides when its width changes rather
+        // than twitching. A panel that has not been drawn for a while starts where it is placed.
+        val stale = System.currentTimeMillis() - boundsAt >= BOUNDS_TTL_MS
+        if (stale) {
+            shownX.reset()
+            shownY.reset()
+        }
+        val dt = frameDt
+        val x = snapToPixel(shownX.update((baseX + offsetX * unit).coerceIn(minX, maxX), dt), guiScale)
+        val y = snapToPixel(shownY.update((baseY + offsetY * unit).coerceIn(minY, maxY), dt), guiScale)
+        val lifted = lift.update(if (Hud3Input.dragging === this) 1f else 0f, dt)
 
         boundsX = x
         boundsY = y
         boundsWidth = cardWidth
         boundsHeight = cardHeight
+        boundsUnit = unit
         boundsAt = System.currentTimeMillis()
 
         return Hud3Frame(
@@ -239,11 +305,14 @@ internal abstract class Hud3Panel(
             unit = unit,
             density = scale,
             alpha = alpha,
-            grow = APPEAR_SCALE + (1f - APPEAR_SCALE) * alpha,
+            grow = (APPEAR_SCALE + (1f - APPEAR_SCALE) * alpha) * (1f + LIFT_SCALE * lifted),
             width = width,
             height = height,
         )
     }
+
+    /** The frame time of the current render pass, set by the module before it calls [render]. */
+    internal var frameDt = 0f
 
     /** Whether the gui-space point is inside the panel's freshly drawn card. */
     fun containsGui(mouseX: Float, mouseY: Float): Boolean =
@@ -263,5 +332,16 @@ internal abstract class Hud3Panel(
 
         /** How small a card starts before it grows into place. */
         const val APPEAR_SCALE = 0.94f
+
+        /** How much a card grows while it is held by the drag. */
+        const val LIFT_SCALE = 0.03f
+        const val LIFT_HALF_LIFE_MS = 45f
+
+        /** The edit outline: its idle strength, spacing off the rim, weight in device pixels. */
+        const val OUTLINE_IDLE = 0.35f
+        const val OUTLINE_GAP = 3f
+        const val OUTLINE_WEIGHT = 1.5f
+        const val OUTLINE_OPACITY = 0.85f
+        const val OUTLINE_HALF_LIFE_MS = 50f
     }
 }

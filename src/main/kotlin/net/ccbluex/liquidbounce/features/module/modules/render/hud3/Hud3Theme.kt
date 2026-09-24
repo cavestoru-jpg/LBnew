@@ -178,8 +178,35 @@ internal object Hud3Theme {
 
     // --- Animation --------------------------------------------------------------------------
 
+    // None of these come from the file: the design is a still frame. They are ours, and every one
+    // of them is divided by `Animations.Speed` (see [Hud3Motion]).
+
     /** Duration of the panel appear / disappear fade, in milliseconds. */
     const val FADE_MS = 220f
+
+    /** A row, a column or a toast arriving. */
+    const val ENTER_MS = 260f
+
+    /** A row, a column or a toast leaving — a touch quicker than the arrival, as exits should be. */
+    const val EXIT_MS = 200f
+
+    /** Half-life of a row sliding to its new place when the stack around it changes. */
+    const val LAYOUT_HALF_LIFE_MS = 45f
+
+    /** Half-life of a pill resizing to new content (a timer losing a digit, a new target name). */
+    const val SIZE_HALF_LIFE_MS = 40f
+
+    /** Half-life of a panel following its anchor, the drag and a change of its own width. */
+    const val POSITION_HALF_LIFE_MS = 35f
+
+    /** Half-life of a progress value (a ring, a durability bar) catching up with the real one. */
+    const val PROGRESS_HALF_LIFE_MS = 90f
+
+    /** How far, in native pixels, a row travels while it slides in or out. */
+    const val SLIDE = 12f
+
+    /** Decay of the flash on a value that changed (an item count, armour taking a hit). */
+    const val PULSE_MS = 450f
 
     /** `easeOutCubic` — the curve every fade uses. */
     fun easeOutCubic(t: Float): Float {

@@ -20,13 +20,12 @@ package net.ccbluex.liquidbounce.features.module.modules.render.hud3
 
 import net.ccbluex.liquidbounce.event.EventListener
 import net.ccbluex.liquidbounce.event.events.OverlayRenderEvent
-import net.ccbluex.liquidbounce.features.module.modules.render.hudtest.HudTestItemIcons
+import net.ccbluex.liquidbounce.features.module.modules.render.lerpArgb
 import net.ccbluex.liquidbounce.utils.client.mc
 import net.ccbluex.liquidbounce.utils.inventory.Slots
 import net.minecraft.world.item.Item
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.Items
-import kotlin.math.roundToInt
 
 /**
  * The item counter — `<3:487>`, a 72x47 fill box at (325, 291) of the design frame.
@@ -50,69 +49,93 @@ internal class Hud3ItemList(parent: EventListener) :
     /** An item the player does not carry is dropped rather than shown as a permanent `0`. */
     private val hideMissing by boolean("HideMissing", true)
 
-    private class Column(val stack: ItemStack, val count: String, val width: Float)
+    private class Column(val item: Item, val stack: ItemStack, val label: String, val width: Float)
+
+    /**
+     * The columns on screen, keyed by item. A picked-up item opens a column in place, a used-up
+     * one closes it, and a count that changes flashes: accent when it grows, red when it drops.
+     */
+    private val columns = Hud3Presence<Item, Column>({ it.item })
+
+    /** Last count seen per item, so a change can be told from a first sighting. */
+    private val lastCounts = HashMap<Item, Int>()
 
     override fun render(event: OverlayRenderEvent, dt: Float) {
         val ctx = event.context
         val density = frameDensity
 
-        val columns = collectColumns(density)
-        if (columns.isEmpty()) {
-            fade(false, dt)
-            return
-        }
-        val alpha = fade(true, dt)
+        columns.sync(if (enabled) collectColumns(density) else emptyList(), dt)
+        val alpha = fade(columns.hasPresent, dt)
         if (alpha <= 0.004f) {
             return
         }
 
-        val width = Hud3Theme.PAD * 2f + columns.size * Hud3Theme.ITEM_16 +
-            (columns.size - 1) * COLUMN_GAP
+        val pitch = Hud3Theme.ITEM_16 + COLUMN_GAP
+        val content = (columns.layout(pitch, dt) - COLUMN_GAP).coerceAtLeast(0f)
+        val width = Hud3Theme.PAD * 2f + content
         val frame = frame(width, HEIGHT, alpha)
 
         ctx.pushFrame(frame)
         ctx.hud3Pill(0f, 0f, width, HEIGHT, alpha, density, ModuleHud3.glass(ctx))
 
         val countTop = textTopCentered(Hud3Theme.PX_12, density, COUNT_Y, COUNT_BAND)
-        val dim = scaled(Hud3Theme.TEXT_DIM, alpha)
-        for ((index, column) in columns.withIndex()) {
-            val cellX = Hud3Theme.PAD + index * (Hud3Theme.ITEM_16 + COLUMN_GAP)
-            val centerX = cellX + Hud3Theme.ITEM_16 * 0.5f
+        for (entry in columns.all) {
+            val column = entry.value
+            val flash = entry.pulse.update(dt)
+            val presence = entry.eased
+            if (presence <= 0.004f) {
+                continue
+            }
+            val centerX = Hud3Theme.PAD + entry.offset.value + Hud3Theme.ITEM_16 * 0.5f
+            val tone = lerpArgb(Hud3Theme.TEXT_DIM, entry.flashColor, flash)
             ctx.hud3Text(
-                column.count, centerX - column.width * 0.5f, countTop,
-                Hud3Theme.PX_12, density, dim,
+                column.label, centerX - column.width * 0.5f, countTop + DROP * (1f - presence),
+                Hud3Theme.PX_12, density, scaled(tone, alpha * presence),
             )
         }
         ctx.popFrame()
 
-        val deviceSize = (Hud3Theme.ITEM_16 * frame.density * frame.grow).roundToInt().coerceAtLeast(8)
-        for ((index, column) in columns.withIndex()) {
-            HudTestItemIcons.draw(
-                ctx, column.stack,
-                frame.guiX(Hud3Theme.PAD + index * (Hud3Theme.ITEM_16 + COLUMN_GAP)),
-                frame.guiY(Hud3Theme.PAD),
-                deviceSize,
+        for (entry in columns.all) {
+            ctx.hud3Item(
+                entry.value.stack, frame, Hud3Theme.PAD + entry.offset.value, Hud3Theme.PAD,
+                Hud3Theme.ITEM_16, Hud3Motion.easeOutBack(entry.progress),
             )
         }
     }
 
+    /** The colour a column's count flashes in, decided by which way it last changed. */
+    private val flashColors = HashMap<Item, Int>()
+
+    private val Hud3Presence<Item, Column>.Entry.flashColor: Int
+        get() = flashColors[key] ?: Hud3Theme.ACCENT
+
     private fun collectColumns(density: Float): List<Column> {
         if (mc.player == null || items.isEmpty()) {
+            lastCounts.clear()
             return emptyList()
         }
         val result = ArrayList<Column>(items.size)
         for (item in items) {
             val count = countOf(item)
+            val previous = lastCounts.put(item, count)
+            if (previous != null && previous != count) {
+                flashColors[item] = if (count > previous) Hud3Theme.ACCENT else Hud3Theme.FAIL
+                columns.all.firstOrNull { it.key === item }?.pulse?.kick()
+            }
             if (count == 0 && hideMissing) {
                 continue
             }
             val label = count.toString()
             result += Column(
+                item = item,
                 stack = ItemStack(item),
-                count = label,
+                label = label,
                 width = textWidth(label, Hud3Theme.PX_12, density),
             )
         }
+        val chosen = items.toSet()
+        lastCounts.keys.retainAll(chosen)
+        flashColors.keys.retainAll(chosen)
         return result
     }
 
@@ -144,5 +167,8 @@ internal class Hud3ItemList(parent: EventListener) :
 
         /** Height of the count's line box at 12 px. */
         const val COUNT_BAND = 14f
+
+        /** How far a count drops in from while its column opens, in native pixels. */
+        const val DROP = 4f
     }
 }

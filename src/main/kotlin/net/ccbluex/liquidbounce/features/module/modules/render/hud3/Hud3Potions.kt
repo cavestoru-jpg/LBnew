@@ -27,6 +27,8 @@ import net.minecraft.core.Holder
 import net.minecraft.world.effect.MobEffect
 import net.minecraft.world.effect.MobEffectInstance
 import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.cos
 
 /**
  * The potions stack — `<3:488>`, a 147x76 box at (170, 71) of the design frame.
@@ -71,22 +73,27 @@ internal class Hud3Potions(parent: EventListener) :
     private val totals = HashMap<Holder<MobEffect>, Int>()
 
     private class Row(
+        val effect: Holder<MobEffect>,
         val label: String,
         val level: String,
         val time: String,
         val fraction: Float,
+        /** Inside the last [EXPIRING_TICKS] — the ring and the timer blink, as vanilla's icons do. */
+        val expiring: Boolean,
         val leftWidth: Float,
         val rightWidth: Float,
     )
 
+    /**
+     * The rows on screen, keyed by effect. A new effect slides in, an expired one slides out, and a
+     * re-applied one stays put while its ring refills.
+     */
+    private val rows = Hud3Presence<Holder<MobEffect>, Row>({ it.effect })
+
     override fun render(event: OverlayRenderEvent, dt: Float) {
         val density = frameDensity
-        val rows = measure(density)
-        if (rows.isEmpty()) {
-            fade(false, dt)
-            return
-        }
-        val alpha = fade(true, dt)
+        rows.sync(if (enabled) measure(density) else emptyList(), dt)
+        val alpha = fade(rows.hasPresent, dt)
         if (alpha <= 0.004f) {
             return
         }
@@ -94,26 +101,41 @@ internal class Hud3Potions(parent: EventListener) :
         val ctx = event.context
         val headerWidth = Hud3Theme.PAD * 2f + Hud3Theme.ICON_12 + Hud3Theme.GAP +
             textWidth(title, Hud3Theme.PX_10, density)
+        val extent = rows.layout(Hud3Theme.STACK_GAP + Hud3Theme.ROW_22, dt)
         var width = headerWidth
-        for (row in rows) {
-            width = maxOf(width, rowWidth(row))
+        for (entry in rows.all) {
+            val right = entry.size.update(entry.value.rightWidth, dt)
+            entry.amount.update(entry.value.fraction, dt)
+            if (!entry.leaving) {
+                width = maxOf(width, entry.value.leftWidth + if (right > 0f) Hud3Theme.GAP + right else 0f)
+            }
         }
-        val height = Hud3Theme.ROW_22 + rows.size * (Hud3Theme.STACK_GAP + Hud3Theme.ROW_22)
-        val frame = frame(width, height, alpha)
+        val frame = frame(width, Hud3Theme.ROW_22 + extent, alpha)
         val glass = ModuleHud3.glass(ctx)
 
         ctx.pushFrame(frame)
         drawHeader(ctx, headerWidth, density, alpha, glass)
-        for ((index, row) in rows.withIndex()) {
-            val rowY = Hud3Theme.ROW_22 + Hud3Theme.STACK_GAP +
-                index * (Hud3Theme.ROW_22 + Hud3Theme.STACK_GAP)
-            drawRow(ctx, row, rowY, density, alpha, glass)
+        val blink = blinkFactor()
+        for (entry in rows.all) {
+            val presence = entry.eased
+            drawRow(
+                ctx, entry.value, entry.size.value, entry.amount.value,
+                slideDirection * Hud3Theme.SLIDE * (1f - presence),
+                Hud3Theme.ROW_22 + Hud3Theme.STACK_GAP + entry.offset.value,
+                density, alpha * presence, if (entry.value.expiring) blink else 1f, glass,
+            )
         }
         ctx.popFrame()
     }
 
-    private fun rowWidth(row: Row): Float =
-        row.leftWidth + if (row.rightWidth > 0f) Hud3Theme.GAP + row.rightWidth else 0f
+    /** The opacity of an expiring row's timer this frame: a slow breathe between 45 % and full. */
+    private fun blinkFactor(): Float {
+        if (!Hud3Motion.enabled) {
+            return 1f
+        }
+        val wave = 0.5f + 0.5f * cos(Hud3Motion.seconds() * BLINK_HZ * 2f * PI.toFloat())
+        return BLINK_FLOOR + (1f - BLINK_FLOOR) * wave
+    }
 
     @Suppress("LongParameterList")
     private fun drawHeader(
@@ -140,18 +162,25 @@ internal class Hud3Potions(parent: EventListener) :
     private fun drawRow(
         ctx: GuiGraphicsExtractor,
         row: Row,
+        rightWidth: Float,
+        fraction: Float,
+        x: Float,
         rowY: Float,
         density: Float,
         alpha: Float,
+        blink: Float,
         glass: TextureSetup?,
     ) {
+        if (alpha <= 0.004f) {
+            return
+        }
         val text = scaled(Hud3Theme.TEXT, alpha)
         val labelTop = textTopCentered(Hud3Theme.PX_10, density, rowY, Hud3Theme.ROW_22)
 
-        ctx.hud3Pill(0f, rowY, row.leftWidth, Hud3Theme.ROW_22, alpha, density, glass)
-        ctx.hud3Text(row.label, Hud3Theme.PAD, labelTop, Hud3Theme.PX_10, density, text)
+        ctx.hud3Pill(x, rowY, row.leftWidth, Hud3Theme.ROW_22, alpha, density, glass)
+        ctx.hud3Text(row.label, x + Hud3Theme.PAD, labelTop, Hud3Theme.PX_10, density, text)
         if (row.level.isNotEmpty()) {
-            val levelX = Hud3Theme.PAD + textWidth(row.label, Hud3Theme.PX_10, density) + Hud3Theme.GAP
+            val levelX = x + Hud3Theme.PAD + textWidth(row.label, Hud3Theme.PX_10, density) + Hud3Theme.GAP
             ctx.hud3Text(row.level, levelX, labelTop, Hud3Theme.PX_10, density, text)
             ctx.hud3Text(
                 LEVEL_SUFFIX,
@@ -163,11 +192,11 @@ internal class Hud3Potions(parent: EventListener) :
             )
         }
 
-        if (row.rightWidth <= 0f) {
+        if (rightWidth <= 0.5f || row.time.isEmpty()) {
             return
         }
-        val rightX = row.leftWidth + Hud3Theme.GAP
-        ctx.hud3Pill(rightX, rowY, row.rightWidth, Hud3Theme.ROW_22, alpha, density, glass)
+        val rightX = x + row.leftWidth + Hud3Theme.GAP
+        ctx.hud3Pill(rightX, rowY, rightWidth, Hud3Theme.ROW_22, alpha, density, glass)
 
         val slotX = rightX + Hud3Theme.PAD
         val slotY = rowY + (Hud3Theme.ROW_22 - Hud3Theme.ICON_12) * 0.5f
@@ -177,12 +206,12 @@ internal class Hud3Potions(parent: EventListener) :
         ) {
             progressRing(
                 slotX + Hud3Theme.ICON_12 * 0.5f, slotY + Hud3Theme.ICON_12 * 0.5f,
-                RING_OUTER_RADIUS, RING_THICKNESS, row.fraction, scaled(Hud3Theme.ACCENT, alpha),
+                RING_OUTER_RADIUS, RING_THICKNESS, fraction, scaled(Hud3Theme.ACCENT, alpha * blink),
             )
         }
         ctx.hud3Text(
             row.time, slotX + Hud3Theme.ICON_12 + Hud3Theme.GAP, labelTop,
-            Hud3Theme.PX_10, density, text,
+            Hud3Theme.PX_10, density, scaled(Hud3Theme.TEXT, alpha * blink),
         )
     }
 
@@ -236,7 +265,8 @@ internal class Hud3Potions(parent: EventListener) :
             Hud3Theme.PAD * 2f + Hud3Theme.ICON_12 + Hud3Theme.GAP +
                 textWidth(time, Hud3Theme.PX_10, density)
         }
-        return Row(label, level, time, fractionOf(instance), left, right)
+        val expiring = !instance.isInfiniteDuration && instance.duration <= EXPIRING_TICKS
+        return Row(instance.effect, label, level, time, fractionOf(instance), expiring, left, right)
     }
 
     /**
@@ -288,6 +318,13 @@ internal class Hud3Potions(parent: EventListener) :
     private companion object {
         const val TICKS_PER_SECOND = 20
         const val INFINITE = "--"
+
+        /** Vanilla starts blinking an effect icon at 200 ticks left (`Gui.java:506`, `endsWithin(200)`). */
+        const val EXPIRING_TICKS = 200
+
+        /** The blink: 1.6 breaths a second, never below 45 %. */
+        const val BLINK_HZ = 1.6f
+        const val BLINK_FLOOR = 0.45f
 
         /** The smaller suffix after the level — `<3:409>`. */
         const val LEVEL_SUFFIX = "lvl"

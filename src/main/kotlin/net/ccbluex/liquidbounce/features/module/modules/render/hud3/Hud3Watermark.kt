@@ -53,122 +53,117 @@ internal class Hud3Watermark(parent: EventListener) :
     private val showPing by boolean("Ping", true)
 
     /** One `[icon][gap][value][unit]` run of the pill. */
-    private class Segment(val icon: String, val value: String, val unit: String?)
+    private class Segment(val icon: String, val value: String, val unit: String?, val width: Float)
 
-    /** Everything measured for one frame, so drawing does no arithmetic of its own. */
-    private class Layout(
-        val brand: String,
-        val brandWidth: Float,
-        val segments: List<Segment>,
-        val segmentWidths: FloatArray,
-        val width: Float,
-    )
+    /**
+     * The info segments on screen, keyed by their icon. A segment that appears (the server on
+     * joining one, a toggle switched on) opens up in place and the pill widens around it; one that
+     * goes closes the same way.
+     */
+    private val segments = Hud3Presence<String, Segment>({ it.icon })
+
+    /** The brand's own presence, so switching it off does not snap the pill either. */
+    private val brandShown = Hud3Smooth(Hud3Theme.LAYOUT_HALF_LIFE_MS)
 
     override fun render(event: OverlayRenderEvent, dt: Float) {
         val density = frameDensity
-        val layout = measure(density)
-        if (layout == null) {
-            fade(false, dt)
-            return
-        }
-        val alpha = fade(true, dt)
+        segments.sync(if (enabled) collect(density) else emptyList(), dt)
+        val brandPresence = brandShown.update(if (enabled && showBrand) 1f else 0f, dt)
+        val alpha = fade(segments.hasPresent || (enabled && showBrand), dt)
         if (alpha <= 0.004f) {
             return
         }
 
+        val brand = LiquidBounce.CLIENT_NAME
+        val brandWidth = Hud3Theme.ICON_16 + Hud3Theme.GAP + textWidth(brand, Hud3Theme.PX_12, density)
+
+        // Lay the row out first: every segment claims its width and its leading gap in proportion
+        // to its presence, which is what makes the pill breathe instead of jump.
+        var cursor = Hud3Theme.PAD + brandWidth * brandPresence
+        var before = brandPresence
+        var anySegment = false
+        for (entry in segments.all) {
+            val presence = entry.eased
+            val gap = if (anySegment) SEGMENT_GAP else Hud3Theme.GAP
+            cursor += gap * presence * before.coerceAtMost(1f)
+            entry.offset.update(cursor, dt)
+            cursor += entry.size.update(entry.value.width, dt) * presence
+            before = maxOf(before, presence)
+            anySegment = true
+        }
+        val width = cursor + Hud3Theme.PAD
+
         val ctx = event.context
-        val frame = frame(layout.width, Hud3Theme.ROW_26, alpha)
+        val frame = frame(width, Hud3Theme.ROW_26, alpha)
         ctx.pushFrame(frame)
-        ctx.hud3Pill(0f, 0f, layout.width, Hud3Theme.ROW_26, alpha, density, ModuleHud3.glass(ctx))
-        draw(ctx, layout, density, alpha)
+        ctx.hud3Pill(0f, 0f, width, Hud3Theme.ROW_26, alpha, density, ModuleHud3.glass(ctx))
+        if (brandPresence > 0.004f) {
+            drawRun(ctx, Hud3Icons.LOGO, brand, null, Hud3Theme.PAD, 0f, density, alpha * brandPresence)
+        }
+        for (entry in segments.all) {
+            val presence = entry.eased
+            val segment = entry.value
+            drawRun(
+                ctx, segment.icon, segment.value, segment.unit, entry.offset.value,
+                -DROP * (1f - presence), density, alpha * presence,
+            )
+        }
         ctx.popFrame()
     }
 
-    /** Collects the live values and measures the pill, or `null` when there is nothing to show. */
-    private fun measure(density: Float): Layout? {
-        val segments = ArrayList<Segment>(SEGMENT_CAPACITY)
+    /** The live segments, in the design's order, each measured for this frame. */
+    private fun collect(density: Float): List<Segment> {
+        val result = ArrayList<Segment>(SEGMENT_CAPACITY)
         if (showUser) {
-            segments += Segment(Hud3Icons.USER, mc.player?.gameProfile?.name ?: "", null)
+            result += segment(Hud3Icons.USER, mc.player?.gameProfile?.name ?: "", null, density)
         }
         if (showFps) {
-            segments += Segment(Hud3Icons.FRAME, mc.fps.toString(), "fps")
+            result += segment(Hud3Icons.FRAME, mc.fps.toString(), "fps", density)
         }
         if (showServer) {
-            segments += Segment(Hud3Icons.PAD, serverName(), null)
+            result += segment(Hud3Icons.PAD, serverName(), null, density)
         }
         if (showPing) {
-            segments += Segment(Hud3Icons.CONNECT, ping().toString(), "ms")
+            result += segment(Hud3Icons.CONNECT, ping().toString(), "ms", density)
         }
-        segments.removeAll { it.value.isEmpty() }
-
-        val brand = if (showBrand) LiquidBounce.CLIENT_NAME else ""
-        if (brand.isEmpty() && segments.isEmpty()) {
-            return null
-        }
-
-        val brandWidth = if (brand.isEmpty()) {
-            0f
-        } else {
-            Hud3Theme.ICON_16 + Hud3Theme.GAP + textWidth(brand, Hud3Theme.PX_12, density)
-        }
-        val segmentWidths = FloatArray(segments.size) { index -> segmentWidth(segments[index], density) }
-
-        var content = brandWidth
-        if (brandWidth > 0f && segments.isNotEmpty()) {
-            content += Hud3Theme.GAP
-        }
-        for (index in segments.indices) {
-            if (index > 0) {
-                content += SEGMENT_GAP
-            }
-            content += segmentWidths[index]
-        }
-
-        return Layout(brand, brandWidth, segments, segmentWidths, Hud3Theme.PAD * 2f + content)
+        result.removeAll { it.value.isEmpty() }
+        return result
     }
 
-    private fun segmentWidth(segment: Segment, density: Float): Float {
-        var width = Hud3Theme.ICON_16 + Hud3Theme.GAP + textWidth(segment.value, Hud3Theme.PX_12, density)
-        if (segment.unit != null) {
-            width += UNIT_GAP + textWidth(segment.unit, Hud3Theme.PX_10, density)
+    private fun segment(icon: String, value: String, unit: String?, density: Float): Segment {
+        var width = Hud3Theme.ICON_16 + Hud3Theme.GAP + textWidth(value, Hud3Theme.PX_12, density)
+        if (unit != null) {
+            width += UNIT_GAP + textWidth(unit, Hud3Theme.PX_10, density)
         }
-        return width
+        return Segment(icon, value, unit, width)
     }
 
-    private fun draw(ctx: GuiGraphicsExtractor, layout: Layout, density: Float, alpha: Float) {
-        val iconY = (Hud3Theme.ROW_26 - Hud3Theme.ICON_16) * 0.5f
-        val valueTop = textTopCentered(Hud3Theme.PX_12, density, 0f, Hud3Theme.ROW_26)
-        val unitTop = textTopOnBaseline(
-            Hud3Theme.PX_10, density, textBaseline(Hud3Theme.PX_12, density, valueTop),
-        )
-        val text = scaled(Hud3Theme.TEXT, alpha)
-        val dim = scaled(Hud3Theme.TEXT_DIM, alpha)
-        val accent = scaled(Hud3Theme.ACCENT, alpha)
-
-        var cursor = Hud3Theme.PAD
-        if (layout.brand.isNotEmpty()) {
-            Hud3Icons.draw(ctx, Hud3Icons.LOGO, cursor, iconY, Hud3Theme.ICON_16, accent)
-            ctx.hud3Text(
-                layout.brand, cursor + Hud3Theme.ICON_16 + Hud3Theme.GAP, valueTop,
-                Hud3Theme.PX_12, density, text,
+    /** One `[icon][gap][value][unit]` run with its left edge at [x], nudged down by [dy]. */
+    @Suppress("LongParameterList")
+    private fun drawRun(
+        ctx: GuiGraphicsExtractor,
+        icon: String,
+        value: String,
+        unit: String?,
+        x: Float,
+        dy: Float,
+        density: Float,
+        alpha: Float,
+    ) {
+        if (alpha <= 0.004f) {
+            return
+        }
+        val iconY = (Hud3Theme.ROW_26 - Hud3Theme.ICON_16) * 0.5f + dy
+        val valueTop = textTopCentered(Hud3Theme.PX_12, density, dy, Hud3Theme.ROW_26)
+        Hud3Icons.draw(ctx, icon, x, iconY, Hud3Theme.ICON_16, scaled(Hud3Theme.ACCENT, alpha))
+        val valueX = x + Hud3Theme.ICON_16 + Hud3Theme.GAP
+        ctx.hud3Text(value, valueX, valueTop, Hud3Theme.PX_12, density, scaled(Hud3Theme.TEXT, alpha))
+        if (unit != null) {
+            val unitTop = textTopOnBaseline(
+                Hud3Theme.PX_10, density, textBaseline(Hud3Theme.PX_12, density, valueTop),
             )
-            cursor += layout.brandWidth
-            if (layout.segments.isNotEmpty()) {
-                cursor += Hud3Theme.GAP
-            }
-        }
-        for ((index, segment) in layout.segments.withIndex()) {
-            if (index > 0) {
-                cursor += SEGMENT_GAP
-            }
-            Hud3Icons.draw(ctx, segment.icon, cursor, iconY, Hud3Theme.ICON_16, accent)
-            val valueX = cursor + Hud3Theme.ICON_16 + Hud3Theme.GAP
-            ctx.hud3Text(segment.value, valueX, valueTop, Hud3Theme.PX_12, density, text)
-            if (segment.unit != null) {
-                val unitX = valueX + textWidth(segment.value, Hud3Theme.PX_12, density) + UNIT_GAP
-                ctx.hud3Text(segment.unit, unitX, unitTop, Hud3Theme.PX_10, density, dim)
-            }
-            cursor += layout.segmentWidths[index]
+            val unitX = valueX + textWidth(value, Hud3Theme.PX_12, density) + UNIT_GAP
+            ctx.hud3Text(unit, unitX, unitTop, Hud3Theme.PX_10, density, scaled(Hud3Theme.TEXT_DIM, alpha))
         }
     }
 
@@ -186,6 +181,9 @@ internal class Hud3Watermark(parent: EventListener) :
 
     private companion object {
         const val SEGMENT_CAPACITY = 4
+
+        /** How far a segment drops in from while it appears, in native pixels. */
+        const val DROP = 4f
 
         /** Gap between the info segments — `<3:356>` itemSpacing. */
         const val SEGMENT_GAP = 10f

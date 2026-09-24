@@ -110,6 +110,19 @@ internal object HudTestItemIcons {
     }
 
     /**
+     * Draws [stack] covering [guiSize] gui units through vanilla's own item rendering, at any
+     * scale. For TRANSITIONS only: [draw] bakes one texture per device size, so a size that changes
+     * every frame (an item popping in) would bake a texture per frame and churn the cache. This
+     * bakes nothing, at the price of vanilla's atlas sampling for the few frames it is on screen.
+     */
+    fun drawTransient(ctx: GuiGraphicsExtractor, stack: ItemStack, guiX: Float, guiY: Float, guiSize: Float) {
+        if (stack.isEmpty || guiSize <= 0f) {
+            return
+        }
+        drawVanilla(ctx, stack, guiX, guiY, guiSize / 16f)
+    }
+
+    /**
      * Draws the gui sprite [id] — a mob effect marker and the like — the same way: resampled to
      * exactly [deviceSize] physical pixels off its source png, from a device-aligned origin.
      */

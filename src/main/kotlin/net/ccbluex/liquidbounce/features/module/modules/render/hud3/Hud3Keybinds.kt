@@ -55,14 +55,16 @@ internal class Hud3Keybinds(parent: EventListener) :
         val rightWidth: Float,
     )
 
+    /**
+     * The rows on screen, keyed by module name. A module switched on slides into its sorted place,
+     * one switched off slides back out, and the rows around both close up smoothly.
+     */
+    private val rows = Hud3Presence<String, Row>({ it.label })
+
     override fun render(event: OverlayRenderEvent, dt: Float) {
         val density = frameDensity
-        val rows = measure(density)
-        if (rows.isEmpty()) {
-            fade(false, dt)
-            return
-        }
-        val alpha = fade(true, dt)
+        rows.sync(if (enabled) measure(density) else emptyList(), dt)
+        val alpha = fade(rows.hasPresent, dt)
         if (alpha <= 0.004f) {
             return
         }
@@ -70,23 +72,27 @@ internal class Hud3Keybinds(parent: EventListener) :
         val ctx = event.context
         val headerWidth = Hud3Theme.PAD * 2f + Hud3Theme.ICON_12 + Hud3Theme.GAP +
             textWidth(title, Hud3Theme.PX_10, density)
+        val extent = rows.layout(Hud3Theme.STACK_GAP + Hud3Theme.ROW_22, dt)
         var width = headerWidth
-        for (row in rows) {
-            width = maxOf(
-                width,
-                row.leftWidth + if (row.rightWidth > 0f) Hud3Theme.GAP + row.rightWidth else 0f,
-            )
+        for (entry in rows.all) {
+            val right = entry.size.update(entry.value.rightWidth, dt)
+            if (!entry.leaving) {
+                width = maxOf(width, entry.value.leftWidth + if (right > 0f) Hud3Theme.GAP + right else 0f)
+            }
         }
-        val height = Hud3Theme.ROW_22 + rows.size * (Hud3Theme.STACK_GAP + Hud3Theme.ROW_22)
-        val frame = frame(width, height, alpha)
+        val frame = frame(width, Hud3Theme.ROW_22 + extent, alpha)
         val glass = ModuleHud3.glass(ctx)
 
         ctx.pushFrame(frame)
         drawHeader(ctx, headerWidth, density, alpha, glass)
-        for ((index, row) in rows.withIndex()) {
-            val rowY = Hud3Theme.ROW_22 + Hud3Theme.STACK_GAP +
-                index * (Hud3Theme.ROW_22 + Hud3Theme.STACK_GAP)
-            drawRow(ctx, row, rowY, density, alpha, glass)
+        for (entry in rows.all) {
+            val presence = entry.eased
+            drawRow(
+                ctx, entry.value, entry.size.value,
+                slideDirection * Hud3Theme.SLIDE * (1f - presence),
+                Hud3Theme.ROW_22 + Hud3Theme.STACK_GAP + entry.offset.value,
+                density, alpha * presence, glass,
+            )
         }
         ctx.popFrame()
     }
@@ -116,25 +122,30 @@ internal class Hud3Keybinds(parent: EventListener) :
     private fun drawRow(
         ctx: GuiGraphicsExtractor,
         row: Row,
+        rightWidth: Float,
+        x: Float,
         rowY: Float,
         density: Float,
         alpha: Float,
         glass: TextureSetup?,
     ) {
+        if (alpha <= 0.004f) {
+            return
+        }
         val labelTop = textTopCentered(Hud3Theme.PX_10, density, rowY, Hud3Theme.ROW_22)
         val dim = scaled(Hud3Theme.TEXT_DIM, alpha)
 
-        ctx.hud3Pill(0f, rowY, row.leftWidth, Hud3Theme.ROW_22, alpha, density, glass)
+        ctx.hud3Pill(x, rowY, row.leftWidth, Hud3Theme.ROW_22, alpha, density, glass)
         ctx.hud3Text(
-            row.label, Hud3Theme.PAD, labelTop, Hud3Theme.PX_10, density,
+            row.label, x + Hud3Theme.PAD, labelTop, Hud3Theme.PX_10, density,
             scaled(Hud3Theme.TEXT, alpha),
         )
 
-        if (row.rightWidth <= 0f) {
+        if (rightWidth <= 0.5f || row.key.isEmpty()) {
             return
         }
-        val rightX = row.leftWidth + Hud3Theme.GAP
-        ctx.hud3Pill(rightX, rowY, row.rightWidth, Hud3Theme.ROW_22, alpha, density, glass)
+        val rightX = x + row.leftWidth + Hud3Theme.GAP
+        ctx.hud3Pill(rightX, rowY, rightWidth, Hud3Theme.ROW_22, alpha, density, glass)
         Hud3Icons.draw(
             ctx, Hud3Icons.COMMAND, rightX + Hud3Theme.PAD,
             rowY + (Hud3Theme.ROW_22 - Hud3Theme.ICON_12) * 0.5f, Hud3Theme.ICON_12, dim,

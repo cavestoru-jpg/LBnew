@@ -20,12 +20,11 @@ package net.ccbluex.liquidbounce.features.module.modules.render.hud3
 
 import net.ccbluex.liquidbounce.event.EventListener
 import net.ccbluex.liquidbounce.event.events.OverlayRenderEvent
-import net.ccbluex.liquidbounce.features.module.modules.render.hudtest.HudTestItemIcons
+import net.ccbluex.liquidbounce.features.module.modules.render.lerpArgb
 import net.ccbluex.liquidbounce.utils.client.mc
 import net.minecraft.client.gui.GuiGraphicsExtractor
 import net.minecraft.world.entity.EquipmentSlot
 import net.minecraft.world.item.ItemStack
-import kotlin.math.roundToInt
 
 /**
  * The armour pill — `<3:485>`, an 89x26 fill box at (318, 225) of the design frame.
@@ -52,63 +51,92 @@ internal class Hud3Armor(parent: EventListener) :
     private val showDurability by boolean("Durability", true)
     private val hideWhenEmpty by boolean("HideWhenEmpty", true)
 
+    /**
+     * One armour cell's animation state. The stack is kept after the slot empties, so the item has
+     * something to shrink away with; a different item in the same slot restarts the pop.
+     */
+    private class Cell {
+        var stack: ItemStack = ItemStack.EMPTY
+        var progress = 0f
+        var lastDamage = -1
+        val durability = Hud3Smooth(Hud3Theme.PROGRESS_HALF_LIFE_MS)
+        val hit = Hud3Pulse(Hud3Theme.PULSE_MS)
+    }
+
+    private val cells = Array(SLOT_ORDER.size) { Cell() }
+
     override fun render(event: OverlayRenderEvent, dt: Float) {
         val ctx = event.context
         val density = frameDensity
         val player = mc.player
 
-        val stacks = if (player == null) {
-            emptyList()
-        } else {
-            SLOT_ORDER.map { player.getItemBySlot(it) }
+        var anyWorn = false
+        for ((index, slot) in SLOT_ORDER.withIndex()) {
+            val stack = player?.getItemBySlot(slot) ?: ItemStack.EMPTY
+            anyWorn = anyWorn || !stack.isEmpty
+            advance(cells[index], stack, dt)
         }
-        val present = stacks.isNotEmpty() && (!hideWhenEmpty || stacks.any { !it.isEmpty })
-        if (!present) {
-            fade(false, dt)
-            return
-        }
-        val alpha = fade(true, dt)
+        val present = enabled && player != null && (!hideWhenEmpty || anyWorn)
+        val alpha = fade(present, dt)
         if (alpha <= 0.004f) {
             return
         }
 
-        val cells = stacks.size
-        val width = Hud3Theme.PAD * 2f + cells * Hud3Theme.ITEM_16 + (cells - 1) * Hud3Theme.GAP
+        val count = cells.size
+        val width = Hud3Theme.PAD * 2f + count * Hud3Theme.ITEM_16 + (count - 1) * Hud3Theme.GAP
         val frame = frame(width, Hud3Theme.ROW_26, alpha)
 
         ctx.pushFrame(frame)
         ctx.hud3Pill(0f, 0f, width, Hud3Theme.ROW_26, alpha, density, ModuleHud3.glass(ctx))
 
         if (showDurability) {
-            drawBars(ctx, stacks, width, density, alpha)
+            drawBars(ctx, width, density, alpha)
         }
         ctx.popFrame()
 
-        // Item sprites are drawn outside the pose, in gui space, like every other textured quad
-        // whose texels have to stay square.
-        val deviceSize = (Hud3Theme.ITEM_16 * frame.density * frame.grow).roundToInt().coerceAtLeast(8)
         val cellY = (Hud3Theme.ROW_26 - Hud3Theme.ITEM_16) * 0.5f
-        for ((index, stack) in stacks.withIndex()) {
-            if (stack.isEmpty) {
-                continue
-            }
-            HudTestItemIcons.draw(
-                ctx, stack,
-                frame.guiX(Hud3Theme.PAD + index * (Hud3Theme.ITEM_16 + Hud3Theme.GAP)),
-                frame.guiY(cellY),
-                deviceSize,
+        for ((index, cell) in cells.withIndex()) {
+            ctx.hud3Item(
+                cell.stack, frame,
+                Hud3Theme.PAD + index * (Hud3Theme.ITEM_16 + Hud3Theme.GAP), cellY,
+                Hud3Theme.ITEM_16, Hud3Motion.easeOutBack(cell.progress),
             )
         }
     }
 
+    /** Steps one cell towards [live]: pop in, pop out, follow the durability, flash on a hit. */
+    private fun advance(cell: Cell, live: ItemStack, dt: Float) {
+        if (live.isEmpty) {
+            cell.progress = (cell.progress - Hud3Motion.step(Hud3Theme.EXIT_MS, dt)).coerceAtLeast(0f)
+            if (cell.progress <= 0f) {
+                cell.stack = ItemStack.EMPTY
+                cell.durability.reset()
+            }
+            cell.lastDamage = -1
+        } else {
+            if (cell.stack.isEmpty || cell.stack.item !== live.item) {
+                cell.progress = 0f
+                cell.durability.reset()
+                cell.lastDamage = -1
+            }
+            cell.stack = live
+            cell.progress = (cell.progress + Hud3Motion.step(Hud3Theme.ENTER_MS, dt)).coerceAtMost(1f)
+            if (cell.lastDamage >= 0 && live.damageValue > cell.lastDamage) {
+                cell.hit.kick()
+            }
+            cell.lastDamage = live.damageValue
+            cell.durability.update(durabilityOf(live), dt)
+        }
+        cell.hit.update(dt)
+    }
+
     /**
      * The durability bars, one per occupied cell, along the card's bottom edge. The outermost ones
-     * are clipped to the card's rounded corners; see [bottomEdgeInset].
+     * are clipped to the card's rounded corners; see [bottomEdgeInset]. A bar fades with its item,
+     * eases to a new durability and flashes towards white for a moment when the piece takes a hit.
      */
-    @Suppress("LongParameterList")
     private fun drawBars(
         ctx: GuiGraphicsExtractor,
-        stacks: List<ItemStack>,
         width: Float,
         density: Float,
         alpha: Float,
@@ -116,17 +144,20 @@ internal class Hud3Armor(parent: EventListener) :
         val barY = Hud3Theme.ROW_26 - Hud3Theme.BAR_HEIGHT
         val inset = bottomEdgeInset(Hud3Theme.RADIUS, Hud3Theme.BAR_HEIGHT)
         ctx.hud3Shapes(0f, barY, width, Hud3Theme.ROW_26, density) {
-            for ((index, stack) in stacks.withIndex()) {
-                if (stack.isEmpty) {
+            for ((index, cell) in cells.withIndex()) {
+                if (cell.stack.isEmpty || cell.progress <= 0f) {
                     continue
                 }
                 val rawX = Hud3Theme.PAD + index * (Hud3Theme.ITEM_16 + Hud3Theme.GAP)
                 val left = maxOf(rawX, inset)
                 val right = minOf(rawX + Hud3Theme.ITEM_16, width - inset)
                 if (right > left) {
+                    val fraction = cell.durability.value
+                    val base = colorOf(cell.stack, fraction, alpha * Hud3Motion.easeOut(cell.progress))
                     progressBar(
                         left, barY, right - left, Hud3Theme.BAR_HEIGHT,
-                        Hud3Theme.BAR_HEIGHT * 0.5f, durabilityOf(stack), colorOf(stack, alpha),
+                        Hud3Theme.BAR_HEIGHT * 0.5f, fraction,
+                        lerpArgb(base, base or 0xFFFFFF, cell.hit.value * HIT_FLASH),
                     )
                 }
             }
@@ -150,11 +181,10 @@ internal class Hud3Armor(parent: EventListener) :
      * 25 % red — where "neutral means no durability at all" would leave the helmet unexplained,
      * since armour is always damageable.
      */
-    private fun colorOf(stack: ItemStack, alpha: Float): Int {
+    private fun colorOf(stack: ItemStack, fraction: Float, alpha: Float): Int {
         if (!stack.isDamageableItem || stack.maxDamage <= 0 || stack.damageValue <= 0) {
             return scaled(Hud3Theme.TEXT_DIM, alpha)
         }
-        val fraction = durabilityOf(stack)
         val hue = when {
             fraction >= HEALTHY -> Hud3Theme.OK
             fraction >= WORN -> Hud3Theme.WARN
@@ -180,5 +210,8 @@ internal class Hud3Armor(parent: EventListener) :
 
         /** Above this it is amber; the file's amber sample is 0.45 and its red one 0.25. */
         const val WORN = 0.3f
+
+        /** How far towards white a bar flashes when its piece takes damage. */
+        const val HIT_FLASH = 0.7f
     }
 }

@@ -74,6 +74,17 @@ import org.lwjgl.glfw.GLFW
  * Panels are placed by anchor plus the design's own offset in native pixels, and can be dragged
  * while the chat or a container screen is open.
  *
+ * ## Motion
+ *
+ * The design is a still frame, so everything that moves is ours ([Hud3Motion], `Animations` group,
+ * off = every transition lands at once). Panels fade in AND out — a panel keeps drawing its last
+ * content while it leaves, including one that was just switched off. Stacks ([Hud3Presence]) slide
+ * rows in and out and close the gap smoothly; pills resize to new text; the target ring eases and
+ * leaves a damage trail; armour and item counts pop and flash; cards follow their placement and lift
+ * while dragged; the edit mode outlines every panel. Item sprites in motion go through
+ * `HudTestItemIcons.drawTransient`: the crisp path bakes one texture per device size, and a size
+ * that changes every frame would bake one every frame.
+ *
  * OVERLAP: this is a third native HUD next to `ModuleHud2` and `ModuleHudTest`, and a fourth
  * display of the same information next to the web `ModuleHud`. Enable one.
  */
@@ -90,6 +101,9 @@ object ModuleHud3 : ClientModule("Hud3", ModuleCategories.RENDER) {
     private val blur by boolean("Blur", true)
     private val blurStrength by int("BlurStrength", 7, 1..10)
     private val blurPasses by int("BlurPasses", 2, 1..6)
+
+    /** Every transition of every panel; see [Hud3Motion]. */
+    internal val animations = tree(Hud3Animations(this))
 
     internal val watermark = Hud3Watermark(this)
     internal val keybinds = Hud3Keybinds(this)
@@ -194,9 +208,18 @@ object ModuleHud3 : ClientModule("Hud3", ModuleCategories.RENDER) {
         frameId++
         val delta = frameDelta()
         for (panel in panels) {
-            if (panel.enabled) {
+            // A switched-off panel still renders until its fade-out has run
+            if (panel.isOnScreen) {
+                panel.frameDt = delta
                 panel.render(event, delta)
             }
+        }
+
+        val editing = editMode()
+        val mouseX = Hud3Input.mouseX()
+        val mouseY = Hud3Input.mouseY()
+        for (panel in panels) {
+            panel.renderEditOutline(event.context, editing, mouseX, mouseY, delta)
         }
     }
 

@@ -26,13 +26,16 @@ import net.ccbluex.liquidbounce.features.module.modules.render.WatermarkFont
 import net.ccbluex.liquidbounce.features.module.modules.render.WatermarkGlass
 import net.ccbluex.liquidbounce.features.module.modules.render.WatermarkGuiElement
 import net.ccbluex.liquidbounce.features.module.modules.render.scaleAlpha
+import net.ccbluex.liquidbounce.features.module.modules.render.hudtest.HudTestItemIcons
 import net.ccbluex.liquidbounce.features.module.modules.render.watermarkBounds
 import net.ccbluex.liquidbounce.utils.client.mc
 import net.minecraft.client.gui.GuiGraphicsExtractor
 import net.minecraft.client.gui.render.TextureSetup
 import net.minecraft.client.renderer.RenderPipelines
 import net.minecraft.resources.Identifier
+import net.minecraft.world.item.ItemStack
 import org.joml.Matrix3x2f
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -292,6 +295,46 @@ internal fun fitText(
 
 private const val ELLIPSIS = "..."
 
+/**
+ * An item sprite in a [cell]-sized local slot at ([localX], [localY]), scaled about the slot's
+ * centre by [scale]. Called OUTSIDE the pose: item sprites do their own gui-space arithmetic.
+ *
+ * At rest (the card fully grown, no pop running) it goes through the crisp resampled path, which
+ * bakes one texture per device size. Anything in motion goes through the transient path instead,
+ * because a size that changes every frame would otherwise bake a texture every frame.
+ */
+@Suppress("LongParameterList")
+internal fun GuiGraphicsExtractor.hud3Item(
+    stack: ItemStack,
+    frame: Hud3Frame,
+    localX: Float,
+    localY: Float,
+    cell: Float,
+    scale: Float = 1f,
+) {
+    if (stack.isEmpty || scale <= MIN_ITEM_SCALE) {
+        return
+    }
+    val inset = cell * (1f - scale) * 0.5f
+    val guiX = frame.guiX(localX + inset)
+    val guiY = frame.guiY(localY + inset)
+    if (abs(scale * frame.grow - 1f) < AT_REST) {
+        val device = (cell * frame.density).roundToInt().coerceAtLeast(MIN_ITEM_DEVICE)
+        HudTestItemIcons.draw(this, stack, guiX, guiY, device)
+    } else {
+        HudTestItemIcons.drawTransient(this, stack, guiX, guiY, cell * scale * frame.guiUnit)
+    }
+}
+
+/** Below this an item is too small to be worth a draw call. */
+private const val MIN_ITEM_SCALE = 0.05f
+
+/** How close to its natural size an item has to be to count as at rest. */
+private const val AT_REST = 0.002f
+
+/** The smallest device size the resampled path is asked for, as the panels always did. */
+private const val MIN_ITEM_DEVICE = 8
+
 /** A face is 8x8 skin texels, and the head only stays square when it covers a whole multiple. */
 private const val FACE_TEXELS = 8
 
@@ -319,6 +362,7 @@ internal fun GuiGraphicsExtractor.hud3SkinHead(
     radius: Float,
     density: Float,
     alpha: Float,
+    flash: Int = 0,
 ) {
     val scale = density.coerceAtLeast(0.01f)
     val deviceSize = (size * scale / FACE_TEXELS).roundToInt().coerceAtLeast(1) * FACE_TEXELS
@@ -361,4 +405,12 @@ internal fun GuiGraphicsExtractor.hud3SkinHead(
             }
         }
     )
+
+    // A tint over the face (the target hud's hurt flash), on the same fitted shape so it cannot
+    // spill past the rounded corners of the head it is laid over.
+    if ((flash ushr 24) != 0) {
+        hud3Shapes(left, top, left + fitted, top + fitted, density) {
+            roundRect(left, top, fitted, fitted, fittedRadius, flash)
+        }
+    }
 }
