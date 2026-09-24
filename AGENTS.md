@@ -1706,6 +1706,12 @@ $z.Dispose()
     aim relies on points near the nearest corner, a margin risk for `RotationBreak` (experimental).
     Pre-existing and untouched: `Replace` never runs (`hotBarLock` is set true in `breakBlock` right
     before `replace` checks it is false), and the "block is gone" branch is still dead in Off / NCPAir.
+  - Mining Fatigue in `digSpeed` is vanilla's TABLE (`Player.java:594-601`: 0.3 / 0.09 / 0.0027 /
+    8.1E-4), not `0.3^(amp+1)`, which was 10x too fast from level III on and made the STOP gate send
+    STOPs the server refuses. Related fact for anyone tuning this: the server counts
+    `ticksSpentDestroying` from the START only (`ServerPlayerGameMode.java:185`, `:220`), and a
+    rebreak sends none, so on a long-lived action even Fatigue III passes eventually (obsidian,
+    diamond + Efficiency V: ~11 400 ticks after the START). Any new START anywhere resets it.
   - NOT playtested.
 - `ModuleAnchorOptimizer.kt` (+ shared `utils/combat/autoanchor/` helpers) — fully automatic
   respawn-anchor charge/detonate cycle, Grim-audited 2026-08-26 against the clone (swarm audit,
