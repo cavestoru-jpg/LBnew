@@ -56,7 +56,9 @@ import kotlin.math.max
  * ahead of `update()` — so a request reaches the movement packet of the SAME tick, and the
  * release on the next tick is the first one it can steer. A charged crossbow fires from a use
  * packet that carries this tick's rotation itself (`ServerGamePacketListenerImpl.handleUseItem`
- * snaps the player to it), so its shot can leave in the very tick the rotation is filed.
+ * snaps the player to it), so its shot can leave in the very tick the rotation is filed — which
+ * is also how a crossbow fired from the hotbar ([AutoBowAutoShootFeature.HotbarCrossbow]) is
+ * aimed: the rotation, the slot change and the shot all share one tick.
  *
  * With [AutoBowAutoShootFeature] enabled the rotation is filed only once the shot is that close:
  * the bow draws with the player's own view, the aim appears in the tick whose movement packet
@@ -77,10 +79,11 @@ object AutoBowAimbotFeature : ToggleableValueGroup(ModuleAutoBow, "BowAimbot", t
     private val rotations = RotationsValueGroup(this)
 
     /**
-     * Aim at a target even when blocks cover it. Off, a shot is only aimed (and, for AutoShoot,
-     * only released) when its simulated path reaches the target before any block.
+     * Aim at a target even when blocks cover it. Off (the default), a target is only aimed at —
+     * and AutoShoot only releases — when the simulated path reaches it before any block, so there
+     * is no rotation at all towards a target behind a wall.
      */
-    private val throughWalls by boolean("ThroughWalls", true)
+    private val throughWalls by boolean("ThroughWalls", false)
 
     /**
      * Where on the hitbox to aim, from the feet (0) to the top of the head (1). The middle leaves
@@ -174,9 +177,13 @@ object AutoBowAimbotFeature : ToggleableValueGroup(ModuleAutoBow, "BowAimbot", t
     private val rotationUpdateHandler = handler<RotationUpdateEvent> {
         targetTracker.reset()
 
-        val stack = player.usingItemOrNull ?: player.handItems.firstOrNull {
-            it.item is CrossbowItem && CrossbowItem.isCharged(it)
-        } ?: return@handler
+        // What will be shot: the item in use, else the crossbow AutoShoot fires next (planned with
+        // ITS physics - an arrow and a firework bolt fly differently), else a charged crossbow in
+        // hand for a manual shot.
+        val stack = player.usingItemOrNull
+            ?: AutoBowAutoShootFeature.nextCrossbowStack()
+            ?: player.handItems.firstOrNull { it.item is CrossbowItem && CrossbowItem.isCharged(it) }
+            ?: return@handler
         val item = stack.item
 
         // A crossbow that is still loading has nothing to aim yet.

@@ -23,18 +23,34 @@ import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
 import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.events.GameTickEvent
 import net.ccbluex.liquidbounce.event.events.KeybindIsPressedEvent
+import net.ccbluex.liquidbounce.event.events.ScheduleInventoryActionEvent
 import net.ccbluex.liquidbounce.event.handler
+import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoTotem
 import net.ccbluex.liquidbounce.features.module.modules.combat.aimbot.ModuleAutoBow
+import net.ccbluex.liquidbounce.features.module.modules.combat.killaura.ModuleKillAura
+import net.ccbluex.liquidbounce.features.module.modules.combat.totem.ModuleMainHandTotem
+import net.ccbluex.liquidbounce.features.module.modules.combat.totem.SwapQuiet
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.aiming.projectiles.ArrowBallistics
+import net.ccbluex.liquidbounce.utils.client.Chronometer
+import net.ccbluex.liquidbounce.utils.client.SilentHotbar
 import net.ccbluex.liquidbounce.utils.combat.shouldBeAttacked
 import net.ccbluex.liquidbounce.utils.entity.rotation
 import net.ccbluex.liquidbounce.utils.entity.useItem
 import net.ccbluex.liquidbounce.utils.entity.usingItemOrNull
+import net.ccbluex.liquidbounce.utils.inventory.HandSwapGate
+import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
+import net.ccbluex.liquidbounce.utils.inventory.InventoryAction
+import net.ccbluex.liquidbounce.utils.inventory.InventoryManager
+import net.ccbluex.liquidbounce.utils.inventory.PlayerInventoryConstraints
+import net.ccbluex.liquidbounce.utils.inventory.Slots
+import net.ccbluex.liquidbounce.utils.inventory.SwitchMode
 import net.ccbluex.liquidbounce.utils.math.geometry.Line
 import net.minecraft.world.InteractionHand
+import net.minecraft.world.InteractionResult
 import net.minecraft.world.entity.Entity
+import net.minecraft.world.entity.player.Inventory
 import net.minecraft.world.item.BowItem
 import net.minecraft.world.item.CrossbowItem
 import net.minecraft.world.item.ItemStack
@@ -50,7 +66,10 @@ import kotlin.math.max
  * run the aimbot and `update()` — and releases the bow by reporting the use key unpressed to
  * `handleKeybinds`. That release leaves BEFORE this tick's movement packet, so the rotation that
  * steers it is [RotationManager.serverRotation], the one already on the wire. A crossbow fires
- * from a use packet that carries [RotationManager.currentRotation] instead.
+ * from a use packet that carries [RotationManager.currentRotation] instead
+ * (`MixinServerboundUseItemPacket`) — the same value this tick's movement packet will carry
+ * (`MixinLocalPlayer.hookSilentRotationYaw/Pitch`), which is what Grim's BadPacketsJ (live) demands
+ * of a use packet.
  */
 object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot", true) {
 
@@ -86,11 +105,219 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
     private val usePrechargedCrossbow by boolean("UsePrechargedCrossbow", false)
 
     init {
+        tree(HotbarCrossbow)
         syncAimThresholdVisibility(aimCheck)
     }
 
     private fun syncAimThresholdVisibility(current: AimCheck) =
         aimThresholdValue.notAnOption(current != AimCheck.ANGLE)
+
+    /**
+     * Fires charged crossbows straight from the hotbar while nothing is being used. With
+     * [SwitchMode.SILENT] the slot is selected for the server only ([SilentHotbar]) for the one tick
+     * of the shot and goes back on the next; with [SwitchMode.NORMAL] it is selected for real in the
+     * tick of the shot and handed back once the volley is over ([switchBack]). Several charged
+     * crossbows are fired one after another, one per shot tick, [delay] ticks apart — the first from
+     * the hand when one is already there.
+     *
+     * It never fires blind: a shot needs the aimbot's target and [aimCheck], or
+     * [requiresHypotheticalHit]. The aimbot plans for the crossbow this will fire next
+     * ([nextCrossbowStack]), so the aim appears in the tick of the shot itself.
+     *
+     * Packet order (Grim, read from the clone at `8eb5f28`): the slot change leads its window —
+     * sent here at the head of the tick, before `handleKeybinds` and vanilla's own actions — and is
+     * followed by the use (`PacketOrderE`, experimental, flags only a slot change BEHIND a
+     * conflicting action). Both switch modes announce it the same way. The slot goes back in a later
+     * tick, in its own window, announced by `gameMode.tick()` through the vanilla tracker
+     * (`ensureHasSentCarriedItem`, which never repeats a slot — `BadPacketsA`, live).
+     */
+    object HotbarCrossbow : ToggleableValueGroup(AutoBowAutoShootFeature, "HotbarCrossbow", true) {
+
+        /**
+         * Ticks between two crossbow shots of a volley. One is the floor: one use per tick.
+         */
+        val delay by int("Delay", 1, 1..20, "ticks")
+
+        // Declared before Switch, whose change hook toggles its visibility.
+        private val switchBackValue = boolean("SwitchBack", true)
+
+        /**
+         * [SwitchMode.NORMAL] only: go back to the slot the player had once the volley is over. A
+         * slot the player picks themselves in the meantime cancels the way back.
+         */
+        val switchBack by switchBackValue
+
+        /**
+         * How a crossbow outside the hands is brought into the main hand: [SwitchMode.SILENT] for
+         * the server only (the view keeps the player's slot), [SwitchMode.NORMAL] for real, or
+         * [SwitchMode.NONE] not at all - then only a crossbow already held is fired.
+         */
+        val switchMode by enumChoice("Switch", SwitchMode.SILENT)
+            .onChanged { syncSwitchVisibility(it) }
+
+        init {
+            tree(FromInventory)
+            syncSwitchVisibility(switchMode)
+        }
+
+        private fun syncSwitchVisibility(mode: SwitchMode) {
+            switchBackValue.notAnOption(mode != SwitchMode.NORMAL)
+            // Without a switch a crossbow brought into the hotbar could never be fired.
+            FromInventory.notAnOption(mode == SwitchMode.NONE)
+        }
+
+        /**
+         * Brings charged crossbows from the main inventory into the hotbar when the hotbar has
+         * none left and there is an enemy around: into a slot holding a spent crossbow first (the
+         * spent one goes back to the inventory), else an empty slot, else [slot].
+         *
+         * It is a `CLICK_WINDOW`, so it goes through [ScheduleInventoryActionEvent] with its own
+         * [constraints], and it waits for [quiet]: Grim's `MultiActionsC` (live) CANCELS a click
+         * sent while sprinting, moving or sneaking, and a cancelled click is a ghost item (see
+         * `combat/totem/SwapQuiet`). So a pull stops the player's movement for a moment.
+         */
+        object FromInventory : ToggleableValueGroup(HotbarCrossbow, "FromInventory", false) {
+
+            /**
+             * Hotbar slot (1-9) a crossbow is brought into when no slot holds a spent crossbow and
+             * none is empty. Never the held slot.
+             */
+            private val slot by int("Slot", 9, 1..9)
+
+            private val constraints = tree(PlayerInventoryConstraints())
+            private val quiet = tree(SwapQuiet(this) { pullPending })
+
+            /**
+             * From the schedule until the crossbow shows up in the hotbar (the click is predicted
+             * client-side, so that is the tick it leaves), bounded by [PULL_TIMEOUT_TICKS].
+             */
+            var pullPending = false
+                private set
+            private var pullScheduledTick = 0
+
+            /**
+             * `player.tickCount` of the tick a pull landed on. The hotbar path waits that tick out:
+             * a slot change and a use behind a click in one window is not a shape vanilla produces.
+             */
+            private var settledTick = Int.MIN_VALUE
+
+            private val pace = Chronometer()
+
+            /**
+             * Whether a pull is in flight or has just landed, i.e. the hotbar path must wait.
+             */
+            val holdsShots: Boolean
+                get() = enabled && (pullPending || player.tickCount == settledTick)
+
+            /**
+             * Called once per tick from the shoot handler, before anything is fired.
+             */
+            fun tick() {
+                if (!pullPending) {
+                    return
+                }
+
+                val age = player.tickCount - pullScheduledTick
+                if (nextHotbarCrossbow() != null || age !in 0..PULL_TIMEOUT_TICKS) {
+                    pullPending = false
+                    settledTick = player.tickCount
+                }
+            }
+
+            fun reset() {
+                pullPending = false
+                quiet.reset()
+            }
+
+            @Suppress("unused")
+            private val scheduleHandler = handler<ScheduleInventoryActionEvent> { event ->
+                if (pullPending || !wantsPull()) {
+                    return@handler
+                }
+
+                val source = Slots.Inventory.findSlot { it.isReadyCrossbow } ?: return@handler
+                val destination = pickDestination() ?: return@handler
+
+                if (!pace.hasAtLeastElapsed(PULL_DELAY_MS)) {
+                    return@handler
+                }
+
+                val action = InventoryAction.Click.performSwap(from = source, to = destination)
+
+                // A chain the Constraints tree refuses never reaches InventoryManager: asking for
+                // the stop then would freeze the player for a click that is not coming.
+                if (!action.canPerformAction(constraints) || HandSwapGate.holdsClicks) {
+                    return@handler
+                }
+
+                // Ask for the stop on the same branch that bails out - see SwapQuiet.requestStop.
+                if (!quiet.isQuiet) {
+                    quiet.requestStop()
+                    return@handler
+                }
+
+                event.schedule(constraints, action)
+                pace.reset()
+                pullPending = true
+                pullScheduledTick = player.tickCount
+            }
+
+            /**
+             * A pull is worth it only when the hands and hotbar have no crossbow to fire, a charged
+             * one waits in the inventory, and there is an enemy to shoot.
+             */
+            private fun wantsPull(): Boolean {
+                if (!HotbarCrossbow.running || HotbarCrossbow.switchMode == SwitchMode.NONE) {
+                    return false
+                }
+
+                if (player.isUsingItem || mc.screen != null || nextHotbarCrossbow() != null) {
+                    return false
+                }
+
+                // A shot of ours not yet confirmed changes a slot server-side; a click carrying the
+                // older state id would be answered with a full inventory resync.
+                if (firedCrossbows.isNotEmpty()) {
+                    return false
+                }
+
+                if (ModuleAutoTotem.isSwapping || ModuleMainHandTotem.isBusy) {
+                    return false
+                }
+
+                return AutoBowAimbotFeature.targetTracker.targets().isNotEmpty()
+            }
+
+            /**
+             * A hotbar slot holding a spent crossbow, else an empty one, else [slot] - never the
+             * slot the server has in the main hand unless it only holds a spent crossbow.
+             */
+            private fun pickDestination(): HotbarItemSlot? {
+                val held = SilentHotbar.serversideSlot
+
+                Slots.Hotbar.find { it.itemStack.item is CrossbowItem && !it.itemStack.isChargedCrossbow }
+                    ?.let { return it }
+
+                Slots.Hotbar.find { it.itemStack.isEmpty && it.hotbarIndex != held }?.let { return it }
+
+                return HotbarItemSlot(slot - 1).takeIf { it.hotbarIndex != held }
+            }
+
+            /**
+             * How long a scheduled pull may take to show up in the hotbar before it counts as refused.
+             * `InventoryManager` may open the inventory and wait out its own delays first.
+             */
+            private const val PULL_TIMEOUT_TICKS = 20
+
+            /**
+             * Minimum time between two pulls, so a chain that keeps being refused is not rescheduled
+             * on every cycle.
+             */
+            private const val PULL_DELAY_MS = 300L
+
+        }
+
+    }
 
     private var currentChargeRandom: Int? = null
 
@@ -113,9 +340,89 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
 
     private var forceUncharged = false
 
+    /**
+     * Set in the tick a hotbar crossbow fires: the player's own use in that tick's `handleKeybinds`
+     * would use the crossbow again, which the client still believes charged (see [firedCrossbows]),
+     * so it is held back for that one tick.
+     */
+    private var holdPlayerUse = false
+
+    /**
+     * Set in the tick a hotbar crossbow fires from a slot we just switched to: the player's attack in
+     * that tick's `handleKeybinds` would land with the crossbow instead of the item they chose.
+     */
+    private var holdPlayerAttack = false
+
+    /**
+     * `player.tickCount` of the last hotbar crossbow shot. The count restarts with the player entity
+     * (respawn, dimension change); a negative distance to it therefore means "long ago".
+     */
+    private var lastCrossbowShotTick = 0
+
+    /**
+     * [SwitchMode.NORMAL]: the slot the player had before the volley's first switch, and the slot
+     * we switched to. The way back is dropped once the player's own selection leaves [forcedSlot].
+     */
+    private var restoreSlot: Int? = null
+    private var forcedSlot: Int? = null
+
+    /**
+     * Crossbows fired and not yet seen empty, with the `player.tickCount` of the shot.
+     * `CrossbowItem.performShooting` empties the charge only on the server (`CrossbowItem.java:171-172`);
+     * the client's stack stays charged until the server's slot update replaces it, a round trip
+     * later. Fired again meanwhile, it would reach the server as a use of an EMPTY crossbow, which
+     * starts loading it (`CrossbowItem.use`). The update arrives as a new stack instance, so the
+     * fired one is recognised by identity.
+     */
+    private val firedCrossbows = ArrayList<Pair<ItemStack, Int>>()
+
+    /**
+     * Charged, and not one this feature already fired.
+     */
+    private val ItemStack.isReadyCrossbow: Boolean
+        get() = isChargedCrossbow && firedCrossbows.none { (fired, _) -> fired === this }
+
+    /**
+     * Fires [stack] from [hand] and books the shot.
+     */
+    private fun fireCrossbow(hand: InteractionHand, stack: ItemStack): Boolean {
+        if (useItem(hand) !is InteractionResult.Success) {
+            return false
+        }
+
+        firedCrossbows += stack to player.tickCount
+        ModuleAutoBow.lastShotTimer.reset()
+        return true
+    }
+
+    /**
+     * Whether this very [stack] instance is still in the player's inventory, hands included.
+     */
+    private fun isInInventory(stack: ItemStack): Boolean {
+        val inventory = player.inventory
+        return (0 until inventory.containerSize).any { inventory.getItem(it) === stack }
+    }
+
     @Suppress("unused")
     private val tickHandler = handler<GameTickEvent> {
         forceUncharged = false
+        holdPlayerUse = false
+        holdPlayerAttack = false
+        // A fired crossbow is settled once the server's slot update has replaced the instance (or
+        // emptied it); until then FromInventory must not click (see its wantsPull).
+        firedCrossbows.removeIf { (stack, tick) ->
+            player.tickCount - tick !in 0..FIRED_CROSSBOW_TIMEOUT_TICKS ||
+                !stack.isChargedCrossbow ||
+                !isInInventory(stack)
+        }
+        HotbarCrossbow.FromInventory.tick()
+
+        if (usingItemHand() == null) {
+            if (!fireHotbarCrossbow()) {
+                restoreNormalSlotIfDone()
+            }
+            return@handler
+        }
 
         if (ticksUntilGatesOpen() != 0) {
             return@handler
@@ -123,32 +430,13 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
 
         val stack = usingItemStack()
 
-        if (requiresHypotheticalHit) {
-            val hypotheticalHit = getHypotheticalHit(stack)
-
-            if (hypotheticalHit == null || !hypotheticalHit.shouldBeAttacked()) {
-                return@handler
-            }
-        } else if (AutoBowAimbotFeature.enabled) {
-            val target = AutoBowAimbotFeature.targetTracker.target ?: return@handler
-
-            val aimed = when (aimCheck) {
-                AimCheck.HIT -> AutoBowAimbotFeature.shotHits(target, stack, shotRotation(stack), safeCharge)
-                AimCheck.ANGLE -> {
-                    val targetRotation = RotationManager.activeRotationTarget ?: return@handler
-                    RotationManager.serverRotation.angleTo(targetRotation.rotation) <= aimThreshold
-                }
-            }
-
-            if (!aimed) {
-                return@handler
-            }
+        if (!isAimed(stack, allowBlind = true)) {
+            return@handler
         }
 
         if (stack.item is CrossbowItem) {
-            if (stack.isChargedCrossbow) {
-                useItem(usingItemHand() ?: return@handler)
-                ModuleAutoBow.lastShotTimer.reset()
+            if (stack.isReadyCrossbow) {
+                fireCrossbow(usingItemHand() ?: return@handler, stack)
             } else {
                 forceUncharged = true
             }
@@ -162,8 +450,35 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
 
     @Suppress("unused")
     private val keybindHandler = handler<KeybindIsPressedEvent> { event ->
-        if (event.keyBinding == mc.options.keyUse && forceUncharged) {
+        val key = event.keyBinding
+
+        if (key == mc.options.keyUse && (forceUncharged || holdPlayerUse) ||
+            key == mc.options.keyAttack && holdPlayerAttack) {
             event.isPressed = false
+        }
+    }
+
+    /**
+     * Whether the aim allows a shot of [stack] now: a hypothetical hit, or the aimbot's target
+     * passing [aimCheck]. Without either requirement the answer is [allowBlind].
+     */
+    private fun isAimed(stack: ItemStack, allowBlind: Boolean): Boolean {
+        if (requiresHypotheticalHit) {
+            return getHypotheticalHit(stack)?.shouldBeAttacked() == true
+        }
+
+        if (!AutoBowAimbotFeature.enabled) {
+            return allowBlind
+        }
+
+        val target = AutoBowAimbotFeature.targetTracker.target ?: return false
+
+        return when (aimCheck) {
+            AimCheck.HIT -> AutoBowAimbotFeature.shotHits(target, stack, shotRotation(stack), safeCharge)
+            AimCheck.ANGLE -> {
+                val targetRotation = RotationManager.activeRotationTarget ?: return false
+                shotRotation(stack).angleTo(targetRotation.rotation) <= aimThreshold
+            }
         }
     }
 
@@ -173,16 +488,17 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
      * aimbot plans its rotation for that tick.
      *
      * For a crossbow that is still loading the charge gate is the load finishing (this feature
-     * then releases the use key to complete it; that is not a shot).
+     * then releases the use key to complete it; that is not a shot). With nothing in use the
+     * answer is [HotbarCrossbow]'s.
      */
     fun ticksUntilGatesOpen(): Int? {
-        usingItemHand() ?: return null
+        usingItemHand() ?: return hotbarTicksUntilReady()
 
         val stack = usingItemStack()
         val ticksUsingItem = player.ticksUsingItem
 
         val chargeTicks = when (stack.item) {
-            is CrossbowItem -> if (stack.isChargedCrossbow) {
+            is CrossbowItem -> if (stack.isReadyCrossbow) {
                 0
             } else {
                 CrossbowItem.getChargeDuration(stack, player) - ticksUsingItem
@@ -193,15 +509,268 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
             else -> return null
         }
 
+        return max(max(chargeTicks, shotDelayTicks()), 0)
+    }
+
+    /**
+     * Ticks until [delayBetweenShots] has passed since the last shot.
+     */
+    private fun shotDelayTicks(): Int {
         val remainingDelay = (delayBetweenShots * 1000.0F).toLong() - ModuleAutoBow.lastShotTimer.elapsed
-        val delayTicks = if (remainingDelay >= 0L) {
+
+        return if (remainingDelay >= 0L) {
             // Chronometer.hasElapsed is strict, so a remainder of exactly 0 ms is still closed.
             ceil((remainingDelay + 1L) / MILLISECONDS_PER_TICK).toInt()
         } else {
             0
         }
+    }
 
-        return max(max(chargeTicks, delayTicks), 0)
+    /**
+     * The charged crossbow this feature fires next — from a hand ([usePrechargedCrossbow]) or
+     * through [HotbarCrossbow] — for the aimbot to plan with (an arrow bolt and a firework fly
+     * differently), or null when it fires none.
+     */
+    fun nextCrossbowStack(): ItemStack? {
+        if (!enabled || player.isUsingItem) {
+            return null
+        }
+
+        usingItemHand()?.let { hand ->
+            return player.getItemInHand(hand)
+        }
+
+        if (hotbarTicksUntilReady() == null) {
+            return null
+        }
+
+        return nextHotbarCrossbow()?.stack
+    }
+
+    /**
+     * A charged crossbow and how to fire it: from [hand], after selecting [hotbarSlot] first when
+     * it is not already the held one.
+     */
+    private class CrossbowSource(val hand: InteractionHand, val hotbarSlot: Int?, val stack: ItemStack)
+
+    /**
+     * The crossbow a volley fires next: the one already held (no slot change at all), then the
+     * offhand, then the hotbar in order.
+     */
+    private fun nextHotbarCrossbow(): CrossbowSource? {
+        val mainHand = player.mainHandItem
+        if (mainHand.isReadyCrossbow) {
+            return CrossbowSource(InteractionHand.MAIN_HAND, null, mainHand)
+        }
+
+        val offHand = player.offhandItem
+        if (offHand.isReadyCrossbow) {
+            return CrossbowSource(InteractionHand.OFF_HAND, null, offHand)
+        }
+
+        if (HotbarCrossbow.switchMode == SwitchMode.NONE) {
+            return null
+        }
+
+        val held = SilentHotbar.serversideSlot
+
+        for (slot in 0 until Inventory.getSelectionSize()) {
+            val stack = player.inventory.getItem(slot)
+
+            if (slot != held && stack.isReadyCrossbow) {
+                return CrossbowSource(InteractionHand.MAIN_HAND, slot, stack)
+            }
+        }
+
+        return null
+    }
+
+    /**
+     * Why the hotbar path must not touch the slot or use anything now, or null when it may.
+     */
+    private fun hotbarStandDownReason(): String? = when {
+        // A server-side slot change stops a main-hand use in progress
+        // (`ServerGamePacketListenerImpl.handleSetCarriedItem`); an offhand use would go on under a
+        // slot we changed. Neither is ours to interrupt.
+        player.isUsingItem -> "the player is using an item"
+        // Vanilla cannot change the slot with a menu up, and skips `handleKeybinds` meanwhile.
+        mc.screen != null || mc.overlay != null -> "a screen is open"
+        // The same, for a menu `InventoryManager` opened without a screen (the tail of a pull, or
+        // another module's chain): a slot change or a use with it up is a shape vanilla never sends.
+        InventoryManager.isInventoryOpenServerSide -> "the inventory is open server-side"
+        SilentHotbar.isSlotModified() && !SilentHotbar.isSlotModifiedBy(this) -> "another module holds the hotbar"
+        HandSwapGate.holdsUses -> "a hand swap is in flight"
+        HotbarCrossbow.FromInventory.holdsShots -> "a crossbow is being brought in from the inventory"
+        ModuleAutoTotem.isSwapping -> "AutoTotem has a totem swap in flight"
+        ModuleMainHandTotem.isBusy -> "MainHandTotem holds the main hand"
+        // A melee target in reach is KillAura's: a crossbow selected under it would take its hits.
+        ModuleKillAura.running && ModuleKillAura.targetTracker.target != null -> "KillAura has a target"
+        else -> null
+    }
+
+    /**
+     * Ticks until the hotbar path may fire, or null when it is off, has nothing to fire, or must
+     * stand down.
+     */
+    private fun hotbarTicksUntilReady(): Int? {
+        if (!HotbarCrossbow.enabled || hotbarStandDownReason() != null || nextHotbarCrossbow() == null) {
+            return null
+        }
+
+        val sinceLastShot = player.tickCount - lastCrossbowShotTick
+        val volleyTicks = if (sinceLastShot < 0) 0 else HotbarCrossbow.delay - sinceLastShot
+
+        return max(max(volleyTicks, shotDelayTicks()), 0)
+    }
+
+    /**
+     * Fires the next crossbow of a volley when its tick has come and the aim allows it, switching to
+     * its hotbar slot first when it is not in a hand. Returns whether a shot left.
+     */
+    private fun fireHotbarCrossbow(): Boolean {
+        if (hotbarTicksUntilReady() != 0) {
+            return false
+        }
+
+        val crossbow = nextHotbarCrossbow() ?: return false
+
+        // Never blind: a hotbar volley is only worth its bolts with a reason to shoot.
+        if (!isAimed(crossbow.stack, allowBlind = false)) {
+            return false
+        }
+
+        crossbow.hotbarSlot?.let { slot ->
+            when (HotbarCrossbow.switchMode) {
+                SwitchMode.SILENT -> {
+                    SilentHotbar.selectSlotSilently(this, slot, 0)
+
+                    // Another module may veto the selection; then the main hand is not the
+                    // crossbow, and a use would use whatever it is.
+                    if (!SilentHotbar.isSlotModifiedBy(this)) {
+                        return false
+                    }
+                }
+
+                SwitchMode.NORMAL -> normalSwitch(slot)
+
+                // nextHotbarCrossbow offers no hotbar slot without a switch.
+                SwitchMode.NONE -> return false
+            }
+
+            // Announce now, so the slot change leads this window instead of trailing the use. The
+            // tracker announces SilentHotbar.serversideSlot, which is the crossbow slot in both
+            // modes (NORMAL: nothing else holds the hotbar - hotbarStandDownReason).
+            mc.gameMode?.ensureHasSentCarriedItem()
+
+            // The slot changed under the player's clicks of this tick: their attack would land with
+            // the crossbow, and their use would fire it past the aim check if ours fails below.
+            holdPlayerClicks(attack = true)
+        }
+
+        if (!fireCrossbow(crossbow.hand, crossbow.stack)) {
+            return false
+        }
+
+        holdPlayerClicks(attack = false)
+        lastCrossbowShotTick = player.tickCount
+        return true
+    }
+
+    /**
+     * Holds the player's own use - and with [attack] their attack - for the rest of this tick,
+     * dropping the clicks already queued for `handleKeybinds`.
+     */
+    private fun holdPlayerClicks(attack: Boolean) {
+        mc.options.keyUse.clickCount = 0
+        holdPlayerUse = true
+
+        if (attack) {
+            mc.options.keyAttack.clickCount = 0
+            holdPlayerAttack = true
+        }
+    }
+
+    /**
+     * [SwitchMode.NORMAL]: selects [slot] for real. The slot the player had before the volley's
+     * FIRST switch is kept for the way back ([HotbarCrossbow.switchBack]); a later switch of the same
+     * volley keeps that original.
+     */
+    private fun normalSwitch(slot: Int) {
+        val inventory = player.inventory
+        val selected = inventory.selectedSlot
+        dropRestoreIfPlayerMoved(selected)
+
+        if (selected == slot) {
+            return
+        }
+
+        if (restoreSlot == null && HotbarCrossbow.switchBack) {
+            restoreSlot = selected
+        }
+
+        inventory.selectedSlot = slot
+        forcedSlot = slot
+    }
+
+    /**
+     * [SwitchMode.NORMAL]: gives the player's slot back once the volley is over ([isVolleyOver]).
+     * Runs at the tick head, so `gameMode.tick()` announces the slot at its vanilla position. Nothing
+     * else restores `Inventory.selected`, so without this the player stays on the crossbow slot.
+     */
+    private fun restoreNormalSlotIfDone() {
+        val inventory = player.inventory
+        val selected = inventory.selectedSlot
+        dropRestoreIfPlayerMoved(selected)
+        val target = restoreSlot ?: return
+
+        if (!HotbarCrossbow.switchBack) {
+            restoreSlot = null
+            forcedSlot = null
+            return
+        }
+
+        // A slot change stops a main-hand use (the player loading the spent crossbow, say -
+        // `ServerGamePacketListenerImpl.handleSetCarriedItem`), and vanilla cannot change the slot
+        // with a menu up. The way back waits for both.
+        if (player.isUsingItem || mc.screen != null || InventoryManager.isInventoryOpenServerSide) {
+            return
+        }
+
+        if (!isVolleyOver()) {
+            return
+        }
+
+        restoreSlot = null
+        forcedSlot = null
+
+        if (selected != target) {
+            inventory.selectedSlot = target
+        }
+    }
+
+    /**
+     * Whether a volley is over: nothing left to fire, the hotbar path standing down (KillAura took a
+     * target, a totem swap, ...), or no shot for [SWITCH_BACK_IDLE_TICKS]. Holding the crossbow slot
+     * between shots is only cosmetic - a switch shares the tick of its shot - so the idle bound only
+     * keeps the slot from flickering between the shots of one volley.
+     */
+    private fun isVolleyOver(): Boolean {
+        if (!HotbarCrossbow.running || hotbarTicksUntilReady() == null) {
+            return true
+        }
+
+        val sinceLastShot = player.tickCount - lastCrossbowShotTick
+        return sinceLastShot !in 0..max(HotbarCrossbow.delay, SWITCH_BACK_IDLE_TICKS)
+    }
+
+    /**
+     * Never fight the player: once their own selection left the slot we forced, the way back is void.
+     */
+    private fun dropRestoreIfPlayerMoved(selected: Int) {
+        if (restoreSlot != null && selected != forcedSlot) {
+            restoreSlot = null
+            forcedSlot = null
+        }
     }
 
     /**
@@ -217,7 +786,7 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
     private fun usingItemHand(): InteractionHand? {
         return player.usingItemHand
             ?: if (usePrechargedCrossbow) {
-                InteractionHand.entries.find { player.getItemInHand(it).isChargedCrossbow }
+                InteractionHand.entries.find { player.getItemInHand(it).isReadyCrossbow }
             } else {
                 null
             }
@@ -258,10 +827,38 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
 
     override fun onDisabled() {
         forceUncharged = false
+        holdPlayerUse = false
+        holdPlayerAttack = false
+        firedCrossbows.clear()
+        HotbarCrossbow.FromInventory.reset()
+        SilentHotbar.resetSlot(this)
+
+        // Hand a NORMAL switch back now: nothing runs the way back once this is off.
+        mc.player?.inventory?.let { inventory ->
+            val target = restoreSlot
+            if (target != null && inventory.selectedSlot == forcedSlot && HotbarCrossbow.switchBack) {
+                inventory.selectedSlot = target
+            }
+        }
+        restoreSlot = null
+        forcedSlot = null
+
         super.onDisabled()
     }
 
     private const val MILLISECONDS_PER_TICK = 50.0
+
+    /**
+     * [SwitchMode.NORMAL]: ticks without a shot after which the player's slot is given back although
+     * crossbows are left (see [isVolleyOver]).
+     */
+    private const val SWITCH_BACK_IDLE_TICKS = 10
+
+    /**
+     * How long a fired crossbow waits for the server's slot update before it counts as charged
+     * again — if the update never came, the shot never happened.
+     */
+    private const val FIRED_CROSSBOW_TIMEOUT_TICKS = 40
 
 }
 
@@ -276,7 +873,8 @@ enum class AimCheck(override val tag: String) : Tagged {
     HIT("Hit"),
 
     /**
-     * The rotation on the wire is within `AimThreshold` degrees of the aimbot's current request.
+     * The rotation that will carry the shot is within `AimThreshold` degrees of the aimbot's
+     * current request.
      */
     ANGLE("Angle"),
 }
