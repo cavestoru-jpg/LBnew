@@ -26,7 +26,9 @@ import net.ccbluex.liquidbounce.event.events.WorldEntityRemoveEvent;
 import net.ccbluex.liquidbounce.features.module.modules.render.DoRender;
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleAntiBlind;
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleTrueSight;
+import net.ccbluex.liquidbounce.utils.block.BlockChangeAcks;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.multiplayer.prediction.BlockStatePredictionHandler;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.particles.ExplosionParticleInfo;
 import net.minecraft.core.particles.ParticleOptions;
@@ -38,6 +40,7 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
@@ -80,4 +83,17 @@ public abstract class MixinClientLevel {
             ci.cancel();
         }
     }
+
+    /**
+     * Records the block-change acks the client has processed (see {@link BlockChangeAcks}). Main thread:
+     * {@code ClientPacketListener.handleBlockChangedAck} re-dispatches before calling this.
+     */
+    @Inject(method = "handleBlockChangedAck", at = @At("RETURN"))
+    private void hookBlockChangedAck(int sequence, CallbackInfo ci) {
+        BlockChangeAcks.onProcessed((ClientLevel) (Object) this, sequence, getBlockStatePredictionHandler().currentSequence());
+    }
+
+    // Package-private in ClientLevel (ClientLevel.java:204).
+    @Shadow
+    abstract BlockStatePredictionHandler getBlockStatePredictionHandler();
 }

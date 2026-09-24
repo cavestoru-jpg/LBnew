@@ -21,6 +21,7 @@ package net.ccbluex.liquidbounce.features.module.modules.world.speedmine
 import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.events.BlockAttackEvent
 import net.ccbluex.liquidbounce.event.events.BlockShapeEvent
+import net.ccbluex.liquidbounce.event.events.GameRenderTaskQueueEvent
 import net.ccbluex.liquidbounce.event.events.GameTickEvent
 import net.ccbluex.liquidbounce.event.events.PacketEvent
 import net.ccbluex.liquidbounce.event.events.TransferOrigin
@@ -39,6 +40,7 @@ import net.ccbluex.liquidbounce.utils.aiming.RotationManager
 import net.ccbluex.liquidbounce.utils.aiming.RotationsValueGroup
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.aiming.utils.raytraceBlockRotation
+import net.ccbluex.liquidbounce.utils.block.BlockChangeAcks
 import net.ccbluex.liquidbounce.utils.block.MiningClaim
 import net.ccbluex.liquidbounce.utils.block.SwingMode
 import net.ccbluex.liquidbounce.utils.block.doPlacement
@@ -57,9 +59,11 @@ import net.ccbluex.liquidbounce.utils.item.durability
 import net.ccbluex.liquidbounce.utils.item.getEnchantment
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.ccbluex.liquidbounce.utils.raytracing.raytraceBlock
+import net.minecraft.client.multiplayer.ClientLevel
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
 import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket
+import net.minecraft.network.protocol.game.ClientboundRespawnPacket
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket
 import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket
 import net.minecraft.network.protocol.game.ServerboundSwingPacket
@@ -75,6 +79,7 @@ import net.minecraft.world.phys.AABB
 import net.minecraft.world.phys.BlockHitResult
 import net.minecraft.world.phys.Vec3
 import net.minecraft.world.phys.shapes.Shapes
+import java.lang.ref.WeakReference
 import java.util.LinkedList
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -123,6 +128,12 @@ import kotlin.math.pow
  *   on the wire (RotationPlace; PacketOrderI).
  * - [Rebreak.NCP_AIR] and double-mine are Grim-incompatible by design (FastBreak,
  *   AirLiquidBreak, MultiBreak): NCP modes, not for Grim servers.
+ * - [Rebreak.GRIM] (2026-09-24): the action survives the cell being empty, a rebreak STOP waits until the
+ *   server's ack of the previous STOP has been processed (AirLiquidBreak - Grim holds the cell as air until
+ *   then), and nothing is sent once the last START/ABORT on the wire is not ours on that cell (WrongBreak).
+ *   `RebreakSpeed` above 20/s adds a per-frame path that is NOT Grim-safe (Post).
+ * - Reach is the eyes to the nearest point of the cell against `blockInteractionRange` (FarBreak's rule,
+ *   inside the server's +1.0), the same in every direction.
  */
 @Suppress("TooManyFunctions", "LargeClass")
 object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
@@ -135,7 +146,35 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
 
     // Packet-mode behavior
     private val timing by enumChoice("Timing", Timing.SEQUENTIAL)
+    // Declared ABOVE `RebreakSpeed` so the speed sits under it in the GUI. Safe: `onChanged` only fires from `set`,
+    // never while the enum value is being constructed, and the `init` below covers the initial state.
     private val rebreak by enumChoice("Rebreak", Rebreak.OFF)
+        .onChanged { syncRebreakSpeedVisibility(it) }
+
+    /**
+     * The most rebreaks per second [Rebreak.GRIM] may send.
+     *
+     * A rebreak is a STOP on a block that reappeared in the cell we already dug: the server keeps `destroyPos` and
+     * `destroyProgressStart` from our START, so that STOP breaks it at once
+     * (`ServerPlayerGameMode.handleBlockBreakAction`, STOP branch, `ServerPlayerGameMode.java:218-229`). So this is a
+     * CEILING, never a rate the module can reach on its own: there is one rebreak per reappearance, and each one
+     * also waits for the server to have answered the previous STOP (see [MineAction.serverAnsweredLastStop]).
+     *
+     * Up to [MAX_TICK_REBREAKS] the rebreak is decided once per client tick, before the tick's movement packet, the
+     * way vanilla digs. Above it the check ALSO runs every frame ([frameHandler]), which is NOT Grim-safe: a dig
+     * sent after the tick's movement packet and followed by a pong before the next one is flagged by `Post`
+     * (`checks/impl/misc/Post.java:77-102`, reported at `:53`), a LIVE check.
+     */
+    private val rebreakSpeedValue = int("RebreakSpeed", MAX_TICK_REBREAKS, 1..MAX_REBREAK_SPEED, "/s")
+    private val rebreakSpeed by rebreakSpeedValue
+
+    init {
+        syncRebreakSpeedVisibility(rebreak)
+    }
+
+    private fun syncRebreakSpeedVisibility(current: Rebreak) =
+        rebreakSpeedValue.notAnOption(current != Rebreak.GRIM)
+
     private val awaitAutoCrystal by boolean("AwaitCrystalAura", true)
     private val instantAsync by boolean("InstantAsync", true)
     // NOTE (Grim): not for Grim servers. Sends multiple dig packets per tick-window by
@@ -264,6 +303,52 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
     /** Prevents other code from swapping the hotbar while a break is in-flight. */
     var hotBarLock = AtomicBoolean(false)
 
+    /**
+     * Where the last START_DESTROY_BLOCK or ABORT_DESTROY_BLOCK on the wire pointed, from ANY sender in this client
+     * (read off every outgoing packet in [sendPacketHandler], not off this module's own bookkeeping).
+     *
+     * A rebreak only works while it is still OUR cell the server and Grim think we are digging:
+     * - the server breaks on a STOP only when `pos.equals(this.destroyPos)` (`ServerPlayerGameMode.java:219`), and
+     *   any START elsewhere moves `destroyPos` (`:212`);
+     * - Grim `WrongBreak` (LIVE) flags a FINISH whose pos is neither the last START nor the last CANCEL
+     *   (`checks/impl/breaking/WrongBreak.java:84-98`), and a START or a CANCEL elsewhere replaces both (`:49-81`).
+     * So a dig of another module - or of ours on another block - ends the rebreak for good.
+     */
+    @Volatile
+    private var lastDigAnchor: DigAnchor? = null
+
+    private class DigAnchor(val pos: BlockPos, val level: WeakReference<ClientLevel>)
+
+    /** Whether the last START/ABORT on the wire was for [pos] in the current level (see [lastDigAnchor]). */
+    private fun serverDigsAt(pos: BlockPos): Boolean {
+        val anchor = lastDigAnchor ?: return false
+        return anchor.pos == pos && anchor.level.get() === world
+    }
+
+    /**
+     * Rebreak rate limiter ([rebreakSpeed]). Up to [MAX_TICK_REBREAKS] per second it is a credit refilled once per
+     * client tick (exact in ticks, where a wall clock would read 49 ms between two ticks and skip one), capped at one
+     * rebreak plus one tick's refill so a fraction carries over; above it a wall clock, because the frame path is not
+     * tick-aligned.
+     */
+    private var rebreakCredit = 1f
+    private var lastRebreakAt = 0L
+
+    /** Set by a [ClientboundRespawnPacket] on the netty thread, consumed at the head of [tickHandler]. */
+    private val respawned = AtomicBoolean(false)
+
+    private fun rebreakRateAllows(now: Long): Boolean =
+        if (rebreakSpeed > MAX_TICK_REBREAKS) {
+            (now - lastRebreakAt) * rebreakSpeed >= MS_PER_SECOND
+        } else {
+            rebreakCredit >= 1f
+        }
+
+    private fun spendRebreak(now: Long) {
+        rebreakCredit = (rebreakCredit - 1f).coerceAtLeast(0f)
+        lastRebreakAt = now
+    }
+
     /** Positions recently sent a break for (await/phase): pos -> time. */
     private val unconfirmedBreaks = ConcurrentHashMap<BlockPos, Long>()
 
@@ -315,6 +400,9 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         }
         pendingInstantRemines.clear()
         unconfirmedBreaks.clear()
+        lastDigAnchor = null
+        rebreakCredit = 1f
+        lastRebreakAt = 0L
         SilentHotbar.resetSlot(this)
     }
 
@@ -346,6 +434,20 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
 
     @Suppress("unused", "ReturnCount")
     private val tickHandler = handler<GameTickEvent> {
+        // The cap is one rebreak plus one tick's refill, so the fraction left after a spend carries over: capped at
+        // 1, a spend always left exactly 0 and every speed from 11 to 19 came out as 10/s.
+        val perTick = rebreakSpeed.coerceAtMost(MAX_TICK_REBREAKS) / MAX_TICK_REBREAKS.toFloat()
+        rebreakCredit = min(1f + perTick, rebreakCredit + perTick)
+
+        // A respawn - death or a dimension change - gives us a new ServerPlayerGameMode with
+        // `destroyPos = BlockPos.ZERO` (`ServerPlayerGameMode.java:44`): every dig of ours died with the old one, and
+        // the client keeps the same ClientLevel when the dimension is unchanged, so nothing else notices. Dropped
+        // without a packet: an ABORT or a START for a dig the server no longer has is a stray.
+        if (respawned.getAndSet(false)) {
+            actions.forEach { it.abandon() }
+            reset(ResetReason.TOGGLE)
+        }
+
         // Instant-rebreak positions deferred from the packet handler (netty thread): run the
         // same instant-remining logic here on the main thread, after the block update has
         // been applied to the world.
@@ -423,6 +525,30 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         }
     }
 
+    /**
+     * The per-frame rebreak, only while [rebreakSpeed] is above [MAX_TICK_REBREAKS]. NOT Grim-safe (`Post`, see
+     * [rebreakSpeed]): the STOP leaves between two ticks instead of before the tick's movement packet.
+     *
+     * `GameRenderTaskQueueEvent` fires at the head of `Minecraft.runTick`, main thread, before that frame's
+     * `runAllTasks`, so it sees the world as the previous frame's packet processing left it. What it buys over the
+     * tick path is reaction time only - up to a tick - because every rebreak still needs the block to be back and
+     * the previous STOP answered.
+     */
+    @Suppress("unused")
+    private val frameHandler = handler<GameRenderTaskQueueEvent> {
+        if (mode != Mode.PACKET || rebreak != Rebreak.GRIM || rebreakSpeed <= MAX_TICK_REBREAKS) {
+            return@handler
+        }
+        if (player.abilities.instabuild || (player.isUsingItem && pauseEat != OnEating.NONE)) {
+            return@handler
+        }
+
+        val now = System.currentTimeMillis()
+        for (action in actions) {
+            action.rebreakFromFrame(now)
+        }
+    }
+
     @Suppress("unused")
     private val attackHandler = handler<BlockAttackEvent> { event ->
         if (mode != Mode.PACKET || player.abilities.instabuild || !canBreak(event.pos)) {
@@ -446,10 +572,23 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             // on the main thread and runs the instant rebreak there.
             pendingInstantRemines.add(packet.pos)
         }
+        if (packet is ClientboundRespawnPacket) {
+            // Netty thread: only flag it, the tick handler drops the actions.
+            respawned.set(true)
+        }
     }
 
     @Suppress("unused")
     private val sendPacketHandler = handler<PacketEvent> { event ->
+        val digPacket = event.packet as? ServerboundPlayerActionPacket
+        if (event.origin == TransferOrigin.OUTGOING && digPacket != null &&
+            (digPacket.action == ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK ||
+                digPacket.action == ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK)
+        ) {
+            // Any sender, this module included: see [lastDigAnchor].
+            lastDigAnchor = mc.level?.let { DigAnchor(digPacket.pos.immutable(), WeakReference(it)) }
+        }
+
         if (event.origin == TransferOrigin.OUTGOING &&
             event.packet is ServerboundSetCarriedItemPacket &&
             resetOnSwitch && switchMode != SwitchMode.Silent && rebreak != Rebreak.GRIM &&
@@ -574,8 +713,24 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         if (state.isAir || state.block.defaultDestroyTime() == -1f) {
             return false
         }
-        return player.eyePosition.distanceTo(Vec3.atCenterOf(pos)) <= player.blockInteractionRange() + 0.5 ||
-            (doubleMine && pos != lastClickedBlock)
+        return inReach(pos) || (doubleMine && pos != lastClickedBlock)
+    }
+
+    /**
+     * Whether [pos] is in reach for a dig: the eyes to the NEAREST point of the block's cell, against
+     * `blockInteractionRange`.
+     *
+     * This used to be the eyes to the block's CENTRE against the range + 0.5, which is neither rule that matters.
+     * The server refuses a dig only beyond range + 1.0 to the nearest point (`ServerPlayerGameMode.java:155`,
+     * `Player.isWithinBlockInteractionRange`, `Player.java:1980-1983`), and Grim `FarBreak` (experimental) wants
+     * the nearest point within the range itself (`checks/impl/breaking/FarBreak.java:27-43`). A centre is 0.5
+     * further than the face straight ahead but up to ~0.87 further across a corner, so the old test cut the reach
+     * to ~4.1 whenever the block stood diagonally or above/below, and [MineAction.update] then dropped the action
+     * - with its rebreak - for good. Reported 2026-09-24 as "the rebreak depends on where I stand".
+     */
+    private fun inReach(pos: BlockPos): Boolean {
+        val range = player.blockInteractionRange()
+        return AABB(pos).distanceToSqr(player.eyePosition) <= range * range
     }
 
     /**
@@ -965,6 +1120,28 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         private var instaCompleted = false
 
         /**
+         * Set by a dig finished with a STOP ([breakBlock]), cleared by the insta-break START. Only the former leaves
+         * the server's `destroyPos` on this cell - the insta branch returns before assigning it
+         * (`ServerPlayerGameMode.java:203-212`) - so only the former can be rebroken with a bare STOP.
+         */
+        private var rebreakable = false
+
+        /** Sequence and send time of this action's last STOP ([breakBlock]); see [serverAnsweredLastStop]. */
+        private var stopSequence = -1
+        private var stopSentAt = 0L
+
+        /** Set by [abandon]: another dig owns the server's `destroyPos` now, nothing of ours may follow. */
+        private var abandoned = false
+
+        /**
+         * Set once the action is dropped ([cancel], [abandon]). The ABORT / STOP that [sendStartSequence] scheduled a
+         * tick after the START must not go out after that: an action evicted before its first tick (AutoCity feeding
+         * one block while the player clicks another) otherwise sent its ABORT AFTER the next action's START - a stray
+         * ABORT for another cell, which also moved [lastDigAnchor] off the new dig and got it abandoned.
+         */
+        private var ended = false
+
+        /**
          * Set while this action's START is on the wire and the dig has not finished or
          * cancelled — read by [ModuleSpeedMine.activeDigPos] for the cross-module
          * single-dig arbitration (Grim WrongBreak, STABLE).
@@ -1023,6 +1200,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                     progress = 0f
                     prevProgress = 0f
                     instaCompleted = true
+                    rebreakable = false
                     // The START completed the dig (Grim AirLiquidBreak): no live dig pos.
                     digActive = false
                     return
@@ -1091,8 +1269,11 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                     )
                 }
                 when (mine.startMode) {
+                    // Both scheduled packets are skipped once the action has ended ([ended]).
                     StartMode.ABORT -> mine.schedule(1) {
-                        sendAbort()
+                        if (!ended) {
+                            sendAbort()
+                        }
                     }
                     StartMode.STOP -> mine.schedule(1) {
                         sendScheduledStop(startDirection)
@@ -1105,6 +1286,9 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
 
         /** The scheduled [StartMode.STOP] STOP, one tick after the START. */
         private fun sendScheduledStop(startDirection: Direction) {
+            if (ended) {
+                return
+            }
             // Grim PacketOrderI / MultiActionsF (experimental): the crystal aura's attack/place
             // shares this tick-window — retry next tick instead of dropping the STOP.
             if (mine.auraBusy()) {
@@ -1151,6 +1335,11 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         /** Advances mining; returns true when the action should be removed. */
         @Suppress("ReturnCount", "CognitiveComplexMethod", "LongMethod")
         fun update(async: Boolean = false): Boolean {
+            if (abandoned) {
+                // Already dropped without an ABORT, see [abandon].
+                return true
+            }
+
             val dir = mine.faceOf(pos)
             val firstActive = mine.actions.firstOrNull { !mine.world.isEmptyBlock(it.pos) }
             val instantRemining = isInstantRemining()
@@ -1160,6 +1349,26 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                 mine.debugLog("evict") { "drop ${pos.toShortString()}: DoubleMine keeps the last clicked block" }
                 cancel()
                 return true
+            }
+
+            // Rebreak = Grim: after our STOP the cell being EMPTY is the state a rebreak waits in, not a reason to
+            // drop the action. [canBreak] below answers false for air, and it used to run first, so the action was
+            // removed the moment the client saw the break - and when the block came back there was nothing left to
+            // rebreak it. The rebreak only ever fired when the break and the new block arrived inside one client
+            // tick, and the "block is gone" branch further down could never run at all.
+            if (rebreakable && instantRemining && mine.world.isEmptyBlock(pos)) {
+                if (!mine.inReach(pos)) {
+                    mine.debugLog("drop") { "drop ${pos.toShortString()}: out of reach while waiting to rebreak" }
+                    cancel()
+                    return true
+                }
+                if (!mine.serverDigsAt(pos)) {
+                    mine.debugLog("drop") { "drop ${pos.toShortString()}: another dig moved the server off it" }
+                    abandon()
+                    return true
+                }
+                digActive = false
+                return false
             }
 
             if (!mine.canBreak(pos)) {
@@ -1229,6 +1438,17 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                     // so it must bypass the await gate.
                     val canBreakNow = !state.isAir && !state.liquid() &&
                         (!mine.await || !mine.unconfirmedBreaks.containsKey(pos) || instantRemining)
+                    // A rebreak skips `Await` above, so it needs its own guard: see [rebreakVerdict].
+                    if (canBreakNow && instantRemining) {
+                        when (rebreakVerdict(now)) {
+                            RebreakVerdict.DROP -> {
+                                abandon()
+                                return true
+                            }
+                            RebreakVerdict.WAIT -> return false
+                            RebreakVerdict.GO -> Unit
+                        }
+                    }
                     if (canBreakNow) {
                         if (mine.rotate) {
                             val rotation = mine.digRotation(pos, state)
@@ -1239,7 +1459,10 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                             // 1-tick delay keeps the aim on the wire for the dig packets
                             // (Grim RotationBreak, experimental).
                             val doBreak = {
-                                breakBlock(tool, mine.player.inventory.selectedSlot, mine.faceOf(pos))
+                                breakBlock(
+                                    tool, mine.player.inventory.selectedSlot, mine.faceOf(pos),
+                                    rebreak = instantRemining,
+                                )
                             }
                             RotationManager.setRotationTarget(
                                 rotation,
@@ -1254,7 +1477,10 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                             // (Grim RotationBreak, experimental), same exposure class as
                             // Rotate=false elsewhere. The face falls back to the
                             // eye-facing direction on a raytrace miss (PositionBreakA).
-                            breakBlock(tool, mine.player.inventory.selectedSlot, mine.faceOf(pos))
+                            breakBlock(
+                                tool, mine.player.inventory.selectedSlot, mine.faceOf(pos),
+                                rebreak = instantRemining,
+                            )
                         }
                     }
                 }
@@ -1271,11 +1497,133 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             (!mine.cev(pos) || !mine.awaitAutoCrystal) &&
             (pos == mine.lastClickedBlock || mine.actions.size <= 1)
 
-        private fun breakBlock(tool: ItemSlot?, prevSlot: Int, dir: Direction) {
+        private enum class RebreakVerdict { GO, WAIT, DROP }
+
+        /**
+         * Whether a rebreak STOP may leave now. A rebreak skips `Await`, so these are its only gates:
+         * - the last START/ABORT on the wire must still be ours on this cell ([serverDigsAt]), or the STOP breaks
+         *   nothing and trips Grim `WrongBreak` - DROP;
+         * - the server must have answered our previous STOP ([serverAnsweredLastStop]) - WAIT;
+         * - [rebreakSpeed] - WAIT.
+         */
+        @Suppress("ReturnCount")
+        private fun rebreakVerdict(now: Long): RebreakVerdict {
+            if (!mine.serverDigsAt(pos)) {
+                mine.debugLog("rebreak") { "drop ${pos.toShortString()}: another dig moved the server off it" }
+                return RebreakVerdict.DROP
+            }
+            if (!serverAnsweredLastStop(now)) {
+                mine.debugLog("rebreak") {
+                    "hold ${pos.toShortString()}: the server has not answered the last STOP yet"
+                }
+                return RebreakVerdict.WAIT
+            }
+            if (!mine.rebreakRateAllows(now)) {
+                mine.debugLog("rebreak") { "hold ${pos.toShortString()}: RebreakSpeed ${mine.rebreakSpeed}/s" }
+                return RebreakVerdict.WAIT
+            }
+            return RebreakVerdict.GO
+        }
+
+        /**
+         * Whether the server's answer to this action's last STOP has been processed ([BlockChangeAcks]).
+         *
+         * Until then the client and Grim disagree about the cell. Grim turns it to air the moment it reads our
+         * FINISH (`events/packets/CheckManagerListener.java:786-790`) and, while that prediction is open, a block
+         * update from the server only replaces the remembered state, not the world
+         * (`utils/latency/CompensatedWorld.java:286-289`); it is resolved on the ack
+         * (`BasePacketWorldReader.java:68-73` -> `CompensatedWorld.handlePredictionConfirmation`). The client keeps
+         * drawing the old block for that whole round trip. A rebreak skips `Await`, so without this gate it sent a
+         * STOP every tick of that window into a cell Grim holds as air - `AirLiquidBreak`, LIVE, which cancels
+         * (`checks/impl/breaking/AirLiquidBreak.java:58-75`). After the ack the client world IS the server's
+         * answer, so a block standing there then is really back.
+         *
+         * [ACK_TIMEOUT_MS] only covers a STOP that never produced an ack (cancelled by another module) and nothing
+         * sequenced followed it.
+         */
+        private fun serverAnsweredLastStop(now: Long): Boolean =
+            stopSequence < 0 || BlockChangeAcks.isProcessed(mine.world, stopSequence) ||
+                now - stopSentAt > ACK_TIMEOUT_MS
+
+        /**
+         * Drops the action WITHOUT an ABORT, for when another dig took the server's `destroyPos` away. An ABORT for
+         * our cell now would land on THEIR dig: vanilla clears `isDestroyingBlock` on any ABORT
+         * (`ServerPlayerGameMode.java:241-250`), and Grim `WrongBreak` would then read their next FINISH against
+         * our cell (`checks/impl/breaking/WrongBreak.java:60-98`).
+         */
+        fun abandon() {
+            abandoned = true
+            ended = true
+            groundStates.clear()
+            digActive = false
+        }
+
+        private fun blockedByDoubleMine(): Boolean {
+            val standing = mine.actions.filter { !mine.world.isEmptyBlock(it.pos) }
+            return standing.size == 2 && standing.first() === this
+        }
+
+        /**
+         * The per-frame rebreak ([frameHandler]). Same gates as the tick path in [update]. With `Rotate` it fires
+         * only when the rotation already on the wire hits the block; otherwise the tick path aims and breaks as
+         * before, so the frame path only saves time when the aim is already there.
+         */
+        @Suppress("ReturnCount")
+        fun rebreakFromFrame(now: Long) {
+            if (abandoned || instaCompleted || !isInstantRemining() || blockedByDoubleMine()) {
+                return
+            }
+            val state = mine.world.getBlockState(pos)
+            if (!mine.canBreak(pos) || state.liquid()) {
+                return
+            }
+            if (rebreakVerdict(now) != RebreakVerdict.GO) {
+                return
+            }
+            if (mine.rotate && raytraceBlock(
+                    range = mine.player.blockInteractionRange(),
+                    rotation = RotationManager.serverRotation,
+                    pos = pos,
+                    state = state,
+                ) == null
+            ) {
+                return
+            }
+            breakBlock(mine.toolSlot(pos), mine.player.inventory.selectedSlot, mine.faceOf(pos), rebreak = true)
+        }
+
+        @Suppress("ReturnCount")
+        private fun breakBlock(tool: ItemSlot?, prevSlot: Int, dir: Direction, rebreak: Boolean = false) {
+            if (abandoned) {
+                return
+            }
+
             // Grim PacketOrderI / MultiActionsF (experimental): the crystal aura's attack/place
             // shares this tick-window — defer the whole break; update() retries next tick.
             if (mine.auraBusy()) {
                 mine.debugLog("aura") { "hold ${pos.toShortString()}: the crystal aura owns this tick window" }
+                return
+            }
+
+            // The break may run a tick after it was decided (whenReached) or from the frame path, so the cell is
+            // read again here: a STOP into a cell the client shows as air or liquid digs nothing on the server and is
+            // Grim `AirLiquidBreak` (LIVE, cancels, `checks/impl/breaking/AirLiquidBreak.java:58-75`).
+            val state = mine.world.getBlockState(pos)
+            if (state.isAir || state.liquid()) {
+                mine.debugLog("gone") { "hold ${pos.toShortString()}: the block is gone" }
+                return
+            }
+
+            // Every STOP rides on the `destroyPos` our START left on the server (see [lastDigAnchor]); once another
+            // dig moved it, the STOP breaks nothing and trips `WrongBreak`. DoubleMine is exempt by design: its
+            // first cell is finished by the server's own `hasDelayedDestroy` while the second one is dug.
+            if (!mine.doubleMine && !mine.serverDigsAt(pos)) {
+                mine.debugLog("drop") { "drop ${pos.toShortString()}: another dig moved the server off it" }
+                abandon()
+                return
+            }
+
+            if (rebreak && rebreakVerdict(System.currentTimeMillis()) != RebreakVerdict.GO) {
                 return
             }
 
@@ -1286,7 +1634,6 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             // Mirror it here and defer the break to a later tick while the budget would
             // exceed 800 (margin below the threshold) — this paces sustained mining with
             // factor > 1 to the fastest flag-free rate.
-            val state = mine.world.getBlockState(pos)
             val vanillaDamage = mine.vanillaProgress(pos, state, mine.stackOf(tool))
             val fastBreakDiff = if (vanillaDamage > 0f && vanillaDamage < 1f) {
                 ceil(1.0 / vanillaDamage) * 50.0 - (System.currentTimeMillis() - lastStartAt)
@@ -1361,6 +1708,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             // bypasses the client swing cooldown; the visual player.swing below stays as-is.
             SwingMode.HIDE_CLIENT.swing(InteractionHand.MAIN_HAND)
             mine.sequenced { seq ->
+                stopSequence = seq
                 ServerboundPlayerActionPacket(
                     ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, pos, dir, seq
                 )
@@ -1369,9 +1717,14 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             // next START off this timestamp.
             mine.lastStopMs = System.currentTimeMillis()
             mine.lastBlockActionMs = mine.lastStopMs
+            stopSentAt = mine.lastStopMs
+            rebreakable = true
+            if (rebreak) {
+                mine.spendRebreak(mine.lastStopMs)
+            }
             mine.debugLine {
                 val real = mine.lastStopMs - lastStartAt
-                "break ${pos.toShortString()} after $real ms, timed for " +
+                "${if (rebreak) "rebreak" else "break"} ${pos.toShortString()} after $real ms, timed for " +
                     "${mine.stackOf(tool).hoverName.string}, server sees " +
                     "${mine.player.mainHandItem.hoverName.string} " +
                     "(${"%.2f".format(serverDamage * (elapsedTicks + 1))} of 0.70), " +
@@ -1428,6 +1781,10 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
 
         /** Reset progress and re-open the break (used by reset-on-switch). */
         fun reset(reason: ResetReason) {
+            if (abandoned) {
+                // Another dig owns the server's destroyPos: no ABORT or START of ours, see [abandon].
+                return
+            }
             groundStates.clear()
             val dir = mine.faceOf(pos)
 
@@ -1457,9 +1814,10 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         }
 
         fun cancel() {
+            ended = true
             groundStates.clear()
             digActive = false
-            if (progress != 0f || prevProgress != 0f) {
+            if (!abandoned && (progress != 0f || prevProgress != 0f)) {
                 sendAbort()
             }
         }
@@ -1475,6 +1833,17 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
     private const val SERVER_BREAK_THRESHOLD = 0.7f
 
     private const val MS_PER_TICK = 50L
+
+    private const val MS_PER_SECOND = 1000L
+
+    /** Client ticks per second: the most rebreaks the tick path can send, and the Grim-safe [rebreakSpeed]. */
+    private const val MAX_TICK_REBREAKS = 20
+
+    /** [rebreakSpeed] ceiling; everything above [MAX_TICK_REBREAKS] runs per frame and is NOT Grim-safe. */
+    private const val MAX_REBREAK_SPEED = 50
+
+    /** See [MineAction.serverAnsweredLastStop]: a fallback for a STOP that never produced an ack. */
+    private const val ACK_TIMEOUT_MS = 2000L
 
     enum class Mode(override val tag: String) : Tagged {
         PACKET("Packet"),
