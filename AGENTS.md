@@ -841,6 +841,37 @@ CLAIM to be verified, not a result.
     ~1.4 s burst, not distance. NOT playtested. Withholding transactions also stalls Grim's lag
     compensation, so a crystal/anchor aura clicking a block someone ELSE placed during a cycle can
     read as air to `AirLiquidPlace`.
+- `exploit/phase/` — **Phase**, catlean's module (`su.catlean.Phase`, obfuscated `su.catlean.b0`), which REPLACED
+  the four upstream modes (Hypixel / Intave / Blink / BlocksMC, deleted) on 2026-09-24 at the user's request. Modes,
+  setting names and defaults are catlean's: `Vanilla` (default), `Pearl`, `Step`. HOW IT WAS PORTED, keep this in
+  mind for any other catlean port: the supplied `catlean/src/su/catlean/Phase.java` is damaged by the deobfuscation
+  pass (the whole Pearl tick handler is gutted), so every mode was re-read from the ORIGINAL bytecode
+  (`javap -c -p` on `su/catlean/b0.class` from `backup/catlean_26.2-original-modsdir.jar`). The opaque predicate is
+  `n0.m()` = `n0.M` = 100 (real branch is the non-zero one); encrypted ints were decrypted with the class key (the
+  `deobf/final-src.jar` copy of a class has `a` folded into every method as a literal, here `36630561139088`), and
+  the decryption was cross-checked twice (property-table constants 6/7, and `b0.D`'s key vs the live dump
+  `deobf/dump3/callsites.tsv`). Invariants, do NOT regress:
+  - `Vanilla` / `Step` are NOT Grim-safe by design (`prediction/Phase.java:36-44` setbacks; `Step` sends a 2-block
+    rise in one position packet). Only `Pearl` has a vanilla-shaped wire.
+  - `Pearl` requests an INSTANT rotation (`RotationTarget` with no processors, `RotationTarget.kt:96-98`) at
+    `RotationUpdateEvent` and throws at `InputHandleEvent` of the SAME tick, only when
+    `RotationManager.currentRotation` is on the plan; the use packet carries exactly that rotation. That is what
+    Grim's LIVE `BadPacketsJ` (`badpackets/BadPacketsJ.java:38-58`) compares against the tick's rotation. Never
+    throw with a rotation other than the one this tick's movement packet carries.
+  - The throw callback runs inside `HandSwapGate.admitted { }`: an inventory-route SWAP into the held slot arms the
+    gate (`HandSwapGate.handSwapReason`) and would otherwise make our own `useItem` return PASS.
+  - Inventory routes click only while `SwapQuiet.isQuiet` (Grim `MultiActionsC` cancels clicks while moving, and
+    this mode fires by definition while walking into a wall); the pearl plan is HELD across ticks
+    (`awaitingQuiet`, max 25) because the stop itself ends the wall collision that triggered it, and
+    `requestStop()` is called on the same branch that bails. A fill that would need a click then is skipped.
+  - `Fill` flags Grim's LIVE `RotationPlace` whenever it actually places (it clicks a face chosen by
+    `CatleanBlockPlacer.findHitResult` while looking along the steep throw rotation). Kept on by default because
+    catlean has it on; it rarely fires (the target cell is normally the wall itself).
+  - Kept literally from catlean although they read like mistakes: `isAtStep` asks ONE block state for its shape at
+    its cell and the cell above (so a full block never counts as a step); the 80-degree ladder pitch is unreachable
+    (catlean compares a `BlockState` to a `Block`); `Step` uses `yRot % 90`, whose sign follows the dividend, so a
+    negative yaw never takes the diagonal branch.
+  - NOT playtested.
 - `render/hud3/` — **Hud3**, a native HUD reproducing the "Shard" design (2026-09-21, the user's
   ask: port it 1:1 and fix the crooked circle in potions). NOT measured off a screenshot — read out
   of the Figma file over the REST API (`peW5mqUNF4v3xOKGZXRtt3`, page `1:4`, frame `1:117`,
