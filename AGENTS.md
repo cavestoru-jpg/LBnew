@@ -503,6 +503,48 @@ CLAIM to be verified, not a result.
     aimbot solve and the AutoShoot check.
   - Not modelled: vanilla's random spread (triangle 0.0172275 per axis, `Projectile.getMovementToShoot`),
     water drag, the arrow's first-tick alignment to the server tick (~0.5 tick, tune with `LeadTicks`).
+  - `ThroughWalls` defaults OFF (2026-09-23, user: "no rotation from behind a wall"): off, a target is
+    only selected when the block-aware simulation of the solved shot reaches it, so nothing is filed for
+    a covered target. A saved config keeps its old value.
+  - `AutoShoot.HotbarCrossbow` (2026-09-23): fires charged crossbows from the hotbar while NOTHING is in
+    use (`handleSetCarriedItem` stops a main-hand use on a slot change, `ServerGamePacketListenerImpl.java:1448-1449`),
+    one per shot tick (`Delay`, floor 1), held hand first, then offhand, then hotbar. Never blind: it
+    needs the aimbot target + `AimCheck` or `RequiresHypotheticalHit`. The aimbot plans with
+    `nextCrossbowStack()` - the exact stack AutoShoot fires next (firework vs arrow physics).
+    Packet shape per shot tick: `SetCarriedItem` (SilentHotbar, `ticksUntilReset = 0`, announced
+    immediately via `ensureHasSentCarriedItem` so it LEADS the window) -> `UseItem` -> flying; the slot
+    returns next tick from `gameMode.tick()`, in its own window (`PacketOrderE` is experimental but kept).
+    The use packet carries `currentRotation` (`MixinServerboundUseItemPacket`) and so does the flying
+    (`MixinLocalPlayer.hookSilentRotationYaw/Pitch`): BadPacketsJ (LIVE, `use_item_rotation_mismatch`)
+    compares exactly those, so the shot must be fired AFTER `RotationManager.update()` of its tick and
+    nothing may step the rotation between the use and the flying. The player's own USE is held on every
+    shot tick (it would re-fire the still-"charged" client stack, see below) and their ATTACK on a tick
+    the slot was switched (it would land with the crossbow).
+    Stands down on a screen, `InventoryManager.isInventoryOpenServerSide`, a foreign SilentHotbar state,
+    `HandSwapGate.holdsUses`, a pull in flight, AutoTotem / MainHandTotem busy, and a live KillAura target.
+    - `Switch` (Silent default / Normal / None). Both switching modes send the SAME packets in the same
+      tick: the switch shares the tick of its shot, so holding the slot between shots is cosmetic. NORMAL
+      writes `Inventory.selectedSlot` (the CrystalAura `normalSwitch` idiom, `dropRestoreIfPlayerMoved`
+      included - never fight the player's own scroll). `SwitchBack` (NORMAL only) returns the pre-volley
+      slot from the tick head (so `gameMode.tick()` announces it) once the volley is over: nothing left
+      to fire, the hotbar path standing down, or 10 ticks without a shot. The way back WAITS while
+      `isUsingItem` (a slot change stops a main-hand use, e.g. the player reloading the spent crossbow),
+      a screen or a server-side inventory is up. None: only a crossbow already in a hand is fired.
+    - `FromInventory` (off by default, hidden under `Switch = None`): a `CLICK_WINDOW` SWAP of a charged
+      crossbow into the hotbar, through `ScheduleInventoryActionEvent` + its own Constraints tree and its
+      own `SwapQuiet` (MultiActionsC CANCELS a click while sprinting/moving/sneaking - see
+      `combat/totem/SwapQuiet`). Only when no hand/hotbar crossbow is left, an enemy is tracked, no shot
+      of ours is unconfirmed (a click with the older state id is answered with a full resync), no totem
+      swap is in flight. `requestStop()` on the same branch that bails for lack of quiet. Shots are held
+      from the schedule until the crossbow appears in the hotbar AND for that landing tick (no slot
+      change + use behind a click in one window). 20-tick timeout, 300 ms between pulls.
+  - Fired crossbows are tracked by stack IDENTITY until the server's slot update replaces the instance
+    (or empties it; 40-tick fallback): `CrossbowItem.performShooting` empties the charge only for a
+    `ServerLevel` (`CrossbowItem.java:178-179`), and a second use of the still-"charged" client stack
+    would reach the server as a use of an EMPTY crossbow, which starts loading it. Applies to
+    `UsePrechargedCrossbow` as well. The entry is dropped the tick the instance leaves the inventory,
+    not after the timeout - `FromInventory` waits on an empty list, and a timeout-only prune would make
+    every pull wait 2 s after a volley.
 - `combat/ModuleAutoWeb.kt` — catlean AutoWeb on the `CatleanPlaceModule` placer, webbing the
   target's own cells. 2026-09-06, aim arbitration with KillAura: the placer's rotation priority
   is `placeRotationPriority` (open, default `IMPORTANT_FOR_USAGE_2` = a TIE with KillAura, which is
