@@ -95,6 +95,33 @@ public abstract class MixinPlayer extends MixinLivingEntity {
         return rotation.yRot();
     }
 
+    /**
+     * Swim with the pitch the server sees.
+     * <p>
+     * While swimming, {@link Player#travel} pulls the vertical velocity towards {@code getLookAngle().y}
+     * (the camera pitch), but the movement packet carries {@code RotationManager.currentRotation}
+     * ({@code MixinLocalPlayer.hookSilentRotationPitch}). Grim (live {@code Simulation}) predicts that pull from
+     * the PACKET pitch or not at all ({@code PredictionEngineWater.transformSwimmingVectors}), so an aura aiming
+     * up or down while we swim put every tick off by {@code 0.085 * |sin(camera) - sin(aim)|} vertically - far
+     * past its 0.001 threshold. Same rule as {@link #hookFixRotation}; only the Y of the vector is read.
+     */
+    @ModifyExpressionValue(method = "travel", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/player/Player;getLookAngle()Lnet/minecraft/world/phys/Vec3;"))
+    private Vec3 hookSwimLookAngle(Vec3 original) {
+        if ((Object) this != Minecraft.getInstance().player) {
+            return original;
+        }
+
+        var rotationManager = RotationManager.INSTANCE;
+        var rotation = rotationManager.getCurrentRotation();
+        var rotationTarget = rotationManager.getActiveRotationTarget();
+
+        if (rotationTarget == null || rotationTarget.getMovementCorrection() == MovementCorrection.OFF || rotation == null) {
+            return original;
+        }
+
+        return ((Entity) (Object) this).calculateViewVector(rotation.xRot(), rotation.yRot());
+    }
+
     @Inject(method = "isReducedDebugInfo", at = @At("HEAD"), cancellable = true)
     private void injectReducedDebugInfo(CallbackInfoReturnable<Boolean> callbackInfoReturnable) {
         if (ModuleAntiReducedDebugInfo.INSTANCE.getRunning()) {
