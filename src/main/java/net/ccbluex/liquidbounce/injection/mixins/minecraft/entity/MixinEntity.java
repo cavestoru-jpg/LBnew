@@ -28,6 +28,7 @@ import net.ccbluex.liquidbounce.event.EventManager;
 import net.ccbluex.liquidbounce.event.events.*;
 import net.ccbluex.liquidbounce.features.module.modules.exploit.ModuleNoPitchLimit;
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleAntiBounce;
+import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleNoPush;
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleNoPose;
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleFreeCam;
 import net.minecraft.client.Minecraft;
@@ -101,6 +102,21 @@ public abstract class MixinEntity {
     public void hookNoPitchLimit2(Entity instance, float clamped, Operation<Void> original, @Local(argsOnly = true, name = "xRot") float xRot) {
         boolean noLimit = ModuleNoPitchLimit.INSTANCE.getRunning();
         original.call(instance, noLimit ? xRot : clamped);
+    }
+
+    /**
+     * NoPush Entities, catlean's hook: while the local player is the one being pushed, both push calls of
+     * {@code push(Entity)} run with zeros. Client-side the local player is the only entity another one can push
+     * ({@code EntitySelector.pushableBy}), and it is reached as {@code player.push(other)}.
+     */
+    @WrapOperation(method = "push(Lnet/minecraft/world/entity/Entity;)V", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/Entity;push(DDD)V"))
+    private void hookNoPushByEntities(Entity instance, double xa, double ya, double za, Operation<Void> original) {
+        if ((Object) this == Minecraft.getInstance().player && ModuleNoPush.ignoresEntities()) {
+            original.call(instance, 0.0, 0.0, 0.0);
+            return;
+        }
+
+        original.call(instance, xa, ya, za);
     }
 
     @ModifyExpressionValue(method = "moveRelative", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/Entity;getInputVector(Lnet/minecraft/world/phys/Vec3;FF)Lnet/minecraft/world/phys/Vec3;"))

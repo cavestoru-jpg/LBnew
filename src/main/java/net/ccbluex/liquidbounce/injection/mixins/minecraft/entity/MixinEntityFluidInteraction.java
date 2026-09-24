@@ -19,17 +19,20 @@
 
 package net.ccbluex.liquidbounce.injection.mixins.minecraft.entity;
 
-import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
 import net.ccbluex.liquidbounce.event.EventManager;
 import net.ccbluex.liquidbounce.event.events.PlayerFluidCollisionCheckEvent;
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleNoPush;
-import net.ccbluex.liquidbounce.features.module.modules.movement.NoPushBy;
 import net.minecraft.client.Minecraft;
+import net.minecraft.core.BlockPos;
 import net.minecraft.tags.TagKey;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityFluidInteraction;
+import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.material.Fluid;
+import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.phys.Vec3;
 import org.jspecify.annotations.NullMarked;
 import org.spongepowered.asm.mixin.Mixin;
@@ -54,14 +57,18 @@ public abstract class MixinEntityFluidInteraction {
         }
     }
 
-    @ModifyExpressionValue(method = "update", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/material/FluidState;getFlow(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/phys/Vec3;"))
-    private Vec3 hookNoPushInLiquids(Vec3 original, @Local(argsOnly = true, name = "entity") Entity entity) {
-        if (entity != Minecraft.getInstance().player) {
-            return original;
+    /**
+     * NoPush Liquids: the local player's current is catlean's flow (vanilla's minus the horizontal part), see
+     * {@link ModuleNoPush#liquidFlow}. Only this entity's own pass is touched, never the shared {@code getFlow}.
+     */
+    @WrapOperation(method = "update", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/material/FluidState;getFlow(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/phys/Vec3;"))
+    private Vec3 hookNoPushInLiquids(FluidState instance, BlockGetter level, BlockPos pos, Operation<Vec3> original, @Local(argsOnly = true, name = "entity") Entity entity) {
+        if (entity != Minecraft.getInstance().player || !ModuleNoPush.ignoresLiquids()) {
+            return original.call(instance, level, pos);
         }
 
-        return ModuleNoPush.canPush(NoPushBy.LIQUIDS)
-            ? original : Vec3.ZERO;
+        Vec3 flow = ModuleNoPush.liquidFlow(level, pos, instance);
+        return flow != null ? flow : original.call(instance, level, pos);
     }
 
 }
