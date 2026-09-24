@@ -1660,6 +1660,53 @@ $z.Dispose()
   about 1.4 for a block of several ticks; above that the new gate makes it wait instead of burning
   the block. Also `maximumBlockDamage` is the MAX over every ANIMATION/flying packet of the dig
   (`FastBreak.onPreViaPacketReceive`), so Grim credits the best tool held at any point.
+  **`Rebreak = Grim` (2026-09-24, the user's report "the rebreak depends on where I stand" + a
+  `RebreakSpeed` request).** A rebreak is a bare STOP on a cell we already dug, sent when a block
+  reappears there: the server keeps `destroyPos` / `destroyProgressStart` from our START
+  (`ServerPlayerGameMode.java:218-229`), so it breaks at once. Do NOT regress:
+  - The action SURVIVES the cell being empty (`rebreakable && instantRemining` branch at the top of
+    `MineAction.update`). Before, `canBreak` (false for air) ran first and dropped the action the
+    moment the client saw the break, so the rebreak only fired when break and re-place landed in
+    one client tick, and the "block is gone" branch below it was dead code (it still is for Off /
+    NCPAir, deliberately untouched).
+  - A rebreak STOP waits until the server's ack of our PREVIOUS STOP has been PROCESSED
+    (`utils/block/BlockChangeAcks`, fed by `MixinClientLevel` at the return of
+    `ClientLevel.handleBlockChangedAck` - main thread; an incoming `PacketEvent` is netty and too
+    early). Grim turns the cell to air on our FINISH and holds it there until that ack
+    (`CheckManagerListener.java:786-790`, `CompensatedWorld.java:286-289`), while the client keeps
+    drawing the old block; the rebreak skips `Await`, so before this gate it sent a STOP every tick
+    of that round trip into Grim-air - `AirLiquidBreak`, LIVE, cancels.
+  - `lastDigAnchor` is the last START/ABORT on the wire from ANY sender (read off outgoing
+    packets). Every STOP in `breakBlock` (DoubleMine exempt) and every rebreak requires it to be
+    ours on this cell; otherwise the action is `abandon()`ed WITHOUT an ABORT - an ABORT then would
+    hit the other digger's dig (`WrongBreak`, and vanilla clears `isDestroyingBlock`). Blind spot:
+    `sendPacketSilently` bypasses the event, and a handler that cancels the event before ours hides it.
+  - Reach is `AABB(pos).distanceToSqr(eyes) <= range^2` (Grim `FarBreak`'s rule, inside the
+    server's `+1.0`). It used to be eyes -> CENTRE `<= range + 0.5`, which shrank the reach to ~4.1
+    diagonally and dropped the action for good - the positional dependence that was reported.
+  - `RebreakSpeed` (1..50/s, default 20, visible only under `Rebreak = Grim`) is a CEILING: one
+    rebreak per reappearance, each after the previous ack. Up to 20 it is a per-tick credit on the
+    tick path (Grim-safe). Above 20 a per-frame path (`GameRenderTaskQueueEvent`) also fires, which
+    is NOT Grim-safe: a dig after the tick's movement packet followed by a pong before the next one
+    is `Post` (LIVE, `misc/Post.java:77-102`). With `Rotate` on, the frame path fires only when
+    `serverRotation` already hits the block. The user chose this ceiling knowingly. The tick credit is
+    capped at `1 + perTick`, not 1: with a cap of 1 every spend left exactly 0 and 11..19 all ran at 10/s.
+  - `BlockChangeAcks` drops an ack larger than the level's own `currentSequence()` (read in the
+    mixin through a `@Shadow` - the getter is package-private, `ClientLevel.java:204`). A dimension
+    change builds a new `ClientLevel`, the ack for packets sent just before the portal lands on it, and
+    kept it would open the gate for the whole stay in that level (counters restart at 0).
+  - A `ClientboundRespawnPacket` (death or dimension change) drops every action WITHOUT a packet: the
+    server's new `ServerPlayerGameMode` has `destroyPos = BlockPos.ZERO` (`ServerPlayerGameMode.java:44`),
+    and a same-dimension respawn keeps the `ClientLevel`, so nothing else would notice.
+  - A dropped action (`cancel` / `abandon` set `ended`) never sends the ABORT / STOP that
+    `sendStartSequence` scheduled a tick after its START. An action evicted before its first tick used to
+    send that ABORT after the next action's START - a stray ABORT for another cell.
+  - Known, accepted: the 2 s ack timeout can open early if Blink/FakeLag holds our STOP longer than that
+    (it is flushed through `sendPacketSilently`, invisible here). At the very edge of the new reach the
+    aim relies on points near the nearest corner, a margin risk for `RotationBreak` (experimental).
+    Pre-existing and untouched: `Replace` never runs (`hotBarLock` is set true in `breakBlock` right
+    before `replace` checks it is false), and the "block is gone" branch is still dead in Off / NCPAir.
+  - NOT playtested.
 - `ModuleAnchorOptimizer.kt` (+ shared `utils/combat/autoanchor/` helpers) — fully automatic
   respawn-anchor charge/detonate cycle, Grim-audited 2026-08-26 against the clone (swarm audit,
   checks quoted from source). Invariants, do NOT regress: everything (swap, place, swing, restore)
