@@ -23,6 +23,7 @@ import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.combat.aimbot.autobow.AutoBowAimbotFeature
 import net.ccbluex.liquidbounce.features.module.modules.combat.aimbot.autobow.AutoBowAutoShootFeature
 import net.ccbluex.liquidbounce.features.module.modules.combat.aimbot.autobow.AutoBowFastChargeFeature
+import net.ccbluex.liquidbounce.features.module.modules.combat.totem.SwapDebug
 import net.ccbluex.liquidbounce.utils.client.Chronometer
 import net.minecraft.world.item.BowItem
 import java.util.Random
@@ -57,4 +58,10 @@ object ModuleAutoBow : ClientModule("AutoBow", ModuleCategories.COMBAT, aliases 
         tree(AutoBowAimbotFeature)
         tree(AutoBowFastChargeFeature)
     }
+
+    /**
+     * Names, in `latest.log`, why AutoShoot does not fire a crossbow from the hotbar or bring one in
+     * from the inventory. Lines are written only when a reason CHANGES, so no pacing is needed.
+     */
+    val debug = tree(SwapDebug(this, defaultMinInterval = 0))
 }

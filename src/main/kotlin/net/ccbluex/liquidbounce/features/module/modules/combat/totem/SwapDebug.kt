@@ -41,7 +41,14 @@ import net.ccbluex.liquidbounce.utils.client.logger
  * both ClickGUIs collapse [toLog], [toChat] and [minInterval] away while it is off - see the
  * settings-style rule in AGENTS.md.
  */
-class SwapDebug(private val owner: ClientModule) : ToggleableValueGroup(owner, "Debug", false) {
+class SwapDebug(
+    private val owner: ClientModule,
+    /**
+     * Default of [minInterval]. A caller that only logs when its reason CHANGES passes 0: pacing
+     * would then drop exactly the transition it exists to show.
+     */
+    defaultMinInterval: Int = 1000,
+) : ToggleableValueGroup(owner, "Debug", false) {
 
     /** Write to `latest.log`. The one to leave on: it survives the session and can be sent over. */
     private val toLog by boolean("Log", true)
@@ -60,7 +67,7 @@ class SwapDebug(private val owner: ClientModule) : ToggleableValueGroup(owner, "
      * A refusal is typically re-evaluated every tick, so without this one blocked swap is 20 lines a
      * second. 0 disables the pacing and prints every call, which is only sensible for a one-shot.
      */
-    private val minInterval by int("MinInterval", 1000, 0..5000, "ms")
+    private val minInterval by int("MinInterval", defaultMinInterval, 0..5000, "ms")
 
     private val pace = Chronometer()
 

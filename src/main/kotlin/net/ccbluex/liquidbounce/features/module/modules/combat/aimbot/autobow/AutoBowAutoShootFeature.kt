@@ -218,9 +218,14 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
                 }
 
                 val age = player.tickCount - pullScheduledTick
-                if (nextHotbarCrossbow() != null || age !in 0..PULL_TIMEOUT_TICKS) {
+                val landed = nextHotbarCrossbow() != null
+                if (landed || age !in 0..PULL_TIMEOUT_TICKS) {
                     pullPending = false
                     settledTick = player.tickCount
+                    debug(
+                        PULL_CHANNEL,
+                        if (landed) "landed after $age tick(s)" else "timed out: the click never landed in $age ticks"
+                    )
                 }
             }
 
@@ -231,12 +236,23 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
 
             @Suppress("unused")
             private val scheduleHandler = handler<ScheduleInventoryActionEvent> { event ->
-                if (pullPending || !wantsPull()) {
+                if (pullPending) {
                     return@handler
                 }
 
-                val source = Slots.Inventory.findSlot { it.isReadyCrossbow } ?: return@handler
-                val destination = pickDestination() ?: return@handler
+                pullRefusal()?.let { reason ->
+                    debug(PULL_CHANNEL, reason)
+                    return@handler
+                }
+
+                val source = Slots.Inventory.findSlot { it.isReadyCrossbow } ?: run {
+                    debug(PULL_CHANNEL, "no charged crossbow in the inventory")
+                    return@handler
+                }
+                val destination = pickDestination() ?: run {
+                    debug(PULL_CHANNEL, "no hotbar slot to bring one into (Slot $slot is the held one)")
+                    return@handler
+                }
 
                 if (!pace.hasAtLeastElapsed(PULL_DELAY_MS)) {
                     return@handler
@@ -246,12 +262,19 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
 
                 // A chain the Constraints tree refuses never reaches InventoryManager: asking for
                 // the stop then would freeze the player for a click that is not coming.
-                if (!action.canPerformAction(constraints) || HandSwapGate.holdsClicks) {
+                if (!action.canPerformAction(constraints)) {
+                    debug(PULL_CHANNEL, "the Constraints tree refuses the click (Requires)")
+                    return@handler
+                }
+
+                if (HandSwapGate.holdsClicks) {
+                    debug(PULL_CHANNEL, "a hand swap is in flight")
                     return@handler
                 }
 
                 // Ask for the stop on the same branch that bails out - see SwapQuiet.requestStop.
                 if (!quiet.isQuiet) {
+                    debug(PULL_CHANNEL, "waiting for the movement stop (${quiet.quietBlocker}; ${quiet.stopDiagnostic})")
                     quiet.requestStop()
                     return@handler
                 }
@@ -260,32 +283,26 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
                 pace.reset()
                 pullPending = true
                 pullScheduledTick = player.tickCount
+                debug(PULL_CHANNEL, "scheduled into hotbar slot ${(destination.hotbarIndex ?: 0) + 1}")
             }
 
             /**
-             * A pull is worth it only when the hands and hotbar have no crossbow to fire, a charged
-             * one waits in the inventory, and there is an enemy to shoot.
+             * Why no pull is wanted now, or null when one is: a pull is worth it only when the hands
+             * and hotbar have no crossbow to fire, a charged one waits in the inventory, and there is
+             * an enemy to shoot.
              */
-            private fun wantsPull(): Boolean {
-                if (!HotbarCrossbow.running || HotbarCrossbow.switchMode == SwitchMode.NONE) {
-                    return false
-                }
-
-                if (player.isUsingItem || mc.screen != null || nextHotbarCrossbow() != null) {
-                    return false
-                }
-
+            private fun pullRefusal(): String? = when {
+                !HotbarCrossbow.running -> "HotbarCrossbow is off"
+                HotbarCrossbow.switchMode == SwitchMode.NONE -> "Switch = None"
+                player.isUsingItem -> "the player is using an item"
+                mc.screen != null -> "a screen is open"
+                nextHotbarCrossbow() != null -> "not needed: a charged crossbow is in the hands or hotbar"
                 // A shot of ours not yet confirmed changes a slot server-side; a click carrying the
                 // older state id would be answered with a full inventory resync.
-                if (firedCrossbows.isNotEmpty()) {
-                    return false
-                }
-
-                if (ModuleAutoTotem.isSwapping || ModuleMainHandTotem.isBusy) {
-                    return false
-                }
-
-                return AutoBowAimbotFeature.targetTracker.targets().isNotEmpty()
+                firedCrossbows.isNotEmpty() -> "${firedCrossbows.size} fired crossbow(s) await the server"
+                ModuleAutoTotem.isSwapping || ModuleMainHandTotem.isBusy -> "a totem swap is in flight"
+                AutoBowAimbotFeature.targetTracker.targets().isEmpty() -> "no enemy for BowAimbot"
+                else -> null
             }
 
             /**
@@ -383,16 +400,18 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
         get() = isChargedCrossbow && firedCrossbows.none { (fired, _) -> fired === this }
 
     /**
-     * Fires [stack] from [hand] and books the shot.
+     * Fires [stack] from [hand] and books the shot when the use succeeded. Returns what the use
+     * answered.
      */
-    private fun fireCrossbow(hand: InteractionHand, stack: ItemStack): Boolean {
-        if (useItem(hand) !is InteractionResult.Success) {
-            return false
+    private fun fireCrossbow(hand: InteractionHand, stack: ItemStack): InteractionResult {
+        val result = useItem(hand)
+
+        if (result is InteractionResult.Success) {
+            firedCrossbows += stack to player.tickCount
+            ModuleAutoBow.lastShotTimer.reset()
         }
 
-        firedCrossbows += stack to player.tickCount
-        ModuleAutoBow.lastShotTimer.reset()
-        return true
+        return result
     }
 
     /**
@@ -430,13 +449,20 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
 
         val stack = usingItemStack()
 
-        if (!isAimed(stack, allowBlind = true)) {
+        aimRefusal(stack, allowBlind = true)?.let { reason ->
+            if (stack.isReadyCrossbow) {
+                debug(HAND_CHANNEL, reason)
+            }
             return@handler
         }
 
         if (stack.item is CrossbowItem) {
             if (stack.isReadyCrossbow) {
-                fireCrossbow(usingItemHand() ?: return@handler, stack)
+                val result = fireCrossbow(usingItemHand() ?: return@handler, stack)
+                debug(
+                    HAND_CHANNEL,
+                    if (result is InteractionResult.Success) "fired from the hand" else "the use answered $result"
+                )
             } else {
                 forceUncharged = true
             }
@@ -462,23 +488,78 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
      * Whether the aim allows a shot of [stack] now: a hypothetical hit, or the aimbot's target
      * passing [aimCheck]. Without either requirement the answer is [allowBlind].
      */
-    private fun isAimed(stack: ItemStack, allowBlind: Boolean): Boolean {
+    private fun isAimed(stack: ItemStack, allowBlind: Boolean): Boolean = aimRefusal(stack, allowBlind) == null
+
+    /**
+     * Why the aim does not allow a shot of [stack] now, or null when it does - [isAimed] in words,
+     * for [debug].
+     */
+    private fun aimRefusal(stack: ItemStack, allowBlind: Boolean): String? {
         if (requiresHypotheticalHit) {
-            return getHypotheticalHit(stack)?.shouldBeAttacked() == true
+            return if (getHypotheticalHit(stack)?.shouldBeAttacked() == true) {
+                null
+            } else {
+                "RequiresHypotheticalHit: the shot would hit nothing attackable (${aimState(stack)})"
+            }
         }
 
         if (!AutoBowAimbotFeature.enabled) {
-            return allowBlind
+            return if (allowBlind) null else "BowAimbot is off and RequiresHypotheticalHit is off - never fired blind"
         }
 
-        val target = AutoBowAimbotFeature.targetTracker.target ?: return false
+        val target = AutoBowAimbotFeature.targetTracker.target
+            ?: return "BowAimbot has no target (${AutoBowAimbotFeature.targetTracker.countTargets()} valid " +
+                "entities, none with a solvable shot)"
 
         return when (aimCheck) {
-            AimCheck.HIT -> AutoBowAimbotFeature.shotHits(target, stack, shotRotation(stack), safeCharge)
-            AimCheck.ANGLE -> {
-                val targetRotation = RotationManager.activeRotationTarget ?: return false
-                shotRotation(stack).angleTo(targetRotation.rotation) <= aimThreshold
+            AimCheck.HIT -> if (AutoBowAimbotFeature.shotHits(target, stack, shotRotation(stack), safeCharge)) {
+                null
+            } else {
+                "AimCheck = Hit: the shot misses ${target.name.string} (${aimState(stack)})"
             }
+
+            AimCheck.ANGLE -> {
+                val targetRotation = RotationManager.activeRotationTarget
+                    ?: return "AimCheck = Angle: no rotation requested"
+                val angle = shotRotation(stack).angleTo(targetRotation.rotation)
+                if (angle <= aimThreshold) null else "AimCheck = Angle: %.1f° > %.1f°".format(angle, aimThreshold)
+            }
+        }
+    }
+
+    /**
+     * The aimbot's target and how far the rotation that carries a shot of [stack] is from what the
+     * aimbot asked for - the two things that decide a refused aim. The angle is bucketed so the line
+     * only changes when the state does ([debug] writes on change).
+     */
+    private fun aimState(stack: ItemStack): String {
+        val target = AutoBowAimbotFeature.targetTracker.target?.name?.string ?: "none"
+        val requested = RotationManager.activeRotationTarget?.rotation
+            ?: return "aimbot target: $target, no rotation requested"
+        val bucket = when (shotRotation(stack).angleTo(requested)) {
+            in 0.0F..1.0F -> "under 1°"
+            in 1.0F..5.0F -> "1-5°"
+            in 5.0F..20.0F -> "5-20°"
+            else -> "over 20°"
+        }
+        return "aimbot target: $target, carried rotation $bucket off the request"
+    }
+
+    /**
+     * Last line written per [debug] channel, so a reason is written once when it changes instead of
+     * once per tick.
+     */
+    private val debugLines = HashMap<String, String>()
+
+    private fun debug(channel: String, message: String) {
+        if (!ModuleAutoBow.debug.enabled) {
+            // Forget what was written, so switching Debug back on writes the current reason again.
+            debugLines.clear()
+            return
+        }
+
+        if (debugLines.put(channel, message) != message) {
+            ModuleAutoBow.debug.log("$channel: $message")
         }
     }
 
@@ -628,14 +709,16 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
      * its hotbar slot first when it is not in a hand. Returns whether a shot left.
      */
     private fun fireHotbarCrossbow(): Boolean {
-        if (hotbarTicksUntilReady() != 0) {
+        hotbarBlocker()?.let { reason ->
+            debug(HOTBAR_CHANNEL, reason)
             return false
         }
 
         val crossbow = nextHotbarCrossbow() ?: return false
 
         // Never blind: a hotbar volley is only worth its bolts with a reason to shoot.
-        if (!isAimed(crossbow.stack, allowBlind = false)) {
+        aimRefusal(crossbow.stack, allowBlind = false)?.let { reason ->
+            debug(HOTBAR_CHANNEL, reason)
             return false
         }
 
@@ -647,6 +730,7 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
                     // Another module may veto the selection; then the main hand is not the
                     // crossbow, and a use would use whatever it is.
                     if (!SilentHotbar.isSlotModifiedBy(this)) {
+                        debug(HOTBAR_CHANNEL, "a SelectHotbarSlotSilentlyEvent listener vetoed slot ${slot + 1}")
                         return false
                     }
                 }
@@ -667,13 +751,40 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
             holdPlayerClicks(attack = true)
         }
 
-        if (!fireCrossbow(crossbow.hand, crossbow.stack)) {
+        val source = crossbow.hotbarSlot?.let { "hotbar slot ${it + 1} (${HotbarCrossbow.switchMode.tag})" }
+            ?: if (crossbow.hand == InteractionHand.MAIN_HAND) "the main hand" else "the offhand"
+
+        val result = fireCrossbow(crossbow.hand, crossbow.stack)
+        if (result !is InteractionResult.Success) {
+            debug(HOTBAR_CHANNEL, "the use of $source answered $result")
             return false
         }
 
+        debug(HOTBAR_CHANNEL, "fired from $source")
         holdPlayerClicks(attack = false)
         lastCrossbowShotTick = player.tickCount
         return true
+    }
+
+    /**
+     * Why the hotbar path fires nothing this tick before the aim is even asked, or null when only
+     * the aim is left to decide.
+     */
+    private fun hotbarBlocker(): String? {
+        if (!HotbarCrossbow.enabled) {
+            return "HotbarCrossbow is off"
+        }
+
+        hotbarStandDownReason()?.let { return "standing down: $it" }
+
+        if (nextHotbarCrossbow() == null) {
+            val scope = if (HotbarCrossbow.switchMode == SwitchMode.NONE) "hands (Switch = None)" else "hands or hotbar"
+            val pending = if (firedCrossbows.isEmpty()) "" else ", ${firedCrossbows.size} fired and awaiting the server"
+            return "no charged crossbow in the $scope$pending"
+        }
+
+        val ticks = hotbarTicksUntilReady() ?: return "not ready"
+        return if (ticks > 0) "waiting $ticks tick(s) for Delay / DelayBetweenShots" else null
     }
 
     /**
@@ -783,13 +894,27 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
         RotationManager.serverRotation
     }
 
+    /**
+     * The hand this feature releases or fires from: the one in use, else (with
+     * [usePrechargedCrossbow]) a hand holding a ready crossbow, else null - and null is what sends a
+     * tick down the [HotbarCrossbow] path.
+     *
+     * `LocalPlayer.usingItemHand` is NOT "the hand in use". It is a public field set in
+     * `startUsingItem` (`LocalPlayer.java:552`) and never cleared by `stopUsingItem` (`:570-573`), so
+     * after the first use of anything it names a hand for good. Read unguarded, it sent every tick
+     * down the in-use path and the hotbar path never ran (2026-09-24, the user's Debug log: not one
+     * `hotbar:` line). The hand is therefore read only while [player] is really using an item.
+     */
     private fun usingItemHand(): InteractionHand? {
-        return player.usingItemHand
-            ?: if (usePrechargedCrossbow) {
-                InteractionHand.entries.find { player.getItemInHand(it).isReadyCrossbow }
-            } else {
-                null
-            }
+        if (player.isUsingItem) {
+            return player.usedItemHand
+        }
+
+        return if (usePrechargedCrossbow) {
+            InteractionHand.entries.find { player.getItemInHand(it).isReadyCrossbow }
+        } else {
+            null
+        }
     }
 
     private fun usingItemStack(): ItemStack {
@@ -847,6 +972,10 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
     }
 
     private const val MILLISECONDS_PER_TICK = 50.0
+
+    private const val HOTBAR_CHANNEL = "hotbar"
+    private const val HAND_CHANNEL = "hand"
+    private const val PULL_CHANNEL = "pull"
 
     /**
      * [SwitchMode.NORMAL]: ticks without a shot after which the player's slot is given back although
