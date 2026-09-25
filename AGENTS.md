@@ -1196,51 +1196,58 @@ CLAIM to be verified, not a result.
   converging path. HONEST SCOPE
   (in the KDoc): heuristic-anticheat mode, off the GCD grid, statistics not
   fitted to a recording — for Grim/Shard-class targets Clone remains the
-  answer (Shard was removed 2026-09-02, Multipoint 2026-09-13). Invariant: on
+  answer (an older Shard mode was removed 2026-09-02, Multipoint 2026-09-13). Invariant: on
   `entity == null` every feature is off and the hand-back converges
   monotonically with a minimum step (release depends on it).
   Registered in `RotationsValueGroup` after Acceleration.
-- `anglesmooth/impl/SlothAngleSmooth.kt` — "Sloth", the user's own aura rotation, pasted in and
-  ported as written (2026-09-13). REPLACED the Volon/InjectClient spring port that carried this
-  name before (which had itself replaced Shard on 2026-09-02). `MultipointAngleSmooth` was DELETED
-  in the same change at the user's request — and with it the `resolveMultipoint(target,
-  BestPoint.getPoint2(target), 3)` call the pasted code opened with.
-  RATE IS LOAD-BEARING (fixed 2026-09-14 after the user reported "дико медленно разворачивается"):
-  the pasted step is per RENDER FRAME, not per tick — a ±7.9° delta clamp, a 0.26 speed factor,
-  gains of 0.016–0.045 on a ramp that must climb to 0.45, a `sin(t·0.12)` wobble (52 calls/period)
-  and a spike every 7th call. Replayed once per tick that is a 180° turn in 6.3 s (~34 °/s); at
-  `Substeps` = 12 (240 Hz over 20 tps, the same rate the previous Volon-family port documented) the
-  SAME arithmetic gives 0.55 s and ~300 °/s. Both from a replay of the step, not a measurement of
-  the other client. So `process` runs the step `Substeps` times per tick over a working rotation
-  and ships the accumulated delta; `Substeps` (1..32) is the speed knob, and `calculateTicks` must
-  use it too or KillAura schedules swings against the wrong hand speed. Do NOT collapse it back to
-  one step per tick.
-  Mechanism, per sub-step: a sawtooth `speedAcceleration` ramps up by a gain banded on the
-  remaining yaw (>60° / >50° / below), plus a top-up when the crosshair is off the target and
-  another when the weapon has recharged, flips at 0.45 and bleeds back to −0.03; ONE `jitterOffset`
-  per sub-step (a 52-call sine biased negative) multiplies the ramp, the smoothing AND the yaw
-  speed — that sharing is load-bearing, three independent draws would decorrelate the deltas;
-  `smooth += 1.8` every 7th sub-step; the delta is CLAMPED FIRST (±7.9°/±3.8° yaw/pitch, ±7.7/±3.5
-  charged, ±120/±140 while gliding) and scaled AFTER (0.26 yaw / 0.13 pitch of `smooth`), so the
-  negative half of the jitter genuinely steps away from the target.
-  Deviations from the pasted source, all named in the KDoc: the aim point is the caller's
-  `targetRotation` (KillAura's own ray-traced best point) now that `resolveMultipoint`/`BestPoint`
-  are gone; `RotationComponent.update(..., clientLook)` is `RotationManager`'s job here
-  (`MovementCorrection`), so there is no `ClientLook` setting; `ticksToAttack` is a field of that
-  client's aura and not something a smoother is handed, so "ready to attack" is the cooldown alone
-  (`> 0.8`); `isTurnaroundActive` has no counterpart, so the gliding prediction runs whenever
-  `Predict` is on. Settings are only `Substeps` / `Predict` / `PredictTicks` / `ReturnSpeed` —
-  every tuning number stays a constant, as pasted.
-  Invariants, do NOT regress: every sub-step is rounded onto `RotationUtil.gcd` and the tick's
-  total re-counted from the start rotation, returned
-  `isNormalized = true` with `suppressesPostProcessors` (Fail/ShortStop/Jitter and
-  `Rotation.normalize`'s sub-quantum dither would each push it back off the grid); and with
-  `entity == null` the mode does NOT run this algorithm — a step that is a FRACTION of the residual
-  never lands exactly and `RotationManager` releases the override only once it does, so that path
-  stays the linear `ReturnSpeed` return, grid-truncated with a guaranteed one-count step.
-  HONEST SCOPE: hand-tuned, nothing fitted to a recording, no visuomotor delay, and its two
-  signature features (the shared jitter, the 7-sub-step spike) are fixed periods a sequence classifier
-  can lock onto — a heuristic-anticheat mode, not a Grim/Shard-AI answer.
+- `anglesmooth/impl/ShardAngleSmooth.kt` — "Shard", javelin's
+  `tech.javelin.features.module.impl.combat.attackaura.rotation.ShardRotation`, supplied inline by
+  the user (Yarn) and ported as written (2026-09-25). It REPLACED `SlothAngleSmooth` (deleted in the
+  same change; its Volon-family ancestors are gone too) and carries `Sloth` as an ALIAS, so a saved
+  config that had Sloth selected loads onto Shard instead of falling back to the first mode. Not
+  related to the older "Shard" mode deleted 2026-09-02 beyond the name.
+  Mechanism, once per TICK: per axis the step is `wrapDegrees(target + jitter - current) * adj`,
+  `adj` starting at 0.5; while the look ray (along `currentRotation`) hits the target's box shrunk 5 %
+  a horizontal side and 10 % off the top (GROWN by 25 % / 50 % while the target glides), or the eyes
+  are inside it, `adj -= U(0.005, 0.025)`, otherwise `+= U(0.001, 0.012)` (`0.008` / `0.01` while WE
+  glide). Aim point noise ±0.04 / ±0.03 / ±0.04 blocks, angular jitter ±0.35°, and every 6th attack a
+  two-tick flick of ±10–22° yaw / ±8° pitch. The step is truncated toward zero onto `RotationUtil.gcd`
+  (the source's `x -= (x - last) % gcd`).
+  Per tick, not per frame, is INFERRED (javelin's aura was not supplied): `flickTicks` decrements once
+  per call and the source ends in a `RotationHandler.update(..., 1, 1, ...)` that must be renewed
+  every call; a 0.5 fraction at frame rate would be a snap. Do not add Sloth-style sub-steps without
+  evidence.
+  The source's six helpers were NOT available (not in `Stal_DLC_1.21.11_Fabric`, which the user
+  pointed at, nor anywhere else on the machine - searched 2026-09-25). Substitutes, all named in the
+  KDoc: `MultipointUtils.getNearestPoint` -> the caller's `targetRotation` (KillAura's `PointTracker`,
+  default `Optimal` = the box point nearest the eyes), recovered as a world point by clipping its ray
+  against the pick box so the point noise can be applied; `PredictUtils.realPredict` -> the gliding
+  target's last delta x `ElytraPredict.Ticks` from its box centre (Sloth's substitute);
+  `AuraTransition` -> dropped (identity), with a full state reset on a target switch or a gap in the
+  requests instead (GUESS); `MouseGCD` -> `RotationUtil.gcd`; `RotationHandler.update(rot, 360, 360,
+  40, 35, ...)` -> `RotationManager`, reading 40 / 35 as the yaw / pitch return speed of the
+  hand-back (GUESS from the argument order). `onAttack()` is an outgoing `ServerboundAttackPacket`
+  on the tracked entity, read at `FINAL_DECISION + 1`: after anything that drops an attack, but
+  BEFORE `BlinkManager` (`FINAL_DECISION`) cancels-and-queues it - its queue is flushed through
+  `sendPacketSilently`, which fires no `PacketEvent`, so reading later (the first cut read at
+  `READ_FINAL_STATE`) never saw an attack held by Blink/FakeLag. After a reset the step starts from
+  `currentRotation`, not the camera as the source's does: in a silent rotation that re-read would be
+  one packet jumping the whole camera-to-wire distance.
+  Pitch fix, keep it: the jittered target pitch is clamped to ±90 AND the pitch difference is not
+  `wrapDegrees`'d. The source does neither; `wrapDegrees(180) = -180` (`Mth.java:217-218`) makes its
+  step from -90 towards +90 land at `-90 - 180·adj`, a pitch vanilla never holds (`Entity.java:499`).
+  Known, documented: the elytra chase modules (`ModuleSpearElytraTarget`, `WingDriver`) pass the
+  target entity with a STEERING rotation, and with `ElytraPredict` on and the target gliding that
+  rotation is replaced by a lead aim at the target - the same as Sloth's `Predict` did.
+  Invariants, do NOT regress: output is whole mouse counts, `isNormalized = true`,
+  `suppressesPostProcessors` (Fail/ShortStop/Jitter and `Rotation.normalize`'s dither would each push
+  it off the grid); with `entity == null` the mode does NOT run this algorithm - a fraction of the
+  residual never lands exactly and `RotationManager` releases the override only once it does - so
+  that path is a linear grid-truncated return with a guaranteed one-count step.
+  HONEST SCOPE: NOT playtested, NOT Grim-audited beyond "grid-truncated deltas, pitch within ±90, no
+  packets of its own". Uniform noise and a fixed flick period are a heuristic-anticheat mode, not a
+  Grim/Shard-AI answer. The flick is a real look-away: KillAura only swings when the rotation hits,
+  so ~2 ticks of attacks are skipped every 6 hits, as in the source.
 - `deeplearn/clone/` + `misc/clonerecorder/ModuleCloneRecorder.kt` +
   `anglesmooth/impl/CloneAngleSmooth.kt` — recurrent per-player aim clone (schema/data v5).
   **v5 is intentionally incompatible with earlier recordings and models.** Recorder invariants:
