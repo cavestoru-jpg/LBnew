@@ -652,9 +652,13 @@ CLAIM to be verified, not a result.
     **The SECOND candidate differs by action class and this is not cosmetic.** Attacks and digs
     go through `ActionExecutor.byAim`, which falls back to the full previous rotation
     (`RotationBreak`/`Reach` do add `(lastYaw, lastPitch)` for 1.9+). A PLACEMENT goes through
-    `byPlaceAim`, because `RotationPlace` builds only `(yaw, pitch)` and `(lastYaw, pitch)` —
-    there is NO `(lastYaw, lastPitch)` candidate for a placement, so the fallback is the hybrid
-    and the old pitch alone never helps. Consequence to keep in mind when planning: a tick that
+    `byPlaceAim`, which tries only `(yaw, pitch)` and `(lastYaw, pitch)`. CORRECTION (2026-09-25,
+    read from the clone at `8eb5f28`): `RotationPlace` DOES add `(lastYaw, lastPitch)` for a 1.9+
+    client (`RotationPlace.java:110-113`); the old wording here said it did not. `byPlaceAim` is a
+    subset of what the check accepts, so it is merely stricter than needed, never wrong. Also note
+    that Grim moves the flying's rotation into `yaw` for the drain only when the click arrived
+    < 15 ms before it (`CheckManagerListener.java:110-116`) - past that, a same-tick click is judged
+    against the OLD rotation alone. Consequence to keep in mind when planning: a tick that
     steers the aim somewhere else invalidates a placement verified against the wire, which is why
     `TickPlanner`'s base→placement fallback files no look point at all.
   - `lastActionMs` is stamped in `observeOutgoing` from the PACKET, never from an executor report:
@@ -790,6 +794,45 @@ CLAIM to be verified, not a result.
     and AnchorOptimizer sometimes get flagged by AirLiquidPlace". `ModuleAnchorOptimizer` only ever
     clicks the anchor itself, and an anchor is obsidian-tier so no blast can break it — its own guard
     is therefore per-cell (`detonatedAnchors`), not a sphere.
+  - **A click on an anchor WE placed waits for the server's answer to the placement** (2026-09-25,
+    packet audit). `AirLiquidPlace` (LIVE, cancel VL 0) reads the clicked block out of Grim's own
+    world on EVERY `UseItemOn`, charge and detonate included, at packet receipt. Grim writes our
+    placement there only at the drain, and skips it when our box or a tracked entity's box touches
+    the block (`BlockPlace.java:546-596`; an entity the client already removed still counts until
+    the transaction after its destroy is answered, `PacketEntityReplication.java:393-401` - a
+    crystal popped this tick), or when a live check cancelled the placement. Then the anchor reaches
+    Grim's world only with the server's block update, ~1 round trip later, and the next-tick charge
+    was a click on air. None of that can be mirrored client-side (a contested-cell heuristic was
+    written and dropped the same day after a refutation audit), so `AnchorJob.unconfirmed` records
+    every placement by cell with the sequence read off our own outgoing packet
+    (`ModuleAutoAnchor.observeOutgoing` -> `onOwnUseItemOn`), and `AnchorFlow.awaitingServer` holds
+    every click on that anchor until `BlockChangeAcks` reports the server's ack for it (sent AFTER
+    the click's block updates, `ServerGamePacketListenerImpl.java:293-297` vs `:1361-1362`).
+    Invariants: the record is per CELL and survives an aborted cycle (a new cycle entering at CHARGE
+    on our anchor waits too); an unseen sequence never confirms; `CONFIRM_TIMEOUT_TICKS` (40) is the
+    only other way out. COST: ~1 RTT + up to one server tick on every cycle that places. KNOWN
+    HOLES: `PingSpoof` (holds incoming pings) and Timer `SlowBoost` (holds outgoing pongs) break the
+    ack -> pong chain. Dropped items are NOT a cause (Grim does not track them,
+    `CompensatedEntities.java:173-174`).
+  - **Every range test uses `AnchorSettings.reach`** = `Range` capped at
+    `player.blockInteractionRange()`. `RotationPlace` casts rays exactly the attribute long, with no
+    threshold (`RotationPlace.java:120-129`), so a hit point past it is a post-flying miss ->
+    `flagBuffer` -> the pre-flying leg cancels every first-of-cycle click (aimed and clicked in one
+    tick) for ~10 interactions. `FarPlace` is the milder half. `Range` still goes to 5.5 in the GUI;
+    it simply cannot exceed the attribute any more.
+  - Stands down while `InventoryManager.isInventoryOpenServerSide` (PLAN and again at EXECUTE):
+    TotemGuard `InventoryA` fails `PLAYER_BLOCK_PLACEMENT` ("place") and `HELD_ITEM_CHANGE`
+    ("change slot") while a container is open. Grim has no such check. Residue: a slot switch filed
+    in the PLAN of the tick another module opens the inventory, and a silent swap-back, can still land
+    inside the session.
+  - The one-interaction-per-tick rule is protected by a LIVE check too, not only by `PacketOrderI`:
+    `AirLiquidPlace` runs at packet receipt and Grim writes a placement only at the drain, so a
+    same-tick charge of a same-tick placement always reads air. On a tick with no flying (standing
+    still, aim held) the drain before the charge is the charge's own `SetCarriedItem`
+    (`PacketPlayerDigging.java:109`) or a pong (`GrimPlayer.java:444`).
+  - `DetonateHand = Anchor` (and `Held` with a block item) makes Grim write a PHANTOM block against the
+    clicked face until the server's answer: Grim counts a click on an anchor as consumed only for
+    glowstone (`ConsumesBlockPlace.java:75-78`). `Safe` never picks a block item.
   - Take the aim ONCE per cycle and hold it. `DuplicateRotPlace` arms only on a repeated yaw delta
     above 2 degrees, so clicking one cell three ticks running is the SAFE shape and re-aiming
     before every click is the dangerous one.
