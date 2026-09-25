@@ -273,14 +273,15 @@ class AnchorSearch(
 ) {
 
     /**
-     * `AnchorSettings.Range`, read once for the tick: the eye-to-`AABB(pos)` bound of the clicked block.
+     * `AnchorSettings.reach` - `Range` capped at the block interaction attribute Grim checks against - read once
+     * for the tick: the eye-to-`AABB(pos)` bound of the clicked block.
      *
      * The range is the eye-to-hit-point distance of the later click; the box distance is its lower bound and the
      * exact test is the look point search of a later stage. The server's own check
      * (`ServerGamePacketListenerImpl.java:1321` -> `Player.isWithinBlockInteractionRange(pos, 1.0)`,
      * `net/minecraft/world/entity/player/Player.java:1980`) is looser than any configurable range.
      */
-    val range: Float = settings.range
+    val range: Float = settings.reach
 
     private val rangeSq: Double = range.toDouble() * range
 

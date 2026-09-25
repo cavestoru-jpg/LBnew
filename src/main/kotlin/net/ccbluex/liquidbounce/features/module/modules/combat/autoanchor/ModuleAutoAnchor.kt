@@ -53,6 +53,7 @@ import net.ccbluex.liquidbounce.utils.combat.TargetPriority
 import net.ccbluex.liquidbounce.utils.combat.TargetTracker
 import net.ccbluex.liquidbounce.utils.entity.ping
 import net.ccbluex.liquidbounce.utils.inventory.HandSwapGate
+import net.ccbluex.liquidbounce.utils.inventory.InventoryManager
 import net.ccbluex.liquidbounce.utils.world.respawnAnchorWorks
 import net.minecraft.client.multiplayer.ClientLevel
 import net.minecraft.core.BlockPos
@@ -121,6 +122,10 @@ import java.util.concurrent.ConcurrentLinkedQueue
  *   Grim drain its queue early with `hasLook = false`, `PacketPlayerDigging.java:109`, `GrimPlayer.java:444-445`).
  * - when the exact ray misses the outgoing rotation (Dither noise), NOTHING is sent that tick and the next one
  *   retries with the rotation by then on the wire.
+ * - our placement is followed by NOTHING on that anchor until the server's block-change ack for it has been
+ *   processed: Grim may not have written the anchor into its own world, and a charge before its answer would be
+ *   a click on air (`AnchorFlow`, "Our anchor is not Grim's until..."). The sequence the ack is matched against is
+ *   read off our own outgoing packet in [observeOutgoing].
  *
  * **There is never a second block interaction in a tick.** All three moves are `ServerboundUseItemOnPacket` and
  * `PacketOrderI` allows one per tick, so a full cycle is three ticks and cannot be compressed. That is the
@@ -153,6 +158,8 @@ import java.util.concurrent.ConcurrentLinkedQueue
  *   (`utils/inventory/OffhandSyncTracker.kt`). A stand-down rather than a click hold, because the module's
  *   `SetCarriedItem` is a packet too and would sit between `InventoryManager`'s inventory open and its click.
  *   `HandSwapGate` covers only the middle of the swap's three phases; this covers all of them.
+ * - **The inventory is open server-side** (another module's container session, [inventoryReason]). TotemGuard
+ *   fails both our `UseItemOn` and our `SetCarriedItem` while it is.
  * - **Another module's block interaction, [ModuleCrystalAura]'s or [ModuleAnchorOptimizer]'s.** Both publish a
  *   `lastActionMs` WALL CLOCK - a wall clock because handler order between modules is undefined, so neither can
  *   read the other's tick counter and get a stable answer - and this module yields for [YIELD_MS] after one.
@@ -455,7 +462,7 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
     private fun executeTick() {
         // Re-read, because the window can arm between PLAN and here - see [totemWindow]. The plan is DROPPED
         // rather than held: it is this tick's geometry, and the flow re-enters at the first missing step anyway.
-        totemWindow()?.let { reason ->
+        (totemWindow() ?: inventoryReason())?.let { reason ->
             plan = null
             debugLog { "stand down at EXECUTE: $reason" }
             return
@@ -532,9 +539,27 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
         !anchor.anyDimension && ledger.latched -> "dud latch: detonations here produce no explosion"
         player.isSecondaryUseActive -> "sneaking: the server skips the block interaction"
         player.offhandItem.`is`(Items.GLOWSTONE) -> "glowstone in the offhand: useItemOn returns PASS, no detonation"
-        // The two totem windows, which EXECUTE asks about again - see [totemWindow].
-        else -> totemWindow() ?: chainReason()
+        // The two totem windows and the open inventory, which EXECUTE asks about again - see [totemWindow].
+        else -> totemWindow() ?: inventoryReason() ?: chainReason()
     }
+
+    /**
+     * Another module holds the inventory open server-side (`InventoryManager.isInventoryOpenServerSide`: a
+     * container click went out and its close has not).
+     *
+     * TotemGuard's `InventoryA` fails every `PLAYER_BLOCK_PLACEMENT` ("place", `check/impl/inventory/
+     * InventoryA.java:51, 109-113`) and every `HELD_ITEM_CHANGE` ("change slot", `:103-107`) while it believes the
+     * inventory is open - a state vanilla cannot be in, since a container screen skips `handleKeybinds`. Both of
+     * those are this module's packets. Grim has no such check (no check under `checks/impl` reads the open
+     * inventory), so this is the TotemGuard half of "no interaction while a container is open server-side".
+     *
+     * Re-asked at EXECUTE like [totemWindow], because `InventoryManager`'s scheduler runs after PLAN in the same
+     * tick. Known residue, both "change slot" only: a slot switch filed in the PLAN of the very tick another
+     * module opens the inventory is still emitted by `gameMode.tick()`, and a silent slot of ours that was already
+     * selected expires on its own schedule (`SilentHotbar`), so its swap-back can land inside the session.
+     */
+    private fun inventoryReason(): String? =
+        if (InventoryManager.isInventoryOpenServerSide) "the inventory is open server-side" else null
 
     /**
      * The totem half of [standDownReason], split out because EXECUTE must ask it AGAIN.
@@ -833,7 +858,11 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
             foreignEntitySeen = false
             return
         }
-        if (ownSend) return
+        if (ownSend) {
+            // The placement's sequence, which the charge waits on when Grim may not hold the anchor yet.
+            if (packet is ServerboundUseItemOnPacket) job.onOwnUseItemOn(packet.sequence)
+            return
+        }
 
         when (packet) {
             is ServerboundUseItemOnPacket, is ServerboundUseItemPacket -> foreignUseSeen = true

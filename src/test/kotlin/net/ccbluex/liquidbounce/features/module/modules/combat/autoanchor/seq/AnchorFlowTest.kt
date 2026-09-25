@@ -57,6 +57,11 @@ class AnchorFlowTest {
 
     private fun blocked() = CellReading(isAnchor = false, charge = 0, replaceable = true, unobstructed = false)
 
+    /** Our fresh anchor, on screen but not answered by the server yet (`CellReading.placementConfirmed`). */
+    private fun unconfirmedAnchor() = CellReading(
+        isAnchor = true, charge = 0, replaceable = false, unobstructed = true, placementConfirmed = false,
+    )
+
     // -----------------------------------------------------------------------
     //  Entry phase: read from the world, no resume path
     // -----------------------------------------------------------------------
@@ -201,6 +206,78 @@ class AnchorFlowTest {
         flow.onSent(AnchorMove.CHARGE)
         assertEquals(AnchorMove.DETONATE, flow.tick(anchor(charge = 1), maxTicks, 0L))
         assertTrue(flow.committed)
+    }
+
+    /**
+     * Our placement resolves into CHARGE on the client's prediction, but no click leaves until the server's answer
+     * has been processed: Grim may not hold the anchor before that, and a charge would then be a click on air to
+     * `AirLiquidPlace` (`AnchorFlow`, "Our anchor is not Grim's until...").
+     */
+    @Test
+    fun `an unconfirmed placement holds the charge until the server answered`() {
+        flow.begin(empty())
+        assertEquals(AnchorMove.PLACE, flow.tick(empty(), maxTicks, 0L))
+        flow.onSent(AnchorMove.PLACE)
+
+        assertEquals(AnchorMove.NONE, flow.tick(unconfirmedAnchor(), maxTicks, 0L))
+        assertEquals(AnchorPhase.CHARGE, flow.phase)
+        assertTrue(flow.awaitingServer)
+        assertFalse(flow.pending)
+        assertEquals(AnchorMove.NONE, flow.tick(unconfirmedAnchor(), maxTicks, 0L))
+
+        assertEquals(AnchorMove.CHARGE, flow.tick(anchor(charge = 0), maxTicks, 0L))
+        assertFalse(flow.awaitingServer)
+    }
+
+    /** The confirmation gate only ever concerns our own placement: a cycle entered at CHARGE is never held. */
+    @Test
+    fun `an anchor we did not place is charged without a wait`() {
+        flow.begin(anchor(charge = 0))
+
+        assertEquals(AnchorMove.CHARGE, flow.tick(anchor(charge = 0), maxTicks, 0L))
+        assertFalse(flow.awaitingServer)
+    }
+
+    /**
+     * A cycle abandoned before its charge leaves our unanswered anchor behind, and the next cycle enters it at
+     * CHARGE. That charge must wait just the same - the anchor is no more in Grim's world than it was.
+     */
+    @Test
+    fun `a new cycle on our unanswered anchor waits too`() {
+        assertTrue(flow.begin(unconfirmedAnchor()))
+        assertEquals(AnchorPhase.CHARGE, flow.phase)
+        assertTrue(flow.awaitingServer)
+
+        assertEquals(AnchorMove.NONE, flow.tick(unconfirmedAnchor(), maxTicks, 0L))
+        assertEquals(AnchorMove.CHARGE, flow.tick(anchor(charge = 0), maxTicks, 0L))
+    }
+
+    /** The wait for the server is priced by the same deadline as every other wait. */
+    @Test
+    fun `waiting for the server counts against the deadline`() {
+        flow.begin(empty())
+        flow.tick(empty(), budget, 0L)
+        flow.onSent(AnchorMove.PLACE)
+
+        repeat(budget - 1) { assertEquals(AnchorMove.NONE, flow.tick(unconfirmedAnchor(), budget, 0L)) }
+        assertEquals(AnchorMove.NONE, flow.tick(unconfirmedAnchor(), budget, 0L))
+        assertEquals(AnchorPhase.ABORTED, flow.phase)
+    }
+
+    /** Aborting drops the wait, so a new cycle never inherits a gate that belonged to another cell. */
+    @Test
+    fun `abort and begin clear the wait for the server`() {
+        flow.begin(empty())
+        flow.tick(empty(), maxTicks, 0L)
+        flow.onSent(AnchorMove.PLACE)
+        flow.tick(unconfirmedAnchor(), maxTicks, 0L)
+        assertTrue(flow.awaitingServer)
+
+        flow.abort()
+        assertFalse(flow.awaitingServer)
+
+        assertTrue(flow.begin(anchor(charge = 0)))
+        assertEquals(AnchorMove.CHARGE, flow.tick(anchor(charge = 0), maxTicks, 0L))
     }
 
     /** A move that does not belong to the current phase is ignored, so a stale plan cannot advance the machine. */

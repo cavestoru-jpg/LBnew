@@ -133,7 +133,7 @@ private const val MISS_PROBE_RANGE = 8.0
 class AnchorExecutor(private val settings: AnchorSettings) : MinecraftShortcuts {
 
     private val range: Double
-        get() = settings.range.toDouble()
+        get() = settings.reach.toDouble()
 
     /**
      * Performs [plan]'s move and reports what happened. [view] is the view the plan was made from (its block
@@ -214,20 +214,24 @@ class AnchorExecutor(private val settings: AnchorSettings) : MinecraftShortcuts 
      * Runs [test] against [aim] - the rotation this tick's movement packet will carry - and, when that misses,
      * against the previous YAW carrying THIS TICK'S PITCH.
      *
-     * Both are exactly the two rays `RotationPlace.didRayTraceHit` casts: `(yaw, pitch)` and `(lastYaw, pitch)`
-     * (`scaffolding/RotationPlace.java:83-90`). It passes as soon as either reaches the target, so nothing here is
-     * loosened - and nothing is invented either, which is the part that matters. Every one of this module's three
-     * interactions is a `UseItemOn`, so all three are judged by that check and by no other.
+     * Both are rays `RotationPlace.didRayTraceHit` casts at post-flying: `(yaw, pitch)` and `(lastYaw, pitch)`
+     * (`scaffolding/RotationPlace.java:86-89`). It passes as soon as either reaches the target, so nothing here is
+     * loosened. Every one of this module's three interactions is a `UseItemOn`, so all three are judged by that
+     * check.
      *
-     * The fallback is deliberately NOT the whole previous rotation. `RotationPlace` has no `(lastYaw, lastPitch)`
-     * candidate, unlike `RotationBreak` (`:99-107`) and `Reach` (`:267-280`), which both add one for a 1.9+
-     * client - so a click verified against the previous PITCH is verified against a ray the check never casts.
-     * That is worth being exact about because this check's buffer is asymmetric: one post-flying miss sets
-     * `flagBuffer = 1`, a clean interaction pays back only `0.1`, and while it is above zero the pre-flying leg
-     * CANCELS rather than flags (`place.resync()`). One bad click silently eats up to ten more.
+     * The check does cast a third ray for a 1.9+ client, the whole previous rotation `(lastYaw, lastPitch)`
+     * (`:110-113`; the older KDoc here said it did not, which was wrong). It is left out on purpose - the two above
+     * are a subset of what the check accepts, so leaving one out can only make the module stricter, never wrong.
+     * That matters because the buffer is asymmetric: one post-flying miss sets `flagBuffer = 1`, a clean
+     * interaction pays back only `0.1`, and while it is above zero the pre-flying leg CANCELS rather than flags
+     * (`place.resync()`, `:43-49`). One bad click silently eats up to ten more.
      *
-     * A `RotationMode.SMOOTH` step moves yaw AND pitch every tick, which is precisely when the old fallback was
-     * wrong and fired most often; see the crystal aura's `ActionExecutor.byPlaceAim` for the report that found it.
+     * What the post-flying rays are depends on timing the client does not control: Grim moves the flying packet's
+     * rotation into `yaw` for the drain only when the click arrived less than 15 ms before it
+     * (`CheckManagerListener.java:110-116`), and assigns it for good only after the drain (`:711-713`). A click on
+     * the tick its rotation first goes out is therefore judged against the OLD rotation alone when the two packets
+     * reach the server more than 15 ms apart - the one case where this same-tick click, vanilla's own shape, can
+     * still miss.
      */
     private inline fun <T : Any> byAim(aim: Rotation, test: (Rotation) -> T?): T? {
         test(aim)?.let { return it }

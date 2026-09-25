@@ -24,6 +24,7 @@ import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.EventListener
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.utils.aiming.features.MovementCorrection
+import net.ccbluex.liquidbounce.utils.client.mc
 
 /** How the aim reaches a look point: instantly ([SNAP]) or with a speed-limited turn ([SMOOTH]). */
 enum class RotationMode(override val tag: String) : Tagged {
@@ -107,6 +108,14 @@ enum class LookThrough(override val tag: String) : Tagged {
  *   window where our charge click has not been applied server-side yet: the server then sees `CHARGE == 0`,
  *   `useWithoutItem` returns `PASS` (`:101`), and the item's `useOn` places a STRAY anchor against the clicked
  *   face - exactly on top of the geometry the search just scored.
+ *
+ * Grim adds a third cost for any placeable BLOCK item, desync or not: it treats a click on an anchor as consumed
+ * only for glowstone (`utils/blockplace/ConsumesBlockPlace.java:75-78`), so for anything else it runs its own
+ * placement path and writes that block against the clicked face in its compensated world
+ * (`events/packets/CheckManagerListener.java:251-263`), where it stays until the server's answer corrects it
+ * (`utils/latency/CompensatedWorld.java:134-146`). For
+ * that round trip Grim holds a block the server does not - next to us, since the clicked face is the one we see.
+ * [SAFE] never picks a block item; [ANCHOR] always does, and [HELD] does whenever one is held.
  */
 enum class DetonateHand(override val tag: String) : Tagged {
 
@@ -217,10 +226,29 @@ class AnchorSettings : ValueGroup("Anchor") {
      * checked at `ServerGamePacketListenerImpl.java:1321`), which is looser than anything selectable here, so the
      * setting is a self-imposed ceiling rather than a limit to be probed.
      */
-    // 4.5 is vanilla's `BLOCK_INTERACTION_RANGE` and also the ceiling Grim's `FarPlace` enforces -
-    // it cancels the placement on the first violation, so a higher value loses clicks rather than
-    // gaining reach unless the server really raised the attribute (`FarPlace.java:31-56`).
+    // 4.5 is vanilla's `BLOCK_INTERACTION_RANGE` and also the ceiling two LIVE Grim checks enforce, which is why
+    // the module works with [reach], never with this value directly.
     val range by float("Range", 4.5f, 1f..5.5f)
+
+    /**
+     * [range] capped at the player's own `block_interaction_range` (`Player.blockInteractionRange`,
+     * `net/minecraft/world/entity/player/Player.java:1958`) - the value every range test of the module uses.
+     *
+     * Grim reads that same attribute twice, and both reads are hard: `FarPlace` cancels a click whose block is
+     * farther than it plus the movement threshold (`scaffolding/FarPlace.java:39-46`), and `RotationPlace` casts
+     * its rays exactly that long, with no threshold at all (`scaffolding/RotationPlace.java:120-129`). The second
+     * one is the expensive one: a hit point beyond the attribute is a post-flying MISS, which sets `flagBuffer`,
+     * and while that is up the pre-flying leg CANCELS every click it cannot trace from the PREVIOUS rotation
+     * (`:43-49`) - which is every first click of a cycle, since the module aims and clicks in one tick. So a
+     * Range above the attribute never buys reach; it buys cancelled cycles. The attribute is synced to the client
+     * (`setSyncable(true)`, `net/minecraft/world/entity/ai/attributes/Attributes.java:22-24`), so a server that
+     * raises or lowers it moves this cap with it.
+     */
+    val reach: Float
+        get() {
+            val attribute = mc.player?.blockInteractionRange() ?: return range
+            return minOf(range, attribute.toFloat())
+        }
 
     /**
      * Minimum time between two block interactions.

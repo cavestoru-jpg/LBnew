@@ -36,6 +36,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.scan.b
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.scan.isReplaceInPlace
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.state.AnchorLedger
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.world.AnchorView
+import net.ccbluex.liquidbounce.utils.block.BlockChangeAcks
 import net.ccbluex.liquidbounce.utils.block.isInteractable
 import net.ccbluex.liquidbounce.utils.client.SilentHotbar
 import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
@@ -166,6 +167,20 @@ class AnchorJob(
     /** The victim the cell was scored against; only used as the rotation pipeline's reset-detection entity. */
     private var entity: LivingEntity? = null
 
+    /**
+     * Sequence of the last `ServerboundUseItemOnPacket` this module put on the wire, reported by the hub from the
+     * outgoing packet itself ([onOwnUseItemOn]); [NO_SEQUENCE] until then. Reset before every executor call, so it
+     * can only ever name the packet of THAT call.
+     */
+    private var lastUseSequence = NO_SEQUENCE
+
+    /**
+     * Our placements the server has not answered yet, by cell; see [placementConfirmed]. Deliberately NOT per cycle:
+     * a cycle aborted before its charge leaves an anchor the next cycle enters at CHARGE, and that charge must wait
+     * just the same. Pruned every [plan]; cleared only by [reset].
+     */
+    private val unconfirmed = HashMap<BlockPos, PendingPlacement>()
+
     /** The job owns this tick: the hub starts no new cycle and files no other rotation while this holds. */
     val active: Boolean
         get() = flow.active
@@ -211,6 +226,7 @@ class AnchorJob(
         slack: Float,
         rayIgnore: (Entity) -> Boolean,
     ): AnchorPlan? {
+        pruneConfirmations(view.tick)
         if (!flow.active) {
             clearCycle()
             val candidate = best ?: return null
@@ -239,11 +255,52 @@ class AnchorJob(
             return AnchorExecReport(AnchorMove.NONE, sent = false, reason = null)
         }
 
+        lastUseSequence = NO_SEQUENCE
         val report = executor.execute(plan, view, rayIgnore, allowUse)
         if (report.sent) {
+            if (plan.move == AnchorMove.PLACE) {
+                unconfirmed[plan.cell.immutable()] = PendingPlacement(lastUseSequence, view.tick)
+            }
             flow.onSent(plan.move)
         }
         return report
+    }
+
+    /**
+     * The hub saw one of OUR `ServerboundUseItemOnPacket`s leave. Outgoing `PacketEvent`s fire synchronously on the
+     * sending thread and `EventManager.callEvent` runs every handler whether or not an earlier one cancelled it, so
+     * this is called from inside [execute]'s own executor call, before it returns.
+     */
+    fun onOwnUseItemOn(sequence: Int) {
+        lastUseSequence = sequence
+    }
+
+    /**
+     * Whether the server's answer to our placement at [pos] has been processed, i.e. the anchor is in Grim's world
+     * as well as on our screen ([CellReading.placementConfirmed]; `AnchorFlow`, "Our anchor is not Grim's
+     * until..."). True for a cell we have no pending placement on.
+     *
+     * The answer is the `ClientboundBlockChangedAckPacket` covering the placement's sequence ([BlockChangeAcks], fed
+     * at the RETURN of `ClientLevel.handleBlockChangedAck` on the main thread). The server sends it after the block
+     * updates of that click (`ServerGamePacketListenerImpl.java:293-297` vs `:1361-1362`) and Grim applies a block
+     * update at our pong for the transaction bound to it (`BasePacketWorldReader.java:155-166`), so a processed ack
+     * means that pong left before anything we send next. That chain assumes pongs flow: `PingSpoof` holds the
+     * incoming pings and Timer `SlowBoost` the outgoing pongs, and with either one running the ack can arrive while
+     * Grim still lacks the anchor.
+     */
+    private fun placementConfirmed(pos: BlockPos): Boolean = pos !in unconfirmed
+
+    /**
+     * Drops every pending placement the server has answered, or that has waited [CONFIRM_TIMEOUT_TICKS] - the
+     * backstop for a sequence that was never seen (it cannot be matched) and for a connection whose answers stall.
+     * Runs at the head of every [plan], before any reading is taken.
+     */
+    private fun pruneConfirmations(tick: Int) {
+        if (unconfirmed.isEmpty()) return
+        unconfirmed.values.removeIf { placed ->
+            val answered = placed.sequence != NO_SEQUENCE && BlockChangeAcks.isProcessed(world, placed.sequence)
+            answered || tick - placed.tick > CONFIRM_TIMEOUT_TICKS
+        }
     }
 
     /**
@@ -265,6 +322,8 @@ class AnchorJob(
     fun reset() {
         flow.reset()
         clearCycle()
+        unconfirmed.clear()
+        lastUseSequence = NO_SEQUENCE
     }
 
     /** The per-cycle bookkeeping, which [AnchorFlow.begin] re-establishes; the flow's clock is not touched. */
@@ -352,6 +411,7 @@ class AnchorJob(
             charge = charge ?: 0,
             replaceable = replaceable,
             unobstructed = !replaceable || view.isUnobstructed(pos),
+            placementConfirmed = placementConfirmed(pos),
         )
     }
 
@@ -425,7 +485,7 @@ class AnchorJob(
     ): LookPoint? {
         val wire = AuraRotation.wire
         val throughBlocks = settings.throughBlocks
-        val range = settings.range.toDouble()
+        val range = settings.reach.toDouble()
         val onWire = RayTests.hitsBlock(view.eye, wire, target.block, range, rayIgnore, throughBlocks)
         if (onWire != null && (target.face == null || onWire.direction == target.face)) return null
 
@@ -551,7 +611,7 @@ class AnchorJob(
 
     /** Eye to `AABB(pos)` inside `Anchor.Range`: the lower bound of the eye-to-hit-point distance of the click. */
     private fun inRange(view: AnchorView, pos: BlockPos): Boolean {
-        val range = settings.range.toDouble()
+        val range = settings.reach.toDouble()
         return blockDistanceSq(pos.x, pos.y, pos.z, view.eye) < range * range
     }
 
@@ -562,8 +622,24 @@ class AnchorJob(
 
         /** Rays one look point search may trace; the budget `MineJob` gives its own searches. */
         const val LOOK_BUDGET = 96
+
+        /**
+         * No `UseItemOn` sequence known. Real ones start at 1: the counter starts at 0 and is incremented before
+         * use (`net/minecraft/client/multiplayer/prediction/BlockStatePredictionHandler.java:55-56`).
+         */
+        const val NO_SEQUENCE = -1
+
+        /**
+         * Ticks a pending placement may wait for the server's answer before [pruneConfirmations] stops waiting.
+         * Two seconds: an ack normally arrives within a round trip plus one server tick, so reaching this means
+         * the answer is not coming (a sequence we never saw) or the connection is stalling.
+         */
+        const val CONFIRM_TIMEOUT_TICKS = 40
     }
 }
+
+/** One placement of ours the server has not answered yet: its `UseItemOn` [sequence] and the module [tick] it left. */
+private class PendingPlacement(val sequence: Int, val tick: Int)
 
 /** The hotbar slot holding [item], subject to [restrictSlot]; null when the phase cannot be paid for. */
 internal fun hotbarSlotFor(item: Item, switchMode: SwitchMode): HotbarItemSlot? =

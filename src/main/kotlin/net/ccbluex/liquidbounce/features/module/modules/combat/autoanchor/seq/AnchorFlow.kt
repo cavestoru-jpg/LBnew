@@ -78,12 +78,16 @@ enum class AnchorMove {
  * @param replaceable the cell would accept a `BlockItem` placement (`BlockPlaceContext.canPlace`).
  * @param unobstructed no `blocksBuilding` entity intersects the anchor's collision shape in the cell
  *   (`EntityGetter.isUnobstructed`, `net/minecraft/world/level/EntityGetter.java:33-48`).
+ * @param placementConfirmed the server's answer to OUR placement of this anchor has been processed, so the anchor
+ *   is in Grim's world as well as on our screen. True for a cell we did not place into. See "Our anchor is not
+ *   Grim's until..." in [AnchorFlow].
  */
 class CellReading(
     val isAnchor: Boolean,
     val charge: Int,
     val replaceable: Boolean,
     val unobstructed: Boolean,
+    val placementConfirmed: Boolean = true,
 )
 
 /**
@@ -120,6 +124,34 @@ class CellReading(
  *   (`:120-122`) and `ClientLevel.explode` has an empty body (`ClientLevel.java:1045-1060`), so the anchor stays
  *   standing on screen and no local reading can ever confirm the blast. The flow therefore advances to
  *   [AnchorPhase.DONE] the moment the packet leaves and hands the wait to `AnchorLedger`.
+ *
+ * ### Our anchor is not Grim's until Grim says so
+ * The client's prediction is enough for the SERVER, but not for Grim. Every `UseItemOn` on a block - the charge
+ * and the detonation included - runs `AirLiquidPlace` at packet receipt (`CheckManagerListener.java:515`), which
+ * reads the clicked block out of Grim's OWN world and cancels a click on air at violation level 0
+ * (`scaffolding/AirLiquidPlace.java:61-89`). Grim writes our placement into that world only when it drains the
+ * placement (`handleQueuedPlaces`, `CheckManagerListener.java:88-129`), and there are several ways it does not:
+ * - `BlockPlace.set` (`utils/anticheat/update/BlockPlace.java:546-596`) skips the write when the new block touches
+ *   our own box, or the box of any entity Grim tracks - the union of its interpolation ranges while it stands
+ *   still, its box at the latest server position while it moves (`:567-587`). An entity the client has already
+ *   removed still counts until the transaction AFTER its destroy packet is answered
+ *   (`events/packets/PacketEntityReplication.java:393-401`) - a crystal popped this tick, for one.
+ * - A live check cancelled the placement itself (`CheckManagerListener.java:517-528`), which the client cannot see
+ *   either: `RotationPlace` for instance cancels on its pre-flying leg only while a buffer the client has no view
+ *   of is up.
+ * The server may still have accepted the block; Grim's world then gets it only from the server's block update, at
+ * our pong for the transaction bound to it (`events/packets/worldreader/BasePacketWorldReader.java:155-166`) -
+ * about one round trip after the click. A charge in between is a click on air.
+ *
+ * None of those conditions can be mirrored exactly from the client, so the gate does not try: a resolved
+ * placement of ours enters [AnchorPhase.CHARGE] with [awaitingServer] set, and no click leaves until the shell
+ * reports [CellReading.placementConfirmed]. The shell reports it on the `ClientboundBlockChangedAckPacket` covering
+ * the placement's sequence: the server sends that ack from its next connection tick
+ * (`ServerGamePacketListenerImpl.java:293-297`), AFTER the block updates it sent while handling the click
+ * (`:1361-1362`), so once the ack is processed the pong that made Grim apply the anchor is already on the wire
+ * ahead of our charge. A placement Grim cancelled is answered by Grim's own ack at once, the client rolls its
+ * prediction back on it, and the charge's re-validation aborts the cycle instead of clicking air. COST: the charge
+ * after our own placement is about one round trip later than the client prediction alone would allow.
  *
  * ### The blast wait is NOT in here
  * Because DONE is reached at send time, the next cycle may start on a DIFFERENT cell while the previous blast is
@@ -166,6 +198,14 @@ class AnchorFlow(private val clock: () -> Long = System::currentTimeMillis) {
      * that is the `ClientboundBlockChangedAckPacket` rollback path for the charge.
      */
     var pending: Boolean = false
+        private set
+
+    /**
+     * Our placement is on screen but the server has not answered it yet, so every click on it is held back (class
+     * KDoc, "Our anchor is not Grim's until..."). Set when a placement resolves, or a cycle [begin]s on an anchor,
+     * while [CellReading.placementConfirmed] is false.
+     */
+    var awaitingServer: Boolean = false
         private set
 
     /**
@@ -227,6 +267,8 @@ class AnchorFlow(private val clock: () -> Long = System::currentTimeMillis) {
         ticks = 0
         phaseTicks = 0
         pending = false
+        // An anchor we placed in an earlier, abandoned cycle is still ours to wait for.
+        awaitingServer = reading.isAnchor && !reading.placementConfirmed
         committed = false
         engaged = false
         phase = entryPhase(reading) ?: AnchorPhase.IDLE
@@ -244,7 +286,10 @@ class AnchorFlow(private val clock: () -> Long = System::currentTimeMillis) {
      *    [AnchorMove.NONE] - that is the rule that stops one phase from clicking twice in a row. A resolution that
      *    SUCCEEDS falls through, so the next phase may click in this very tick: that is what makes the best case
      *    three ticks rather than six.
-     * 4. The delay gate is wall clock since the last confirmed send, not ticks - after a stall several client
+     * 4. A placement Grim may not hold yet ([awaitingServer]) keeps every click back until the reading confirms
+     *    it. Checked AFTER the resolution, because it is the resolution that sets it, so an unconfirmed placement
+     *    never falls through into its charge.
+     * 5. The delay gate is wall clock since the last confirmed send, not ticks - after a stall several client
      *    ticks run inside one frame, and a tick counter would let the throttle collapse.
      */
     fun tick(reading: CellReading, maxTicks: Int, delayMs: Long): AnchorMove {
@@ -262,9 +307,17 @@ class AnchorFlow(private val clock: () -> Long = System::currentTimeMillis) {
             if (!resolve(reading)) return AnchorMove.NONE
         }
 
-        if (clock() - lastSentMs < delayMs) return AnchorMove.NONE
+        if (!serverCaughtUp(reading) || clock() - lastSentMs < delayMs) return AnchorMove.NONE
 
         return moveOf(phase)
+    }
+
+    /** Clears [awaitingServer] once [reading] confirms our placement; false while the click is still held back. */
+    private fun serverCaughtUp(reading: CellReading): Boolean {
+        if (awaitingServer && reading.placementConfirmed) {
+            awaitingServer = false
+        }
+        return !awaitingServer
     }
 
     /**
@@ -295,6 +348,7 @@ class AnchorFlow(private val clock: () -> Long = System::currentTimeMillis) {
      */
     fun abort() {
         pending = false
+        awaitingServer = false
         phase = AnchorPhase.ABORTED
     }
 
@@ -304,13 +358,15 @@ class AnchorFlow(private val clock: () -> Long = System::currentTimeMillis) {
         ticks = 0
         phaseTicks = 0
         pending = false
+        awaitingServer = false
         committed = false
         engaged = false
         lastSentMs = 0L
     }
 
     override fun toString(): String =
-        "$phase t=$ticks/$phaseTicks pending=$pending committed=$committed engaged=$engaged"
+        "$phase t=$ticks/$phaseTicks pending=$pending awaitingServer=$awaitingServer committed=$committed " +
+            "engaged=$engaged"
 
     /**
      * The first missing step for a cell in state [reading], or null when the cell can never hold an exploding
@@ -332,7 +388,12 @@ class AnchorFlow(private val clock: () -> Long = System::currentTimeMillis) {
      * `CycleSettings.maxTicks`.
      */
     private fun resolve(reading: CellReading): Boolean = when (phase) {
-        AnchorPhase.PLACE -> reading.isAnchor.also { if (it) enter(AnchorPhase.CHARGE) }
+        AnchorPhase.PLACE -> reading.isAnchor.also {
+            if (it) {
+                awaitingServer = !reading.placementConfirmed
+                enter(AnchorPhase.CHARGE)
+            }
+        }
         AnchorPhase.CHARGE -> (reading.isAnchor && reading.charge >= 1).also {
             if (it) {
                 committed = true
