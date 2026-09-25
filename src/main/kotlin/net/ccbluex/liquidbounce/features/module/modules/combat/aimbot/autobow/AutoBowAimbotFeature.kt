@@ -123,12 +123,13 @@ object AutoBowAimbotFeature : ToggleableValueGroup(ModuleAutoBow, "BowAimbot", t
         val pingCompensation by boolean("PingCompensation", true)
 
         /**
-         * The sub-tick residue of the server's timing, in ticks (see [predictionFor]): the target's
-         * position is read early in a level tick and our packet is processed somewhere in the gap
-         * after one, which on average puts the arrow's first tick about 0.3 ticks further along the
-         * target's path than the whole ticks account for. Tune against a particular server.
+         * The sub-tick residue of the server's timing, in ticks (see [predictionFor]): the
+         * target's position is read by its tracker some way INTO a level tick (after the packet
+         * drain that starts the tick, before the entities move), so the whole-tick count is short
+         * by that fraction - a few milliseconds of the 50, about 0.2. Tune against a particular
+         * server; the timing jitter the hit chance is flown under covers the rest.
          */
-        val alignment by float("Alignment", 0.3F, -2.0F..2.0F, "ticks")
+        val alignment by float("Alignment", 0.2F, -2.0F..2.0F, "ticks")
 
         /**
          * Extra lead on top of everything, for tuning against a particular server; negative to
@@ -152,8 +153,9 @@ object AutoBowAimbotFeature : ToggleableValueGroup(ModuleAutoBow, "BowAimbot", t
      * `releaseDelay + sinceReceived + shotDelay + Alignment`, where `sinceReceived` is how long
      * the target's last position packet has been on our side ([TargetMotionLog]), `shotDelay` how
      * long our shot takes to be processed on the server ([ShotDelayMeter]), and `Alignment` the
-     * sub-tick residue. The downlink latency is in both `sinceReceived`'s reference point and the
-     * measured delay and cancels; nothing here assumes a symmetric round trip.
+     * sub-tick residue; the resolver then reads the target one step behind each arrow tick. The
+     * downlink latency is in both `sinceReceived`'s reference point and the measured delay and
+     * cancels; nothing here assumes a symmetric round trip.
      */
     fun predictionFor(entity: Entity, releaseDelay: Int): PositionExtrapolation {
         val motion = TargetMotionLog.motion(entity)

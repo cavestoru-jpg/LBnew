@@ -66,20 +66,25 @@ import kotlin.math.abs
  *
  * ## When the arrow meets the target (26.1.2)
  *
- * A server tick runs the levels first and the connections after them
- * (`MinecraftServer.tickChildren`, `MinecraftServer.java:1132-1137` then `:1149`); client packets
- * are main-thread tasks (`PacketUtils.ensureRunningOnSameThread`), run between level ticks. So the
- * packet that fires our shot is applied in the gap after some level tick `k`, the arrow's first
- * move is level tick `k + 1` (`tickCount == 1`, `ServerLevel.tickNonPassenger`), and the target's
- * position it is tested against is the one after that same gap - every move packet of the target
- * applied up to and including gap `k`. The target's position we hold was read by its tracker
- * INSIDE a level tick `j` (`ServerChunkCache.tick` -> `ChunkMap.tick` -> `sendChanges`,
- * `ServerLevel.java:392`, before the entities), i.e. the position after gap `j - 1`. Hence on the
- * arrow's tick `n` the target has moved `n + (k - j)` ticks past the position we hold, and
+ * A server tick starts by draining the client packets - `MinecraftServer.processPacketsAndTick`
+ * runs `packetProcessor.processQueuedPackets()` (`MinecraftServer.java:1033`; a dedicated queue,
+ * `network/PacketProcessor.java:14-40`, NOT main-thread tasks) and only then `tickServer`
+ * (`:1035`) with its level ticks. A projectile spawned while our shot packet is handled starts
+ * ticking at once (`PersistentEntitySectionManager.addEntity`, `:92-93` -> `onTickingStart` ->
+ * `entityTickList.add`, `ServerLevel.java:2007-2008`; `EntityTickList.forEach` walks the map it
+ * was added to), so its first move is the level tick of that SAME server tick `k`
+ * (`tickCount == 1`, `ServerLevel.tickNonPassenger`), and the target's position it is tested
+ * against is the one after that tick's packet drain - the server player is moved only by its own
+ * packets, `ServerGamePacketListenerImpl.tickPlayer` snaps the simulated tick back
+ * (`:313`, `:318`). The target's position we hold was read by its tracker INSIDE a level tick `j`
+ * (`ServerChunkCache.tick` -> `ChunkMap.tick` -> `sendChanges`, `ServerLevel.java:392`, before the
+ * entities), i.e. after tick `j`'s drain. Hence on the arrow's tick `n` (in level tick
+ * `k + n - 1`) the target has moved `n - 1 + (k - j)` ticks past the position we hold, and
  * `k - j` is how long its packet had been in flight and waiting on our side plus how long our shot
- * takes to be processed - [TargetMotionLog.Motion.sinceReceivedTicks] plus [ShotDelayMeter] - with
- * a sub-tick residue the aimbot's `Alignment` setting names. [firstHit] therefore reads the target
- * at `tick + lead`, and the `-0.5` this used to carry is gone.
+ * takes to be processed - [TargetMotionLog.Motion.sinceReceivedTicks] plus [ShotDelayMeter] -
+ * plus the fraction of tick `j` at which the tracker sent (the aimbot's `Alignment`). [firstHit]
+ * therefore reads the target at `tick - 1 + lead`, and the solver's continuous stand-in for that
+ * staircase is `ticks - 0.5 + lead`.
  */
 internal object AutoBowResolver {
 
@@ -243,12 +248,14 @@ internal object AutoBowResolver {
                 box.center.z - feet.z
             )
 
+            // The target's motion is a staircase the arrow's ticks read one step behind (class
+            // KDoc); half a tick back is the continuous stand-in for the solver.
             val solution = ArrowBallistics.solveDirect(
                 physics,
                 shooter.spawn,
                 shooter.inherited,
                 MAX_FLIGHT_TICKS
-            ) { ticks -> prediction.getPositionInTicks(ticks).add(aimOffset) } ?: continue
+            ) { ticks -> prediction.getPositionInTicks(ticks - 0.5).add(aimOffset) } ?: continue
 
             if (!requireClearPath ||
                 hits(solution.rotation, physics, shooter, entity, prediction, collideBlocks = true)) {
@@ -278,8 +285,8 @@ internal object AutoBowResolver {
      * Per tick this mirrors `AbstractArrow.stepMoveAndHit`: the segment is cut at the first block
      * (`Block.COLLIDER`, fluids ignored), and an entity is hit when that segment crosses its
      * bounding box grown by [ArrowBallistics.entityMargin] (`ProjectileUtil.getManyEntityHitResult`).
-     * The target is placed at its predicted position for that tick, shifted by [timeShift] (see
-     * the class KDoc for why the tick itself, and not its middle, is the right moment).
+     * The target is placed at its predicted position one step behind the arrow's tick, shifted by
+     * [timeShift] (see the class KDoc for the count).
      */
     fun firstHit(
         rotation: Rotation,
@@ -316,7 +323,8 @@ internal object AutoBowResolver {
             var nearest = Double.MAX_VALUE
 
             for ((entity, prediction) in targets) {
-                val point = boxAt(entity, prediction, tick + timeShift, margin).clip(from, to).orElse(null) ?: continue
+                val point = boxAt(entity, prediction, tick - 1 + timeShift, margin).clip(from, to).orElse(null)
+                    ?: continue
                 val distance = from.distanceToSqr(point)
 
                 if (distance < nearest) {
@@ -391,7 +399,7 @@ internal object AutoBowResolver {
             var wanted = false
 
             for (candidate in candidates) {
-                val box = boxAt(candidate.entity, candidate.prediction, tick + timeShift, margin)
+                val box = boxAt(candidate.entity, candidate.prediction, tick - 1 + timeShift, margin)
                 val point = box.clip(from, to).orElse(null) ?: continue
                 val distance = from.distanceToSqr(point)
 
