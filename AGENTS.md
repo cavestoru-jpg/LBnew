@@ -495,14 +495,56 @@ CLAIM to be verified, not a result.
     counts the draw in its own ticks (`ServerGamePacketListenerImpl.tickPlayer` -> `doTick`); at 15 ticks
     one tick is ~+-1 m at 30 blocks. From 21 ticks the power is saturated and it never holds. The aimbot
     applies the same test when choosing the release tick, so it does not rotate early and then wait.
-  - Prediction (`Predict` is a toggle group per the Settings style rule; there is no `Off` mode): starts
-    from `entity.interpolation.position()` (latest server position; `position()` trails it by ~2 ticks of
-    motion), lead = release delay + OUR ping in ticks (`PingCompensation`; the target's ping is irrelevant,
-    the arrow is flown server-side) + `LeadTicks`, capped by `MaxTicks`. `Simulation` falls back to linear
-    for a player that `isUsingItem` (same slowdown gap). Simulations are cached per tick and shared by the
-    aimbot solve and the AutoShoot check.
-  - Not modelled: vanilla's random spread (triangle 0.0172275 per axis, `Projectile.getMovementToShoot`),
-    water drag, the arrow's first-tick alignment to the server tick (~0.5 tick, tune with `LeadTicks`).
+  - Prediction (`Predict` is a toggle group per the Settings style rule; there is no `Off` mode). Reworked
+    2026-09-25 (the user: "make the resolver miss as rarely as possible"; "AutoShoot fires before the
+    rotation has arrived"). Invariants, do NOT regress:
+    - **The target's position and velocity come from its PACKETS (`TargetMotionLog`), not from the
+      entity.** Players are broadcast every 2nd server tick (`EntityType.java:1115`), only when moved
+      (`ServerEntity.java:121`, `:140-142`); the client interpolates each packet over 3 ticks
+      (`InterpolationHandler.java:11`, `:84-106`), so `position() - lastPos` is a smoothed, lagging velocity
+      and `position()` trails the packet by up to 2 ticks. The log reads `InterpolationHandler.position()`
+      at a 1010-priority tick handler (ahead of RotationManager's 1000), stamps each DISTINCT position with
+      the netty arrival time of the entity's latest position packet (`MixinClientboundMoveEntityPacketAccessor`
+      for the id), and derives velocity as `(last - first) / ((count - 1) * updateInterval)` over up to 3
+      consecutive packets - the server's cadence, immune to arrival jitter. A run broken for longer than
+      the interval means the entity STOPPED (the server reports any move within the interval) -> velocity
+      zero, never the client's leftover interpolation. `Simulation` starts the `SimulatedPlayer` AT the
+      server position with the server velocity (`fromOtherPlayer(player, input, position, velocity)`), so
+      `InterpolatedSimulationExtrapolation` needs no offset any more.
+    - **The lead is `releaseDelay + sinceReceived + shotDelay + Alignment (+ LeadTicks)`, and `firstHit`
+      reads the target at `tick + lead`, not `tick - 0.5`.** Derived in `AutoBowResolver`'s class KDoc from
+      the server's order: levels first, connections after (`MinecraftServer.java:1132-1137`, `:1149`),
+      packets as main-thread tasks between level ticks; the target's tracker sends from INSIDE a level tick
+      before the entities (`ServerLevel.java:392`), so arrow tick `n` meets the target `n + (k - j)` ticks
+      past the held position, `k - j` = time the target's packet spent in flight and on our side + time our
+      shot takes to be processed. `sinceReceived` is the first (netty stamp), `ShotDelayMeter` the second,
+      `Alignment` (default 0.3) the sub-tick residue. The downlink latency is in both and cancels: no
+      half-round-trip assumption anywhere. The old model was short by ~1.5 ticks on average (0.45 blocks on
+      a sprinting target - more than the box half-width).
+    - **`ShotDelayMeter` measures the delay from OUR shots**: outgoing `UseItem` on a charged crossbow /
+      `RELEASE_USE_ITEM` on a bow (>= 3 ticks) or trident (>= 10) -> the `ClientboundAddEntityPacket` whose
+      `data` is our id (`Projectile.java:350-352`), sent while the server processes our packet
+      (`ServerEntity.java:255-258`). Mean of the last 8 = `delayTicks`, std dev (floor 0.5) = the timing
+      jitter the hit chance is flown under. Not gated on `PacketEvent.isCancelled`: FakeLag cancels to hold
+      the packet and that hold IS delay. `PingCompensation` now switches this term; before the first shot it
+      falls back to `player.ping` (broadcast only every 600 ticks, `PlayerList.java:470-471`) + 0.5.
+    - **AutoShoot releases on HIT CHANCE, not on the nominal path grazing the box** (`HitChance` group,
+      default on: `Relative` 0.9 of the chance the aimbot's own plan (`plannedRotation`) would achieve this
+      tick, `Minimum` 0.25). `ArrowBallistics.hitChance` flies 32 FIXED draws of vanilla's spread
+      (`Projectile.java:136-143`: triangle(0, 0.0172275) per axis on the UNIT direction, then scaled - it
+      turns the shot AND changes its speed; fixed seed so the estimate cannot flicker) with a stratified
+      timing shift of +-jitter ticks each, against the target box at `tick + lead + shift` and every other
+      pickable living entity near the line (an unwanted entity first = a miss, `AbstractArrow.canHitEntity`).
+      Blocks are read off the NOMINAL path once and bound the draws. This is what fixes "fires before the
+      rotation has arrived": a smoothed aim sweeps onto the box from one side, and the first tick the
+      nominal path touches it is the EDGE, where the spread loses half the shots. Off, the old nominal
+      `shotHits` / hypothetical-hit checks apply; `SafeCharge` stays a separate hard test.
+    - `Simulation` falls back to linear for a player that `isUsingItem` (same slowdown gap). Simulations are
+      cached per tick and shared by the aimbot solve and the AutoShoot check.
+  - Not modelled: water drag, firework lifetime and blast radius (a crossbow firework explodes after
+    `10 * flight + 0..11` ticks, `FireworkRocketEntity.java:68`, and damages within 5 blocks, `:234-251`),
+    the target's own velocity uncertainty over the flight (the chance covers spread and timing only),
+    allied players the server would skip (`canHarmPlayer`) - counted as blockers, which only lowers the chance.
   - `ThroughWalls` defaults OFF (2026-09-23, user: "no rotation from behind a wall"): off, a target is
     only selected when the block-aware simulation of the solved shot reaches it, so nothing is filed for
     a covered target. A saved config keeps its old value.
@@ -1755,6 +1797,13 @@ $z.Dispose()
     `ticksSpentDestroying` from the START only (`ServerPlayerGameMode.java:185`, `:220`), and a
     rebreak sends none, so on a long-lived action even Fatigue III passes eventually (obsidian,
     diamond + Efficiency V: ~11 400 ticks after the START). Any new START anywhere resets it.
+  - `RebreakFastBreakCheck` (default ON, only under `Rebreak = Grim`): OFF skips the module's FastBreak
+    mirror for rebreaks and books them as Grim's "close enough" (balance x0.9). Basis, read not observed:
+    after our first FINISH Grim holds the cell as air and the swing we send after every STOP makes
+    `maximumBlockDamage` Infinity (`FastBreak.java:132`, `BlockBreakSpeed.java:124`), so Grim predicts 0 ms
+    until the next START. With the mirror ON, Fatigue III holds the first fast rebreak until ~13.6 min
+    after the START (obsidian, diamond Eff V) instead of the server's ~9.5. Keep the swing after the STOP:
+    the OFF path leans on it.
   - NOT playtested.
 - `ModuleAnchorOptimizer.kt` (+ shared `utils/combat/autoanchor/` helpers) — fully automatic
   respawn-anchor charge/detonate cycle, Grim-audited 2026-08-26 against the clone (swarm audit,
