@@ -31,6 +31,7 @@ import net.ccbluex.liquidbounce.utils.entity.SimulatedPlayer
 import net.ccbluex.liquidbounce.utils.entity.SimulatedPlayerCache
 import net.ccbluex.liquidbounce.utils.entity.lastPos
 import net.ccbluex.liquidbounce.utils.movement.DirectionalInput
+import net.minecraft.world.phys.AABB
 import net.ccbluex.liquidbounce.utils.render.trajectory.HeldItemTrajectoryResolver
 import net.ccbluex.liquidbounce.utils.render.trajectory.TrajectoryInfo
 import net.minecraft.client.multiplayer.ClientLevel
@@ -62,8 +63,31 @@ import kotlin.math.abs
  *   before the release. `Minecraft.tick` runs `handleKeybinds` (the release) BEFORE
  *   `level.tickEntities` (this tick's movement packet), so a bow released on a tick flies from the
  *   state the client had at the START of that tick.
+ *
+ * ## When the arrow meets the target (26.1.2)
+ *
+ * A server tick runs the levels first and the connections after them
+ * (`MinecraftServer.tickChildren`, `MinecraftServer.java:1132-1137` then `:1149`); client packets
+ * are main-thread tasks (`PacketUtils.ensureRunningOnSameThread`), run between level ticks. So the
+ * packet that fires our shot is applied in the gap after some level tick `k`, the arrow's first
+ * move is level tick `k + 1` (`tickCount == 1`, `ServerLevel.tickNonPassenger`), and the target's
+ * position it is tested against is the one after that same gap - every move packet of the target
+ * applied up to and including gap `k`. The target's position we hold was read by its tracker
+ * INSIDE a level tick `j` (`ServerChunkCache.tick` -> `ChunkMap.tick` -> `sendChanges`,
+ * `ServerLevel.java:392`, before the entities), i.e. the position after gap `j - 1`. Hence on the
+ * arrow's tick `n` the target has moved `n + (k - j)` ticks past the position we hold, and
+ * `k - j` is how long its packet had been in flight and waiting on our side plus how long our shot
+ * takes to be processed - [TargetMotionLog.Motion.sinceReceivedTicks] plus [ShotDelayMeter] - with
+ * a sub-tick residue the aimbot's `Alignment` setting names. [firstHit] therefore reads the target
+ * at `tick + lead`, and the `-0.5` this used to carry is gone.
  */
 internal object AutoBowResolver {
+
+    /**
+     * An entity a flown shot may meet: [wanted] when hitting it is the point, false when it is
+     * merely in the way (an arrow stops at the first entity it meets, `AbstractArrow.stepMoveAndHit`).
+     */
+    class Candidate(val entity: Entity, val prediction: PositionExtrapolation, val wanted: Boolean)
 
     /**
      * Where the projectile of a release spawns, and what motion it inherits from the shooter.
@@ -124,10 +148,9 @@ internal object AutoBowResolver {
     /**
      * The target's feet position as a function of the projectile's flight ticks.
      *
-     * Every mode starts from the target's position as the SERVER last reported it: a remote
-     * entity's `position()` is interpolated towards the latest packet over three ticks
-     * (`InterpolationHandler.DEFAULT_INTERPOLATION_STEPS`), which in steady motion trails it by
-     * about two ticks of movement, while `InterpolationHandler.position()` is that latest packet.
+     * Every mode starts from the target's position and velocity as the SERVER last reported them
+     * ([motion], see [TargetMotionLog]) - not from the client's interpolated entity, which trails
+     * the packet by up to two ticks and smooths its velocity over three.
      *
      * A player that is using an item (drawing a bow of its own, eating, blocking) is extrapolated
      * linearly even in [PredictMode.SIMULATION]: [SimulatedPlayer] does not apply the item-use
@@ -138,18 +161,19 @@ internal object AutoBowResolver {
      * latency that shifts what we see against when the shot lands
      * @param maxTicks cap on the total look-ahead
      */
-    fun predict(entity: Entity, mode: PredictMode?, leadTicks: Double, maxTicks: Double): PositionExtrapolation {
-        val serverPos = entity.interpolation?.position() ?: entity.position()
-        val velocity = entity.position().subtract(entity.lastPos)
-
+    fun predict(
+        entity: Entity,
+        motion: TargetMotionLog.Motion,
+        mode: PredictMode?,
+        leadTicks: Double,
+        maxTicks: Double,
+    ): PositionExtrapolation {
         val base = when {
-            mode == null -> return PositionExtrapolation.constant(serverPos)
-            mode == PredictMode.SIMULATION && entity is Player && !entity.isUsingItem -> InterpolatedSimulationExtrapolation(
-                simulationFor(entity),
-                serverPos.subtract(entity.position())
-            )
+            mode == null -> return PositionExtrapolation.constant(motion.position)
+            mode == PredictMode.SIMULATION && entity is Player && !entity.isUsingItem ->
+                InterpolatedSimulationExtrapolation(simulationFor(entity, motion))
 
-            else -> LinearPositionExtrapolation(serverPos, velocity)
+            else -> LinearPositionExtrapolation(motion.position, motion.velocity)
         }
 
         return LeadingPositionExtrapolation(base, leadTicks, maxTicks)
@@ -162,8 +186,9 @@ internal object AutoBowResolver {
     /**
      * One simulation per player per tick, shared by the aimbot's solve and AutoShoot's check —
      * both run inside the same `Minecraft.tick`, before the entities (and `player.tickCount`) move.
+     * It starts at the server's position with the server's velocity, so no offset is needed.
      */
-    private fun simulationFor(target: Player): SimulatedPlayerCache {
+    private fun simulationFor(target: Player, motion: TargetMotionLog.Motion): SimulatedPlayerCache {
         if (simulationsTick != player.tickCount || simulationsWorld !== world) {
             simulations.clear()
             simulationsTick = player.tickCount
@@ -172,7 +197,12 @@ internal object AutoBowResolver {
 
         return simulations.getOrPut(target.id) {
             SimulatedPlayerCache(
-                SimulatedPlayer.fromOtherPlayer(target, SimulatedPlayer.SimulatedPlayerInput.guessInput(target))
+                SimulatedPlayer.fromOtherPlayer(
+                    target,
+                    SimulatedPlayer.SimulatedPlayerInput.guessInput(target, motion.velocity),
+                    motion.position,
+                    motion.velocity
+                )
             )
         }
     }
@@ -248,7 +278,8 @@ internal object AutoBowResolver {
      * Per tick this mirrors `AbstractArrow.stepMoveAndHit`: the segment is cut at the first block
      * (`Block.COLLIDER`, fluids ignored), and an entity is hit when that segment crosses its
      * bounding box grown by [ArrowBallistics.entityMargin] (`ProjectileUtil.getManyEntityHitResult`).
-     * The target is placed at its predicted position in the middle of the tick.
+     * The target is placed at its predicted position for that tick, shifted by [timeShift] (see
+     * the class KDoc for why the tick itself, and not its middle, is the right moment).
      */
     fun firstHit(
         rotation: Rotation,
@@ -256,6 +287,7 @@ internal object AutoBowResolver {
         shooter: Shooter,
         targets: List<Pair<Entity, PositionExtrapolation>>,
         collideBlocks: Boolean,
+        timeShift: Double = 0.0,
     ): Entity? {
         if (targets.isEmpty()) {
             return null
@@ -284,9 +316,7 @@ internal object AutoBowResolver {
             var nearest = Double.MAX_VALUE
 
             for ((entity, prediction) in targets) {
-                val position = prediction.getPositionInTicks(tick - 0.5)
-                val box = entity.boundingBox.move(position.subtract(entity.position())).inflate(margin)
-                val point = box.clip(from, to).orElse(null) ?: continue
+                val point = boxAt(entity, prediction, tick + timeShift, margin).clip(from, to).orElse(null) ?: continue
                 val distance = from.distanceToSqr(point)
 
                 if (distance < nearest) {
@@ -299,6 +329,92 @@ internal object AutoBowResolver {
         }
 
         return hit
+    }
+
+    /**
+     * The share of vanilla's random spread (and of the timing jitter) under which a shot at
+     * [rotation] hits a [Candidate.wanted] entity before anything else - the number AutoShoot
+     * releases on. See [ArrowBallistics.hitChance].
+     *
+     * Blocks are read off the NOMINAL path once: the draws are bounded by the tick on which it
+     * meets a block, and a draw that has hit nothing by then is a miss. Draws deviate from the
+     * nominal path by a degree at most, so this is exact except within a block of a wall's edge.
+     * Every draw's segments are then tested against all candidates at their predicted positions
+     * for that tick shifted by the draw's time shift; the nearest hit decides, and an unwanted
+     * entity in the way is a miss.
+     *
+     * @param timingJitter half-width, in ticks, of the uniform uncertainty on when the shot is
+     * processed relative to the target's motion
+     */
+    fun hitChance(
+        rotation: Rotation,
+        physics: ArrowBallistics.Physics,
+        shooter: Shooter,
+        candidates: List<Candidate>,
+        collideBlocks: Boolean,
+        timingJitter: Double,
+    ): Double {
+        if (candidates.none { it.wanted }) {
+            return 0.0
+        }
+
+        val bottom = world.minY - OUT_OF_WORLD_DEPTH
+        var lastTick = MAX_SIMULATED_TICKS
+
+        if (collideBlocks) {
+            val nominal = ArrowBallistics.launchVelocity(rotation, physics.speed, shooter.inherited)
+            ArrowBallistics.simulate(physics, shooter.spawn, nominal, MAX_SIMULATED_TICKS) { tick, from, to ->
+                val blockHit = world.clip(
+                    ClipContext(from, to, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player)
+                )
+
+                if (blockHit.type != HitResult.Type.MISS || to.y <= bottom) {
+                    lastTick = tick
+                    false
+                } else {
+                    true
+                }
+            }
+        }
+
+        return ArrowBallistics.hitChance(
+            physics,
+            shooter.spawn,
+            shooter.inherited,
+            rotation.directionVector,
+            inaccuracy = 1.0,
+            timingJitter = timingJitter,
+            maxTicks = lastTick,
+        ) { tick, from, to, timeShift ->
+            val margin = ArrowBallistics.entityMargin(tick)
+            var nearest = Double.MAX_VALUE
+            var wanted = false
+
+            for (candidate in candidates) {
+                val box = boxAt(candidate.entity, candidate.prediction, tick + timeShift, margin)
+                val point = box.clip(from, to).orElse(null) ?: continue
+                val distance = from.distanceToSqr(point)
+
+                if (distance < nearest) {
+                    nearest = distance
+                    wanted = candidate.wanted
+                }
+            }
+
+            when {
+                nearest == Double.MAX_VALUE -> ArrowBallistics.Outcome.NONE
+                wanted -> ArrowBallistics.Outcome.TARGET
+                else -> ArrowBallistics.Outcome.BLOCKED
+            }
+        }
+    }
+
+    /**
+     * [entity]'s bounding box moved to where [prediction] puts it at [ticks], grown by [margin].
+     */
+    private fun boxAt(entity: Entity, prediction: PositionExtrapolation, ticks: Double, margin: Double): AABB {
+        val position = prediction.getPositionInTicks(ticks)
+        return entity.boundingBox.move(position.subtract(entity.position())).inflate(margin)
     }
 
     /**

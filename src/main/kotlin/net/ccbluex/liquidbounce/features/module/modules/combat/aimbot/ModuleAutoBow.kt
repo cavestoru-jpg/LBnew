@@ -23,6 +23,8 @@ import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.combat.aimbot.autobow.AutoBowAimbotFeature
 import net.ccbluex.liquidbounce.features.module.modules.combat.aimbot.autobow.AutoBowAutoShootFeature
 import net.ccbluex.liquidbounce.features.module.modules.combat.aimbot.autobow.AutoBowFastChargeFeature
+import net.ccbluex.liquidbounce.features.module.modules.combat.aimbot.autobow.ShotDelayMeter
+import net.ccbluex.liquidbounce.features.module.modules.combat.aimbot.autobow.TargetMotionLog
 import net.ccbluex.liquidbounce.features.module.modules.combat.totem.SwapDebug
 import net.ccbluex.liquidbounce.utils.client.Chronometer
 import net.minecraft.world.item.BowItem
@@ -57,6 +59,10 @@ object ModuleAutoBow : ClientModule("AutoBow", ModuleCategories.COMBAT, aliases 
         tree(AutoBowAutoShootFeature)
         tree(AutoBowAimbotFeature)
         tree(AutoBowFastChargeFeature)
+
+        // Plain listeners parented to this module: initialising them registers their handlers.
+        TargetMotionLog.register()
+        ShotDelayMeter.register()
     }
 
     /**

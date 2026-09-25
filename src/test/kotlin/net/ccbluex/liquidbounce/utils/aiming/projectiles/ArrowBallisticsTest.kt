@@ -19,12 +19,14 @@
 
 package net.ccbluex.liquidbounce.utils.aiming.projectiles
 
+import net.minecraft.world.phys.AABB
 import net.minecraft.world.phys.Vec3
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import kotlin.math.abs
 import kotlin.random.Random
 
 /**
@@ -148,6 +150,69 @@ class ArrowBallisticsTest {
         assertEquals(0.05, ArrowBallistics.entityMargin(3), 1E-9)
         assertEquals(0.3, ArrowBallistics.entityMargin(8), 1E-9)
         assertEquals(0.3, ArrowBallistics.entityMargin(40), 1E-9)
+    }
+
+    /**
+     * [ArrowBallistics.hitChance] against a single static box, no blocks, no timing shift.
+     */
+    private fun chanceAgainst(box: AABB, direction: Vec3, timingJitter: Double = 0.0): Double =
+        ArrowBallistics.hitChance(
+            fullBow,
+            Vec3(0.0, 1.52, 0.0),
+            Vec3.ZERO,
+            direction.normalize(),
+            inaccuracy = 1.0,
+            timingJitter = timingJitter,
+            maxTicks = 60,
+        ) { _, from, to, _ ->
+            if (box.clip(from, to).isPresent) ArrowBallistics.Outcome.TARGET else ArrowBallistics.Outcome.NONE
+        }
+
+    @Test
+    fun `hit chance is one for a box no draw of the spread can miss`() {
+        // A wall two blocks deep, twenty wide and high, ten blocks out.
+        val wall = AABB(10.0, -10.0, -10.0, 12.0, 10.0, 10.0)
+        assertEquals(1.0, chanceAgainst(wall, Vec3(1.0, 0.0, 0.0)))
+    }
+
+    @Test
+    fun `hit chance is zero when every draw misses`() {
+        // A player box ten blocks out, aimed a full ten degrees to the side of it.
+        val box = AABB(9.7, 0.0, -0.3, 10.3, 1.8, 0.3)
+        assertEquals(0.0, chanceAgainst(box, Vec3(1.0, 0.0, 0.176)))
+    }
+
+    @Test
+    fun `hit chance at a box edge is about a half`() {
+        // A tall, deep box whose near face's edge sits exactly on the aim line: draws turned to one
+        // side hit, draws turned to the other miss, and the spread is symmetric.
+        val box = AABB(9.0, -10.0, 0.0, 11.0, 10.0, 10.0)
+        val chance = chanceAgainst(box, Vec3(1.0, 0.0, 0.0))
+        assertTrue(chance in 0.3..0.7, "edge chance $chance")
+    }
+
+    @Test
+    fun `hit chance covers the timing jitter evenly`() {
+        val shifts = ArrayList<Double>()
+
+        ArrowBallistics.hitChance(fullBow, Vec3.ZERO, Vec3.ZERO, Vec3(1.0, 0.0, 0.0), 1.0, 2.0, 1) { _, _, _, shift ->
+            shifts += shift
+            ArrowBallistics.Outcome.BLOCKED
+        }
+
+        assertEquals(ArrowBallistics.SPREAD_SAMPLE_COUNT, shifts.size)
+        assertEquals(0.0, shifts.average(), 1E-9)
+        assertTrue(shifts.min() < -1.8 && shifts.max() > 1.8, "shifts ${shifts.min()}..${shifts.max()}")
+        assertTrue(shifts.zipWithNext().all { (a, b) -> b > a }, "shifts are not increasing")
+    }
+
+    @Test
+    fun `spread draws stay inside vanilla's triangle`() {
+        val samples = ArrowBallistics.spreadSamples
+        assertEquals(ArrowBallistics.SPREAD_SAMPLE_COUNT, samples.size)
+        assertTrue(samples.all { abs(it.x) <= ArrowBallistics.SPREAD && abs(it.y) <= ArrowBallistics.SPREAD && abs(it.z) <= ArrowBallistics.SPREAD })
+        // The same list every time: the estimate must not flicker between ticks.
+        assertTrue(samples === ArrowBallistics.spreadSamples)
     }
 
     @Test

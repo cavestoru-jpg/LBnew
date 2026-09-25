@@ -32,7 +32,6 @@ import net.ccbluex.liquidbounce.utils.combat.TargetPriority
 import net.ccbluex.liquidbounce.utils.combat.TargetTracker
 import net.ccbluex.liquidbounce.utils.entity.PositionExtrapolation
 import net.ccbluex.liquidbounce.utils.entity.handItems
-import net.ccbluex.liquidbounce.utils.entity.ping
 import net.ccbluex.liquidbounce.utils.entity.usingItemOrNull
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.ccbluex.liquidbounce.utils.render.TargetRenderer
@@ -71,7 +70,17 @@ import kotlin.math.max
  *
  * [AutoBowResolver] solves the exact vanilla trajectory ([ArrowBallistics]) from where the
  * projectile will spawn to the centre of the target's hitbox, for the charge the bow will have
- * at the release; [Predict] decides where the target will be by then.
+ * at the release; [Predict] decides where the target will be by then, starting from the server's
+ * own position and velocity of it ([TargetMotionLog]) and leading by exactly the time between
+ * that position being read on the server and the arrow spawning there ([predictionFor]).
+ *
+ * ## Hit chance
+ *
+ * Vanilla's spread turns every shot by up to a degree per axis, so a rotation that nominally
+ * clips the edge of the hitbox lands about half of its shots and one through the centre lands
+ * nearly all of them. [hitChance] flies the spread ([ArrowBallistics.hitChance]) and AutoShoot
+ * releases on it rather than on the nominal path, which is what stops the shot from leaving on
+ * the first tick a smoothed rotation grazes the box - "it fires before the aim has arrived".
  */
 object AutoBowAimbotFeature : ToggleableValueGroup(ModuleAutoBow, "BowAimbot", true) {
 
@@ -106,15 +115,24 @@ object AutoBowAimbotFeature : ToggleableValueGroup(ModuleAutoBow, "BowAimbot", t
         val mode by enumChoice("Mode", PredictMode.SIMULATION)
 
         /**
-         * Leads by our own round-trip time: the target we see is half a round trip old and the
-         * release needs the other half to reach the server. The TARGET's latency plays no part —
-         * the arrow is flown against its server-side position.
+         * Leads by the time our shot takes to happen on the server, measured from our own shots
+         * ([ShotDelayMeter]; the tab-list ping until one was measured). The TARGET's latency plays
+         * no part — the arrow is flown against its server-side position. Off, the target is led
+         * only by its own staleness and the flight time, which is short by a round trip.
          */
         val pingCompensation by boolean("PingCompensation", true)
 
         /**
-         * Extra lead on top of the flight time, the release delay and the ping, for tuning
-         * against a particular server; negative to lead less.
+         * The sub-tick residue of the server's timing, in ticks (see [predictionFor]): the target's
+         * position is read early in a level tick and our packet is processed somewhere in the gap
+         * after one, which on average puts the arrow's first tick about 0.3 ticks further along the
+         * target's path than the whole ticks account for. Tune against a particular server.
+         */
+        val alignment by float("Alignment", 0.3F, -2.0F..2.0F, "ticks")
+
+        /**
+         * Extra lead on top of everything, for tuning against a particular server; negative to
+         * lead less.
          */
         val leadTicks by float("LeadTicks", 0.0F, -5.0F..10.0F, "ticks")
 
@@ -128,25 +146,39 @@ object AutoBowAimbotFeature : ToggleableValueGroup(ModuleAutoBow, "BowAimbot", t
     /**
      * The target's predicted feet position for a release [releaseDelay] ticks from now, as a
      * function of the projectile's flight ticks.
+     *
+     * The lead - how far past the position we hold the target has moved when the arrow's first
+     * tick tests it - is derived in [AutoBowResolver]'s class KDoc:
+     * `releaseDelay + sinceReceived + shotDelay + Alignment`, where `sinceReceived` is how long
+     * the target's last position packet has been on our side ([TargetMotionLog]), `shotDelay` how
+     * long our shot takes to be processed on the server ([ShotDelayMeter]), and `Alignment` the
+     * sub-tick residue. The downlink latency is in both `sinceReceived`'s reference point and the
+     * measured delay and cancels; nothing here assumes a symmetric round trip.
      */
     fun predictionFor(entity: Entity, releaseDelay: Int): PositionExtrapolation {
+        val motion = TargetMotionLog.motion(entity)
+
         if (!Predict.enabled) {
-            return AutoBowResolver.predict(entity, null, 0.0, 0.0)
+            return AutoBowResolver.predict(entity, motion, null, 0.0, 0.0)
         }
 
-        val pingTicks = if (Predict.pingCompensation) player.ping / MILLISECONDS_PER_TICK else 0.0
-        val lead = releaseDelay + pingTicks + Predict.leadTicks
+        val shotDelay = if (Predict.pingCompensation) {
+            ShotDelayMeter.delayTicks() ?: ShotDelayMeter.fallbackDelayTicks()
+        } else {
+            0.0
+        }
+        val lead = releaseDelay + motion.sinceReceivedTicks + shotDelay + Predict.alignment + Predict.leadTicks
 
-        return AutoBowResolver.predict(entity, Predict.mode, lead, Predict.maxTicks.toDouble())
+        return AutoBowResolver.predict(entity, motion, Predict.mode, lead, Predict.maxTicks.toDouble())
     }
 
     /**
-     * Whether a shot of [stack] released NOW with [rotation] hits [target] — the check AutoShoot
-     * releases on. With [safeCharge] a bow shot must also hit if the server counted the draw one
-     * tick shorter or longer than we did: it counts its own ticks
-     * (`ServerGamePacketListenerImpl.tickPlayer` -> `doTick`), so network jitter can shift the
-     * charge by one, and below full power one tick is a ~9% speed change (about a metre of drop
-     * at 30 blocks).
+     * Whether a shot of [stack] released NOW with [rotation] hits [target] on the nominal path —
+     * the check AutoShoot releases on when its hit-chance gate is off. With [safeCharge] a bow shot
+     * must also hit if the server counted the draw one tick shorter or longer than we did: it
+     * counts its own ticks (`ServerGamePacketListenerImpl.tickPlayer` -> `doTick`), so network
+     * jitter can shift the charge by one, and below full power one tick is a ~9% speed change
+     * (about a metre of drop at 30 blocks).
      */
     fun shotHits(target: Entity, stack: ItemStack, rotation: Rotation, safeCharge: Boolean): Boolean {
         val charge = player.ticksUsingItem
@@ -169,6 +201,97 @@ object AutoBowAimbotFeature : ToggleableValueGroup(ModuleAutoBow, "BowAimbot", t
     }
 
     /**
+     * The chance that a shot of [stack] released NOW with [rotation] hits [target] - under
+     * vanilla's spread, the server's timing jitter, and with every other entity that could take
+     * the arrow first in the way ([blockersNear]). See the class KDoc.
+     */
+    fun hitChance(target: Entity, stack: ItemStack, rotation: Rotation): Double {
+        val info = AutoBowResolver.shotInfo(stack, player.ticksUsingItem) ?: return 0.0
+        val candidates = listOf(AutoBowResolver.Candidate(target, predictionFor(target, 0), wanted = true)) +
+            blockersNear(target)
+
+        return AutoBowResolver.hitChance(
+            rotation,
+            ArrowBallistics.Physics.of(info),
+            AutoBowResolver.currentShooter(info),
+            candidates,
+            collideBlocks = !throughWalls,
+            timingJitter = timingJitter()
+        )
+    }
+
+    /**
+     * Whether a bow shot of [stack] released NOW with [rotation] at [target] survives a one-tick
+     * charge error either way (see [shotHits]).
+     */
+    fun chargeSafe(target: Entity, stack: ItemStack, rotation: Rotation): Boolean {
+        val charge = player.ticksUsingItem
+        val info = AutoBowResolver.shotInfo(stack, charge) ?: return false
+
+        return isChargeSafe(
+            rotation,
+            stack,
+            charge,
+            AutoBowResolver.currentShooter(info),
+            target,
+            predictionFor(target, 0)
+        )
+    }
+
+    /**
+     * Half-width of the uniform timing uncertainty a hit chance is flown under: the measured
+     * wander of our shot delay, never below the half tick the server's own processing grid adds.
+     */
+    fun timingJitter(): Double = ShotDelayMeter.jitterTicks()
+
+    /**
+     * Living entities other than [target] that an arrow flown at it could meet first - anything
+     * pickable within [BLOCKER_LINE_DISTANCE] of the line from our eyes to the target, each at its
+     * own predicted position. `AbstractArrow.canHitEntity` stops at any of them; allied players are
+     * skipped by the server (`canHarmPlayer`) but we cannot tell alliances, so they count as in the
+     * way, which only ever makes the estimate lower.
+     */
+    private fun blockersNear(target: Entity): List<AutoBowResolver.Candidate> {
+        val eye = player.eyePosition
+        val toTarget = target.boundingBox.center.subtract(eye)
+        val length = toTarget.length()
+        if (length < 1E-3) {
+            return emptyList()
+        }
+        val direction = toTarget.scale(1.0 / length)
+
+        return world.entitiesForRendering().mapNotNull { entity ->
+            if (entity === target || entity === player || entity !is LivingEntity ||
+                !entity.isAlive || !entity.isPickable) {
+                return@mapNotNull null
+            }
+
+            val offset = entity.boundingBox.center.subtract(eye)
+            val along = offset.dot(direction)
+            if (along < 0.0 || along > length + BLOCKER_LINE_DISTANCE) {
+                return@mapNotNull null
+            }
+
+            val across = offset.subtract(direction.scale(along)).length()
+            if (across > BLOCKER_LINE_DISTANCE) {
+                return@mapNotNull null
+            }
+
+            AutoBowResolver.Candidate(entity, predictionFor(entity, 0), wanted = false)
+        }
+    }
+
+    /**
+     * The rotation this feature planned this tick and the target it planned it for, null on a
+     * tick it planned nothing. AutoShoot compares the rotation that will carry the shot against
+     * it: the plan is the best aim available this tick, so its hit chance is the ceiling.
+     */
+    var plannedRotation: Rotation? = null
+        private set
+    var plannedTarget: LivingEntity? = null
+        private set
+
+    /**
      * A shot planned for a release [releaseDelay] ticks from now.
      */
     private class Plan(val rotation: Rotation, val releaseDelay: Int)
@@ -176,6 +299,8 @@ object AutoBowAimbotFeature : ToggleableValueGroup(ModuleAutoBow, "BowAimbot", t
     @Suppress("unused")
     private val rotationUpdateHandler = handler<RotationUpdateEvent> {
         targetTracker.reset()
+        plannedRotation = null
+        plannedTarget = null
 
         // What will be shot: the item in use, else the crossbow AutoShoot fires next (planned with
         // ITS physics - an arrow and a firework bolt fly differently), else a charged crossbow in
@@ -201,12 +326,14 @@ object AutoBowAimbotFeature : ToggleableValueGroup(ModuleAutoBow, "BowAimbot", t
         val safeCharge = gateTicks != null && AutoBowAutoShootFeature.safeCharge && item is BowItem
 
         var plan: Plan? = null
-        targetTracker.selectFirst { enemy ->
+        val enemy = targetTracker.selectFirst { enemy ->
             plan = planShot(enemy, stack, releaseDelay, safeCharge)
             plan != null
         } ?: return@handler
 
         val shot = plan!!
+        plannedRotation = shot.rotation
+        plannedTarget = enemy
 
         // Rotate as late as possible: only in the tick(s) the rotation needs to be on the wire by
         // the release — one tick with an instant smoother.
@@ -289,12 +416,16 @@ object AutoBowAimbotFeature : ToggleableValueGroup(ModuleAutoBow, "BowAimbot", t
         }
     }
 
-    private const val MILLISECONDS_PER_TICK = 50.0
-
     /**
      * `BowItem.getPowerForTime` reaches 1.0 at exactly this many ticks (`BowItem.MAX_DRAW_DURATION`).
      */
     private const val FULL_POWER_TICKS = BowItem.MAX_DRAW_DURATION
+
+    /**
+     * How far off the eye-to-target line an entity may stand to count as a blocker: the spread
+     * and the lead can put the arrow about that far from the straight line at typical ranges.
+     */
+    private const val BLOCKER_LINE_DISTANCE = 3.0
 
 }
 

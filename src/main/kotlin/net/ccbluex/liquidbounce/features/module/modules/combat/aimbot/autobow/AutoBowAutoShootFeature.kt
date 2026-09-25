@@ -50,6 +50,7 @@ import net.ccbluex.liquidbounce.utils.math.geometry.Line
 import net.minecraft.world.InteractionHand
 import net.minecraft.world.InteractionResult
 import net.minecraft.world.entity.Entity
+import net.minecraft.world.entity.LivingEntity
 import net.minecraft.world.entity.player.Inventory
 import net.minecraft.world.item.BowItem
 import net.minecraft.world.item.CrossbowItem
@@ -105,8 +106,43 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
     private val usePrechargedCrossbow by boolean("UsePrechargedCrossbow", false)
 
     init {
+        tree(HitChance)
         tree(HotbarCrossbow)
         syncAimThresholdVisibility(aimCheck)
+    }
+
+    /**
+     * Releases on the CHANCE that the shot hits ([AutoBowAimbotFeature.hitChance]) instead of on
+     * its nominal path grazing the hitbox.
+     *
+     * A smoothed rotation sweeps onto the target from one side, and the first tick on which the
+     * nominal path touches the box is the box's EDGE - where vanilla's spread loses about half of
+     * the shots. That is the "it fires before the rotation has arrived" miss. So the shot waits
+     * until the rotation on the wire achieves [relative] of the chance the aimbot's own plan would
+     * (the ceiling this tick), and never fires under [minimum]. Off, the old nominal check applies
+     * ([AutoBowAimbotFeature.shotHits] / a nominal hypothetical hit).
+     */
+    object HitChance : ToggleableValueGroup(AutoBowAutoShootFeature, "HitChance", true) {
+
+        /**
+         * Share of the best chance available this tick the carried rotation must reach. 1 waits
+         * for the exact plan (and never fires with a smoother that only approaches it); 0.9 fires
+         * once the aim is close to the centre.
+         */
+        val relative by float("Relative", 0.9F, 0.0F..1.0F)
+
+        /**
+         * Absolute floor. Spread alone caps a standing target at about 0.7 at 40 blocks and 0.5 at
+         * 60, so a high floor is a range limit.
+         */
+        val minimum by float("Minimum", 0.25F, 0.0F..1.0F)
+
+        /**
+         * Whether [chance] clears the gate against the best chance [best] available this tick.
+         */
+        fun allows(chance: Double, best: Double): Boolean =
+            chance > 0.0 && chance >= minimum && chance >= relative * best
+
     }
 
     private fun syncAimThresholdVisibility(current: AimCheck) =
@@ -435,6 +471,9 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
                 !isInInventory(stack)
         }
         HotbarCrossbow.FromInventory.tick()
+        if (ModuleAutoBow.debug.enabled) {
+            debug(DELAY_CHANNEL, ShotDelayMeter.describe())
+        }
 
         if (usingItemHand() == null) {
             if (!fireHotbarCrossbow()) {
@@ -496,11 +535,7 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
      */
     private fun aimRefusal(stack: ItemStack, allowBlind: Boolean): String? {
         if (requiresHypotheticalHit) {
-            return if (getHypotheticalHit(stack)?.shouldBeAttacked() == true) {
-                null
-            } else {
-                "RequiresHypotheticalHit: the shot would hit nothing attackable (${aimState(stack)})"
-            }
+            return hypotheticalRefusal(stack)
         }
 
         if (!AutoBowAimbotFeature.enabled) {
@@ -512,11 +547,7 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
                 "entities, none with a solvable shot)"
 
         return when (aimCheck) {
-            AimCheck.HIT -> if (AutoBowAimbotFeature.shotHits(target, stack, shotRotation(stack), safeCharge)) {
-                null
-            } else {
-                "AimCheck = Hit: the shot misses ${target.name.string} (${aimState(stack)})"
-            }
+            AimCheck.HIT -> hitRefusal(target, stack)
 
             AimCheck.ANGLE -> {
                 val targetRotation = RotationManager.activeRotationTarget
@@ -526,6 +557,68 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
             }
         }
     }
+
+    /**
+     * [AimCheck.HIT]: why the rotation that will carry a shot of [stack] may not fire at [target]
+     * now, or null when it may.
+     */
+    private fun hitRefusal(target: Entity, stack: ItemStack): String? {
+        val rotation = shotRotation(stack)
+
+        if (!HitChance.enabled) {
+            return if (AutoBowAimbotFeature.shotHits(target, stack, rotation, safeCharge)) {
+                null
+            } else {
+                "AimCheck = Hit: the shot misses ${target.name.string} (${aimState(stack)})"
+            }
+        }
+
+        val chance = AutoBowAimbotFeature.hitChance(target, stack, rotation)
+        val planned = AutoBowAimbotFeature.plannedRotation?.takeIf { AutoBowAimbotFeature.plannedTarget === target }
+        val best = planned?.let { AutoBowAimbotFeature.hitChance(target, stack, it) } ?: chance
+
+        if (!HitChance.allows(chance, best)) {
+            return "AimCheck = Hit: ${chanceState(chance, best)} on ${target.name.string} (${aimState(stack)})"
+        }
+
+        if (safeCharge && !AutoBowAimbotFeature.chargeSafe(target, stack, rotation)) {
+            return "SafeCharge: a one-tick charge error would miss ${target.name.string}"
+        }
+
+        return null
+    }
+
+    /**
+     * [requiresHypotheticalHit]: why a shot of [stack] flown at the rotation that will carry it
+     * may not fire now, or null when it may - the first entity it meets has to be attackable.
+     */
+    private fun hypotheticalRefusal(stack: ItemStack): String? {
+        if (!HitChance.enabled) {
+            return if (getHypotheticalHit(stack)?.shouldBeAttacked() == true) {
+                null
+            } else {
+                "RequiresHypotheticalHit: the shot would hit nothing attackable (${aimState(stack)})"
+            }
+        }
+
+        val chance = hypotheticalHitChance(stack)
+        val target = AutoBowAimbotFeature.plannedTarget
+        val planned = AutoBowAimbotFeature.plannedRotation
+        val best = if (target != null && planned != null) {
+            AutoBowAimbotFeature.hitChance(target, stack, planned)
+        } else {
+            chance
+        }
+
+        return if (HitChance.allows(chance, best)) {
+            null
+        } else {
+            "RequiresHypotheticalHit: ${chanceState(chance, best)} on anything attackable (${aimState(stack)})"
+        }
+    }
+
+    private fun chanceState(chance: Double, best: Double): String =
+        "hit chance %d%% of the plan's %d%%".format((chance * 100).toInt(), (best * 100).toInt())
 
     /**
      * The aimbot's target and how far the rotation that carries a shot of [stack] is from what the
@@ -928,15 +1021,10 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
     private fun getHypotheticalHit(stack: ItemStack): Entity? {
         val info = AutoBowResolver.shotInfo(stack, player.ticksUsingItem) ?: return null
         val rotation = shotRotation(stack)
-        val line = Line(player.eyePosition, rotation.directionVector)
 
-        val candidates = world.entitiesForRendering().filter { entity ->
-            entity != player &&
-                entity.shouldBeAttacked() &&
-                line.distanceToSqr(entity.position()) < 10.0 * 10.0
-        }.map { entity ->
-            entity to AutoBowAimbotFeature.predictionFor(entity, 0)
-        }
+        val candidates = hypotheticalCandidates(rotation)
+            .filter { it.wanted }
+            .map { it.entity to it.prediction }
 
         return AutoBowResolver.firstHit(
             rotation,
@@ -945,6 +1033,42 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
             candidates,
             collideBlocks = true
         )
+    }
+
+    /**
+     * The chance that a shot of [stack] released now meets an attackable entity before anything
+     * else - every pickable living entity near the line counts, the unattackable ones as being in
+     * the way (`AbstractArrow.canHitEntity` stops at any of them).
+     */
+    private fun hypotheticalHitChance(stack: ItemStack): Double {
+        val info = AutoBowResolver.shotInfo(stack, player.ticksUsingItem) ?: return 0.0
+        val rotation = shotRotation(stack)
+
+        return AutoBowResolver.hitChance(
+            rotation,
+            ArrowBallistics.Physics.of(info),
+            AutoBowResolver.currentShooter(info),
+            hypotheticalCandidates(rotation),
+            collideBlocks = true,
+            timingJitter = AutoBowAimbotFeature.timingJitter()
+        )
+    }
+
+    /**
+     * Living, pickable entities within [HYPOTHETICAL_LINE_DISTANCE] of the line of fire, each at
+     * its predicted position, wanted when the client's target config would attack it.
+     */
+    private fun hypotheticalCandidates(rotation: Rotation): List<AutoBowResolver.Candidate> {
+        val line = Line(player.eyePosition, rotation.directionVector)
+
+        return world.entitiesForRendering().mapNotNull { entity ->
+            if (entity === player || entity !is LivingEntity || !entity.isAlive || !entity.isPickable ||
+                line.distanceToSqr(entity.position()) >= HYPOTHETICAL_LINE_DISTANCE * HYPOTHETICAL_LINE_DISTANCE) {
+                return@mapNotNull null
+            }
+
+            AutoBowResolver.Candidate(entity, AutoBowAimbotFeature.predictionFor(entity, 0), entity.shouldBeAttacked())
+        }
     }
 
     private inline val ItemStack.isChargedCrossbow
@@ -975,6 +1099,10 @@ object AutoBowAutoShootFeature : ToggleableValueGroup(ModuleAutoBow, "AutoShoot"
 
     private const val HOTBAR_CHANNEL = "hotbar"
     private const val HAND_CHANNEL = "hand"
+    private const val DELAY_CHANNEL = "delay"
+
+    /** How far an entity may stand from the line of fire to be flown against as a hypothetical hit. */
+    private const val HYPOTHETICAL_LINE_DISTANCE = 10.0
     private const val PULL_CHANNEL = "pull"
 
     /**

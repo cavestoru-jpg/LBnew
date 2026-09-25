@@ -45,10 +45,92 @@ import kotlin.math.pow
  *
  * The launch velocity is `direction * speed + inherited`: `Projectile.shootFromRotation` adds the
  * shooter's known movement (vertical part only while airborne), the crossbow's plain `shoot`
- * does not. The random spread vanilla adds on top (`Projectile.getMovementToShoot`, a triangle of
- * width 0.0172275 per axis) has zero mean and is not modelled.
+ * does not.
+ *
+ * ## The spread
+ *
+ * `Projectile.getMovementToShoot` (`Projectile.java:136-143`) normalises the direction, adds
+ * `random.triangle(0, 0.0172275 * inaccuracy)` to EACH axis and only then scales by the speed:
+ * the noise is on the unit vector, so it turns the shot by up to about a degree per axis AND
+ * changes its speed by up to 1.7 %. Bows and crossbows shoot with inaccuracy 1
+ * (`BowItem.java:41`, `CrossbowItem.performShooting`). It has zero mean, so the solver aims at the
+ * nominal direction; [hitChance] flies a fixed set of draws of it to say how much of a target that
+ * nominal shot covers.
  */
 object ArrowBallistics {
+
+    /**
+     * Half-width of the per-axis triangular spread `Projectile.getMovementToShoot` adds to the
+     * unit direction, at inaccuracy 1.
+     */
+    const val SPREAD = 0.0172275
+
+    /**
+     * What one flown draw of the spread ended up doing, decided by the caller's per-segment test.
+     */
+    enum class Outcome {
+        /** Nothing so far: keep flying. */
+        NONE,
+
+        /** The target was hit. */
+        TARGET,
+
+        /** Something else was hit first, or the path is over. */
+        BLOCKED,
+    }
+
+    /**
+     * A fixed set of draws of the spread, as offsets to add to the unit direction (before scaling
+     * by the speed, like vanilla). `RandomSource.triangle(mean, spread)` is
+     * `mean + spread * (nextDouble() - nextDouble())` (`RandomSource.java:59-61`); the seed is fixed
+     * so that a hit chance is a pure function of the geometry and cannot flicker between ticks.
+     */
+    val spreadSamples: List<Vec3> by lazy {
+        val random = java.util.Random(SPREAD_SEED)
+        fun triangle() = SPREAD * (random.nextDouble() - random.nextDouble())
+        List(SPREAD_SAMPLE_COUNT) { Vec3(triangle(), triangle(), triangle()) }
+    }
+
+    /**
+     * The share of the spread's draws ([spreadSamples], scaled by [inaccuracy]) of a shot at
+     * [direction] that [test] reports as [Outcome.TARGET].
+     *
+     * Every draw is flown tick by tick like [simulate] and [test] is asked about each segment until
+     * it answers something other than [Outcome.NONE] or [maxTicks] is reached (a miss). It also
+     * receives a per-draw time shift, spread evenly over `-timingJitter..timingJitter` ticks, so a
+     * caller that places a moving target at `tick + shift` folds the uncertainty of WHEN the shot
+     * is processed into the same estimate.
+     */
+    inline fun hitChance(
+        physics: Physics,
+        spawn: Vec3,
+        inherited: Vec3,
+        direction: Vec3,
+        inaccuracy: Double,
+        timingJitter: Double,
+        maxTicks: Int,
+        test: (tick: Int, from: Vec3, to: Vec3, timeShift: Double) -> Outcome,
+    ): Double {
+        val samples = spreadSamples
+        var hits = 0
+
+        for ((index, noise) in samples.withIndex()) {
+            val shift = timingJitter * (2.0 * (index + 0.5) / samples.size - 1.0)
+            val velocity = direction.add(noise.scale(inaccuracy)).scale(physics.speed).add(inherited)
+            var outcome = Outcome.NONE
+
+            simulate(physics, spawn, velocity, maxTicks) { tick, from, to ->
+                outcome = test(tick, from, to, shift)
+                outcome == Outcome.NONE
+            }
+
+            if (outcome == Outcome.TARGET) {
+                hits++
+            }
+        }
+
+        return hits.toDouble() / samples.size
+    }
 
     /**
      * Speed, gravity and inertia of one shot.
@@ -196,5 +278,12 @@ object ArrowBallistics {
     private const val SCAN_STEP = 0.25
     private const val BISECT_ITERATIONS = 40
     private const val MAX_ENTITY_MARGIN = 0.3
+
+    /**
+     * Draws per estimate. 32 flown paths against one box cost well under a millisecond and put
+     * the estimate within about +-0.09 of the truth (binomial), enough for a release threshold.
+     */
+    const val SPREAD_SAMPLE_COUNT = 32
+    private const val SPREAD_SEED = 0x41524F57L
 
 }

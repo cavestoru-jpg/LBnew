@@ -145,13 +145,28 @@ class SimulatedPlayer(
         }
 
         @JvmStatic
-        fun fromOtherPlayer(player: Player, input: SimulatedPlayerInput): SimulatedPlayer {
+        fun fromOtherPlayer(player: Player, input: SimulatedPlayerInput): SimulatedPlayer =
+            fromOtherPlayer(player, input, player.position(), player.position().subtract(player.lastPos))
+
+        /**
+         * Like [fromOtherPlayer], but started from [position] with [deltaMovement] instead of the
+         * entity's interpolated position and per-tick displacement - for a caller that knows the
+         * SERVER's position and velocity of the player (read off its position packets) rather than
+         * the client's smoothed rendering of them.
+         */
+        @JvmStatic
+        fun fromOtherPlayer(
+            player: Player,
+            input: SimulatedPlayerInput,
+            position: Vec3,
+            deltaMovement: Vec3,
+        ): SimulatedPlayer {
             return SimulatedPlayer(
                 player,
                 input,
-                player.position(),
-                deltaMovement = player.position().subtract(player.lastPos),
-                player.boundingBox,
+                position,
+                deltaMovement,
+                player.boundingBox.move(position.subtract(player.position())),
                 player.yRot,
                 player.xRot,
 
@@ -1007,9 +1022,15 @@ class SimulatedPlayer(
              * Guesses the current input of a server player based on player position and velocity
              */
             @JvmStatic
-            fun guessInput(entity: Player): SimulatedPlayerInput {
-                val velocity = entity.position().subtract(entity.lastPos)
+            fun guessInput(entity: Player): SimulatedPlayerInput =
+                guessInput(entity, entity.position().subtract(entity.lastPos))
 
+            /**
+             * [guessInput] from an explicit per-tick [velocity] instead of the entity's interpolated
+             * displacement.
+             */
+            @JvmStatic
+            fun guessInput(entity: Player, velocity: Vec3): SimulatedPlayerInput {
                 val horizontalVelocity = velocity.horizontalDistanceSqr()
 
                 val sprinting = horizontalVelocity >= MAX_WALKING_SPEED * MAX_WALKING_SPEED
