@@ -168,12 +168,34 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
     private val rebreakSpeedValue = int("RebreakSpeed", MAX_TICK_REBREAKS, 1..MAX_REBREAK_SPEED, "/s")
     private val rebreakSpeed by rebreakSpeedValue
 
+    /**
+     * Whether a rebreak STOP is also held by this module's own mirror of Grim `FastBreak` (the budget in
+     * [MineAction.breakBlock]). ON keeps the old behaviour; OFF skips the mirror for REBREAKS only and books them as
+     * the "close enough" case Grim decays by 0.9.
+     *
+     * Why OFF can be right: Grim's FINISH branch predicts `ceil(1 / maximumBlockDamage) * 50` ms
+     * (`checks/impl/breaking/FastBreak.java:100`), and `maximumBlockDamage` is a MAX over every ANIMATION / flying
+     * packet since the START (`:132`). After our first FINISH Grim holds the cell as air
+     * (`events/packets/CheckManagerListener.java:786-790`), and the swing sent right after every STOP ([sendSwing]) is
+     * read against that air: hardness 0, so the damage is speed / 0 = Infinity (`utils/nmsutil/BlockBreakSpeed.java:124`)
+     * and the predicted time is 0 until the next START. The mirror does not model that, so under heavy Mining Fatigue it
+     * holds a rebreak for `ceil(1 / damage)` ticks after the START - about 13.6 minutes for obsidian under Fatigue III
+     * with a diamond pickaxe and Efficiency V - where Grim itself would not.
+     *
+     * Read from the source, not observed in game - hence a switch rather than a silent removal. It stays ON by default:
+     * if the first FINISH was cancelled by some other check, Grim never saw the cell as air and the mirror is right.
+     */
+    private val rebreakFastBreakCheckValue = boolean("RebreakFastBreakCheck", true)
+    private val rebreakFastBreakCheck by rebreakFastBreakCheckValue
+
     init {
         syncRebreakSpeedVisibility(rebreak)
     }
 
-    private fun syncRebreakSpeedVisibility(current: Rebreak) =
+    private fun syncRebreakSpeedVisibility(current: Rebreak) {
         rebreakSpeedValue.notAnOption(current != Rebreak.GRIM)
+        rebreakFastBreakCheckValue.notAnOption(current != Rebreak.GRIM)
+    }
 
     private val awaitAutoCrystal by boolean("AwaitCrystalAura", true)
     private val instantAsync by boolean("InstantAsync", true)
@@ -1650,7 +1672,11 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             // exceed 800 (margin below the threshold) — this paces sustained mining with
             // factor > 1 to the fastest flag-free rate.
             val vanillaDamage = mine.vanillaProgress(pos, state, mine.stackOf(tool))
-            val fastBreakDiff = if (vanillaDamage > 0f && vanillaDamage < 1f) {
+            val fastBreakDiff = if (rebreak && !mine.rebreakFastBreakCheck) {
+                // RebreakFastBreakCheck off: Grim predicts 0 ms for a rebreak (see the setting), i.e. the
+                // "close enough" case - no hold, and the balance decays instead of being charged.
+                0.0
+            } else if (vanillaDamage > 0f && vanillaDamage < 1f) {
                 ceil(1.0 / vanillaDamage) * 50.0 - (System.currentTimeMillis() - lastStartAt)
             } else {
                 null
