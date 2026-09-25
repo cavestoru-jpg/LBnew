@@ -35,8 +35,8 @@ import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.imp
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.LearnedAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.LinearAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.NaturalAngleSmooth
+import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.ShardAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.SigmoidAngleSmooth
-import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.SlothAngleSmooth
 import net.ccbluex.liquidbounce.utils.client.RestrictedSingleUseAction
 import net.minecraft.world.entity.Entity
 
@@ -66,10 +66,10 @@ open class RotationsValueGroup(
             // Available to every module, not just combat: the profile is about how the turn is
             // shaped in time, which has nothing to do with there being a target.
             GrimSnapAngleSmooth(it),
-            // "Sloth", the user's own aura rotation (2026-09-13, replacing the Volon spring port
-            // that carried the name before). Without an entity it is a plain linear grid-truncated
-            // return, so it is safe for non-combat callers too.
-            SlothAngleSmooth(it),
+            // "Shard", javelin's ShardRotation (2026-09-25, replacing Sloth, which it keeps as an
+            // alias). Without an entity it is a plain linear grid-truncated return, so it is safe
+            // for non-combat callers too.
+            ShardAngleSmooth(it),
             if (combatSpecific) CloneAngleSmooth(it) else null,
             // "Learned": replays the player's own recorded hand movement (.ai start / .ai create).
             // Combat only: the libraries are cut out of PvP recordings and need a live entity.

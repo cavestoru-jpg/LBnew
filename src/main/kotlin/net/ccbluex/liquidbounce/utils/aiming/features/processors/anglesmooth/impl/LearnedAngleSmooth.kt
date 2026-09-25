@@ -86,12 +86,12 @@ import kotlin.math.sign
  * ## Invariants
  *
  *  - Output is a whole number of mouse counts with `isNormalized = true` and the post-processors
- *    suppressed (as for Clone and Sloth): the recorded microstructure IS the humanization, and
+ *    suppressed (as for Clone and Shard): the recorded microstructure IS the humanization, and
  *    Fail/ShortStop/Jitter or `Rotation.normalize`'s dither would put a hand-made signature on
  *    top of it.
  *  - A pause is exactly zero on the wire - [AiHumanizer.jitter] is applied to non-zero steps only.
  *  - With no entity (the hand-back, or a block) this mode is a linear grid-truncated return with a
- *    guaranteed one-count step, the same reasoning as Sloth: a replay that is a fraction of the
+ *    guaranteed one-count step, the same reasoning as Shard: a replay that is a fraction of the
  *    residual never lands exactly and `RotationManager` releases the override only once it does.
  *  - A target switch, a skipped tick or a library swap abandons the replay in flight and starts a
  *    fresh reaction; the sub-count carry is dropped with it.
