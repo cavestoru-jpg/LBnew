@@ -511,16 +511,23 @@ CLAIM to be verified, not a result.
       zero, never the client's leftover interpolation. `Simulation` starts the `SimulatedPlayer` AT the
       server position with the server velocity (`fromOtherPlayer(player, input, position, velocity)`), so
       `InterpolatedSimulationExtrapolation` needs no offset any more.
-    - **The lead is `releaseDelay + sinceReceived + shotDelay + Alignment (+ LeadTicks)`, and `firstHit`
-      reads the target at `tick + lead`, not `tick - 0.5`.** Derived in `AutoBowResolver`'s class KDoc from
-      the server's order: levels first, connections after (`MinecraftServer.java:1132-1137`, `:1149`),
-      packets as main-thread tasks between level ticks; the target's tracker sends from INSIDE a level tick
-      before the entities (`ServerLevel.java:392`), so arrow tick `n` meets the target `n + (k - j)` ticks
-      past the held position, `k - j` = time the target's packet spent in flight and on our side + time our
-      shot takes to be processed. `sinceReceived` is the first (netty stamp), `ShotDelayMeter` the second,
-      `Alignment` (default 0.3) the sub-tick residue. The downlink latency is in both and cancels: no
-      half-round-trip assumption anywhere. The old model was short by ~1.5 ticks on average (0.45 blocks on
-      a sprinting target - more than the box half-width).
+    - **The lead is `releaseDelay + sinceReceived + shotDelay + Alignment (+ LeadTicks)`, and the
+      resolver reads the target at `tick - 1 + lead` per arrow tick (`ticks - 0.5 + lead` in the continuous
+      solver).** Derived in `AutoBowResolver`'s class KDoc from the server's order: a server tick FIRST
+      drains the client packets (`MinecraftServer.processPacketsAndTick`, `:1033` - a dedicated
+      `network/PacketProcessor` queue, not main-thread tasks) and THEN runs the levels (`:1035`); a spawned
+      projectile ticks at once (`PersistentEntitySectionManager.java:92-93`, `ServerLevel.java:2007-2008`),
+      so the arrow's first move is in the level tick of the same server tick as our packet; the target's
+      tracker sends from INSIDE a level tick before the entities (`ServerLevel.java:392`); the server player
+      moves only by its packets (`tickPlayer` snaps the simulated tick back, `ServerGamePacketListenerImpl.java:313,318`).
+      So arrow tick `n` meets the target `n - 1 + (k - j)` ticks past the held position, `k - j` = time the
+      target's packet spent in flight and on our side + time our shot takes to be processed + the fraction of
+      its tick at which the tracker sent. `sinceReceived` is the first (netty stamp), `ShotDelayMeter` the
+      second, `Alignment` (default 0.2) the third. The downlink latency is in both and cancels: no
+      half-round-trip assumption anywhere. The old model (`tick - 0.5`, lead = ping) was short by about a
+      tick on average (0.3 blocks on a sprinting target - the box half-width). First cut of this rework
+      (2026-09-25, same day) counted `n + (k - j)` on the belief that packets ran BETWEEN level ticks; it was
+      wrong by a tick and is why the derivation above cites the drain order line by line.
     - **`ShotDelayMeter` measures the delay from OUR shots**: outgoing `UseItem` on a charged crossbow /
       `RELEASE_USE_ITEM` on a bow (>= 3 ticks) or trident (>= 10) -> the `ClientboundAddEntityPacket` whose
       `data` is our id (`Projectile.java:350-352`), sent while the server processes our packet
@@ -845,17 +852,26 @@ CLAIM to be verified, not a result.
     crystal popped this tick), or when a live check cancelled the placement. Then the anchor reaches
     Grim's world only with the server's block update, ~1 round trip later, and the next-tick charge
     was a click on air. None of that can be mirrored client-side (a contested-cell heuristic was
-    written and dropped the same day after a refutation audit), so `AnchorJob.unconfirmed` records
-    every placement by cell with the sequence read off our own outgoing packet
-    (`ModuleAutoAnchor.observeOutgoing` -> `onOwnUseItemOn`), and `AnchorFlow.awaitingServer` holds
-    every click on that anchor until `BlockChangeAcks` reports the server's ack for it (sent AFTER
-    the click's block updates, `ServerGamePacketListenerImpl.java:293-297` vs `:1361-1362`).
-    Invariants: the record is per CELL and survives an aborted cycle (a new cycle entering at CHARGE
-    on our anchor waits too); an unseen sequence never confirms; `CONFIRM_TIMEOUT_TICKS` (40) is the
-    only other way out. COST: ~1 RTT + up to one server tick on every cycle that places. KNOWN
-    HOLES: `PingSpoof` (holds incoming pings) and Timer `SlowBoost` (holds outgoing pongs) break the
-    ack -> pong chain. Dropped items are NOT a cause (Grim does not track them,
-    `CompensatedEntities.java:173-174`).
+    written and dropped the same day after a refutation audit), so the client-wide
+    `utils/block/PendingPlacements` (registered next to `OffhandSyncTracker` in `LiquidBounce.kt`)
+    records EVERY block our client places - this module, the player's own hand, any other module -
+    from `ClientBlockPlaceEvent`, binds it to the sequence of the very next outgoing `UseItemOn`
+    (the event fires inside `startPrediction`'s `predict`, before its `send`,
+    `MultiPlayerGameMode.java:289-295`), and answers `isAwaitingServer(pos)` until `BlockChangeAcks`
+    reports the server's ack for it (sent AFTER the click's block updates,
+    `ServerGamePacketListenerImpl.java:293-297` vs `:1361-1362`). `AnchorFlow.awaitingServer` holds
+    every click on such an anchor, both after our own placement resolves and when a cycle `begin`s on
+    one. Invariants: per CELL, independent of cycles; an unseen sequence never confirms; a 2 s
+    timeout is the only other way out. COST: ~1 RTT + up to one server tick on every cycle that
+    places. KNOWN HOLES: `PingSpoof` (holds incoming pings) and Timer `SlowBoost` (holds outgoing
+    pongs) break the ack -> pong chain. Dropped items are NOT a cause (Grim does not track them,
+    `CompensatedEntities.java:173-174`). Any module that clicks a block it has just placed has the
+    same exposure and should ask `PendingPlacements` - `ModuleAnchorOptimizer` does; CrystalAura's
+    base -> crystal placement has NOT been audited for it.
+  - `Rotation.Settle` (off by default): click only once `AuraRotation.wire` lands on the block too.
+    That is the rotation `RotationPlace` casts when the flying reaches Grim >= 15 ms after the click
+    and on its pre-flying leg, which ONE post-flying miss of ANY module arms (the buffer is per
+    player). Costs one tick per cycle that has to turn; a held aim costs nothing.
   - **Every range test uses `AnchorSettings.reach`** = `Range` capped at
     `player.blockInteractionRange()`. `RotationPlace` casts rays exactly the attribute long, with no
     threshold (`RotationPlace.java:120-129`), so a hit point past it is a post-flying miss ->
@@ -1853,6 +1869,10 @@ $z.Dispose()
   try when the module is silent on one server only. `Debug` names every rejection/pause, and prints
   "we placed an anchor at …" and "own anchor confirmed at …" unthrottled — that pair splits "the
   client never placed" from "the block never survived", so keep it.
+  2026-09-25: `runAction` does not click an anchor while `PendingPlacements.isAwaitingServer` says
+  the server has not answered our placement of it (Grim `AirLiquidPlace`, LIVE - see the AutoAnchor
+  entry for the mechanism). The gate sits before the swap and the OnTick spoof, so a waiting tick
+  sends nothing; the aim and the sequence are kept.
 - A port is NOT done when it merely compiles. Checklist:
   1. Read the ORIGINAL source fully; port semantics, not shape. Event mapping:
      echo `EventStartAttack.Pre` (pre-handleKeybinds click) -> raw GLFW press
