@@ -942,9 +942,11 @@ CLAIM to be verified, not a result.
     ~1.4 s burst, not distance. NOT playtested. Withholding transactions also stalls Grim's lag
     compensation, so a crystal/anchor aura clicking a block someone ELSE placed during a cycle can
     read as air to `AirLiquidPlace`.
-- `exploit/phase/` — **Phase**, catlean's module (`su.catlean.Phase`, obfuscated `su.catlean.b0`), which REPLACED
-  the four upstream modes (Hypixel / Intave / Blink / BlocksMC, deleted) on 2026-09-24 at the user's request. Modes,
-  setting names and defaults are catlean's: `Vanilla` (default), `Pearl`, `Step`. HOW IT WAS PORTED, keep this in
+- `exploit/phase/` — **Phase**: catlean's modes (`su.catlean.Phase`, obfuscated `su.catlean.b0`) plus upstream's.
+  catlean's `Vanilla` (default), `Pearl`, `Step` replaced the four upstream modes on 2026-09-24; on 2026-09-26 the
+  user asked for those back NEXT to them, so `Hypixel` / `Intave` / `Blink` / `BlocksMC` are CCBlueX's files again
+  (`nextgen` `29163ec`; two adapted lines, named in the `ModulePhase` KDoc; not Grim-audited). catlean's modes keep
+  catlean's setting names and defaults. HOW THEY WERE PORTED, keep this in
   mind for any other catlean port: the supplied `catlean/src/su/catlean/Phase.java` is damaged by the deobfuscation
   pass (the whole Pearl tick handler is gutted), so every mode was re-read from the ORIGINAL bytecode
   (`javap -c -p` on `su/catlean/b0.class` from `backup/catlean_26.2-original-modsdir.jar`). The opaque predicate is
