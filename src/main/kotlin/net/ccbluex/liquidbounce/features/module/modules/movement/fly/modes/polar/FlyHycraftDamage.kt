@@ -35,9 +35,7 @@ import net.minecraft.core.Holder
 import net.minecraft.network.protocol.common.ClientboundPingPacket
 import net.minecraft.network.protocol.game.ClientboundDamageEventPacket
 import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket
-import net.minecraft.tags.DamageTypeTags
 import net.minecraft.world.damagesource.DamageType
-import net.minecraft.world.damagesource.DamageTypes
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -51,16 +49,15 @@ import java.util.concurrent.atomic.AtomicInteger
  * (`ClientboundSetEntityMotionPacket`) is applied at once and queued again, and at the end of the window everything
  * is flushed; then the module switches Fly off. One boost per toggle.
  *
- * 2026-09-26, reported as "does not always work when it should". The window used to be armed by EVERY damage event,
- * and the next motion packet was taken as the boost. The vanilla server sends that motion packet after almost any
- * damage, knockback or not: `markHurt()` is skipped only for `no_impact` (drown), while the knockback itself is
- * skipped for the much longer `no_knockback` list (`LivingEntity.java:1220-1239`; the motion packet is
- * `ServerEntity.java:217-219`). So a fall, a fire tick, cactus or lava while Fly was on spent the one boost on a
- * velocity of nothing and switched Fly off before the real hit. Now such damage does not arm the window. The
- * exceptions are explosions (`explosion`, `player_explosion`, `bad_respawn_point`): they are in `no_knockback` only
- * because their push comes from `ServerExplosion` (`:198`), not from `hurtServer`. `generic` and `spear` are kept
- * arming too, because they can come with a push from elsewhere (and a translated old-protocol hurt may arrive as
- * `generic`). With the damage-type tags missing on the client, nothing is skipped - the old behaviour.
+ * 2026-09-26, reported as "does not always work when it should" (only the intended damage involved). The held pings
+ * live in [BlinkManager]'s queue, which is SHARED, and `ModuleBacktrack` drains it on every frame: with no target it
+ * flushes every queued incoming packet the moment there is one, with a target everything older than its 100-150 ms
+ * delay (`ModuleBacktrack.kt:197-217`, `hasQueuedIncoming` at `:316-317` does not ask whose packets they are). So
+ * with Backtrack on, the hold that this mode depends on was released within a frame or two - or not, depending on
+ * Backtrack's state. [ownsIncomingBlinkQueue] is the same hand-off `VelocityReduce` already has
+ * (`VelocityReduce.ownsIncomingBlinkQueue`): while a window is open Backtrack leaves the queue alone.
+ * Other modules that flush the incoming queue directly (Velocity Grim2371 / Lag / Reduce, KnockbackDelay, PingSpoof,
+ * Phase Blink) do not check it; they fight over the same packets by design.
  *
  * Also fixed: a window that closed without a motion packet left `damageTaken` set, so the next unrelated motion
  * packet was taken as the boost with no window left and Fly switched off at once. The counters are shared between
@@ -87,6 +84,13 @@ internal object FlyHycraftDamage : Mode("HycraftDamage") {
 
     @Volatile
     private var heldPings = 0
+
+    /**
+     * True while a window is open: the incoming queue holds our pings and must not be drained by anyone else.
+     * Read by `ModuleBacktrack`, next to `VelocityReduce.ownsIncomingBlinkQueue`.
+     */
+    val ownsIncomingBlinkQueue: Boolean
+        get() = running && ticks.get() > 0
 
     override fun enable() {
         ticks.set(0)
@@ -120,9 +124,6 @@ internal object FlyHycraftDamage : Mode("HycraftDamage") {
             is ClientboundDamageEventPacket if packet.entityId == player.id -> {
                 if (ticks.get() > 0) {
                     log("damage ${typeName(packet.sourceType)} ignored: window open (${ticks.get()} left)")
-                    BlinkManager.Action.PASS
-                } else if (!canBoost(packet.sourceType)) {
-                    log("damage ${typeName(packet.sourceType)} ignored: this damage type pushes nothing")
                     BlinkManager.Action.PASS
                 } else {
                     damageTaken = true
@@ -166,17 +167,6 @@ internal object FlyHycraftDamage : Mode("HycraftDamage") {
         }
 
     }
-
-    /**
-     * Whether damage of [type] can come with a push. See the class KDoc for the exceptions to `no_knockback`.
-     */
-    private fun canBoost(type: Holder<DamageType>): Boolean =
-        !type.`is`(DamageTypeTags.NO_KNOCKBACK) ||
-            type.`is`(DamageTypes.EXPLOSION) ||
-            type.`is`(DamageTypes.PLAYER_EXPLOSION) ||
-            type.`is`(DamageTypes.BAD_RESPAWN_POINT) ||
-            type.`is`(DamageTypes.GENERIC) ||
-            type.`is`(DamageTypes.SPEAR)
 
     private fun typeName(type: Holder<DamageType>): String =
         type.unwrapKey().map { it.identifier().toString() }.orElse("?")

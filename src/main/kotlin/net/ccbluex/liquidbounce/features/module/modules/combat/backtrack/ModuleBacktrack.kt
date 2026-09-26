@@ -37,6 +37,7 @@ import net.ccbluex.liquidbounce.features.blink.esp.BlinkEspWireframe
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.combat.velocity.mode.VelocityReduce
+import net.ccbluex.liquidbounce.features.module.modules.movement.fly.modes.polar.FlyHycraftDamage
 import net.ccbluex.liquidbounce.utils.client.Chronometer
 import net.ccbluex.liquidbounce.utils.client.inGame
 import net.ccbluex.liquidbounce.utils.combat.findEnemy
@@ -112,7 +113,7 @@ object ModuleBacktrack : ClientModule("Backtrack", ModuleCategories.COMBAT) {
             return@handler
         }
 
-        if (VelocityReduce.ownsIncomingBlinkQueue) {
+        if (incomingQueueOwnedElsewhere()) {
             return@handler
         }
 
@@ -200,7 +201,7 @@ object ModuleBacktrack : ClientModule("Backtrack", ModuleCategories.COMBAT) {
             return@handler
         }
 
-        if (VelocityReduce.ownsIncomingBlinkQueue) {
+        if (incomingQueueOwnedElsewhere()) {
             return@handler
         }
 
@@ -315,5 +316,13 @@ object ModuleBacktrack : ClientModule("Backtrack", ModuleCategories.COMBAT) {
 
     private fun hasQueuedIncoming() =
         BlinkManager.packetQueue.any { snapshot -> snapshot.origin == TransferOrigin.INCOMING }
+
+    /**
+     * Another module holds incoming packets in the shared queue on purpose right now, so neither queue them for us
+     * nor drain them: [hasQueuedIncoming] cannot tell whose packets are queued, and draining would release the
+     * other module's hold (Fly HycraftDamage's held pings, VelocityReduce's lag window).
+     */
+    private fun incomingQueueOwnedElsewhere() =
+        VelocityReduce.ownsIncomingBlinkQueue || FlyHycraftDamage.ownsIncomingBlinkQueue
 
 }
