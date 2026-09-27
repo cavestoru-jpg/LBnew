@@ -1817,11 +1817,9 @@ class LeetClickGuiScreen :
                     // ValueType.TEXT covers String, Regex and string/regex lists - dispatch
                     // on the actual payload (a blind String cast crashes on Regex values).
                     y = when (val raw = value.get()) {
-                        is String, is Regex -> drawTextField(ctx, value, x, y, w)
-                        is Collection<*> -> drawBadgeRow(
-                            ctx, value.name,
-                            "${raw.size} item${if (raw.size == 1) "" else "s"}", false, x, y, w,
-                        ) {}
+                        // A list edits as its own comma-joined text: the value already parses
+                        // that shape in setByString, so the field needs no list widget of its own.
+                        is String, is Regex, is Collection<*> -> drawTextField(ctx, value, x, y, w)
                         else -> drawBadgeRow(ctx, value.name, "n/a", false, x, y, w) {}
                     }
                 }
@@ -2354,6 +2352,9 @@ class LeetClickGuiScreen :
     private fun fieldTextOf(value: Value<*>): String = when (val raw = value.get()) {
         is String -> raw
         is Regex -> raw.pattern
+        is Collection<*> -> raw.joinToString(", ") { item ->
+            if (item is Regex) item.pattern else item.toString()
+        }
         else -> raw.toString()
     }
 
@@ -2421,6 +2422,12 @@ class LeetClickGuiScreen :
             when (val cur = value.get()) {
                 is String -> if (editBuffer != cur) (value as Value<String>).set(editBuffer)
                 is Regex -> if (editBuffer != cur.pattern) (value as Value<Regex>).set(Regex(editBuffer))
+                // The list parser splits on "," and keeps what it is given, so the entries are
+                // trimmed here; an empty field clears the list, which no string can express.
+                is MutableCollection<*> -> {
+                    val items = editBuffer.split(',').map(String::trim).filter(String::isNotEmpty)
+                    if (items.isEmpty()) cur.clear() else value.setByString(items.joinToString(","))
+                }
                 else -> Unit
             }
         } catch (e: Throwable) {

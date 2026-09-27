@@ -19,6 +19,7 @@
 package net.ccbluex.liquidbounce.features.module.modules.misc
 
 import net.ccbluex.liquidbounce.event.events.OverlayRenderEvent
+import net.ccbluex.liquidbounce.event.events.OverlayMessageEvent
 import net.ccbluex.liquidbounce.event.events.PacketEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.misc.HideAppearance
@@ -69,6 +70,7 @@ object ModuleDonutTweek : ClientModule("DonutTweek", ModuleCategories.MISC) {
     private val showProxy by boolean("Proxy", true)
     private val showPing by boolean("Ping", true)
     private val showTps by boolean("TPS", true)
+    private val showCombat by boolean("Combat", true)
 
     private val showLabels by boolean("Labels", true)
 
@@ -77,6 +79,7 @@ object ModuleDonutTweek : ClientModule("DonutTweek", ModuleCategories.MISC) {
     private val playersLabel by text("PlayersLabel", "Players: ")
     private val pingLabel by text("PingLabel", "Ping: ")
     private val tpsLabel by text("TpsLabel", "TPS: ")
+    private val combatLabel by text("CombatLabel", "Combat: ")
     private val colored by boolean("Colored", true)
     private val shadow by boolean("Shadow", true)
 
@@ -88,6 +91,7 @@ object ModuleDonutTweek : ClientModule("DonutTweek", ModuleCategories.MISC) {
     private val labelColor by color("LabelColor", Color4b(255, 255, 255, 255))
     private val valueColor by color("ValueColor", Color4b(255, 255, 255, 255))
     private val playersColor by color("PlayersColor", Color4b(235, 205, 75, 255))
+    private val combatColor by color("CombatColor", Color4b(235, 80, 80, 255))
 
     private val background by boolean("Background", false)
     private val backgroundColor by color("BackgroundColor", Color4b(13, 13, 13, 170))
@@ -127,6 +131,15 @@ object ModuleDonutTweek : ClientModule("DonutTweek", ModuleCategories.MISC) {
 
     private val TAB_PING = Regex("""(?i)\b(\d{1,5})\s*ms\b""")
 
+    /**
+     * The combat countdown DonutSMP writes to the action bar, in either client language:
+     * `Бой: 18с` and `Combat: 18s` both carry the seconds in group 1.
+     */
+    private val COMBAT_TIMER = Regex("""(?iu)(?:бой|combat)\D{0,4}(\d{1,3})""")
+
+    /** Wall-clock instant the combat tag is predicted to drop; 0 when we are not tagged. */
+    private var combatEndsAt = 0L
+
     private var lastSync = 0L
     private var tps = 20f
 
@@ -134,6 +147,24 @@ object ModuleDonutTweek : ClientModule("DonutTweek", ModuleCategories.MISC) {
      * Tick rate measured from the gap between two time syncs, smoothed so one late packet cannot
      * make the number jump. Only a timestamp is touched, which is safe on the netty thread.
      */
+    /**
+     * The action bar is the only place the combat tag is published, and the server rewrites it
+     * once a second. Anchoring an end instant instead of storing the number lets the readout keep
+     * ticking between two of those writes.
+     */
+    @Suppress("unused")
+    private val overlayHandler = handler<OverlayMessageEvent> { event ->
+        val seconds = COMBAT_TIMER.find(event.text.string)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            ?: return@handler
+        combatEndsAt = System.currentTimeMillis() + seconds * 1000L
+    }
+
+    /** Whole seconds left on the tag, rounded up the way the server's own text does. */
+    private fun combatSecondsLeft(): Int {
+        val left = combatEndsAt - System.currentTimeMillis()
+        return if (left <= 0L) 0 else ((left + 999L) / 1000L).toInt()
+    }
+
     @Suppress("unused")
     private val timeHandler = handler<PacketEvent> { event ->
         if (event.packet !is ClientboundSetTimePacket) return@handler
@@ -215,6 +246,13 @@ object ModuleDonutTweek : ClientModule("DonutTweek", ModuleCategories.MISC) {
         if (HideAppearance.isHidingNow || mc.options.hideGui || mc.player == null) return@handler
 
         lines.clear()
+        // The tag is the one readout you look for mid-fight, so it leads the block.
+        if (showCombat) {
+            val left = combatSecondsLeft()
+            if (left > 0) {
+                lines += Line(combatLabel, "${left}s", if (colored) combatColor else valueColor)
+            }
+        }
         if (showPlayers) {
             lines += Line(playersLabel, currentPlayers().toString(), if (colored) playersColor else valueColor)
         }

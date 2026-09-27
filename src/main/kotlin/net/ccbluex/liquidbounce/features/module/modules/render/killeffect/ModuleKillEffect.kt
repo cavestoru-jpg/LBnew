@@ -64,8 +64,8 @@ object ModuleKillEffect : ClientModule("KillEffect", ModuleCategories.RENDER) {
 
     internal val modes = choices(
         "Mode",
-        KillEffectWaveMode,
-        arrayOf<Mode>(KillEffectWaveMode, KillEffectScanMode),
+        KillEffectParticlesMode,
+        arrayOf<Mode>(KillEffectParticlesMode, KillEffectWaveMode, KillEffectScanMode),
     )
 
     /**

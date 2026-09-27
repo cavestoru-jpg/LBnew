@@ -223,6 +223,38 @@ fun WorldRenderEnvironment.drawLinesWithWidth(argb: Int, width: Float, vararg po
 }
 
 /**
+ * Draws independent line segments with per-endpoint colours and shader-simulated width.
+ *
+ * Keeping this beside [drawLinesWithWidth] avoids falling back to the unreliable native
+ * `glLineWidth` path while allowing effects such as a travelling highlight along a trajectory.
+ */
+fun WorldRenderEnvironment.drawGradientLinesWithWidth(
+    width: Float,
+    positions: List<Vec3f>,
+    colors: List<Color4b>,
+) {
+    if (positions.isEmpty()) return
+    require(positions.size and 1 == 0)
+    require(positions.size == colors.size)
+
+    drawCustomMesh(pipeline = ClientRenderPipelines.LinesWithWidth) { pose ->
+        for (i in positions.indices step 2) {
+            val p1 = positions[i]
+            val p2 = positions[i + 1]
+            val norm = (p1 - p2).normalized()
+            addVertex(pose, p1)
+                .setColor(colors[i])
+                .setNormal(pose, norm)
+                .setLineWidth(width)
+            addVertex(pose, p2)
+                .setColor(colors[i + 1])
+                .setNormal(pose, -norm)
+                .setLineWidth(width)
+        }
+    }
+}
+
+/**
  * Function to draw lines using the specified [positions] vectors.
  *
  * @param positions The vectors representing the lines.
@@ -289,7 +321,8 @@ fun WorldRenderEnvironment.drawSquareTexture(
     sampler0: AbstractTexture,
     size: Float,
     argb: Int,
-) = drawCustomMeshTextured(sampler0) { matrix ->
+    pipeline: RenderPipeline = ClientRenderPipelines.TexQuads,
+) = drawCustomMeshTextured(sampler0, pipeline) { matrix ->
     addVertex(matrix, 0.0f, -size, 0.0f)
         .setUv(0.0f, 0.0f)
         .setColor(argb)

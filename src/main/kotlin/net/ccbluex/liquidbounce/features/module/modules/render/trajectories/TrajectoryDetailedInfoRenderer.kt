@@ -20,63 +20,29 @@
 package net.ccbluex.liquidbounce.features.module.modules.render.trajectories
 
 import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
-import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.events.OverlayRenderEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.render.FontManager
-import net.ccbluex.liquidbounce.render.engine.font.HorizontalAnchor
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.ccbluex.liquidbounce.render.engine.type.Vec3f
+import net.ccbluex.liquidbounce.render.drawRoundedRect
 import net.ccbluex.liquidbounce.utils.text.asPlainText
-import net.ccbluex.liquidbounce.utils.text.textOf
-import net.ccbluex.liquidbounce.utils.math.toFixed
 import net.ccbluex.liquidbounce.utils.render.WorldToScreen
 import net.ccbluex.liquidbounce.utils.render.trajectory.TrajectoryInfoRenderer
+import net.minecraft.world.entity.player.Player
 import net.minecraft.world.phys.Vec3
-import java.text.DecimalFormat
-import java.util.function.BiFunction
+import java.util.Locale
 
-object TrajectoryDetailedInfoRenderer : ToggleableValueGroup(ModuleTrajectories, "ShowDetailedInfo", false) {
-    private val showAt by enumChoice("ShowAt", ShowAt.ENTITY)
-
-    private enum class ShowAt(
-        override val tag: String,
-    ) : Tagged, BiFunction<TrajectoryInfoRenderer, TrajectoryInfoRenderer.SimulationResult, Vec3> {
-        OWNER("Owner"),
-        ENTITY("Entity"),
-        LANDING("Landing");
-
-        override fun apply(
-            renderer: TrajectoryInfoRenderer,
-            result: TrajectoryInfoRenderer.SimulationResult,
-        ): Vec3 = when (this) {
-            OWNER -> renderer.owner.position()
-            ENTITY -> result.positions.firstOrNull()
-            LANDING -> result.positions.lastOrNull()
-        } ?: renderer.owner.position()
-    }
-
-    private val item by boolean("Item", true)
-    private val ownerName by boolean("OwnerName", true)
-    private val distance by boolean("Distance", true)
-    private val durationUnit by enumChoice("DurationUnit", DurationUnit.TICKS)
-    private val color by color("Color", Color4b.WHITE)
-
-    private enum class DurationUnit(
-        override val tag: String,
-    ) : Tagged {
-        TICKS("Ticks") {
-            override fun format(ticks: Int): String = ticks.toString()
-        },
-        SECONDS("Seconds") {
-            private val formatter = DecimalFormat("0.#s")
-            override fun format(ticks: Int): String = formatter.format(ticks * 0.05)
-        };
-
-        abstract fun format(ticks: Int): String
-    }
-
-    private val scale by float("Scale", 1F, 0.25F..4F)
+object TrajectoryDetailedInfoRenderer : ToggleableValueGroup(
+    ModuleTrajectories, "TimeLabel", true, aliases = listOf("ShowDetailedInfo")
+) {
+    private val otherThrown by boolean("OtherPlayersThrown", true)
+    private val ownThrown by boolean("MyThrown", false)
+    private val heldPreview by boolean("HeldItemPreview", false)
+    private val scale by float("Scale", 0.82F, 0.5F..2F)
+    private val color by color("TextColor", Color4b.WHITE)
+    private val background by color("Background", Color4b(13, 14, 20, 205))
+    private val border by color("Border", Color4b(145, 120, 255, 115))
     private val renderOffset by vec3d("RenderOffset", useLocateButton = false)
     private fun Vec3.calcScreenPosWithOffset(): Vec3f? {
         return WorldToScreen.calculateScreenPos(add(renderOffset))
@@ -86,63 +52,53 @@ object TrajectoryDetailedInfoRenderer : ToggleableValueGroup(ModuleTrajectories,
 
     val renderHandler = handler<OverlayRenderEvent> { event ->
         with(event.context) {
-            ModuleTrajectories.simulationResults.forEachIndexed { index, (renderer, result) ->
-                val screenPos =
-                    when {
-                        showAt === ShowAt.OWNER && renderer.owner === player -> when (renderer.type) {
-                            // If this renderer is created by player holding items and showAt is OWNER,
-                            // then show at the landing position
-                            TrajectoryInfoRenderer.Type.HYPOTHETICAL ->
-                                ShowAt.LANDING.apply(renderer, result).calcScreenPosWithOffset()
-
-                            else -> {
-                                val centerX = mc.window.guiScaledWidth * 0.5F
-                                val centerY = mc.window.guiScaledHeight * 0.5F
-                                Vec3f(centerX + 50F, centerY + index * (mc.font.lineHeight + 1), 0F)
-                            }
+            ModuleTrajectories.simulationResults.forEach { (renderer, result) ->
+                when (renderer.type) {
+                    TrajectoryInfoRenderer.Type.HYPOTHETICAL -> if (!heldPreview) return@forEach
+                    TrajectoryInfoRenderer.Type.REAL -> {
+                        val owner = renderer.owner as? Player ?: return@forEach
+                        if (owner === mc.player && !ownThrown || owner !== mc.player && !otherThrown) {
+                            return@forEach
                         }
-
-                        else -> showAt.apply(renderer, result).calcScreenPosWithOffset()
-                    } ?: return@forEachIndexed
+                    }
+                }
+                val landing = result.hitResult?.location ?: result.positions.lastOrNull() ?: return@forEach
+                val screenPos = landing.calcScreenPosWithOffset() ?: return@forEach
+                val seconds = result.ticksToImpact * 0.05F
+                val timeText = String.format(Locale.ROOT, "%.1fs", seconds).asPlainText()
+                val alpha = result.displayAlpha
+                val processedText = fontRenderer.process(timeText, color.fade(alpha))
+                val fontScale = fontRenderer.scaleToVanillaFont
+                val textWidth = fontRenderer.getStringWidth(processedText, shadow = false) * fontScale
+                val pillWidth = 7F + 12F + 4F + textWidth + 7F
+                val pillHeight = 18F
 
                 pose().pushMatrix()
                 pose().translate(screenPos.x, screenPos.y)
                 pose().scale(scale)
 
-                val texts = buildList {
-                    add(durationUnit.format(result.positions.size).asPlainText())
-                    if (distance && result.positions.isNotEmpty()) {
-                        add("Dist: ${player.position().distanceTo(result.positions.last()).toFixed(1)}m".asPlainText())
-                    }
-                    if (ownerName && renderer.owner !== player) {
-                        add(textOf("Owner: ".asPlainText(), renderer.owner.displayName))
-                    }
-                }
+                drawRoundedRect(
+                    -pillWidth * 0.5F,
+                    -pillHeight * 0.5F,
+                    pillWidth * 0.5F,
+                    pillHeight * 0.5F,
+                    6F,
+                    background.fade(alpha),
+                    border.fade(alpha),
+                    0.75F,
+                )
 
-                if (item) {
-                    item(renderer.icon, -8, 0)
+                pose().pushMatrix()
+                pose().translate(-pillWidth * 0.5F + 5F, -6F)
+                pose().scale(0.75F)
+                item(renderer.icon, 0, 0)
+                pose().popMatrix()
 
-                    pose().pushMatrix()
-                    pose().translate(0F, 16F)
-                }
-                val fontRenderer = fontRenderer
-                pose().scale(fontRenderer.scaleToVanillaFont)
-                var y = 0F
-
-                for (text in texts) {
-                    val processedText = fontRenderer.process(text, color)
-
-                    fontRenderer.draw(processedText) {
-                        this.y = y
-                        horizontalAnchor = HorizontalAnchor.CENTER
-                        shadow = true
-                    }
-
-                    y += fontRenderer.height + 1f
-                }
-                if (item) {
-                    pose().popMatrix()
-                }
+                pose().pushMatrix()
+                pose().translate(-pillWidth * 0.5F + 23F, -fontRenderer.height * fontScale * 0.5F)
+                pose().scale(fontScale)
+                fontRenderer.draw(processedText) { shadow = true }
+                pose().popMatrix()
 
                 pose().popMatrix()
             }

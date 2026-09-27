@@ -26,6 +26,7 @@ import net.ccbluex.liquidbounce.config.types.Value
 import net.ccbluex.liquidbounce.config.types.group.ValueGroup
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
+import net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud
 import net.ccbluex.liquidbounce.utils.client.logger
 import java.lang.reflect.Type
 
@@ -94,7 +95,11 @@ class ValueGroupSerializer(
             /**
              * Do not include modules that are heavily user-personalised
              */
-            if (value.category == ModuleCategories.RENDER || value.category == ModuleCategories.FUN) {
+            // HUD layouts are part of a playable profile: scale, anchors and the selected theme
+            // must follow local configs. Other render/fun modules stay private as before.
+            if ((value.category == ModuleCategories.RENDER && value !== ModuleHud) ||
+                value.category == ModuleCategories.FUN
+            ) {
                 return false
             }
         }

@@ -427,6 +427,16 @@ object ClientRenderPipelines {
         forWorldRender()
     }
 
+    /** Textured world quads that respect the scene depth buffer. */
+    @JvmField
+    val TexQuadsDepthTest = newPipeline("tex_quads_depth_test") {
+        withSnippet(RenderPipelines.GUI_TEXTURED_SNIPPET)
+        withVertexFormat(DefaultVertexFormat.POSITION_TEX_COLOR, VertexFormat.Mode.QUADS)
+        withCull(false)
+        withColorTargetState(ColorTargetState(BlendFunction.TRANSLUCENT))
+        withDepthStencilState(DepthStencilState(CompareOp.LESS_THAN_OR_EQUAL, false))
+    }
+
     /**
      * Additive-blended textured quads (`SRC_ALPHA, ONE`) for soft glow particles.
      * Used by the wyvern-style target ESP appearances so overlapping glow sprites

@@ -24,7 +24,9 @@ import net.ccbluex.liquidbounce.render.WorldRenderEnvironment
 import net.ccbluex.liquidbounce.render.drawBox
 import net.ccbluex.liquidbounce.render.drawBoxSide
 import net.ccbluex.liquidbounce.render.drawLineStripAsLines
+import net.ccbluex.liquidbounce.render.drawGradientLinesWithWidth
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
+import net.ccbluex.liquidbounce.render.engine.type.Vec3f
 import net.ccbluex.liquidbounce.render.withPositionRelativeToCamera
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.block.stateOrEmpty
@@ -57,6 +59,8 @@ import net.minecraft.world.phys.Vec3
 import net.minecraft.world.phys.shapes.CollisionContext
 import kotlin.jvm.optionals.getOrNull
 import kotlin.math.cos
+import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.sin
 
 class TrajectoryInfoRenderer @Suppress("LongParameterList") constructor(
@@ -251,15 +255,28 @@ class TrajectoryInfoRenderer @Suppress("LongParameterList") constructor(
         trajectoryColor: Color4b,
         blockHitColor: Color4b?,
         entityHitColor: Color4b?,
+        tracerStyle: TracerStyle? = null,
     ): SimulationResult {
         val simulationResult = runSimulation(maxTicks)
+        drawTrajectoryResult(simulationResult, partialTicks, trajectoryColor, blockHitColor, entityHitColor, tracerStyle)
+        return simulationResult
+    }
 
+    context(env: WorldRenderEnvironment)
+    fun drawTrajectoryResult(
+        simulationResult: SimulationResult,
+        partialTicks: Float,
+        trajectoryColor: Color4b,
+        blockHitColor: Color4b?,
+        entityHitColor: Color4b?,
+        tracerStyle: TracerStyle? = null,
+    ) {
         val (landingPosition, positions) = simulationResult
 
-        env.drawTrajectoryForProjectile(positions, trajectoryColor.argb)
+        env.drawTrajectoryForProjectile(positions, trajectoryColor, tracerStyle)
 
         when (landingPosition) {
-            null -> return simulationResult
+            null -> return
             is BlockHitResult -> if (blockHitColor != null) {
                 env.renderHitBlockFace(landingPosition, blockHitColor)
             }
@@ -275,25 +292,144 @@ class TrajectoryInfoRenderer @Suppress("LongParameterList") constructor(
             env.drawSplashPotionTargets(landingPosition.location, trajectoryInfo, partialTicks, entityHitColor)
         }
 
-        return simulationResult
     }
 
-    private fun WorldRenderEnvironment.drawTrajectoryForProjectile(positions: List<Vec3>, argb: Int) {
-        val renderedPositions = if (positions.size and 1 != 0) positions.subList(1) else positions
+    private fun WorldRenderEnvironment.drawTrajectoryForProjectile(
+        positions: List<Vec3>,
+        color: Color4b,
+        tracerStyle: TracerStyle?,
+    ) {
+        val renderedPositions = if (tracerStyle == null && positions.size and 1 != 0) positions.subList(1) else positions
         val origin = renderedPositions.firstOrNull() ?: return
+        val relativePositions = renderedPositions.mapIndexed { index, point ->
+            // Only the launch end follows the interpolated hand. The impact stays on the actual surface.
+            val launchBlend = (1.0 - index / 12.0).coerceIn(0.0, 1.0)
+            point.subtract(origin).add(renderOffset.scale(launchBlend))
+        }
 
-        // Don't use LineStrip because in batch mode
         poseStack.pushPose()
-        poseStack.translate(origin.add(renderOffset).subtract(camera.position()))
-        drawLineStripAsLines(argb, renderedPositions.map { it - origin })
+        poseStack.translate(origin.subtract(camera.position()))
+        if (tracerStyle == null) {
+            // Don't use LineStrip because in batch mode.
+            drawLineStripAsLines(color.argb, relativePositions)
+        } else {
+            drawShimmerTracer(relativePositions, tracerStyle)
+        }
         poseStack.popPose()
+    }
+
+    context(env: WorldRenderEnvironment)
+    fun drawPersistedTrajectory(
+        positions: List<Vec3>,
+        style: TracerStyle,
+        progress: Float,
+    ) {
+        if (progress >= 1F) return
+        val endFade = (1F - ((progress - 0.82F) / 0.18F).coerceIn(0F, 1F)).let { it * it }
+        env.drawTrajectoryForProjectile(
+            positions,
+            style.baseColor.fade(endFade),
+            style.copy(tailCutoff = progress).fade(endFade),
+        )
+    }
+
+    private fun WorldRenderEnvironment.drawShimmerTracer(positions: List<Vec3>, style: TracerStyle) {
+        if (positions.size < 2) return
+
+        val smoothPositions = smoothTrajectory(positions)
+        if (smoothPositions.size < 2) return
+
+        val segments = ArrayList<Vec3f>((smoothPositions.size - 1) * 2)
+        val coreColors = ArrayList<Color4b>((smoothPositions.size - 1) * 2)
+        val middleGlowColors = ArrayList<Color4b>((smoothPositions.size - 1) * 2)
+        val outerGlowColors = ArrayList<Color4b>((smoothPositions.size - 1) * 2)
+        val phase = ((System.currentTimeMillis() % style.cycleMillis) / style.cycleMillis.toDouble()).toFloat()
+        val distances = FloatArray(smoothPositions.size)
+        for (index in 1 until smoothPositions.size) {
+            distances[index] = distances[index - 1] + smoothPositions[index].distanceTo(smoothPositions[index - 1]).toFloat()
+        }
+        val totalDistance = distances.last().coerceAtLeast(0.001F)
+
+        fun colorAt(index: Int): Color4b {
+            val progress = distances[index] / totalDistance
+            val wrappedDistance = abs(((progress - phase + 1.5f) % 1f) - 0.5f)
+            val shimmer = exp(-wrappedDistance * wrappedDistance / (2f * style.shimmerSize * style.shimmerSize))
+            val tailEdge = ((progress - style.tailCutoff) / 0.10F).coerceIn(0F, 1F)
+            val tailAlpha = tailEdge * tailEdge * (3F - 2F * tailEdge)
+            return style.baseColor.interpolateTo(style.shimmerColor, shimmer.toDouble()).fade(tailAlpha)
+        }
+
+        for (index in 0 until smoothPositions.lastIndex) {
+            segments += Vec3f(smoothPositions[index])
+            segments += Vec3f(smoothPositions[index + 1])
+            val start = colorAt(index)
+            val end = colorAt(index + 1)
+            coreColors += start
+            coreColors += end
+            middleGlowColors += start.alpha((start.a * style.glowAlpha * 0.72F).toInt().coerceIn(0, 255))
+            middleGlowColors += end.alpha((end.a * style.glowAlpha * 0.72F).toInt().coerceIn(0, 255))
+            outerGlowColors += start.alpha((start.a * style.glowAlpha * 0.28F).toInt().coerceIn(0, 255))
+            outerGlowColors += end.alpha((end.a * style.glowAlpha * 0.28F).toInt().coerceIn(0, 255))
+        }
+
+        drawGradientLinesWithWidth(style.glowWidth, segments, outerGlowColors)
+        drawGradientLinesWithWidth(maxOf(style.width, style.glowWidth * 0.52F), segments, middleGlowColors)
+        drawGradientLinesWithWidth(style.width, segments, coreColors)
+    }
+
+    /** Catmull-Rom subdivision removes the visible one-tick corners without moving either endpoint. */
+    private fun smoothTrajectory(points: List<Vec3>, subdivisions: Int = 5): List<Vec3> {
+        if (points.size < 3) return points
+        val result = ArrayList<Vec3>((points.size - 1) * subdivisions + 1)
+        for (index in 0 until points.lastIndex) {
+            val p0 = points[(index - 1).coerceAtLeast(0)]
+            val p1 = points[index]
+            val p2 = points[index + 1]
+            val p3 = points[(index + 2).coerceAtMost(points.lastIndex)]
+            for (step in 0 until subdivisions) {
+                val t = step.toDouble() / subdivisions
+                val t2 = t * t
+                val t3 = t2 * t
+                fun component(a: Double, b: Double, c: Double, d: Double) = 0.5 * (
+                    2.0 * b + (-a + c) * t +
+                        (2.0 * a - 5.0 * b + 4.0 * c - d) * t2 +
+                        (-a + 3.0 * b - 3.0 * c + d) * t3
+                    )
+                result += Vec3(
+                    component(p0.x, p1.x, p2.x, p3.x),
+                    component(p0.y, p1.y, p2.y, p3.y),
+                    component(p0.z, p1.z, p2.z, p3.z),
+                )
+            }
+        }
+        result += points.last()
+        return result
     }
 
     @JvmRecord
     data class SimulationResult(
         val hitResult: HitResult?,
         val positions: List<Vec3>,
+        val ticksToImpact: Int = positions.size,
+        val displayAlpha: Float = 1F,
     )
+
+    data class TracerStyle(
+        val baseColor: Color4b,
+        val shimmerColor: Color4b,
+        val width: Float,
+        val glowWidth: Float,
+        val glowAlpha: Float,
+        val shimmerSize: Float,
+        val cycleMillis: Long,
+        val tailCutoff: Float = 0F,
+    ) {
+        fun fade(alpha: Float) = copy(
+            baseColor = baseColor.fade(alpha),
+            shimmerColor = shimmerColor.fade(alpha),
+            glowAlpha = glowAlpha * alpha,
+        )
+    }
 }
 
 private fun WorldRenderEnvironment.drawSplashPotionTargets(

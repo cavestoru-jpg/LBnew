@@ -1549,9 +1549,8 @@ class HellhitClickGuiScreen :
 
                 ValueType.TEXT -> {
                     y = when (val raw = value.get()) {
-                        is String, is Regex -> drawTextRow(ctx, value, x, y, w)
-                        is Collection<*> ->
-                            drawBadgeRow(ctx, value.name, "${raw.size} items", false, x, y, w) {}
+                        // Lists edit as comma-joined text - see the same dispatch in the Leet GUI.
+                        is String, is Regex, is Collection<*> -> drawTextRow(ctx, value, x, y, w)
                         else -> drawBadgeRow(ctx, value.name, "n/a", false, x, y, w) {}
                     }
                 }
@@ -2080,6 +2079,9 @@ class HellhitClickGuiScreen :
             val editing = focusedFieldKey == fieldKey
             val raw = when (val cur = value.get()) {
                 is Regex -> cur.pattern
+                is Collection<*> -> cur.joinToString(", ") { item ->
+                    if (item is Regex) item.pattern else item.toString()
+                }
                 else -> cur.toString()
             }
             val display = if (editing) editBuffer + CARET else raw
@@ -2796,6 +2798,12 @@ class HellhitClickGuiScreen :
                 is String -> if (buffer != cur) (value as Value<String>).set(buffer)
                 is Regex -> runCatching { Regex(buffer) }.getOrNull()?.let {
                     if (it.pattern != cur.pattern) (value as Value<Regex>).set(it)
+                }
+                // Lists come back as comma-joined text; entries are trimmed and an empty
+                // field clears the list, which the string parser cannot express on its own.
+                is MutableCollection<*> -> {
+                    val items = buffer.split(',').map(String::trim).filter(String::isNotEmpty)
+                    if (items.isEmpty()) cur.clear() else value.setByString(items.joinToString(","))
                 }
                 else -> Unit
             }
