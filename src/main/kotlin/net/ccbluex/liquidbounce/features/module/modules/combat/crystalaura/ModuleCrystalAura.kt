@@ -56,6 +56,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.scan.
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.scan.PlaceSearch
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.state.CrystalLedger
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.world.WorldView
+import net.ccbluex.liquidbounce.features.module.modules.world.ModuleSurround
 import net.ccbluex.liquidbounce.render.FontFace
 import net.ccbluex.liquidbounce.render.FontManager
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
@@ -481,15 +482,31 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
         target = decided.place?.target?.entity ?: decided.attack?.target?.entity
         minePlan = mine
         visuals = buildVisuals(decided)
+        // The rotation is filed either way; only the slot switch waits for Surround ([surroundHolds]).
+        val held = surroundHolds()
         if (mine == null) {
-            selectSlot(decided)
+            if (!held) selectSlot(decided)
             requestRotation(decided, searches.breakBest)
         } else {
-            selectMineSlot(mine.slot)
+            if (!held) selectMineSlot(mine.slot)
             requestMineRotation(mine)
         }
+        if (held) AuraDebug.log(this, debug) { "holding: Surround is placing" }
         debugPlan(decided, mine)
     }
+
+    /**
+     * Whether `ModuleSurround` is placing - the top of the aura chain, above this module (user, 2026-09-27; see
+     * `ModuleSurround.isActing`).
+     *
+     * Held on the PACKETS only. PLAN still files the rotation: it loses to the placer's `IMPORTANT_FOR_PLAYER_LIFE`
+     * (40) against our 35 anyway, and filing it means our plan is already top of the queue the tick the burst ends,
+     * instead of the aim passing through a reset first. The slot switch is held in PLAN - it is a packet, and it
+     * would flip the server's slot away from the obsidian between two placements - and the plan is dropped at
+     * EXECUTE. EXECUTE asks again because the placer schedules at `RotationUpdateEvent` priority -20, AFTER our PLAN
+     * at 0, so the first tick of a burst is only visible from EXECUTE.
+     */
+    private fun surroundHolds(): Boolean = ModuleSurround.isActing
 
     /**
      * Consults the AutoMine job. A new target is only searched for when nothing is running AND the aura offered
@@ -977,6 +994,13 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
             plan = null
             minePlan = null
             AuraDebug.log(this, debug) { "stand down at EXECUTE: $reason" }
+            return
+        }
+        // Same drop, same pause of the dig job, for the module above us in the chain ([surroundHolds]).
+        if (surroundHolds()) {
+            plan = null
+            minePlan = null
+            AuraDebug.log(this, debug) { "held at EXECUTE: Surround is placing" }
             return
         }
 

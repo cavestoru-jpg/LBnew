@@ -37,8 +37,16 @@ import net.ccbluex.liquidbounce.utils.raytracing.isLookingAtEntity
 import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket
 import net.minecraft.world.entity.boss.enderdragon.EndCrystal
 
-class CrystalDestroyFeature(eventListener: EventListener, private val module: ClientModule) :
-    ToggleableValueGroup(eventListener, "DestroyCrystals", true) {
+/**
+ * @param priority the rotation priority of the destroying aim. `IMPORTANT_FOR_USAGE_3` unless the owner needs more:
+ * [BlockPlacer] raises it to its own priority when that is higher, so a Surround's destroyer is not left TIED with
+ * `ModuleCrystalAura` (also `_3`) - `RequestHandler` orders by priority alone, so a tie has no defined winner.
+ */
+class CrystalDestroyFeature(
+    eventListener: EventListener,
+    private val module: ClientModule,
+    priority: Priority = Priority.IMPORTANT_FOR_USAGE_3,
+) : ToggleableValueGroup(eventListener, "DestroyCrystals", true) {
 
     private val range by float("Range", 4.5f, 1f..6f)
     private val wallRange by float("WallRange", 4.5f, 0f..6f)
@@ -46,7 +54,7 @@ class CrystalDestroyFeature(eventListener: EventListener, private val module: Cl
     private val swingMode by enumChoice("SwingMode", SwingMode.DO_NOT_HIDE)
 
     private val rotationMode = modes(this, "RotationMode") {
-        arrayOf(NormalRotationMode(it, module, Priority.IMPORTANT_FOR_USAGE_3), NoRotationMode(it, module))
+        arrayOf(NormalRotationMode(it, module, priority), NoRotationMode(it, module))
     }
 
     private val chronometer = Chronometer()

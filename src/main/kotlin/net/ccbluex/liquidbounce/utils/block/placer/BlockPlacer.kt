@@ -25,7 +25,9 @@ import net.ccbluex.liquidbounce.config.types.group.ValueGroup
 import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.EventListener
 import net.ccbluex.liquidbounce.event.events.MovementInputEvent
+import net.ccbluex.liquidbounce.event.events.PacketEvent
 import net.ccbluex.liquidbounce.event.events.RotationUpdateEvent
+import net.ccbluex.liquidbounce.event.events.TransferOrigin
 import net.ccbluex.liquidbounce.event.events.WorldChangeEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.ClientModule
@@ -61,6 +63,8 @@ import net.ccbluex.liquidbounce.utils.render.placement.PlacementRenderer
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
+import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket
+import net.minecraft.network.protocol.game.ServerboundUseItemPacket
 import net.minecraft.world.item.BlockItem
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.phys.BlockHitResult
@@ -116,7 +120,18 @@ class BlockPlacer(
         }
     }
 
-    val crystalDestroyer = tree(CrystalDestroyFeature(this, module))
+    /**
+     * Never below `IMPORTANT_FOR_USAGE_3`, the priority it always had, and never below this placer's own: the
+     * destroyer clears the cells the placer wants, so it may not lose the aim to a module the placer outranks.
+     * Only the Surround's placer is above `_3` today. Placer and destroyer share one rotation provider (the module),
+     * and `RequestHandler.request` drops a provider's older request, so raising this does not change which of the
+     * two wins between themselves - the later request, as before.
+     */
+    val crystalDestroyer = tree(CrystalDestroyFeature(
+        this,
+        module,
+        if (priority.priority > Priority.IMPORTANT_FOR_USAGE_3.priority) priority else Priority.IMPORTANT_FOR_USAGE_3
+    ))
 
     /**
      * Renders all tracked positions that are queued to be placed.
@@ -146,8 +161,68 @@ class BlockPlacer(
     var ranAction = false
     private var sneakTimes = 0
 
+    /** Ticks of [targetUpdater] since construction; the clock [scheduledTick] is stamped with. */
+    private var tick = 0
+
+    /** Tick a placement was last scheduled in (a rotation filed or a task queued), [NEVER] when none is. */
+    private var scheduledTick = NEVER
+
+    /** Consecutive ticks with a placement scheduled and none sent; bounds the pending half of [isWorking]. */
+    private var pendingRun = 0
+
+    /**
+     * Wall clock of the last `UseItemOn` / `UseItem` this placer put on the wire, 0 when none. Stamped from the
+     * PACKET ([placementObserver]) while [ownSend] brackets our own call, not from `doPlacement` returning: the
+     * vanilla call can decline without sending (world border). Volatile because the `Instant` path places from an
+     * incoming packet handler, i.e. possibly the netty thread.
+     */
+    @Volatile
+    private var lastPlacementMs = 0L
+
+    @Volatile
+    private var ownSend = false
+
+    private val placedRecently: Boolean
+        get() = System.currentTimeMillis() - lastPlacementMs < WORKING_MS
+
+    /**
+     * Whether this placer is WORKING - a placement went out less than [WORKING_MS] ago, or one is scheduled right
+     * now (this tick or the previous one) and simply has not been sent yet, typically because the rotation is still
+     * turning onto the cell. Not "the queue is non-empty": `ModuleSurround` re-queues every cell of the hole every
+     * tick, filled ones included, so the queue is never empty while it runs.
+     *
+     * The pending half is bounded by [MAX_PENDING_TICKS] consecutive ticks without a placement going out: a cell the
+     * rotation can never land on (a wall-range cell whose ray hits another block first, so `whenReached` never
+     * fires) would otherwise report WORKING forever, and `ModuleSurround.isActing` holds three other modules'
+     * clicks on it. A gate that holds other modules must never be able to stick.
+     *
+     * Only `ModuleSurround` reads it (the top of the aura chain, see `ModuleSurround.isActing`).
+     */
+    val isWorking: Boolean
+        get() = module.running &&
+            (placedRecently || (scheduledTick >= tick - 1 && pendingRun <= MAX_PENDING_TICKS))
+
+    /**
+     * Stamps [lastPlacementMs] off our own interaction packets. Outgoing `PacketEvent`s fire synchronously on the
+     * sending thread, so [ownSend] is a valid self-filter. Read at the default priority, i.e. before `BlinkManager`
+     * cancels-and-queues at `FINAL_DECISION`: a placement held by FakeLag is still a placement of ours.
+     */
+    @Suppress("unused")
+    private val placementObserver = handler<PacketEvent> { event ->
+        if (!ownSend || event.origin != TransferOrigin.OUTGOING) {
+            return@handler
+        }
+
+        val packet = event.packet
+        if (packet is ServerboundUseItemOnPacket || packet is ServerboundUseItemPacket) {
+            lastPlacementMs = System.currentTimeMillis()
+        }
+    }
+
     @Suppress("unused")
     private val targetUpdater = handler<RotationUpdateEvent>(priority = -20) {
+        tick++
+
         if (ticksToWait > 0) {
             ticksToWait--
         } else if (ranAction) {
@@ -293,6 +368,7 @@ class BlockPlacer(
                 sneakTimes = sneak.random()
             }
 
+            noteScheduled()
             if (rotationMode.activeMode(entry.booleanValue, pos, placementTarget)) {
                 return true
             }
@@ -301,6 +377,19 @@ class BlockPlacer(
         }
 
         return hasPlaced
+    }
+
+    /**
+     * Records that a placement was scheduled this tick (the pending half of [isWorking]). Counted once per tick. A
+     * placement sent within [WORKING_MS] restarts the run, so only scheduling that keeps producing nothing grows it.
+     */
+    private fun noteScheduled() {
+        if (scheduledTick == tick) {
+            return
+        }
+
+        pendingRun = if (scheduledTick == tick - 1 && !placedRecently) pendingRun + 1 else 1
+        scheduledTick = tick
     }
 
     private fun isBlocked(posAsLong: Long, itemStack: ItemStack): Boolean {
@@ -375,8 +464,13 @@ class BlockPlacer(
         if (slot.itemStack.item !is BlockItem || pos.getState()!!.canBeReplaced()) {
             blocks.remove(pos.asLong())
 
-            // place the block
-            doPlacement(blockHitResult, hand = slot.useHand, swingMode = swingMode)
+            // place the block; bracketed so [placementObserver] can tell our packet from anybody else's
+            ownSend = true
+            try {
+                doPlacement(blockHitResult, hand = slot.useHand, swingMode = swingMode)
+            } finally {
+                ownSend = false
+            }
             placedRenderer.addBlock(pos)
             targetRenderer.removeBlock(pos)
         }
@@ -489,6 +583,9 @@ class BlockPlacer(
         sneakTimes = 0
         blocks.clear()
         inaccessible.clear()
+        scheduledTick = NEVER
+        pendingRun = 0
+        lastPlacementMs = 0L
     }
 
     override fun parent(): EventListener = module
@@ -496,5 +593,16 @@ class BlockPlacer(
     private enum class Ignore(override val tag: String) : Tagged {
         OPEN_INVENTORY("OpenInventory"),
         USING_ITEM("UsingItem")
+    }
+
+    private companion object {
+        /** How long after a placement of ours [isWorking] stays up. Five ticks, the auras' own `ACTING_MS`. */
+        const val WORKING_MS = 250L
+
+        /** Consecutive scheduled ticks without a placement after which the pending half of [isWorking] lapses. */
+        const val MAX_PENDING_TICKS = 20
+
+        /** [scheduledTick] while nothing is scheduled; compared, never subtracted from (it would overflow). */
+        const val NEVER = Int.MIN_VALUE
     }
 }

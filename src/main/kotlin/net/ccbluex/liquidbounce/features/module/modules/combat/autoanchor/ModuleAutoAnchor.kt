@@ -30,6 +30,7 @@ import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAnchorOptimizer
 import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoTotem
 import net.ccbluex.liquidbounce.features.module.modules.combat.totem.ModuleMainHandTotem
+import net.ccbluex.liquidbounce.features.module.modules.world.ModuleSurround
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.ModuleCrystalAura
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.aim.AuraRotation
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.calc.DamageCalculator
@@ -452,11 +453,27 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
         )
         plan = decided
         target = decided?.entity as? LivingEntity
-        selectSlot(decided)
+        // The rotation is filed either way; only the slot switch waits for Surround ([surroundHolds]).
+        val held = surroundHolds()
+        if (!held) selectSlot(decided)
         requestRotation(decided)
         visuals = buildVisuals(view, decided)
-        debugLog { "${job.describe()} | ${decided?.move ?: "-"}" }
+        debugLog { "${job.describe()} | ${decided?.move ?: "-"}" + if (held) " | holding: Surround is placing" else "" }
     }
+
+    /**
+     * Whether `ModuleSurround` is placing - the top of the aura chain, above this module (user, 2026-09-27; see
+     * `ModuleSurround.isActing`).
+     *
+     * Held on the PACKETS only, not through [standDownReason]: that path idles the module and files no rotation,
+     * and the placer's `IMPORTANT_FOR_PLAYER_LIFE` (40) outranks our 30 anyway - filing it means the plan is already
+     * top of the queue the tick the burst ends instead of the aim passing through a reset first. The slot switch is
+     * held in PLAN (a packet, and it would flip the server's slot away from the obsidian between two placements) and
+     * the plan is dropped at EXECUTE, which asks again because the placer schedules at `RotationUpdateEvent`
+     * priority -20, AFTER our PLAN at 0. A cycle held for longer than its budget ends on the budget, as any stalled
+     * cycle does; the flow re-enters at the first missing step.
+     */
+    private fun surroundHolds(): Boolean = ModuleSurround.isActing
 
     /** The EXECUTE step (class KDoc); a plan is executed at most once and performs at most one interaction. */
     private fun executeTick() {
@@ -465,6 +482,12 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
         (totemWindow() ?: inventoryReason())?.let { reason ->
             plan = null
             debugLog { "stand down at EXECUTE: $reason" }
+            return
+        }
+        // Same drop for the module above us in the chain ([surroundHolds]).
+        if (surroundHolds()) {
+            plan = null
+            debugLog { "held at EXECUTE: Surround is placing" }
             return
         }
 

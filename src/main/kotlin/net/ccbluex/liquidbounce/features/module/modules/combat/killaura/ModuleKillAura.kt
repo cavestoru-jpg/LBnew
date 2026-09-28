@@ -98,6 +98,7 @@ import net.minecraft.world.phys.AABB
 import net.minecraft.world.phys.Vec3
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.ModuleAutoAnchor
 import net.ccbluex.liquidbounce.features.module.modules.combat.totem.ModuleMainHandTotem
+import net.ccbluex.liquidbounce.features.module.modules.world.ModuleSurround
 
 /**
  * KillAura module
@@ -180,6 +181,9 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
      * each module can act, inverted: this one can swing at anything in reach and so gets its pick nearly every
      * tick, an anchor at the victim's feet almost always clears its damage floor, and a crystal needs both a
      * pedestal and enough damage - so the pickiest wins, because its chance is the rare one.
+     *
+     * `ModuleSurround` sits above all three (user, 2026-09-27) but is deliberately NOT part of this flag: it wins the
+     * aim on priority (40), so it holds only the attack - see `canAttack` in `gameHandler`.
      *
      * The test is WORKING, not enabled and not aiming. `isRotating` was tried first and was too broad: CrystalAura
      * holds the aim whenever a breakable crystal is in range, so this module stood down for an aura that was
@@ -317,10 +321,13 @@ object ModuleKillAura : ClientModule("KillAura", ModuleCategories.COMBAT) {
         // `IMPORTANT_FOR_PLAYER_LIFE` (40) against our 30, so it already wins the aim on priority, and abstaining
         // from the rotation for it would only buy a reset tick each time it stops. What it does need is this -
         // the packet. Its click and our attack in one window is `MultiActionsF` all the same.
+        // `ModuleSurround` is the top of the aura chain (user, 2026-09-27) and is held here for the same reason and
+        // in the same way as AnchorOptimizer: its placer also requests at 40, so only the attack waits.
         val canAttack = sprintAllowsAttack &&
             !HandSwapGate.holdsAttacks &&
             !ModuleMainHandTotem.isBusy &&
             !ModuleAnchorOptimizer.isActing &&
+            !ModuleSurround.isActing &&
             !anAuraIsWorking
 
         attackTarget(crosshairTarget, rotation, canAttack)
