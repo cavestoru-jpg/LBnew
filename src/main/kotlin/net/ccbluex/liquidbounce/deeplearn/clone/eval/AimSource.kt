@@ -111,7 +111,9 @@ class ModelAimSource(
     private val model: CloneModel,
     private val temperature: Float,
     private val random: RandomGenerator,
-    private val noiseCorrelation: Float = 0f
+    private val noiseCorrelation: Float = 0f,
+    /** See `CloneModel.Session.step`; `1` is the plain sample the live smoother runs. */
+    private val bestOf: Int = 1
 ) : AimSource {
 
     private val session = model.newSession()
@@ -162,7 +164,7 @@ class ModelAimSource(
             rescue.reset()
         }
 
-        val step = session.step(tick.features, tick.gcd, temperature, random, noiseCorrelation)
+        val step = session.step(tick.features, tick.gcd, temperature, random, noiseCorrelation, bestOf)
         return AimSource.Step(
             step.deltaYaw,
             step.deltaPitch,

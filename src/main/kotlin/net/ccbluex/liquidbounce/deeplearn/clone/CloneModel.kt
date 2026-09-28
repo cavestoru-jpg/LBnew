@@ -18,8 +18,16 @@ import ai.djl.ndarray.index.NDIndex
 import ai.djl.ndarray.types.Shape
 import ai.djl.training.ParameterStore
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.FEATURES
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.F_DELTA_PITCH
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.F_DELTA_YAW
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.F_DISTANCE
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.F_HAS_TARGET
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.F_PREV_DX
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.F_PREV_DY
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.F_TARGET_HEIGHT
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.F_TARGET_VEL_PITCH
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.F_TARGET_VEL_YAW
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.F_TARGET_WIDTH
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.HEADS
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_ATTACK
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.H_ATTACK_DX
@@ -38,6 +46,8 @@ import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.MOVE_STATES
 import java.io.Closeable
 import java.io.File
 import java.util.random.RandomGenerator
+import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
@@ -50,11 +60,20 @@ class CloneModel private constructor(
     val name: String,
     val metadata: ModelMetadata,
     private val model: Model,
-    private val net: CloneNet
+    private val net: CloneNet,
+    /** False for [wrapping]: the weights belong to a trainer, and closing this must not free them. */
+    private val ownsModel: Boolean = true
 ) : Closeable {
 
     val normalization = metadata.normalization()
     private val attackBias = metadata.attackBias ?: 0f
+
+    /**
+     * Replaces [attackBias] while set - [CloneReinforce.calibrateClicks] searches the bias with it
+     * without writing a metadata file per probe.
+     */
+    @Volatile
+    internal var attackBiasOverride: Float? = null
 
     /** v7 step-memory lambda — see [ModelMetadata.stepMemory]. Baked at train time, applied here. */
     private val stepMemory = metadata.stepMemory
@@ -77,6 +96,17 @@ class CloneModel private constructor(
         val attack: Boolean,
         val rawDeltaYaw: Float = deltaYaw,
         val rawDeltaPitch: Float = deltaPitch
+    )
+
+    /** One sampled movement: on the grid, raw, and the latent draw that produced it. */
+    private class Draw(
+        val yaw: Float,
+        val pitch: Float,
+        val rawYaw: Float,
+        val rawPitch: Float,
+        val zYaw: Float,
+        val zPitch: Float,
+        val drewNoise: Boolean
     )
 
     /**
@@ -122,7 +152,13 @@ class CloneModel private constructor(
             gcd: Double,
             temperature: Float,
             random: RandomGenerator,
-            noiseCorrelation: Float = 0f
+            noiseCorrelation: Float = 0f,
+            /**
+             * Movements drawn per tick; the first that lands on the hitbox is kept, else the one
+             * closest to it (see [hitboxError]). `1` is the plain sample. Offline-only for now: it is
+             * a probe of how much a hit-aware objective could buy, not a deployed behaviour.
+             */
+            bestOf: Int = 1
         ): Step {
             require(features.size == FEATURES) { "Expected $FEATURES features, got ${features.size}" }
             require(gcd.isFinite() && gcd > 0.0) { "Invalid sensitivity GCD: $gcd" }
@@ -160,8 +196,78 @@ class CloneModel private constructor(
                 features[F_PREV_DX].let { if (it == 0f) 0f else normalization.normalizeAction(it, 0) }
             val prevPitchNorm =
                 features[F_PREV_DY].let { if (it == 0f) 0f else normalization.normalizeAction(it, 1) }
+            // The move/still decision is taken ONCE, before any selection: choosing by closeness to
+            // the target would otherwise never keep a pause (standing still never gets closer), and
+            // the share of still ticks is one of the features the adversaries separate clones on.
+            val candidates = if (
+                movementState != 0 && temperature > 0f && bestOf > 1 &&
+                hitboxError(features, 0f, 0f).isFinite()
+            ) {
+                bestOf
+            } else {
+                1
+            }
+            var chosen: Draw? = null
+            var chosenError = Float.POSITIVE_INFINITY
+            for (i in 0 until candidates) {
+                val draw = draw(movementState, prevYawNorm, prevPitchNorm, temperature, noiseCorrelation, gcd, random)
+                if (candidates == 1) {
+                    chosen = draw
+                    break
+                }
+                // The first draw that hits is kept, so a natural sample that already lands on the
+                // box is never replaced by a "better" one — the selection only acts on misses.
+                val error = hitboxError(features, draw.yaw, draw.pitch)
+                if (error <= 1f) {
+                    chosen = draw
+                    break
+                }
+                if (error < chosenError) {
+                    chosenError = error
+                    chosen = draw
+                }
+            }
+            val pick = checkNotNull(chosen)
+            if (pick.drewNoise) {
+                zYawPrev = pick.zYaw
+                zPitchPrev = pick.zPitch
+            }
+            val rawYaw = pick.rawYaw
+            val rawPitch = pick.rawPitch
+            val yaw = pick.yaw
+            val pitch = pick.pitch
+
+            val attackYaw = if (yaw == 0f) 0f else normalization.normalizeAction(yaw, 0)
+            val attackPitch = if (pitch == 0f) 0f else normalization.normalizeAction(pitch, 1)
+            return Step(
+                yaw,
+                pitch,
+                sampleAttack(attackYaw, attackPitch, temperature, random),
+                rawYaw,
+                rawPitch
+            )
+        }
+
+        /**
+         * Draws one movement for [movementState] from the current heads. Pure apart from [random]:
+         * the AR(1) memory in [zYawPrev] is read, and written back only by the caller for the draw
+         * it keeps.
+         */
+        @Suppress("LongParameterList")
+        private fun draw(
+            movementState: Int,
+            prevYawNorm: Float,
+            prevPitchNorm: Float,
+            temperature: Float,
+            noiseCorrelation: Float,
+            gcd: Double,
+            random: RandomGenerator
+        ): Draw {
             var normalizedYaw = 0f
             var normalizedPitch = 0f
+            var z1 = 0f
+            var z2 = 0f
+            var drewNoise = false
 
             if (movementState != 0) {
                 val component = sampleCategorical(
@@ -192,10 +298,9 @@ class CloneModel private constructor(
                     // (which only scales sigma). ar = 0 reproduces the original i.i.d. draw exactly.
                     val ar = noiseCorrelation.coerceIn(0f, MAX_NOISE_CORRELATION)
                     val innovation = sqrt(1f - ar * ar)
-                    val z1 = ar * zYawPrev + innovation * random.nextGaussian().toFloat()
-                    val z2 = ar * zPitchPrev + innovation * random.nextGaussian().toFloat()
-                    zYawPrev = z1
-                    zPitchPrev = z2
+                    z1 = ar * zYawPrev + innovation * random.nextGaussian().toFloat()
+                    z2 = ar * zPitchPrev + innovation * random.nextGaussian().toFloat()
+                    drewNoise = true
                     normalizedYaw = meanYaw + sigmaYaw * z1
                     normalizedPitch = meanPitch + sigmaPitch *
                         (rho * z1 + sqrt(1f - rho * rho) * z2)
@@ -216,18 +321,43 @@ class CloneModel private constructor(
                 0f
             }
             // A still axis quantizes to zero on its own, so it needs no case of its own.
-            val yaw = quantize(rawYaw, 0, gcd)
-            val pitch = quantize(rawPitch, 1, gcd)
-
-            val attackYaw = if (yaw == 0f) 0f else normalization.normalizeAction(yaw, 0)
-            val attackPitch = if (pitch == 0f) 0f else normalization.normalizeAction(pitch, 1)
-            return Step(
-                yaw,
-                pitch,
-                sampleAttack(attackYaw, attackPitch, temperature, random),
+            return Draw(
+                quantize(rawYaw, 0, gcd),
+                quantize(rawPitch, 1, gcd),
                 rawYaw,
-                rawPitch
+                rawPitch,
+                z1,
+                z2,
+                drewNoise
             )
+        }
+
+        /**
+         * How far the aim would sit from the target's box once this step lands, in half-box units:
+         * at or below 1 the crosshair is on the hitbox.
+         *
+         * The step reaches the wire a tick after it is sampled in the live smoother, and between two
+         * rows in the rollout; either way the target has moved by then, so its last angular velocity
+         * is added. The box is the angle half its width and half its height subtend at its distance,
+         * a rectangle around the centre the residual channels are measured to — an approximation of
+         * the ray test (it ignores the box's depth and the pitch foreshortening of its faces).
+         * Infinite when the row carries no target geometry to judge against.
+         */
+        private fun hitboxError(features: FloatArray, yaw: Float, pitch: Float): Float {
+            if (features[F_HAS_TARGET] != 1f) {
+                return Float.POSITIVE_INFINITY
+            }
+            val distance = features[F_DISTANCE].toDouble()
+            val width = features[F_TARGET_WIDTH].toDouble()
+            val height = features[F_TARGET_HEIGHT].toDouble()
+            if (!(distance > 0.0) || !(width > 0.0) || !(height > 0.0)) {
+                return Float.POSITIVE_INFINITY
+            }
+            val halfYaw = Math.toDegrees(atan2(width / 2.0, distance)).toFloat()
+            val halfPitch = Math.toDegrees(atan2(height / 2.0, distance)).toFloat()
+            val yawAfter = features[F_DELTA_YAW] + features[F_TARGET_VEL_YAW] - yaw
+            val pitchAfter = features[F_DELTA_PITCH] + features[F_TARGET_VEL_PITCH] - pitch
+            return max(abs(yawAfter) / halfYaw, abs(pitchAfter) / halfPitch)
         }
 
         private fun quantize(value: Float, axis: Int, gcd: Double): Float {
@@ -249,7 +379,8 @@ class CloneModel private constructor(
             val coefficientPitch = heads[H_ATTACK_DY]
                 .coerceIn(-MAX_ATTACK_ACTION_COEFFICIENT, MAX_ATTACK_ACTION_COEFFICIENT)
             val probability = sigmoid(
-                heads[H_ATTACK] + coefficientYaw * actionYaw + coefficientPitch * actionPitch + attackBias
+                heads[H_ATTACK] + coefficientYaw * actionYaw + coefficientPitch * actionPitch +
+                    (attackBiasOverride ?: attackBias)
             )
             return if (temperature <= 0f) probability > 0.5f else random.nextFloat() < probability
         }
@@ -369,16 +500,41 @@ class CloneModel private constructor(
         return result
     }
 
+    /**
+     * Distribution heads for `lanes` windows of `length` rows each, run from a cold state, as a flat
+     * `(lanes, length, HEADS)` array. [rows] are already standardized. Inference only — no gradient
+     * is recorded — which is what the reference model in [CloneReinforce] needs.
+     */
+    @Synchronized
+    internal fun forwardHeads(rows: FloatArray, lanes: Int, length: Int): FloatArray {
+        require(rows.size == lanes * length * FEATURES) { "Expected $lanes x $length rows" }
+        check(!closed) { "Model '$name' is closed" }
+        return model.getNDManager().newSubManager().use { scratch ->
+            val input = scratch.create(rows, Shape(lanes.toLong(), length.toLong(), FEATURES.toLong()))
+            net.forward(parameterStore, NDList(input), false)[0].toFloatArray()
+        }
+    }
+
     @Synchronized
     override fun close() {
         if (closed) {
             return
         }
         closed = true
-        model.close()
+        if (ownsModel) {
+            model.close()
+        }
     }
 
     companion object {
+        /**
+         * A model view over weights someone else owns and keeps changing — the policy a trainer is
+         * updating in place. Sessions opened on it sample from the CURRENT weights, which is what a
+         * policy-gradient rollout has to do.
+         */
+        internal fun wrapping(name: String, metadata: ModelMetadata, model: Model, net: CloneNet) =
+            CloneModel(name, metadata, model, net, ownsModel = false)
+
         private const val MAX_STEP_TOLERANCE = 1.1f
         private const val MAX_CORRELATION = 0.95f
 

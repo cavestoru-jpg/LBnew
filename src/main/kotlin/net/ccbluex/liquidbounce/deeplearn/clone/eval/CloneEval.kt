@@ -281,10 +281,11 @@ object CloneEval {
         temperature: Float = 1f,
         seed: Long = CloneTrainer.DEFAULT_SEED,
         aimPoint: Float = CENTRE_AIM_POINT,
-        noiseCorrelation: Float = 0f
+        noiseCorrelation: Float = 0f,
+        bestOf: Int = 1
     ): Report? {
         val random: RandomGenerator = Random(seed).asJavaRandom()
-        return ModelAimSource(model, temperature, random, noiseCorrelation).use { source ->
+        return ModelAimSource(model, temperature, random, noiseCorrelation, bestOf).use { source ->
             evaluate(source, sequences, seed, temperature, aimPoint)
         }
     }
@@ -368,7 +369,7 @@ object CloneEval {
      * because the target-velocity features are differences between *consecutive* anchors, and
      * displacing one tick without the one before it would invent a spike out of nothing.
      */
-    private fun anchors(sequence: AimSequence, aimPoint: Float): FloatArray {
+    internal fun anchors(sequence: AimSequence, aimPoint: Float): FloatArray {
         val ticks = sequence.ticks
         val result = FloatArray(ticks.size * 2)
 
@@ -798,7 +799,7 @@ object CloneEval {
      * The generator's own rotation, which drifts away from the recording from tick zero onwards,
      * together with what it did on the previous tick.
      */
-    private class RolloutState(var yaw: Float, var pitch: Float) {
+    internal class RolloutState(var yaw: Float, var pitch: Float) {
         var previousDx = 0f
         var previousDy = 0f
         var previousAttack = false
@@ -885,7 +886,7 @@ object CloneEval {
     }
 
     @Suppress("LongParameterList")
-    private fun fillFeatures(
+    internal fun fillFeatures(
         out: FloatArray,
         ticks: List<AimTick>,
         index: Int,

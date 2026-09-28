@@ -15,6 +15,7 @@ import net.ccbluex.liquidbounce.deeplearn.clone.data.AimTick
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import kotlin.math.abs
 import kotlin.random.Random
 
 class ClonePipelineTest {
@@ -75,6 +76,56 @@ class ClonePipelineTest {
         assertEquals(0, result.disengagedTicks)
         assertEquals(1, result.sequences.size)
         assertTrue(result.sequences.single().ticks.any { it.targetYaw == 90f })
+    }
+
+    @Test
+    fun `practice is told apart by source and, on old recordings, by client-only target ids`() {
+        val real = List(4) { tick(targetId = 42) }
+        val dummy = List(4) { tick(targetId = -1_000_000) }
+
+        assertTrue(sequence(dummy).isPractice, "legacy: every target is a client-only entity")
+        assertTrue(!sequence(real).isPractice, "legacy: a real opponent")
+        assertTrue(!sequence(real + dummy).isPractice, "legacy: a real opponent anywhere is a fight")
+        assertTrue(sequence(real, AimSequence.SOURCE_GYM).isPractice, "the recorded source wins")
+        assertTrue(sequence(real, AimSequence.SOURCE_DUMMY).isPractice)
+        assertTrue(!sequence(dummy, "mc.example.net").isPractice)
+    }
+
+    @Test
+    fun `practice is set aside unless it is all there is`() {
+        val fight = sequence(List(4) { tick(targetId = 7) }, "mc.example.net")
+        val drill = sequence(List(4) { tick(targetId = -3) })
+
+        val (used, setAside) = AimSequence.selectForTraining(listOf(fight, drill))
+        assertEquals(listOf(fight), used)
+        assertEquals(listOf(drill), setAside)
+
+        val (onlyDrill, none) = AimSequence.selectForTraining(listOf(drill))
+        assertEquals(listOf(drill), onlyDrill)
+        assertTrue(none.isEmpty())
+    }
+
+    @Test
+    fun `asinh action scale round-trips and stays linear near zero`() {
+        val normalization = FeatureSchema.Normalization(
+            FloatArray(FeatureSchema.FEATURES),
+            FloatArray(FeatureSchema.FEATURES) { 1f },
+            floatArrayOf(0.3f, -0.1f),
+            floatArrayOf(2.5f, 1.5f),
+            actionScale = 2f
+        )
+        for (degrees in floatArrayOf(-170f, -45f, -2f, -0.15f, 0.15f, 1f, 12f, 90f, 175f)) {
+            for (axis in 0..1) {
+                val back = normalization.denormalizeAction(normalization.normalizeAction(degrees, axis), axis)
+                assertEquals(degrees, back, abs(degrees) * 1e-4f + 1e-4f)
+            }
+        }
+        // Linear below the scale: a 0.15 degree step compresses by well under a percent.
+        assertEquals(0.15f, FeatureSchema.Normalization.compress(0.15f, 2f), 1e-3f)
+        // Logarithmic above it: a 175 degree flick lands near 10, not 175.
+        assertTrue(FeatureSchema.Normalization.compress(175f, 2f) < 11f)
+        // A wild sample cannot overflow into a non-finite step.
+        assertTrue(normalization.denormalizeAction(1e6f, 0).isFinite())
     }
 
     @Test
@@ -217,13 +268,14 @@ class ClonePipelineTest {
         FloatArray(2) { 1f }
     )
 
-    private fun sequence(ticks: List<AimTick>) = AimSequence(
+    private fun sequence(ticks: List<AimTick>, source: String? = null) = AimSequence(
         version = AimSequence.VERSION,
         profile = "test",
         gcd = 0.15,
         sensitivity = 0.5,
         timestamp = 1L,
-        ticks = ticks
+        ticks = ticks,
+        source = source
     )
 
     @Suppress("LongParameterList")

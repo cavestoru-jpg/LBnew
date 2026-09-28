@@ -130,6 +130,53 @@ class CloneLoss(
     }
 
     /**
+     * Per-tick negative log-likelihood of the labelled movement — the move/still choice plus the
+     * mixture density of the step — unweighted, shape `(B, T)`.
+     *
+     * The same arithmetic [evaluate] folds into its mean, kept apart for [CloneReinforce], which
+     * scores the clone's OWN sampled steps with it (the policy-gradient term and the KL to the
+     * imitation model both need it per tick). [evaluate] is left untouched so imitation training
+     * keeps its exact numerics.
+     */
+    fun movementNll(heads: NDArray, targets: NDArray): NDArray =
+        stateNll(heads, targets).add(stepNll(heads, targets))
+
+    /** Per-tick NLL of the labelled move/still choice alone, shape `(B, T)`. */
+    fun stateNll(heads: NDArray, targets: NDArray): NDArray =
+        stateLogProbabilities(heads)
+            .mul(targets.get(NDIndex(":, :, $L_MOVE_STATE:${L_MOVE_STATE + MOVE_STATES}")))
+            .sum(intArrayOf(-1))
+            .neg()
+
+    /** Log-probabilities of the four move/still states, shape `(B, T, 4)`. */
+    fun stateLogProbabilities(heads: NDArray): NDArray =
+        heads.get(NDIndex(":, :, $H_MOVE_STATE:${H_MOVE_STATE + MOVE_STATES}")).logSoftmax(-1)
+
+    /** Per-tick NLL of the labelled step's size given its move/still state, shape `(B, T)`. */
+    fun stepNll(heads: NDArray, targets: NDArray): NDArray {
+        val movementState = targets.get(NDIndex(":, :, $L_MOVE_STATE:${L_MOVE_STATE + MOVE_STATES}"))
+        val innovationX = targets.get(NDIndex(":, :, $L_DX"))
+            .sub(targets.get(NDIndex(":, :, $L_PREV_DX")).mul(stepMemory))
+        val innovationY = targets.get(NDIndex(":, :, ${L_DX + 1}"))
+            .sub(targets.get(NDIndex(":, :, $L_PREV_DY")).mul(stepMemory))
+        return mixtureNll(heads, innovationX, innovationY, movementState)
+    }
+
+    /** The click logit conditioned on the labelled step, shape `(B, T)`, built as [evaluate] builds it. */
+    fun attackLogit(heads: NDArray, targets: NDArray): NDArray =
+        heads.get(NDIndex(":, :, $H_ATTACK"))
+            .add(
+                heads.get(NDIndex(":, :, $H_ATTACK_DX"))
+                    .clip(-MAX_ATTACK_ACTION_COEFFICIENT, MAX_ATTACK_ACTION_COEFFICIENT)
+                    .mul(targets.get(NDIndex(":, :, $L_DX")))
+            )
+            .add(
+                heads.get(NDIndex(":, :, $H_ATTACK_DY"))
+                    .clip(-MAX_ATTACK_ACTION_COEFFICIENT, MAX_ATTACK_ACTION_COEFFICIENT)
+                    .mul(targets.get(NDIndex(":, :, ${L_DX + 1}")))
+            )
+
+    /**
      * Mixture likelihood for the selected movement state. A one-axis state uses the corresponding
      * marginal; `both` uses the correlated bivariate density; `still` carries no size loss.
      */

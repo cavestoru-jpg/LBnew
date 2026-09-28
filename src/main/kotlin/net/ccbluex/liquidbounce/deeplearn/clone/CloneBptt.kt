@@ -70,7 +70,9 @@ class CloneBptt(
     private val normalization: FeatureSchema.Normalization,
     private val weighting: CloneTickWeights,
     requestedLanes: Int,
-    val chunk: Int
+    val chunk: Int,
+    /** Spread of [perturbPreviousActions], in standardized units. */
+    private val actionNoise: Float = ACTION_NOISE
 ) {
 
     /**
@@ -301,7 +303,7 @@ class CloneBptt(
         val shape = features.shape
         val noise = features.manager.randomNormal(
             0f,
-            ACTION_NOISE,
+            actionNoise,
             Shape(shape[0], shape[1], (F_PREV_DY - F_PREV_DX + 1).toLong()),
             features.dataType
         )
@@ -455,9 +457,9 @@ class CloneBptt(
         }
     }
 
-    private companion object {
+    companion object {
         /** A span is only worth halving while both halves would still be this many chunks long. */
-        const val MIN_SPLITTABLE = 4
+        private const val MIN_SPLITTABLE = 4
 
         /**
          * Standard deviation of the noise on the previous-action channels, in standardized units.

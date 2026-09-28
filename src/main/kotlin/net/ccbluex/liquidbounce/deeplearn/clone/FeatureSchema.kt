@@ -19,6 +19,8 @@
 package net.ccbluex.liquidbounce.deeplearn.clone
 
 import net.ccbluex.liquidbounce.utils.aiming.utils.RotationUtil.angleDifference
+import kotlin.math.asinh
+import kotlin.math.sinh
 
 /**
  * The contract between the recorder, the trainer and the inference path.
@@ -367,7 +369,18 @@ object FeatureSchema {
         val mean: FloatArray,
         val std: FloatArray,
         val actionMean: FloatArray,
-        val actionStd: FloatArray
+        val actionStd: FloatArray,
+        /**
+         * Degrees at which the step scale turns logarithmic, or `0` for plain degrees.
+         *
+         * Recorded steps are heavy-tailed — measured 2026-09-28 on the `default` profile, yaw
+         * kurtosis 15 with half the steps inside ±0.25σ and flicks out to 16σ — so one linear
+         * scale spends the mixture's resolution on the flicks and gives every component a noise
+         * floor sized for them. `s·asinh(v/s)` is linear below `s` and logarithmic above it, which
+         * keeps the small corrections exact while pulling the flicks in. Shipped with the model:
+         * the heads are fitted in this coordinate system and mean nothing in another.
+         */
+        val actionScale: Float = 0f
     ) {
 
         fun applyFeatures(row: FloatArray, offset: Int = 0) {
@@ -381,11 +394,26 @@ object FeatureSchema {
             }
         }
 
-        fun normalizeAction(value: Float, axis: Int) = (value - actionMean[axis]) / actionStd[axis]
+        fun normalizeAction(value: Float, axis: Int) =
+            (compress(value, actionScale) - actionMean[axis]) / actionStd[axis]
 
-        fun denormalizeAction(value: Float, axis: Int) = value * actionStd[axis] + actionMean[axis]
+        fun denormalizeAction(value: Float, axis: Int) =
+            expand(value * actionStd[axis] + actionMean[axis], actionScale)
 
         companion object {
+            /**
+             * Bound on `u / s` before `sinh`: past it the step is thousands of degrees, which the
+             * sampler's max-step clamp cuts to size anyway, and `sinh` would otherwise overflow to
+             * infinity on a wild sample and fail the step outright.
+             */
+            private const val EXPAND_LIMIT = 8f
+
+            fun compress(value: Float, scale: Float): Float =
+                if (scale <= 0f) value else scale * asinh(value / scale)
+
+            fun expand(value: Float, scale: Float): Float =
+                if (scale <= 0f) value else scale * sinh((value / scale).coerceIn(-EXPAND_LIMIT, EXPAND_LIMIT))
+
             /** How many standard deviations from the training mean an input may reach. */
             private const val CLAMP = 8f
 
@@ -408,7 +436,7 @@ object FeatureSchema {
              * a long recording is tens of megabytes and there is no reason to copy it just to
              * take an average of it.
              */
-            fun fit(sources: List<RowSource>): Normalization {
+            fun fit(sources: List<RowSource>, actionScale: Float = 0f): Normalization {
                 val mean = FloatArray(FEATURES)
                 val std = FloatArray(FEATURES) { 1f }
                 val actionMean = FloatArray(2)
@@ -416,7 +444,7 @@ object FeatureSchema {
 
                 val total = sources.sumOf { it.rowCount }
                 if (total == 0) {
-                    return Normalization(mean, std, actionMean, actionStd)
+                    return Normalization(mean, std, actionMean, actionStd, actionScale)
                 }
 
                 for (i in 0 until FEATURES) {
@@ -469,7 +497,7 @@ object FeatureSchema {
                         for (r in 0 until source.rowCount) {
                             val v = actions[r * 2 + axis]
                             if (v != 0f) {
-                                sum += v
+                                sum += compress(v, actionScale)
                                 n++
                             }
                         }
@@ -485,7 +513,7 @@ object FeatureSchema {
                         for (r in 0 until source.rowCount) {
                             val v = actions[r * 2 + axis]
                             if (v != 0f) {
-                                val d = v - m
+                                val d = compress(v, actionScale) - m
                                 variance += d * d
                             }
                         }
@@ -496,7 +524,7 @@ object FeatureSchema {
                     actionStd[axis] = if (deviation < MIN_INFORMATIVE_STD) 1f else deviation
                 }
 
-                return Normalization(mean, std, actionMean, actionStd)
+                return Normalization(mean, std, actionMean, actionStd, actionScale)
             }
         }
     }

@@ -26,6 +26,7 @@ import net.ccbluex.liquidbounce.deeplearn.DeepLearningEngine.modelsFolder
 import net.ccbluex.liquidbounce.deeplearn.clone.CloneCalibration
 import net.ccbluex.liquidbounce.deeplearn.clone.CloneModel
 import net.ccbluex.liquidbounce.deeplearn.clone.CloneModels
+import net.ccbluex.liquidbounce.deeplearn.clone.CloneReinforce
 import net.ccbluex.liquidbounce.deeplearn.clone.CloneTrainer
 import net.ccbluex.liquidbounce.deeplearn.clone.ModelMetadata
 import net.ccbluex.liquidbounce.deeplearn.clone.data.AimSequence
@@ -78,6 +79,7 @@ object CommandClone : Command.Factory {
         .hub()
         .subcommand(trainCommand())
         .subcommand(improveCommand())
+        .subcommand(reinforceCommand())
         .subcommand(evalCommand())
         .subcommand(evalModeCommand())
         .subcommand(recalibrateCommand())
@@ -156,6 +158,108 @@ object CommandClone : Command.Factory {
                 name, metadata.profile, epochs, metadata.hidden,
                 CloneTrainer.DEFAULT_STEP_MEMORY, continueTraining = true
             )
+        }
+        .build()
+
+    /**
+     * `.clone reinforce <model> <newName> [klWeight] [iterations]` - fine-tunes an imitation model to
+     * hit (see [CloneReinforce]) and fits its clicks in the closed loop.
+     *
+     * Only the reference's own TRAINING fights are used, so the new model keeps the reference's
+     * split and `.clone eval <newName>` scores it on the same hold-out neither of them trained on.
+     */
+    private fun reinforceCommand(): Command = CommandBuilder
+        .begin("reinforce")
+        .parameter(modelParameter(existing = true))
+        .parameter(
+            ParameterBuilder
+                .begin<String>("newName")
+                .verifiedBy(ParameterBuilder.STRING_VALIDATOR)
+                .required()
+                .build()
+        )
+        .parameter(
+            ParameterBuilder
+                .begin<Float>("klWeight")
+                .verifiedBy(KL_WEIGHT_VALIDATOR)
+                .optional()
+                .build()
+        )
+        .parameter(
+            ParameterBuilder
+                .begin<Int>("iterations")
+                .verifiedBy(ParameterBuilder.POSITIVE_INTEGER_VALIDATOR)
+                .optional(CloneReinforce.DEFAULT_ITERATIONS)
+                .build()
+        )
+        .suspendHandler {
+            val reference = args[0] as String
+            val name = args[1] as String
+            val klWeight = (args.getOrNull(2) as? Float) ?: CloneReinforce.DEFAULT_KL_WEIGHT
+            val iterations = (args.getOrNull(3) as? Int) ?: CloneReinforce.DEFAULT_ITERATIONS
+
+            if (NAME_PATTERN.containsMatchIn(name)) {
+                throw CommandException("Model name must be alphanumeric with dashes only.".asText())
+            }
+            if (CloneModels.folderOf(name).exists()) {
+                throw CommandException("Model '$name' already exists.".asText())
+            }
+            val referenceFolder = CloneModels.folderOf(reference)
+            val metadata = ModelMetadata.load(referenceFolder)
+                ?: throw CommandException("Model '$reference' not found.".asText())
+            val trainKeys = metadata.trainKeys?.toHashSet()
+                ?: throw CommandException("Model '$reference' predates the stored split — retrain it first.".asText())
+            if (metadata.splitMode == ModelMetadata.SPLIT_TAIL) {
+                // Its training fights share their tails with the hold-out, so there is no clean
+                // training set to reinforce on - and a profile that small has nothing to gain.
+                throw CommandException("Model '$reference' was trained on too few fights to reinforce.".asText())
+            }
+            requireEngine()
+
+            val training = AimSequence.parse(metadata.profile).filter { it.identity in trainKeys }
+            if (training.isEmpty()) {
+                throw CommandException("None of the fights '$reference' trained on are on disk any more.".asText())
+            }
+
+            chat(
+                regular("Reinforcing "), variable(reference), regular(" into "), variable(name),
+                regular(" on ${training.size} fights: $iterations iterations, KL weight $klWeight...")
+            )
+            val folder = CloneModels.folderOf(name)
+            val outcome = withContext(Dispatchers.Default) {
+                runCatching {
+                    var calibration: CloneReinforce.ClickCalibration? = null
+                    val time = measureTime {
+                        CloneReinforce.train(
+                            reference = referenceFolder,
+                            sequences = training,
+                            folder = folder,
+                            options = CloneReinforce.Options(iterations = iterations, klWeight = klWeight)
+                        ) { iteration, _ ->
+                            if (iteration.index == 1 || iteration.index % REINFORCE_REPORT_EVERY == 0) {
+                                chat(regular("Iteration %d/%d — on target %.1f%% of rollout ticks, %.3f nats from the imitation model"
+                                    .format(iteration.index, iterations, iteration.hitRate * 100f, iteration.kl)))
+                            }
+                        }
+                        calibration = CloneReinforce.calibrateClicks(
+                            folder,
+                            training.shuffled(kotlin.random.Random(metadata.seed)).take(CLICK_CALIBRATION_FIGHTS)
+                        )
+                    }
+                    calibration to time
+                }
+            }
+
+            outcome.onFailure { error ->
+                folder.deleteRecursively()
+                chat(markAsError("Reinforcing failed: ${error.localizedMessage}"))
+            }.onSuccess { (calibration, time) ->
+                CloneModels.reload()
+                calibration?.let { chat(regular(it.describe())) }
+                chat(regular("Reinforced "), variable(name), regular(" in "),
+                    variable(time.toString(DurationUnit.MINUTES, decimals = 2)), regular("."))
+                chat(regular("Now run "), variable(".clone eval $name 1"), regular(" — it was optimized at Temperature 1."))
+            }
         }
         .build()
 
@@ -384,6 +488,10 @@ object CommandClone : Command.Factory {
                     if (parsed.tooShort > 0) {
                         add("${parsed.tooShort} too short")
                     }
+                    if (parsed.practice.isNotEmpty()) {
+                        add("${parsed.practice.size} practice vs a dummy " +
+                            "(${parsed.practice.sumOf { it.ticks.size }} ticks)")
+                    }
                 }
 
                 val ticks = parsed.sequences.sumOf { it.ticks.size }
@@ -555,13 +663,23 @@ object CommandClone : Command.Factory {
      * split falls back to the seed, with a warning about what that means.
      */
     private fun holdoutOf(profile: String, metadata: ModelMetadata): Holdout? {
-        val sequences = AimSequence.parse(profile)
+        val parsed = AimSequence.parseDetailed(profile)
+        val sequences = parsed.sequences
         if (sequences.isEmpty()) {
             chat(markAsError("Profile '$profile' has no usable recordings."))
             return null
         }
+        if (parsed.practice.isNotEmpty()) {
+            chat(
+                regular("Leaving out "),
+                variable("${parsed.practice.size}"),
+                regular(" practice sequence(s) against a dummy — the clone is scored on real fights.")
+            )
+        }
 
-        val selection = CloneTrainer.holdoutFor(sequences, metadata)
+        // Practice a model was trained on is set aside, not lost: it must not be reported as
+        // missing from disk.
+        val selection = CloneTrainer.holdoutFor(sequences, metadata, setAside = parsed.practice)
         val holdout: List<AimSequence>
 
         if (selection == null) {
@@ -767,6 +885,24 @@ object CommandClone : Command.Factory {
 
     /** Property name in `metadata.json`; must match [ModelMetadata.evalAuc]. */
     private const val FIELD_EVAL_AUC = "evalAuc"
+
+    /** Progress lines of `.clone reinforce`: often enough to see it move, rarely enough to read. */
+    private const val REINFORCE_REPORT_EVERY = 25
+
+    /** Training fights the closed-loop click fit rolls over: ~10k ticks, a few seconds per probe. */
+    private const val CLICK_CALIBRATION_FIGHTS = 40
+
+    private val KL_WEIGHT_VALIDATOR: Parameter.Verificator<Float> = Parameter.Verificator { text ->
+        val value = text.toFloatOrNull()
+        when {
+            value == null -> Parameter.Verificator.Result.Error("'$text' is not a number")
+            value > 0f && value <= MAX_KL_WEIGHT -> Parameter.Verificator.Result.Ok(value)
+            else -> Parameter.Verificator.Result.Error("KL weight must be above 0 and at most $MAX_KL_WEIGHT")
+        }
+    }
+
+    /** Far past where the reinforced model stops moving away from the imitation one at all. */
+    private const val MAX_KL_WEIGHT = 10f
 
     private val TEMPERATURE_VALIDATOR: Parameter.Verificator<Float> = Parameter.Verificator { text ->
         val value = text.toFloatOrNull()

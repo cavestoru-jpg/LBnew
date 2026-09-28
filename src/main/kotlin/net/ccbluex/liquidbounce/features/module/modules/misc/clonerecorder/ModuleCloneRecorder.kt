@@ -30,6 +30,7 @@ import net.ccbluex.liquidbounce.event.events.WorldChangeEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
+import net.ccbluex.liquidbounce.features.module.modules.render.waypoints.MapIdentity
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.aiming.utils.RotationUtil
@@ -110,6 +111,9 @@ object ModuleCloneRecorder : ClientModule("CloneRecorder", ModuleCategories.MISC
     private var pending: Pending? = null
     private var sequenceGcd = 0.0
 
+    /** [AimSequence.source] of the sequence being recorded; a change closes it, like a GCD change. */
+    private var sequenceSource: String? = null
+
     /** Serializes background writes so two flushes cannot interleave in the profile folder. */
     private val flushLock = Any()
 
@@ -154,6 +158,7 @@ object ModuleCloneRecorder : ClientModule("CloneRecorder", ModuleCategories.MISC
         steeredWarned = false
         pending = null
         sequenceGcd = RotationUtil.gcd
+        sequenceSource = null
 
         chat(regular("Recording profile "), variable(profile), regular("..."))
     }
@@ -206,6 +211,16 @@ object ModuleCloneRecorder : ClientModule("CloneRecorder", ModuleCategories.MISC
         }
 
         val target = gym.target ?: targetTracker.selectFirst()
+
+        // One sequence, one source: a drill against a dummy is set aside at training time (see
+        // AimSequence.isPractice), so it must never share a sequence with a real fight. The pending
+        // tick is dropped with the break — its action straddles the two.
+        val source = sourceOf(target)
+        if (source != sequenceSource) {
+            breakSequence()
+            sequenceSource = source
+        }
+
         val eyes = player.eyePosition
         val rotation = player.rotation
 
@@ -390,6 +405,18 @@ object ModuleCloneRecorder : ClientModule("CloneRecorder", ModuleCategories.MISC
         )
     }
 
+    /**
+     * Where this tick is being recorded. Both dummies are client-only entities with negative ids
+     * (`CloneGym.FIRST_GYM_ID`, `CommandFakePlayer.fakePlayerId`) — a server never assigns one — so
+     * the id alone separates practice from a real opponent; the gym is named apart for the report.
+     * Otherwise the server key the waypoint store already normalizes (typed address, `local_<world>`).
+     */
+    private fun sourceOf(target: LivingEntity?): String = when {
+        target != null && target === gym.target -> AimSequence.SOURCE_GYM
+        target != null && target.id < 0 -> AimSequence.SOURCE_DUMMY
+        else -> MapIdentity.currentServerKey() ?: AimSequence.SOURCE_UNKNOWN
+    }
+
     private fun isInCrosshair(target: LivingEntity, rotation: Rotation): Boolean {
         val range = player.eyePosition.distanceTo(target.box.center) + 1.0
         return findEntityInCrosshair(range, rotation) { it === target }?.entity != null
@@ -408,7 +435,8 @@ object ModuleCloneRecorder : ClientModule("CloneRecorder", ModuleCategories.MISC
                 gcd = sequenceGcd,
                 sensitivity = mc.options.sensitivity().get(),
                 timestamp = System.currentTimeMillis(),
-                ticks = ticks.toList()
+                ticks = ticks.toList(),
+                source = sequenceSource
         )
         val cleaned = CloneRecordingSanitizer.sanitize(candidate)
         sequences.addAll(cleaned.sequences)

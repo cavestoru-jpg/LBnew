@@ -125,18 +125,18 @@ class CloneNet(
         /**
          * The largest size worth training on a given number of ticks.
          *
-         * Behavioural cloning here is a low-dimensional problem — a handful of inputs, a handful
-         * of outputs — so capacity is almost never the limit; the number of independent samples
-         * of the player's variability is. Past roughly one parameter per ten scored ticks the
-         * model starts memorising the recording instead of the behaviour, which shows up as a
-         * validation loss that stops following the training loss.
+         * Was one parameter per ten ticks until 2026-09-29, and that was measured wrong: on 84k
+         * training ticks 48 units (5 ticks per parameter) beat 32 on every in-game metric, and 64
+         * (3 per parameter) still lowered the held-out loss. The held-out loss is what stops
+         * following the training loss once a net memorises the recording, so three ticks per
+         * parameter is where this now warns.
          */
         fun suggestedHidden(ticks: Int): Int {
             val budget = ticks / SAMPLES_PER_PARAMETER
             return SIZES.lastOrNull { parameterCount(it, 1) <= budget } ?: SIZES.first()
         }
 
-        private const val SAMPLES_PER_PARAMETER = 10
+        private const val SAMPLES_PER_PARAMETER = 3
         private val SIZES = intArrayOf(16, 24, 32, 48, 64, 96, 128, 192, 256)
     }
 }

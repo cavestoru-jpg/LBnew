@@ -84,6 +84,12 @@ data class ModelMetadata(
     val stepMemory: Float = 1f,
 
     /**
+     * [FeatureSchema.Normalization.actionScale] the heads were fitted under, or `null` for plain
+     * degrees — every model trained before it existed. Boxed for the reason [attackBias] is.
+     */
+    val actionScale: Float? = null,
+
+    /**
      * The 99th percentile of the angle to the target and of the distance to it, across training.
      *
      * A model asked about geometry well outside this has nothing to go on and will answer anyway,
@@ -188,7 +194,13 @@ data class ModelMetadata(
             zeroFraction.all { it.isFinite() && it in 0f..1f } &&
             approachSpeed.all { it.isFinite() && it >= 0f }
 
-    fun normalization() = FeatureSchema.Normalization(featureMean, featureStd, actionMean, actionStd)
+    fun normalization() = FeatureSchema.Normalization(
+        featureMean,
+        featureStd,
+        actionMean,
+        actionStd,
+        actionScale?.takeIf { it.isFinite() && it > 0f } ?: 0f
+    )
 
     /**
      * The tick weighting this model was trained against, or `null` when it carries none — which a

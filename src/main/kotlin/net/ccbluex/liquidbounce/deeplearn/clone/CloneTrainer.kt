@@ -55,8 +55,15 @@ object CloneTrainer {
      */
     const val DEFAULT_EPOCHS = 160
 
-    /** Hidden units unless the caller overrides them. See [CloneNet.suggestedHidden]. */
-    const val DEFAULT_HIDDEN = 32
+    /**
+     * Hidden units unless the caller overrides them. See [CloneNet.suggestedHidden].
+     *
+     * 48, not 32, since 2026-09-29: trained headlessly on the same 92k ticks and split and scored on
+     * the same 35 held-out fights, 48 units hit 58.5 % against 32's 54.9 % at Temperature 0.55
+     * (49.1 % against 45.4 % at 1.0) with LOWER adversary AUCs; 64 units lowered the held-out loss
+     * further but did not move any in-game metric, so 48 is where the gain stops.
+     */
+    const val DEFAULT_HIDDEN = 48
 
     /**
      * Default v7 step-memory lambda. Set near a real player's step autocorrelation (~0.6) so the
@@ -116,12 +123,26 @@ object CloneTrainer {
     class NoDataException(message: String) : Exception(message)
 
     /**
+     * Training choices that are deliberately not settings (see the "bake internal knobs into logic"
+     * rule): the defaults are what `.clone train` runs, and the fields exist so an offline
+     * comparison can train a variant on exactly the same data and split, then have the winner
+     * baked in here.
+     */
+    class Options(
+        /** [FeatureSchema.Normalization.actionScale]; `0` keeps plain degrees. */
+        val actionScale: Float = 0f,
+        /** L2 weight decay handed to Adam; `0` is none. */
+        val weightDecay: Float = 0f,
+        /** Spread of the previous-action augmentation, see [CloneBptt]. */
+        val actionNoise: Float = CloneBptt.ACTION_NOISE
+    )
+
+    /**
      * Trains [name] on [profile] and writes weights plus metadata into the model folder.
      *
      * When [continueFrom] names an existing model its weights are the starting point and the
      * learning rate is lowered, so a second session refines the clone rather than restarting it.
      */
-    @Suppress("LongMethod", "CyclomaticComplexMethod")
     fun train(
         name: String,
         profile: String,
@@ -135,17 +156,8 @@ object CloneTrainer {
     ): Result {
         require(DeepLearningEngine.isInitialized) { "Deep learning engine is not initialized" }
 
-        val selfTest = CloneLoss.selfTest()
-        if (abs(selfTest - CloneLoss.SELF_TEST_EXPECTED) > CloneLoss.SELF_TEST_TOLERANCE) {
-            throw IllegalStateException(
-                "Loss self-test failed: got $selfTest, expected ${CloneLoss.SELF_TEST_EXPECTED}. " +
-                    "Refusing to train against a broken objective."
-            )
-        }
-
         val parsed = AimSequence.parseDetailed(profile)
-        val sequences = parsed.sequences
-        if (sequences.isEmpty()) {
+        if (parsed.sequences.isEmpty()) {
             throw NoDataException(
                 if (parsed.wrongVersion > 0) {
                     "Profile '$profile' only holds recordings made by a different build " +
@@ -156,16 +168,6 @@ object CloneTrainer {
                 }
             )
         }
-
-        val loadedTicks = sequences.sumOf { it.ticks.size }
-        val combatTicks = sequences.sumOf { sequence -> sequence.ticks.count { it.hasTarget } }
-        progress.onMessage(
-            "Loaded %d sequences, %d ticks, %.0f%% with a target".format(
-                sequences.size,
-                loadedTicks,
-                if (loadedTicks == 0) 0f else combatTicks.toFloat() / loadedTicks * 100f
-            )
-        )
         if (parsed.wrongVersion > 0) {
             progress.onMessage(
                 "Skipped ${parsed.wrongVersion} sequences written by a build with a different " +
@@ -178,6 +180,78 @@ object CloneTrainer {
                     "mid-write. Whatever they held is not part of this training run."
             )
         }
+        if (parsed.practice.isNotEmpty()) {
+            progress.onMessage(
+                ("Left out %d practice sequence(s), %d ticks, recorded against a dummy (Gym or " +
+                    ".fakeplayer) — it trains a different hand than a real fight.").format(
+                    parsed.practice.size,
+                    parsed.practice.sumOf { it.ticks.size }
+                )
+            )
+        }
+        if (parsed.practiceOnly) {
+            progress.onMessage(
+                "This profile holds nothing but practice against a dummy, so it is trained on as is."
+            )
+        }
+
+        return trainOn(
+            sequences = parsed.sequences,
+            name = name,
+            profile = profile,
+            folder = CloneModels.folderOf(name),
+            epochs = epochs,
+            hidden = hidden,
+            layers = layers,
+            seed = seed,
+            continueFrom = continueFrom,
+            stepMemory = stepMemory,
+            progress = progress
+        )
+    }
+
+    /**
+     * Everything past loading the profile: trains on [sequences] and publishes into [folder].
+     *
+     * Split from [train] so it needs neither the client nor its config folders — only the DJL
+     * engine — and a variant can be trained headlessly on the same recordings and scored against
+     * the same hold-out as the model it would replace.
+     */
+    @Suppress("LongMethod", "CyclomaticComplexMethod", "LongParameterList")
+    fun trainOn(
+        sequences: List<AimSequence>,
+        name: String,
+        profile: String,
+        folder: File,
+        epochs: Int = DEFAULT_EPOCHS,
+        hidden: Int = DEFAULT_HIDDEN,
+        layers: Int = 1,
+        seed: Long = DEFAULT_SEED,
+        continueFrom: File? = null,
+        stepMemory: Float = DEFAULT_STEP_MEMORY,
+        progress: Progress,
+        options: Options = Options()
+    ): Result {
+        val selfTest = CloneLoss.selfTest()
+        if (abs(selfTest - CloneLoss.SELF_TEST_EXPECTED) > CloneLoss.SELF_TEST_TOLERANCE) {
+            throw IllegalStateException(
+                "Loss self-test failed: got $selfTest, expected ${CloneLoss.SELF_TEST_EXPECTED}. " +
+                    "Refusing to train against a broken objective."
+            )
+        }
+        if (sequences.isEmpty()) {
+            throw NoDataException("No usable sequences in profile '$profile'")
+        }
+
+        val loadedTicks = sequences.sumOf { it.ticks.size }
+        val combatTicks = sequences.sumOf { sequence -> sequence.ticks.count { it.hasTarget } }
+        progress.onMessage(
+            "Loaded %d sequences, %d ticks, %.0f%% with a target".format(
+                sequences.size,
+                loadedTicks,
+                if (loadedTicks == 0) 0f else combatTicks.toFloat() / loadedTicks * 100f
+            )
+        )
 
         // The engine RNG drives the weight initialisation (and the batch noise below); without
         // this the recorded seed reproduced the data split but not the model.
@@ -208,7 +282,8 @@ object CloneTrainer {
         // Existing weights encode the old feature/action coordinate system. Re-fitting these
         // numbers while loading those weights changes the meaning of every input and output under
         // them, so improve must keep the original normalization exactly.
-        val normalization = previous?.normalization() ?: FeatureSchema.Normalization.fit(trainTensors)
+        val normalization = previous?.normalization()
+            ?: FeatureSchema.Normalization.fit(trainTensors, options.actionScale)
         val totalTicks = trainTensors.sumOf { it.rowCount }
 
         // Attacks are a small minority of ticks, so the attack head is weighted by how rare they
@@ -261,7 +336,8 @@ object CloneTrainer {
             normalization = normalization,
             weighting = weighting,
             requestedLanes = BATCH,
-            chunk = WINDOW
+            chunk = WINDOW,
+            actionNoise = options.actionNoise
         )
         val validationStream = CloneBptt(
             tensors = validationTensors,
@@ -332,6 +408,7 @@ object CloneTrainer {
         var bestValidation = Float.POSITIVE_INFINITY
         var bestTrain = Float.NaN
         var bestEpoch = 0
+        var divergedAt = 0
         val checkpoint = Files.createTempDirectory("clone-checkpoint")
 
         // The finally is what keeps an engine error mid-epoch from leaving checkpoint folders
@@ -350,6 +427,7 @@ object CloneTrainer {
                                     .setMaxUpdates(totalSteps)
                                     .build()
                             )
+                            .optWeightDecays(options.weightDecay)
                             .build()
                     )
 
@@ -378,10 +456,23 @@ object CloneTrainer {
                             training = false
                         ) {} ?: Float.NaN
 
+                        // A non-finite epoch poisons every weight after it, but not the checkpoint of
+                        // the best epoch before it. Throwing that away turned one late blow-up into
+                        // a lost run (reported: 107 good epochs of 160, then NaN, then no model), so
+                        // the run stops here and the rollback below restores the checkpoint. Only a
+                        // run with nothing validated yet has nothing to keep.
                         if (!trainLoss.isFinite() || (validationStream != null && !validationLoss.isFinite())) {
-                            throw IllegalStateException(
-                                "Training diverged at epoch $epoch; existing model was not changed"
+                            if (bestEpoch == 0) {
+                                throw IllegalStateException(
+                                    "Training diverged at epoch $epoch; existing model was not changed"
+                                )
+                            }
+                            divergedAt = epoch
+                            progress.onMessage(
+                                "Training diverged at epoch %d — stopping and keeping epoch %d (validation %.4f)"
+                                    .format(epoch, bestEpoch, bestValidation)
                             )
+                            break
                         }
 
                         // The last epoch is rarely the best one. Training loss keeps falling long
@@ -417,10 +508,12 @@ object CloneTrainer {
                     .onSuccess {
                         trainLoss = bestTrain
                         validationLoss = bestValidation
-                        progress.onMessage(
-                            "Kept epoch %d (validation %.4f) — later epochs were fitting the recording"
-                                .format(bestEpoch, bestValidation)
-                        )
+                        if (divergedAt == 0) {
+                            progress.onMessage(
+                                "Kept epoch %d (validation %.4f) — later epochs were fitting the recording"
+                                    .format(bestEpoch, bestValidation)
+                            )
+                        }
                     }
                     .getOrElse { error ->
                         throw IllegalStateException(
@@ -445,7 +538,6 @@ object CloneTrainer {
             )
         }
 
-        val folder = CloneModels.folderOf(name)
         val staging = Files.createTempDirectory("clone-output-$name-").toFile()
         val metadata = ModelMetadata(
             schemaVersion = FeatureSchema.VERSION,
@@ -472,6 +564,7 @@ object CloneTrainer {
             zeroFraction = zeroFraction(trainTensors),
             attackRate = attackRate,
             stepMemory = effectiveStepMemory,
+            actionScale = normalization.actionScale.takeIf { it > 0f },
             coverageAngle = percentile(trainTensors) { it.targetAngle },
             coverageDistance = percentile(trainTensors) { tensor ->
                 // Target-less ticks carry distance 0, and 0 passes the >= 0 filter the percentile
@@ -688,7 +781,12 @@ object CloneTrainer {
      * predates the stored split, which the caller answers with the legacy seed-split plus a
      * warning.
      */
-    fun holdoutFor(sequences: List<AimSequence>, metadata: ModelMetadata): HoldoutSelection? {
+    fun holdoutFor(
+        sequences: List<AimSequence>,
+        metadata: ModelMetadata,
+        /** On disk but deliberately not scored (practice); counted as present, never held out. */
+        setAside: List<AimSequence> = emptyList()
+    ): HoldoutSelection? {
         val validationKeys = metadata.validationKeys ?: return null
         val trainKeys = metadata.trainKeys ?: return null
         val tail = metadata.splitMode == ModelMetadata.SPLIT_TAIL
@@ -697,7 +795,8 @@ object CloneTrainer {
         val train = trainKeys.toHashSet()
 
         val holdout = mutableListOf<AimSequence>()
-        val present = HashSet<Long>(sequences.size)
+        val present = HashSet<Long>(sequences.size + setAside.size)
+        setAside.forEach { present.add(it.identity) }
         var unseen = 0
 
         for (sequence in sequences) {
