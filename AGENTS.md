@@ -830,6 +830,8 @@ CLAIM to be verified, not a result.
     which it does whenever a breakable crystal is in range, so gating on it made the lower auras
     stand down for a module that was only switched on. Enabled is not active, and the user's rule is
     "while one WORKS the others wait".
+    **Surround sits on TOP of the chain since 2026-09-27** (the user's ask) - enforced on packets only,
+    see the `world/ModuleSurround.kt` entry.
   - **Never CLICK a block inside a live blast shadow** (`AnchorLedger.isBlastShadowed`). Grim's
     `AirLiquidPlace` reads the clicked block out of its own lag-compensated world, flags when it is
     air or a no-place liquid, and runs on EVERY `PLAYER_BLOCK_PLACEMENT` — a charge and a detonate
@@ -913,6 +915,31 @@ CLAIM to be verified, not a result.
   Grim rules stay in the engine.
 - `world/automine/` — legit ore AutoMine (NOT AutoCity — different module,
   see the AutoCity KDoc for the distinction).
+- `world/ModuleSurround.kt` — upstream Surround (ccetl, on `utils/block/placer/BlockPlacer`). Ours is only
+  its place in the aura chain: **KillAura < AutoAnchor < CrystalAura < Surround** (2026-09-27, the user's
+  ask: Surround above all three). Invariants, do NOT regress:
+  - **Held on PACKETS, not by abstention.** The placer already wins the aim on priority
+    (`IMPORTANT_FOR_PLAYER_LIFE` 40 vs CrystalAura 35, AutoAnchor/KillAura 30), so the three keep filing
+    their rotations and lose them; abstaining too would only buy a reset tick at the end of every burst
+    (same reasoning as `ModuleAutoWeb` and `ModuleAnchorOptimizer`). KillAura holds its attack on the
+    `canAttack` line; CrystalAura and AutoAnchor skip their slot switch in PLAN (`surroundHolds()`) and drop
+    the plan at EXECUTE. Do NOT route this through their `standDownReason()` - that idles the rotation.
+  - **EXECUTE must ask again.** The placer schedules at `RotationUpdateEvent` priority -20, after the
+    auras' PLAN at 0, so the first tick of a burst is visible only from EXECUTE. KillAura's tick handler
+    runs after the whole `RotationUpdateEvent` and sees it fresh.
+  - **`isActing` = `BlockPlacer.isWorking`, never "the queue is non-empty":** Surround re-queues every cell
+    of the hole each tick, filled ones included. WORKING = a `UseItemOn`/`UseItem` of the placer on the
+    wire < 250 ms ago (stamped from the PACKET under an `ownSend` bracket), or a placement scheduled this
+    tick or the last. The scheduled half lapses after `MAX_PENDING_TICKS` (20) scheduled ticks with no
+    placement: a cell the rotation can never land on would otherwise hold three modules forever.
+  - The placer's crystal destroyer is raised to the placer's priority when that is above
+    `IMPORTANT_FOR_USAGE_3` (only Surround's is): at 35 it TIED CrystalAura, and a tie has no defined
+    winner. Placer and destroyer share one rotation provider, so between themselves the later request
+    still wins, as before.
+  - COST: a surround burst costs the auras its length plus 250 ms of clicks; an AutoAnchor cycle held past
+    its budget ends on the budget and re-enters later, and re-aims after the interruption (the
+    once-per-cycle aim is broken for that cycle - `DuplicateRotPlace` is experimental).
+  - NOT playtested. No new packet is sent; the change only withholds packets.
 - `world/timer/TimerSlowBoost.kt` — **SlowBoost**, a fourth mode of the upstream `ModuleTimer`
   (2026-09-21, the user supplied godweer's `TimerSpooky` / `TimerGrimSP` and asked for the
   principle). Slow phase banks Grim timer credit, boost phase spends it; the bank only exists
