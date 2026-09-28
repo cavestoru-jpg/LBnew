@@ -1294,6 +1294,71 @@ CLAIM to be verified, not a result.
   and must never save non-finite or partially calibrated weights. Eval must reproduce the one-tick
   pending action/click pair, seed both Kotlin and DJL RNGs, and keep discriminator windows
   non-overlapping.
+  Added 2026-09-29 (the user's ask: tag where a recording came from; the Gym files had silently
+  degraded 6dot1/6dot2). Invariants, do NOT regress:
+  - **`AimSequence.source` (`src`)** is `gym`, `dummy` or the waypoint store's normalized server key
+    (`MapIdentity.currentServerKey()`); the recorder closes a sequence whenever it changes, like a
+    GCD change. Added WITHOUT a `VERSION` bump on purpose - it says where ticks came from, not what
+    they mean; a bump would have discarded every recording.
+  - **`isPractice`** = source `gym`/`dummy`, or on a legacy (`null`) recording: every target id is
+    negative. That rule is exact, not a heuristic: both dummies are client-only entities with negative
+    ids (`CloneGym.FIRST_GYM_ID`, `CommandFakePlayer.fakePlayerId`), servers never assign one, and on
+    the `default` profile the practice files were exactly the 100 %-negative ones (all others 0 %).
+  - `AimSequence.selectForTraining` sets practice aside unless the profile holds nothing else, and
+    `parseDetailed` applies it, so `train`, `eval`, `evalmode` and `recalibrate` never see practice.
+    `holdoutFor(setAside = ...)` counts set-aside sequences as present - otherwise every older model
+    trained on Gym files reports them "no longer on disk".
+  - **`CloneTrainer.trainOn`** is the whole training run minus loading the profile, and needs only DJL
+    (no `DeepLearningEngine`, no `ConfigSystem`) - that is what lets a variant be trained headlessly
+    in a JUnit test (`MinecraftBootstrap.ensureInitialized()` first, publicGson needs it) on the same
+    sequences and split as another. `CloneTrainer.Options` holds the experiment knobs
+    (`actionScale`, `weightDecay`, `actionNoise`); they are NOT settings, defaults are what
+    `.clone train` runs.
+  - `Normalization.actionScale` / `ModelMetadata.actionScale`: `null`/0 = plain degrees; otherwise the
+    step is `s*asinh(v/s)` before standardizing and `s*sinh` (argument clamped to ±8) after sampling.
+    Shipped with the model because the heads are fitted in that coordinate system.
+  - A non-finite epoch ends training and KEEPS the best checkpoint when one exists (the user lost
+    107 good epochs to one NaN, 2026-09-28); it throws only with nothing validated yet. The NaN source
+    itself is NOT found - the data has no non-finite values - and Adam's per-step update is bounded
+    (~3x lr), so gradient clipping is not the obvious fix. `actionScale = 2` reproduced a NaN at
+    epoch 126 headlessly - that is the cheapest place to hunt it.
+  - **`DEFAULT_HIDDEN` is 48** and `CloneNet.suggestedHidden` warns below 3 ticks per parameter (was
+    10). Measured headlessly on one split: 48 beat 32 on hits and on adversary AUC; 64 lowered the
+    held-out loss but moved no in-game metric. Held-out NLL is not the target - score in the rollout.
+  - Measured and rejected the same day (same split, 35 held-out fights): `actionScale = 2`,
+    `actionNoise = 0.3`, `weightDecay = 1e-4` - none beat the baseline beyond noise.
+  **Reinforcement (`CloneReinforce`, `.clone reinforce <model> <new> [klWeight] [iterations]`,
+  2026-09-29, the user's pick of four options).** Imitation carries no hit signal, so the clone falls
+  short of the player once its own errors compound. This fine-tunes a trained clone RLHF-style:
+  reward = the NEXT row's box on the crosshair (`HitboxHits.entersBox`, the recorder's own test),
+  minus `klWeight` x the sampled KL to the reference; REINFORCE with standardized discounted returns
+  (γ 0.9), Adam 1e-4 fixed, 64 windows x 128 ticks per iteration, rolled out exactly like `.clone eval`.
+  Measured (h48 reference, T 1.0, 3 seeds, 35 held-out fights; player 62.5 % hits, 13.6 % approaches
+  lost, 19.2 % still, 1.19 swings/s): reference 49.1 / 33.4 / 19.4 / 1.17, AUCs 0.78 / 0.84;
+  β 0.3 frozen + clicks refitted **66.7 / 12.8 / 19.1 / 1.38, AUCs 0.84 / 0.89**; β 1.0 60.3 / 22.0 /
+  20.7 / 1.29, AUCs 0.78 / 0.86; β 0.1 NOT frozen 75.0 / 6.8 / **10.7** / 1.90, AUCs **0.94 / 0.96**.
+  Invariants, do NOT regress:
+  - **Rollouts sample at Temperature 1.** REINFORCE is unbiased only for the distribution it
+    samples, so a reinforced model is the model AT Temperature 1 - deploy it there.
+  - **The move/still choice is frozen** (`freezeStateChoice`, default on): no reward reaches it, only
+    the exact categorical KL to the reference. Without it the still share fell 19.4 -> 10.7 % in 150
+    iterations (pausing never earns a hit) and the tree adversary went 0.84 -> 0.96.
+  - **The click head gets no reward** and is held by the exact Bernoulli KL, then REFITTED in the
+    closed loop (`calibrateClicks`: bisection on the bias until the clone, aiming on its own, swings
+    on the player's share of ticks). `CloneCalibration`'s teacher-forced fit cannot do this: a clone
+    that hits more sits on the box more and swings 1.5-2x the player's rate. The same applies to any
+    hit-aware sampler.
+  - It trains ONLY on the reference's `trainKeys` fights and copies its metadata, so `.clone eval`
+    of the new model uses the reference's hold-out. `SPLIT_TAIL` references are refused (their train
+    fights share tails with the hold-out).
+  - The rollout samples from the trainer's live weights through `CloneModel.wrapping` (no ownership,
+    `close()` leaves the weights alone) - verified by a probe: after one step the view's heads differ
+    from the reference's. Reference log-probs come from `CloneModel.forwardHeads` (no gradient).
+  - `Session.step(bestOf = K)` - draw K movements, keep the first that lands on the box, else the
+    closest - is an OFFLINE probe (K 2 gave 68.6 % hits at the reference's AUCs); nothing live uses it.
+  - HONEST SCOPE: the recorded opponent does not react to the clone; the adversary AUC (~0.8) is
+    inherited from the imitation model and a hit reward cannot lower it - that needs a discriminator
+    term (GAIL-style), not built. NOT playtested; no anticheat verdict exists for a reinforced model.
 - `utils/aiming/learned/` + `anglesmooth/impl/LearnedAngleSmooth.kt` +
   `command/commands/deeplearn/CommandAi.kt` — **Learned**: replays the player's OWN recorded hand
   movement (2026-09-19, the user's ask: delete CloneVrock and "make us this rotation" from three
