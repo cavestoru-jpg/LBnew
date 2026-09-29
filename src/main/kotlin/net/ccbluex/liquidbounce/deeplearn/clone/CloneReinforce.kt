@@ -28,10 +28,15 @@ import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.L_MOVE_STATE
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.L_PREV_DX
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.L_PREV_DY
 import net.ccbluex.liquidbounce.deeplearn.clone.data.AimSequence
+import net.ccbluex.liquidbounce.deeplearn.clone.data.AimTick
 import net.ccbluex.liquidbounce.deeplearn.clone.eval.CloneEval
 import net.ccbluex.liquidbounce.deeplearn.clone.eval.HitboxHits
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
+import net.ccbluex.liquidbounce.utils.aiming.utils.RotationUtil.angleDifference
 import java.io.File
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 import kotlin.random.Random
@@ -54,6 +59,12 @@ import kotlin.random.asJavaRandom
  *   and standardized into advantages, and the policy gradient is `advantage * NLL(own step)`.
  * - The click head gets no reward at all (a hit is an aim property) and is held where imitation
  *   left it by the exact Bernoulli KL to the reference's click probability on the same states.
+ * - The imitation game ([Options.discriminatorWeight], on by default): a discriminator retrained on
+ *   every batch against the player's own windows scores each tick, and a second, separately
+ *   standardized policy gradient pushes the whole movement - step and move/still choice - towards
+ *   what it cannot tell apart. With the hit reward alone the adversaries scored the clone 0.83 / 0.89
+ *   against the imitation model's 0.78 / 0.84; this brings it back to about 0.80 / 0.83 for about a
+ *   point of hits ([DEFAULT_DISCRIMINATOR_WEIGHT]).
  *
  * Rollouts sample at Temperature 1 - the policy-gradient estimate is only unbiased for the
  * distribution it samples from - so what this optimizes is the clone as deployed at Temperature 1.
@@ -74,6 +85,24 @@ object CloneReinforce {
      */
     const val DEFAULT_KL_WEIGHT = 0.3f
 
+    /**
+     * Measured 2026-09-29 (h48 reference, 35 held-out fights, Temperature 1, adversaries trained
+     * from scratch on 5 seeds each): the plain hit reward (rl02) scored AUCs 0.83 / 0.89 (GRU window
+     * classifier / trees) at 67.2 % hits. With this term at 1, [DEFAULT_WARM_START] and the pause
+     * anchor at [GAIL_STATE_KL_WEIGHT], two training seeds scored 0.80 / 0.81 and 0.79 / 0.85 at 66.3
+     * and 65.8 % - about where the imitation model itself sits (0.78 / 0.84, at 49 %). Every variant
+     * tried (weight 0.5 and 1, anchor 1 and 0.1, cold and warm start) landed below rl02 on both
+     * adversaries, by 0.02-0.08. A real but modest gain: the clone stays separable (see the KDoc
+     * of [CloneDiscriminator] for what it still gives away).
+     */
+    const val DEFAULT_DISCRIMINATOR_WEIGHT = 1f
+
+    /** The pause anchor while the imitation game is on; see [Options.stateKlWeight]. */
+    const val GAIL_STATE_KL_WEIGHT = 0.1f
+
+    /** See [Options.warmStart]. */
+    const val DEFAULT_WARM_START = 32
+
     class Options(
         val iterations: Int = DEFAULT_ITERATIONS,
         val lanes: Int = 64,
@@ -87,15 +116,70 @@ object CloneReinforce {
         /** Return discount; 0.9 is a horizon of about ten ticks, half a second. */
         val discount: Float = 0.9f,
         /**
-         * Leave the move/still choice to imitation: it gets no reward, only the exact categorical
-         * KL to the reference. Measured on the first run (hit reward on everything): the clone's
-         * still ticks fell from ~19.5 % to 13.6 % within 50 iterations - standing still never earns
-         * a hit - and the share of still ticks is one of the features the adversaries separate
-         * clones on first.
+         * Weight of the imitation-game term (GAIL, see [CloneDiscriminator]): a second policy
+         * gradient whose reward is the discriminator's per-tick "this looks like the player" logit.
+         * `0` turns the discriminator off entirely. It acts on the step AND on the move/still choice
+         * - pauses are among the features adversaries separate clones on first, so an anti-detection
+         * term that could not touch them would miss the point - while [stateKlWeight] still anchors
+         * that choice to the reference.
+         */
+        val discriminatorWeight: Float = DEFAULT_DISCRIMINATOR_WEIGHT,
+        /**
+         * Keep the HIT reward off the move/still choice: only the exact categorical KL to the
+         * reference and, when it is on, the imitation game reach it. Measured on the first run (hit
+         * reward on everything): the clone's still ticks fell from ~19.5 % to 13.6 % within 50
+         * iterations - standing still never earns a hit - and the share of still ticks is one of the
+         * features the adversaries separate clones on first.
          */
         val freezeStateChoice: Boolean = true,
-        /** Weight of that categorical KL. */
-        val stateKlWeight: Float = 1f,
+        /**
+         * Weight of that categorical KL. 1 without the imitation game - the measured recipe, where
+         * nothing but drift in the shared GRU moves the choice - and [GAIL_STATE_KL_WEIGHT] with it:
+         * at 1 the choice moved 0.0005 nats a tick in 150 iterations, too little for the
+         * discriminator to change any pause.
+         */
+        val stateKlWeight: Float = if (discriminatorWeight > 0f) GAIL_STATE_KL_WEIGHT else 1f,
+        /**
+         * Weight of a dense tracking term added to the hit reward: how much closer to where the box
+         * is on the NEXT row this step put the crosshair, compared with not moving at all, in
+         * half-box units OUTSIDE the box (clipped to ±1). Zero inside the box, so it never pays
+         * for centring - that would teach a centre lock, which the aim-point adversaries read.
+         * The hit alone is a sparse, all-or-nothing signal; this is the cheap form of "train the
+         * tracking directly" without back-propagating through the rollout.
+         */
+        val progressWeight: Float = 0f,
+        val discriminatorHidden: Int = 48,
+        val discriminatorLearningRate: Float = 1e-3f,
+        /** Discriminator steps per policy step: more makes it the stronger player of the game. */
+        val discriminatorSteps: Int = 3,
+        /**
+         * Discriminator steps on the REFERENCE's own rollouts before the policy moves at all. Without
+         * them the first run's discriminator still scored the player 0.51 and the clone 0.52 after
+         * 50 iterations - one small step per iteration never learned to tell them apart, so its
+         * reward was pure noise. The offline adversary it has to anticipate trains 40 epochs.
+         */
+        val discriminatorWarmup: Int = 400,
+        /** Rollout batches pooled for that warm-up, cycled through. */
+        val discriminatorWarmupBatches: Int = 8,
+        /** The logit reward is clipped to ±this, so one confident verdict cannot dominate a batch. */
+        val discriminatorClip: Float = 5f,
+        /** Leading ticks of every window neither scored nor trained on: too little history to judge. */
+        val discriminatorBurnIn: Int = 16,
+        /**
+         * Ticks of the player's own recording fed to the policy, teacher-forced, before every
+         * rollout window, so the window opens mid-fight: with the step, the swing and the GRU state
+         * the player's aim had there. Without it every window opens from rest - no momentum, no
+         * target motion, a blank memory - which in a fight happens once per engagement, and here
+         * once per window. `0` is the cold start; windows closer than this to their fight's start
+         * get what there is.
+         *
+         * Measured, and not for the reason it was added: the discriminator did NOT lean on the cold
+         * start (warm windows it told apart as well or better - 0.85 / 0.24 against 0.76 / 0.25 at
+         * the end of its warm-up). What it bought is about a point of hits (65.9 against 64.8 %
+         * with the anchor at 1), and the best adversary scores together with the loose anchor.
+         * The plain hit-reward recipe (rl02) was measured with a cold start.
+         */
+        val warmStart: Int = DEFAULT_WARM_START,
         val seed: Long = CloneTrainer.DEFAULT_SEED
     )
 
@@ -108,7 +192,10 @@ object CloneReinforce {
         val attackKl: Float,
         val loss: Float,
         /** Mean exact KL of the move/still choice; 0 when it is not frozen. */
-        val stateKl: Float = 0f
+        val stateKl: Float = 0f,
+        /** Mean P(player) the discriminator gave the player's / the clone's ticks; NaN when it is off. */
+        val discriminatorReal: Float = Float.NaN,
+        val discriminatorFake: Float = Float.NaN
     )
 
     /**
@@ -123,6 +210,8 @@ object CloneReinforce {
         sequences: List<AimSequence>,
         folder: File,
         options: Options = Options(),
+        /** Sees the discriminator's warm-up: step index and how it scored both classes before it. */
+        onWarmup: (Int, CloneDiscriminator.Update) -> Unit = { _, _ -> },
         onIteration: (Iteration, CloneModel) -> Unit = { _, _ -> }
     ): ModelMetadata {
         val metadata = checkNotNull(ModelMetadata.load(reference)) { "No compatible model in $reference" }
@@ -143,6 +232,24 @@ object CloneReinforce {
         val policy = Model.newInstance("reinforce")
         policy.block = net
 
+        // The player's side of the imitation game: their own aim over the same fights, one stream
+        // per eligible sequence, sampled into windows of the rollout's length every iteration.
+        val playerStreams = if (options.discriminatorWeight > 0f) {
+            eligible.map { CloneDiscriminator.playerStream(it.ticks, it.gcd) }
+        } else {
+            emptyList()
+        }
+        val discriminator = if (options.discriminatorWeight > 0f) {
+            CloneDiscriminator(
+                options.discriminatorHidden,
+                options.discriminatorLearningRate,
+                CloneDiscriminator.scaleOf(playerStreams),
+                options.seed + 1
+            )
+        } else {
+            null
+        }
+
         try {
             policy.load(reference.toPath(), CloneModel.PARAMETER_PREFIX)
             val config = DefaultTrainingConfig(objective).optOptimizer(
@@ -157,13 +264,63 @@ object CloneReinforce {
                 val rows = FloatArray(lanes * window * FEATURES)
                 val labels = FloatArray(lanes * window * LABELS)
                 val rewards = FloatArray(lanes * window)
+                val cloneStream = discriminator?.let { FloatArray(lanes * window * CloneDiscriminator.CHANNELS) }
+                val realStream = discriminator?.let { FloatArray(lanes * window * CloneDiscriminator.CHANNELS) }
+
+                if (discriminator != null && realStream != null && options.discriminatorWarmup > 0) {
+                    // The clone the discriminator has to learn to see first is the reference itself.
+                    val pool = Array(options.discriminatorWarmupBatches.coerceAtLeast(1)) {
+                        val batchStream = FloatArray(lanes * window * CloneDiscriminator.CHANNELS)
+                        labels.fill(0f)
+                        for (lane in 0 until lanes) {
+                            val sequence = eligible[random.nextInt(eligible.size)]
+                            val start = random.nextInt(sequence.ticks.size - window)
+                            rollout(
+                                view, sequence, start, lane, window, normalization, sampling,
+                                options.progressWeight, options.warmStart, rows, labels, rewards, batchStream
+                            )
+                        }
+                        batchStream
+                    }
+                    for (step in 0 until options.discriminatorWarmup) {
+                        samplePlayerWindows(eligible, playerStreams, lanes, window, random, realStream)
+                        val update = discriminator.update(
+                            realStream, pool[step % pool.size], lanes, window, options.discriminatorBurnIn
+                        )
+                        onWarmup(step, update)
+                    }
+                }
 
                 for (iteration in 1..options.iterations) {
                     labels.fill(0f)
                     for (lane in 0 until lanes) {
                         val sequence = eligible[random.nextInt(eligible.size)]
                         val start = random.nextInt(sequence.ticks.size - window)
-                        rollout(view, sequence, start, lane, window, normalization, sampling, rows, labels, rewards)
+                        rollout(
+                            view, sequence, start, lane, window, normalization, sampling,
+                            options.progressWeight, options.warmStart, rows, labels, rewards, cloneStream
+                        )
+                    }
+
+                    // The imitation game: the discriminator learns on this batch, then scores it.
+                    var discriminatorUpdate: CloneDiscriminator.Update? = null
+                    val discriminatorRewards = if (discriminator != null && cloneStream != null && realStream != null) {
+                        repeat(options.discriminatorSteps) {
+                            samplePlayerWindows(eligible, playerStreams, lanes, window, random, realStream)
+                            discriminatorUpdate = discriminator.update(
+                                realStream, cloneStream, lanes, window, options.discriminatorBurnIn
+                            )
+                        }
+                        val logits = discriminator.logits(cloneStream, lanes, window)
+                        FloatArray(logits.size) { cell ->
+                            if (cell % window < options.discriminatorBurnIn) {
+                                0f
+                            } else {
+                                logits[cell].coerceIn(-options.discriminatorClip, options.discriminatorClip)
+                            }
+                        }
+                    } else {
+                        null
                     }
 
                     val referenceHeads = referenceModel.forwardHeads(rows, lanes, window)
@@ -192,6 +349,17 @@ object CloneReinforce {
 
                             val attackKl = bernoulliKl(refAttack, objective.attackLogit(heads, target)).mean()
                             var loss = policyGradient.add(attackKl.mul(options.attackKlWeight))
+                            if (discriminatorRewards != null) {
+                                // A separate advantage stream, on the whole movement: step size AND
+                                // the move/still choice.
+                                val imitation = standardizedReturns(discriminatorRewards, lanes, window, options.discount)
+                                loss = loss.add(
+                                    scratch.create(imitation, batch)
+                                        .mul(objective.movementNll(heads, target))
+                                        .mean()
+                                        .mul(options.discriminatorWeight)
+                                )
+                            }
                             var stateKlValue = 0f
                             if (options.freezeStateChoice) {
                                 // Exact KL(pi_ref || pi) of the four-way choice on the states visited.
@@ -212,7 +380,9 @@ object CloneReinforce {
                                 kl.average().toFloat(),
                                 attackKl.getFloat(),
                                 lossValue,
-                                stateKlValue
+                                stateKlValue,
+                                discriminatorUpdate?.realProbability ?: Float.NaN,
+                                discriminatorUpdate?.fakeProbability ?: Float.NaN
                             )
                         }
                         checkNotNull(result)
@@ -234,8 +404,31 @@ object CloneReinforce {
                 return result
             }
         } finally {
+            discriminator?.close()
             referenceModel.close()
             policy.close()
+        }
+    }
+
+    /** Fills [out] with `lanes` random windows of the player's own stream, one per lane. */
+    private fun samplePlayerWindows(
+        eligible: List<AimSequence>,
+        playerStreams: List<FloatArray>,
+        lanes: Int,
+        window: Int,
+        random: Random,
+        out: FloatArray
+    ) {
+        val channels = CloneDiscriminator.CHANNELS
+        for (lane in 0 until lanes) {
+            val index = random.nextInt(eligible.size)
+            val start = random.nextInt(eligible[index].ticks.size - window)
+            playerStreams[index].copyInto(
+                out,
+                lane * window * channels,
+                start * channels,
+                (start + window) * channels
+            )
         }
     }
 
@@ -252,17 +445,35 @@ object CloneReinforce {
         window: Int,
         normalization: FeatureSchema.Normalization,
         sampling: java.util.Random,
+        progressWeight: Float,
+        warmStart: Int,
         rows: FloatArray,
         labels: FloatArray,
-        rewards: FloatArray
+        rewards: FloatArray,
+        /** The clone's stream for the discriminator, `lanes x window x CHANNELS`; null when it is off. */
+        stream: FloatArray?
     ) {
         val ticks = sequence.ticks
         val gcd = sequence.gcd
         val anchors = CloneEval.anchors(sequence, CloneEval.CENTRE_AIM_POINT)
-        val state = CloneEval.RolloutState(ticks[start].ownYaw, ticks[start].ownPitch)
+        val lead = warmStart.coerceIn(0, start)
+        val state = CloneEval.RolloutState(ticks[start - lead].ownYaw, ticks[start - lead].ownPitch)
         val raw = FloatArray(FEATURES)
 
         policy.newSession().use { session ->
+            // The lead-in (Options.warmStart): the player's own rows, exactly as imitation saw them.
+            // Only the GRU state and the carried step and swing survive it; its draws are discarded.
+            for (index in start - lead until start) {
+                val tick = ticks[index]
+                state.yaw = tick.ownYaw
+                state.pitch = tick.ownPitch
+                CloneEval.fillFeatures(raw, ticks, index, state, Rotation(state.yaw, state.pitch), gcd.toFloat(), anchors)
+                session.step(raw, gcd, 1f, sampling)
+                state.advance((tick.dx * gcd).toFloat(), (tick.dy * gcd).toFloat(), tick.attacked)
+            }
+            state.yaw = ticks[start].ownYaw
+            state.pitch = ticks[start].ownPitch
+
             for (t in 0 until window) {
                 val index = start + t
                 val cell = lane * window + t
@@ -274,6 +485,10 @@ object CloneReinforce {
                 val step = session.step(raw, gcd, 1f, sampling)
                 val dx = ((step.deltaYaw / gcd).roundToInt() * gcd).toFloat()
                 val dy = ((step.deltaPitch / gcd).roundToInt() * gcd).toFloat()
+                // From the aim this tick STARTED at, like the player's rows of the same stream.
+                stream?.let {
+                    CloneDiscriminator.write(it, cell * CloneDiscriminator.CHANNELS, ticks[index], state.yaw, state.pitch, dx, dy)
+                }
 
                 // Labelled exactly as CloneBptt labels the player's own steps, so the NLL the
                 // gradient pushes on is the one imitation training fitted.
@@ -293,8 +508,16 @@ object CloneReinforce {
                 labels[offset + L_PREV_DY] =
                     if (state.previousDy == 0f) 0f else normalization.normalizeAction(state.previousDy, 1)
 
+                val next = ticks[index + 1]
+                val outsideBefore = outsideBox(next, state.yaw, state.pitch)
                 state.advance(dx, dy, step.attack)
-                rewards[cell] = if (HitboxHits.entersBox(ticks[index + 1], Rotation(state.yaw, state.pitch))) 1f else 0f
+                val hit = if (HitboxHits.entersBox(next, Rotation(state.yaw, state.pitch))) 1f else 0f
+                val progress = if (progressWeight > 0f && outsideBefore.isFinite()) {
+                    (outsideBefore - outsideBox(next, state.yaw, state.pitch)).coerceIn(-1f, 1f)
+                } else {
+                    0f
+                }
+                rewards[cell] = hit + progressWeight * progress
             }
         }
     }
@@ -400,6 +623,24 @@ object CloneReinforce {
     private fun rewardedNll(objective: CloneLoss, heads: NDArray, target: NDArray, options: Options): NDArray =
         if (options.freezeStateChoice) objective.stepNll(heads, target) else objective.movementNll(heads, target)
 
+    /**
+     * How far outside [tick]'s box the crosshair at ([yaw], [pitch]) sits, in half-box units: the
+     * angular half-width and half-height the box subtends at its distance. Zero on or inside it;
+     * NaN when the row carries no box to measure against.
+     */
+    private fun outsideBox(tick: AimTick, yaw: Float, pitch: Float): Float {
+        if (!tick.hasTarget || tick.distance <= 0f || tick.targetWidth <= 0f || tick.targetHeight <= 0f) {
+            return Float.NaN
+        }
+        val halfYaw = Math.toDegrees(atan2(tick.targetWidth / 2.0, tick.distance.toDouble())).toFloat()
+        val halfPitch = Math.toDegrees(atan2(tick.targetHeight / 2.0, tick.distance.toDouble())).toFloat()
+        val error = max(
+            abs(angleDifference(tick.targetYaw, yaw)) / halfYaw,
+            abs(angleDifference(tick.targetPitch, pitch)) / halfPitch
+        )
+        return max(0f, error - 1f)
+    }
+
     /** Discounted, KL-shaped returns per lane, standardized over the whole batch. */
     private fun advantages(
         rewards: FloatArray,
@@ -407,13 +648,21 @@ object CloneReinforce {
         lanes: Int,
         window: Int,
         options: Options
-    ): FloatArray {
+    ): FloatArray = standardizedReturns(
+        FloatArray(rewards.size) { rewards[it] - options.klWeight * kl[it] },
+        lanes,
+        window,
+        options.discount
+    )
+
+    /** Discounted returns of per-tick [rewards] per lane, standardized over the whole batch. */
+    private fun standardizedReturns(rewards: FloatArray, lanes: Int, window: Int, discount: Float): FloatArray {
         val returns = FloatArray(rewards.size)
         for (lane in 0 until lanes) {
             var running = 0f
             for (t in window - 1 downTo 0) {
                 val cell = lane * window + t
-                running = rewards[cell] - options.klWeight * kl[cell] + options.discount * running
+                running = rewards[cell] + discount * running
                 returns[cell] = running
             }
         }
