@@ -1356,9 +1356,43 @@ CLAIM to be verified, not a result.
     from the reference's. Reference log-probs come from `CloneModel.forwardHeads` (no gradient).
   - `Session.step(bestOf = K)` - draw K movements, keep the first that lands on the box, else the
     closest - is an OFFLINE probe (K 2 gave 68.6 % hits at the reference's AUCs); nothing live uses it.
-  - HONEST SCOPE: the recorded opponent does not react to the clone; the adversary AUC (~0.8) is
-    inherited from the imitation model and a hit reward cannot lower it - that needs a discriminator
-    term (GAIL-style), not built. NOT playtested; no anticheat verdict exists for a reinforced model.
+  - **`progressWeight` stays 0 (measured, rejected).** A dense tracking reward - how much closer to
+    the next row's box, outside it, than standing still - raised the TRAINING rollout hit rate
+    (75.3 % at 0.3, 87.9 % at 1.0, against 69.4 % without) and moved held-out hits not at all (66.8 /
+    67.0 vs 66.7 %), fast targets included, while momentum and path length drifted further from the
+    player's. That is the clone memorising how the recorded targets move - the recorded opponent
+    replays the same way every time. A full pathwise-gradient version is a denser signal still and
+    was not built for that reason. The plain hit reward already fixed the original complaint: on the
+    faster half of the held-out targets 66.0 % against the player's 58.4 % (reference 45.9 %).
+  - Watch: at β 0.3 the pursuit lag measured 1.3 ticks against the player's 2.0 - faster than the
+    hand it clones; β 1.0 is the first thing to try if a detection points at reaction time.
+  - **The imitation game (GAIL) is ON by default** (`CloneDiscriminator`, `discriminatorWeight` 1,
+    same day, the user's "антидетект"). A causal GRU over the step, the residual and the in-box aim
+    point (no swing channel) scores every tick; its clipped logit is a SECOND reward stream with its
+    own standardized returns, on the whole movement NLL (step + move/still choice). Measured (5
+    adversary seeds each, same 35 fights): rl02 0.83 / 0.89 at 67.2 % hits; five GAIL variants all
+    below it on both adversaries; the default recipe (weight 1, `warmStart` 32, pause anchor 0.1)
+    on two training seeds 0.80 / 0.81 and 0.79 / 0.85 at 66.3 / 65.8 % - the imitation model's
+    detectability (0.78 / 0.84) at the reinforced model's hits. Modest, not a cure. Invariants:
+    - The discriminator WARMS UP (400 steps on 8 pooled reference-rollout batches) before the policy
+      moves: without it the first run's discriminator scored 0.51 / 0.52 after 50 iterations and its
+      reward was noise. It never judges a result - `.clone eval` trains its own adversaries fresh.
+    - `stateKlWeight` defaults to 0.1 only while the discriminator is on (1 otherwise, the measured
+      rl02 recipe): at 1 the pause choice moved 0.0005 nats/tick, i.e. not at all. The HIT reward
+      still never reaches that choice (`freezeStateChoice`).
+    - `warmStart` feeds 32 ticks of the player's own rows (teacher-forced) before each window. It
+      was added on the guess that the discriminator keyed on every window's cold start - MEASURED
+      FALSE (it separated warm windows as well or better); it is kept for ~1 point of hits.
+    - What it does NOT fix, read off the tree adversary's own 64-tick features and present already
+      in the imitation model: pauses in the wrong shape (11.8 still runs per 100 ticks vs 9.1, mean
+      1.55 vs 2.12 ticks, runs of 6+ ticks 1 % vs 6 %) and more yaw reversals between consecutive
+      moves (0.145 vs 0.114). Clicks after the closed-loop refit still run 1.29-1.33 swings/s on
+      held-out fights against 1.19 ("attacks" is a top tree feature). `NoiseCorrelation` is NOT the
+      answer to the reversals - its KDoc records 360 spins on v7 models.
+  - HONEST SCOPE: the recorded opponent does not react to the clone; the offline adversaries are
+    trained on the player's own recordings, which a server anticheat does not have, so their AUC is
+    not the server's verdict in either direction. NOT playtested; no anticheat verdict exists for a
+    reinforced or GAIL model.
 - `utils/aiming/learned/` + `anglesmooth/impl/LearnedAngleSmooth.kt` +
   `command/commands/deeplearn/CommandAi.kt` — **Learned**: replays the player's OWN recorded hand
   movement (2026-09-19, the user's ask: delete CloneVrock and "make us this rotation" from three
