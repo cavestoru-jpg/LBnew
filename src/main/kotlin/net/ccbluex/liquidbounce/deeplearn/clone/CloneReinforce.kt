@@ -148,6 +148,30 @@ object CloneReinforce {
          * tracking directly" without back-propagating through the rollout.
          */
         val progressWeight: Float = 0f,
+        /**
+         * Hold the clone's hit rate to the PLAYER'S, range by range, instead of paying every hit the
+         * same. See [RangeMatch] for the mechanism.
+         *
+         * Why: the flat reward pays each tick on the box alike, and close ticks are both the commonest
+         * and the easiest (the box is widest there), so that is where the policy spends its gains.
+         * Measured 2026-09-30 on `8gail` (player / clone, share of ticks on the box by range, 35
+         * held-out fights): 0-1 72.9 / 83.4, 1-2 66.7 / 73.1, 3-4 59.6 / 57.6, 4-5 39.9 / 34.6,
+         * 5-6 35.4 / 23.8. Live AimLog against the player's own recordings on the same server read
+         * the same way (space-times 0-1 80-90 % against 77.6, 3-4 44-62 against 64.9): better than
+         * the hand where it is easy, worse at the edge of reach, where an exchange's first hit lands.
+         *
+         * **Off: measured the same day and it did not move the held-out profile.** From the user's
+         * model `8`, 121 held-out fights, 5 adversary seeds: player 72.6 / 65.7 / 67.7 / 60.3 / 43.3
+         * / 34.4 (0-1 .. 5-6), the default recipe (`8gail`) 79.4 / 71.2 / 67.6 / 57.2 / 36.5 / 21.7,
+         * this on 78.3 / 69.9 / 67.2 / 56.5 / 37.8 / 20.5, tree AUC 0.936 against 0.920. The
+         * TRAINING rollouts did converge on the targets (3-4 0.59-0.61 against 0.63), but the weights
+         * sat on their bounds for most of the run (-1 at 0-2 blocks, +4 at 3-6) - under the KL
+         * anchor the policy cannot trade close-range precision for reach in 150 iterations, and what
+         * it gains on the training fights does not carry to fights it has not seen. A second seed
+         * was trained and never scored (the run was killed for system memory), so this is ONE
+         * scored run. The gap is the imitation model's to close: it starts at 46 % at 3-4 blocks.
+         */
+        val rangeMatching: Boolean = false,
         val discriminatorHidden: Int = 48,
         val discriminatorLearningRate: Float = 1e-3f,
         /** Discriminator steps per policy step: more makes it the stronger player of the game. */
@@ -195,7 +219,9 @@ object CloneReinforce {
         val stateKl: Float = 0f,
         /** Mean P(player) the discriminator gave the player's / the clone's ticks; NaN when it is off. */
         val discriminatorReal: Float = Float.NaN,
-        val discriminatorFake: Float = Float.NaN
+        val discriminatorFake: Float = Float.NaN,
+        /** [Options.rangeMatching]'s state this iteration; null when it is off. */
+        val ranges: RangeMatch.Snapshot? = null
     )
 
     /**
@@ -264,6 +290,10 @@ object CloneReinforce {
                 val rows = FloatArray(lanes * window * FEATURES)
                 val labels = FloatArray(lanes * window * LABELS)
                 val rewards = FloatArray(lanes * window)
+                // The raw hit and the range bucket of every tick, for the hit rate and for RangeMatch.
+                val hits = FloatArray(lanes * window)
+                val ranges = IntArray(lanes * window)
+                val rangeMatch = if (options.rangeMatching) RangeMatch.of(eligible) else null
                 val cloneStream = discriminator?.let { FloatArray(lanes * window * CloneDiscriminator.CHANNELS) }
                 val realStream = discriminator?.let { FloatArray(lanes * window * CloneDiscriminator.CHANNELS) }
 
@@ -277,7 +307,7 @@ object CloneReinforce {
                             val start = random.nextInt(sequence.ticks.size - window)
                             rollout(
                                 view, sequence, start, lane, window, normalization, sampling,
-                                options.progressWeight, options.warmStart, rows, labels, rewards, batchStream
+                                options.progressWeight, options.warmStart, rows, labels, rewards, hits, ranges, batchStream
                             )
                         }
                         batchStream
@@ -298,9 +328,10 @@ object CloneReinforce {
                         val start = random.nextInt(sequence.ticks.size - window)
                         rollout(
                             view, sequence, start, lane, window, normalization, sampling,
-                            options.progressWeight, options.warmStart, rows, labels, rewards, cloneStream
+                            options.progressWeight, options.warmStart, rows, labels, rewards, hits, ranges, cloneStream
                         )
                     }
+                    val rangeSnapshot = rangeMatch?.shape(rewards, hits, ranges)
 
                     // The imitation game: the discriminator learns on this batch, then scores it.
                     var discriminatorUpdate: CloneDiscriminator.Update? = null
@@ -376,13 +407,14 @@ object CloneReinforce {
                             }
                             result = Iteration(
                                 iteration,
-                                rewards.average().toFloat(),
+                                hits.average().toFloat(),
                                 kl.average().toFloat(),
                                 attackKl.getFloat(),
                                 lossValue,
                                 stateKlValue,
                                 discriminatorUpdate?.realProbability ?: Float.NaN,
-                                discriminatorUpdate?.fakeProbability ?: Float.NaN
+                                discriminatorUpdate?.fakeProbability ?: Float.NaN,
+                                rangeSnapshot
                             )
                         }
                         checkNotNull(result)
@@ -450,6 +482,10 @@ object CloneReinforce {
         rows: FloatArray,
         labels: FloatArray,
         rewards: FloatArray,
+        /** The raw hit of every tick, 1 or 0, before any shaping. */
+        hits: FloatArray,
+        /** Every tick's [RangeMatch.rangeOf] bucket, judged on the row the hit is judged on. */
+        ranges: IntArray,
         /** The clone's stream for the discriminator, `lanes x window x CHANNELS`; null when it is off. */
         stream: FloatArray?
     ) {
@@ -518,6 +554,8 @@ object CloneReinforce {
                     0f
                 }
                 rewards[cell] = hit + progressWeight * progress
+                hits[cell] = hit
+                ranges[cell] = RangeMatch.rangeOf(next)
             }
         }
     }
@@ -670,6 +708,119 @@ object CloneReinforce {
         val std = sqrt(returns.sumOf { ((it - mean) * (it - mean)).toDouble() } / returns.size).toFloat()
         val scale = if (std > 1e-6f) 1f / std else 1f
         return FloatArray(returns.size) { (returns[it] - mean) * scale }
+    }
+
+    /**
+     * [Options.rangeMatching]: the hit reward reweighted per range bucket so that the clone's hit
+     * rate in each bucket settles on the PLAYER'S in that bucket - a constrained objective ("hit like
+     * the player at every range") solved by dual ascent on one Lagrange multiplier per bucket.
+     *
+     * The targets are the player's own rate over the same fights, by exactly the test the reward
+     * uses: their aim at the start of the next row against that row's box. Each iteration the batch's
+     * hits are paid `weight(bucket)` instead of 1, then every weight moves by [RANGE_STEP] times
+     * (target - achieved rate): up where the clone falls short, down where it does better. A weight
+     * may go below zero, which makes landing on the box there COST reward - the only lever that
+     * pulls a range the clone over-hits back to the hand. Bounded to [[MIN_RANGE_WEIGHT],
+     * [MAX_RANGE_WEIGHT]] so a thinly populated bucket cannot run away, and a bucket with fewer than
+     * [MIN_RANGE_TICKS] ticks in the batch keeps its weight for the iteration.
+     *
+     * The achieved rate is the training rollout's, on fights the policy trains on: it runs a few
+     * points above what the same model does on held-out fights (measured for the plain recipe:
+     * 69-71 % in training against 66.7 held out), so matching it here lands a little under the
+     * player out of sample, not over.
+     */
+    class RangeMatch private constructor(private val targets: FloatArray) {
+
+        private val weights = FloatArray(RANGE_BUCKETS) { 1f }
+
+        class Snapshot(
+            /** The player's rate per bucket; NaN where they have too few ticks to state one. */
+            val targets: FloatArray,
+            /** The clone's rate per bucket in this batch; NaN where it had no ticks. */
+            val rates: FloatArray,
+            /** The weight each bucket's hits were paid in this batch. */
+            val weights: FloatArray
+        )
+
+        /**
+         * Pays this batch's hits their bucket's weight (adding to [rewards], which already hold the
+         * plain hit), then moves the weights by this batch's shortfall for the next one.
+         */
+        fun shape(rewards: FloatArray, hits: FloatArray, ranges: IntArray): Snapshot {
+            val hitCount = IntArray(RANGE_BUCKETS)
+            val tickCount = IntArray(RANGE_BUCKETS)
+            for (cell in rewards.indices) {
+                val range = ranges[cell]
+                if (range < 0) {
+                    continue
+                }
+                tickCount[range]++
+                if (hits[cell] > 0f) {
+                    hitCount[range]++
+                }
+                rewards[cell] += (weights[range] - 1f) * hits[cell]
+            }
+
+            val paid = weights.copyOf()
+            val rates = FloatArray(RANGE_BUCKETS) {
+                if (tickCount[it] == 0) Float.NaN else hitCount[it].toFloat() / tickCount[it]
+            }
+            for (range in 0 until RANGE_BUCKETS) {
+                if (targets[range].isNaN() || tickCount[range] < MIN_RANGE_TICKS) {
+                    continue
+                }
+                weights[range] = (weights[range] + RANGE_STEP * (targets[range] - rates[range]))
+                    .coerceIn(MIN_RANGE_WEIGHT, MAX_RANGE_WEIGHT)
+            }
+            return Snapshot(targets.copyOf(), rates, paid)
+        }
+
+        companion object {
+            /** Whole blocks of range from the eyes to the box centre, the last one open: 0-1 .. 6+. */
+            const val RANGE_BUCKETS = 7
+
+            /** Weight moved per unit of rate shortfall per iteration: 0.1 short is +0.1 a step. */
+            private const val RANGE_STEP = 1f
+            private const val MIN_RANGE_WEIGHT = -1f
+            private const val MAX_RANGE_WEIGHT = 4f
+
+            /** A batch bucket this thin says too little about the rate to move its weight. */
+            private const val MIN_RANGE_TICKS = 64
+
+            /** Player ticks a bucket needs before its rate is used as a target at all. */
+            private const val MIN_TARGET_TICKS = 200
+
+            /** [row]'s bucket, or -1 when it has no box to hit - such a tick is not a miss. */
+            fun rangeOf(row: AimTick): Int =
+                if (!row.hasTarget || row.targetWidth <= 0f || row.targetHeight <= 0f) {
+                    -1
+                } else {
+                    row.distance.toInt().coerceIn(0, RANGE_BUCKETS - 1)
+                }
+
+            /** The player's own rate per bucket over [sequences], by the reward's test. */
+            fun of(sequences: List<AimSequence>): RangeMatch {
+                val hit = IntArray(RANGE_BUCKETS)
+                val total = IntArray(RANGE_BUCKETS)
+                for (sequence in sequences) {
+                    val ticks = sequence.ticks
+                    for (index in 0 until ticks.size - 1) {
+                        val next = ticks[index + 1]
+                        val range = rangeOf(next)
+                        if (range < 0) {
+                            continue
+                        }
+                        total[range]++
+                        if (HitboxHits.entersBox(next, Rotation(next.ownYaw, next.ownPitch))) {
+                            hit[range]++
+                        }
+                    }
+                }
+                return RangeMatch(FloatArray(RANGE_BUCKETS) {
+                    if (total[it] < MIN_TARGET_TICKS) Float.NaN else hit[it].toFloat() / total[it]
+                })
+            }
+        }
     }
 
     /** `KL(Bernoulli(sigmoid(reference)) || Bernoulli(sigmoid(policy)))` per element, from logits. */
