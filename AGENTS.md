@@ -1389,6 +1389,23 @@ CLAIM to be verified, not a result.
       moves (0.145 vs 0.114). Clicks after the closed-loop refit still run 1.29-1.33 swings/s on
       held-out fights against 1.19 ("attacks" is a top tree feature). `NoiseCorrelation` is NOT the
       answer to the reversals - its KDoc records 360 spins on v7 models.
+  - **`rangeMatching` stays off (measured, rejected, 2026-09-30).** Per-range dual ascent on the hit
+    reward towards the player's own rate in each range bucket (`CloneReinforce.RangeMatch`). The
+    TRAINING rollouts converged on the targets, the held-out profile did not move: from model `8`,
+    121 held-out fights, 0-1 / 3-4 / 5-6 blocks - player 72.6 / 60.3 / 34.4, `8gail` 79.4 / 57.2 /
+    21.7, matched 78.3 / 56.5 / 20.5; tree AUC 0.920 -> 0.936. The weights sat on their bounds.
+    One scored run (the second seed was killed for system memory before scoring). The profile -
+    over the player close, under from 3 blocks out - is the imitation model's (it starts at 46 % at
+    3-4 blocks against the player's 63 %).
+  - **`AimLog` (`CloneAngleSmooth`, off by default, logging only)**: one line per 200 engaged ticks -
+    on-box share by range, the first 10 ticks after a memory wipe vs the rest, wipe causes, and per
+    lost target what it was doing and how many ticks it took to come back. Its first read found
+    KillAura dropping the target for one tick whenever an opponent crossed the interaction range
+    (fixed in `d42bbe5`). **Compare its numbers with the player's recordings from the SAME server**
+    (`AimTick.onTarget` by `AimSequence.source`): the player's own on-box share is 68.3 % on
+    space-times, 57.9 % on faketime.su, 64.2 % on the untagged legacy files, and faketime's targets
+    turn twice as fast (median 2.9 against 1.5 degrees a tick). Against the pooled figure the clone
+    looked "not weaker than the player"; per server it is weaker from 3 blocks out.
   - HONEST SCOPE: the recorded opponent does not react to the clone; the offline adversaries are
     trained on the player's own recordings, which a server anticheat does not have, so their AUC is
     not the server's verdict in either direction. NOT playtested; no anticheat verdict exists for a
