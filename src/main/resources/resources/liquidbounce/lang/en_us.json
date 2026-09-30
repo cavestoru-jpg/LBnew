@@ -510,6 +510,7 @@
   "liquidbounce.module.combineMobs.description": "Combines cramped entities.",
   "liquidbounce.module.criticals.description": "Automatically deals critical damage every time you attack an entity.",
   "liquidbounce.module.crystalAura.description": "Automatically places and destroys end crystals.",
+  "liquidbounce.module.testAA.description": "Port of the donut client's Anchor Aura: places, charges and detonates respawn anchors at the nearest enemy. Not Grim-audited.",
   "liquidbounce.module.damage.description": "Deals the specified amount of damage to yourself.",
   "liquidbounce.module.damageParticles.description": "Show health changes of entities.",
   "liquidbounce.module.dankBobbing.description": "Increases the view bobbing effect.",
