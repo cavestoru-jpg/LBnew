@@ -908,6 +908,30 @@ CLAIM to be verified, not a result.
   anchor range the self-damage gate binds far more often than the target one, so "it refuses
   everything" is usually "you are standing inside the red ring". Read them before touching the
   damage model.
+- `combat/testaa/` — **testAA**, a port of the donut / "aesthetic" client's "Anchor Aura" (2026-10-01, the
+  user's ask: port it, name it testAA, **strictly 1:1, WITHOUT our Grim guards**). Source:
+  `C:\Users\caves\Documents\donut\work\src_named\c\AnchorAura.java` + `i^I^I^I^Iiiiii.java` (placing group) + the
+  helpers in `SocialCommand.java` / `DamageUtil.java` / `RaycastUtil.java`; settings defaults from
+  `donut\work\modules_default.bin.out`. Layout: `TestAAMath` (damage, exposure, blast-through cells), `TestAAWorld`
+  (raycasts, the two aim searches, support / safe-place tests, slots), `TestAASearch` (anchor / placement / cover
+  searches + sorts), `ModuleTestAA` (tick, actions, settings). Invariants, do NOT regress:
+  - **None of `combat/autoanchor`'s anticheat invariants apply and none may be added here** without asking: charge
+    and detonate go out as two `UseItemOn`s in ONE tick, a placement may follow in the same tick, `RemoveLocally`
+    erases the detonated anchor client-side, no ack wait, no blast shadow, no reach cap, no aura chain, no totem
+    stand-down. NOT Grim-audited. OVERLAP: enable either this or `ModuleAutoAnchor`.
+  - The damage model is donut's, not vanilla's, on purpose: no difficulty scaling, `getArmorValue()` + toughness
+    attribute, predicted OFFSET on the victim box, exposure with an AIR cell / SOLID cell / AIR set and collision
+    shapes without entity context. Do not "fix" it onto `EntityExtensions.getDamageFromExplosion`.
+  - Donut's tick handler, placement / cover executors, self-safety check, rotation gate and `<clinit>` are `native`
+    (AOT) and were NOT traced; those parts are reconstructions, each marked GUESS/INFERRED in the KDoc. A subagent
+    building tooling to trace that native code was stopped by a safety classifier on 2026-10-01 - do not resume
+    native tracing; third-party reconstructions in `donut\work\aot_java\` are read as hints only (`f15` is
+    internally contradictory; `f18` supports the rotation-gate reading).
+  - PLAN at `RotationUpdateEvent` files the aim, EXECUTE at `InputHandleEvent` checks the OUTGOING rotation
+    (`RotationManager.currentRotation`) and clicks - donut's gate writes its rotation holder synchronously and the
+    lambda raycasts it at once, i.e. aim and click in one tick.
+  - A fresh read-only refutation audit found no behavioural mismatch between the ported (non-native) parts and the
+    decompile/bytecode. NOT playtested.
 - `combat/autocity/ModuleAutoCity.kt` — mio's "AutoMine"/Combatmine: picks
   WHICH block near the enemy to break (un-trap > burrow > surround > head >
   feet > ender chest) and feeds a packet-mining engine (SpeedMine default,
