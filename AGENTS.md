@@ -932,6 +932,20 @@ CLAIM to be verified, not a result.
     lambda raycasts it at once, i.e. aim and click in one tick.
   - A fresh read-only refutation audit found no behavioural mismatch between the ported (non-native) parts and the
     decompile/bytecode. NOT playtested.
+- `combat/testat/ModuleTestAT.kt` — **testAT**, donut's "Auto Totem" (2026-10-01, the user's ask, after
+  `donut\work\aot_java\AUTO_TOTEM.md`). Unlike testAA this is mostly a RECONSTRUCTION: in donut the tick, every threat
+  check and the swap are `native`; what is read is the settings tree + defaults (config dump), the four threat labels,
+  the reset state and the "plain totem" helper (`SocialCommand.java:55409`). The rest follows the third-party
+  reconstructions f22-f25 (hints; f23/f24 disagree) and is marked GUESS/INFERRED in the KDoc. Invariants:
+  - **The swap is f25's, packets only**: `ensureHasSentCarriedItem` -> raw `SetCarriedItem(totemSlot)` ->
+    `SWAP_ITEM_WITH_OFFHAND` -> `SetCarriedItem(held)` + a client-side mirror of the exchange. No container click,
+    so `MultiActionsC` does not cancel it; totems come from the HOTBAR only. "held" is
+    `SilentHotbar.serversideSlot`, never `Inventory.selected`. When the totem IS in the held slot the two
+    `SetCarriedItem`s repeat it (`BadPacketsA`, live, cancels the duplicate) - kept as donut sends it.
+  - Like testAA it takes none of `ModuleAutoTotem` / `ModuleOffhand`'s guards (no `SwapQuiet`, `HandSwapGate`, aura
+    stand-downs, screen checks). OVERLAP: enable one totem module at a time.
+  - Threat damage uses `testaa`'s port of donut's `DamageUtil` (`TestAAMath`); the Near Explosive scan reuses
+    Falling Player's Radius / Height as its box, as f22 reads it. NOT playtested, not Grim-audited.
 - `combat/autocity/ModuleAutoCity.kt` — mio's "AutoMine"/Combatmine: picks
   WHICH block near the enemy to break (un-trap > burrow > surround > head >
   feet > ender chest) and feeds a packet-mining engine (SpeedMine default,
