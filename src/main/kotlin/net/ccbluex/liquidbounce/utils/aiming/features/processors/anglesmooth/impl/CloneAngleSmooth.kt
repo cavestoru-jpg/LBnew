@@ -38,12 +38,14 @@ import net.ccbluex.liquidbounce.utils.client.clientLogger
 import net.ccbluex.liquidbounce.utils.client.markAsError
 import net.ccbluex.liquidbounce.utils.entity.box
 import net.ccbluex.liquidbounce.utils.entity.lastPos
+import net.ccbluex.liquidbounce.utils.entity.squaredBoxedDistanceTo
 import net.ccbluex.liquidbounce.utils.raytracing.findEntityInCrosshair
 import net.minecraft.world.entity.Entity
 import net.minecraft.world.entity.LivingEntity
 import java.util.concurrent.ThreadLocalRandom
 import kotlin.math.ceil
 import kotlin.math.hypot
+import kotlin.math.sqrt
 
 /**
  * Aims by sampling from a model trained on the player's own recorded aim.
@@ -145,6 +147,16 @@ open class CloneAngleSmooth(
     private val driftRescue by boolean("DriftRescue", true)
 
     /**
+     * Writes one line to `latest.log` per [AIM_LOG_WINDOW] engaged ticks: how often the rotation
+     * going on the wire this tick was on the target's box, by range, split into the first
+     * [AIM_LOG_COLD_TICKS] ticks after the model's memory was wiped and the rest, and what wiped
+     * it. `.clone eval` scores recorded fights with a single cold start each; this asks the same
+     * question of a live fight, in the same range buckets, so the two can be read side by side.
+     * Logging only - nothing it counts changes a rotation or a packet.
+     */
+    private val aimLog by boolean("AimLog", false)
+
+    /**
      * Used for the reset path and whenever no model is available.
      *
      * Explicit turn speeds because the default is 180°/tick — an instant snap. Selecting Clone
@@ -213,7 +225,101 @@ open class CloneAngleSmooth(
     private val rescue = CloneDriftRescue()
     private var driftRescues = 0
 
+    private val aimStats = AimStats()
+
+    /** Engaged ticks since the recurrent memory was last wiped, for [aimLog]. */
+    private var sinceWipe = 0
+
+    /** The entity of the last engaged tick and the tick it was lost on, for [aimLog]'s loss causes. */
+    private var engagedEntity: Entity? = null
+    private var lostAtTick = -1
+
     private class TargetGeometry(val yaw: Float, val pitch: Float, val distance: Float)
+
+    /** One [aimLog] window; see there. */
+    private class AimStats {
+        var ticks = 0
+        var onBox = 0
+        val rangeTicks = IntArray(AIM_LOG_RANGES)
+        val rangeOnBox = IntArray(AIM_LOG_RANGES)
+        var coldTicks = 0
+        var coldOnBox = 0
+        var lostTarget = 0
+        var skippedTick = 0
+        var rescues = 0
+        var switches = 0
+
+        /** What the lost target was doing when the request lapsed: dead, a screen, eating, or how far. */
+        var lostDead = 0
+        var lostScreen = 0
+        var lostUsing = 0
+        val lostRange = IntArray(LOSS_RANGES.size + 1)
+
+        /** Ticks until the aim had a target again. */
+        val gaps = IntArray(GAP_BUCKETS.size + 1)
+
+        fun recordLoss(entity: Entity?, screenOpen: Boolean, usingItem: Boolean, boxedDistance: Double) {
+            lostTarget++
+            when {
+                entity == null || !entity.isAlive || entity.isRemoved -> lostDead++
+                screenOpen -> lostScreen++
+                usingItem -> lostUsing++
+                else -> lostRange[LOSS_RANGES.indexOfFirst { boxedDistance < it }.let { if (it < 0) LOSS_RANGES.size else it }]++
+            }
+        }
+
+        fun recordGap(ticks: Int) {
+            gaps[GAP_BUCKETS.indexOfFirst { ticks <= it }.let { if (it < 0) GAP_BUCKETS.size else it }]++
+        }
+
+        fun record(distance: Float, hit: Boolean, cold: Boolean) {
+            val range = distance.toInt().coerceIn(0, AIM_LOG_RANGES - 1)
+            ticks++
+            rangeTicks[range]++
+            if (cold) coldTicks++
+            if (hit) {
+                onBox++
+                rangeOnBox[range]++
+                if (cold) coldOnBox++
+            }
+        }
+
+        fun describe(): String {
+            fun share(hit: Int, of: Int) = if (of == 0) "-" else "%.1f%%".format(hit * 100f / of)
+            val ranges = (0 until AIM_LOG_RANGES).joinToString(" ") { range ->
+                val label = if (range == AIM_LOG_RANGES - 1) "$range+" else "$range-${range + 1}"
+                "$label ${share(rangeOnBox[range], rangeTicks[range])} (${rangeTicks[range]})"
+            }
+            return "Clone aim over $ticks engaged ticks: on box ${share(onBox, ticks)} | by range $ranges | " +
+                "first $AIM_LOG_COLD_TICKS ticks after a wipe ${share(coldOnBox, coldTicks)} of $coldTicks, " +
+                "after that ${share(onBox - coldOnBox, ticks - coldTicks)} | wipes: $lostTarget target lost, " +
+                "$skippedTick skipped tick, $rescues drift rescue; $switches target switches | " +
+                "lost while: dead $lostDead, screen $lostScreen, using item $lostUsing, boxed distance " +
+                (LOSS_RANGES.map { "<${it.toInt()}" } + ">=${LOSS_RANGES.last().toInt()}").zip(lostRange.toList())
+                    .joinToString(" ") { (label, count) -> "$label $count" } +
+                " | back after ticks " +
+                (GAP_BUCKETS.map { "<=$it" } + ">${GAP_BUCKETS.last()}").zip(gaps.toList())
+                    .joinToString(" ") { (label, count) -> "$label $count" }
+        }
+
+        fun clear() {
+            ticks = 0
+            onBox = 0
+            rangeTicks.fill(0)
+            rangeOnBox.fill(0)
+            coldTicks = 0
+            coldOnBox = 0
+            lostTarget = 0
+            skippedTick = 0
+            rescues = 0
+            switches = 0
+            lostDead = 0
+            lostScreen = 0
+            lostUsing = 0
+            lostRange.fill(0)
+            gaps.fill(0)
+        }
+    }
 
     /**
      * The model's click decision, or `null` when it has not run this tick and therefore has no
@@ -250,6 +356,18 @@ open class CloneAngleSmooth(
         if (entity == null) {
             val result = fallback.process(rotationTarget, currentRotation, targetRotation)
 
+            if (lastTick >= 0) {
+                val lost = engagedEntity
+                aimStats.recordLoss(
+                    lost,
+                    screenOpen = mc.screen != null,
+                    usingItem = player.isUsingItem,
+                    boxedDistance = lost?.let { sqrt(it.squaredBoxedDistanceTo(player)) } ?: 0.0
+                )
+                lostAtTick = player.tickCount
+            }
+            engagedEntity = null
+            sinceWipe = 0
             session?.reset()
             rescue.reset()
             pendingStep = null
@@ -264,11 +382,17 @@ open class CloneAngleSmooth(
         }
 
         val tick = player.tickCount
+        if (lostAtTick >= 0) {
+            aimStats.recordGap(tick - lostAtTick)
+            lostAtTick = -1
+        }
+        engagedEntity = entity
 
         // A respawn or dimension change builds a fresh LocalPlayer whose tickCount restarts near
         // zero, so the gap test below goes negative and never fires. Detect it explicitly.
         if (tick < lastTick) {
             lastTick = -1
+            sinceWipe = 0
             session?.reset()
             rescue.reset()
             pendingStep = null
@@ -279,6 +403,8 @@ open class CloneAngleSmooth(
         // A skipped invocation means the recurrent stream was broken even if this method never saw
         // a target-less reset call. Start cold, matching a new recorded segment.
         if (lastTick >= 0 && tick - lastTick > 1) {
+            aimStats.skippedTick++
+            sinceWipe = 0
             session?.reset()
             rescue.reset()
             previousAction[0] = 0f
@@ -295,6 +421,7 @@ open class CloneAngleSmooth(
         if (targetChanged) {
             previousTarget = null
             rescue.reset()
+            aimStats.switches++
         }
         val previousTickEntityId = lastEntityId
         lastEntityId = entity.id
@@ -320,6 +447,15 @@ open class CloneAngleSmooth(
         }
         val previous = previousTarget
         val distance = player.eyePosition.distanceTo(entity.box.center).toFloat()
+        val onBox = isInCrosshair(entity, result, distance)
+        if (aimLog) {
+            aimStats.record(distance, onBox, sinceWipe < AIM_LOG_COLD_TICKS)
+            if (aimStats.ticks >= AIM_LOG_WINDOW) {
+                logger.info(aimStats.describe())
+                aimStats.clear()
+            }
+        }
+        sinceWipe++
 
         // Movement is resolved in the frame of the rotation on the wire. With movement correction
         // on, the player's velocity is built from the silent rotation (RotationManager's strafe
@@ -358,7 +494,7 @@ open class CloneAngleSmooth(
             prevTargetPitch = previous?.pitch ?: 0f,
             prevDistance = previous?.distance ?: 0f,
             hurtTime = (entity as? LivingEntity)?.hurtTime ?: 0,
-            onTarget = isInCrosshair(entity, result, distance),
+            onTarget = onBox,
             cooldown = player.getAttackStrengthScale(0f),
             sprinting = player.isSprinting,
             sneaking = player.isShiftKeyDown,
@@ -389,6 +525,8 @@ open class CloneAngleSmooth(
         if (driftRescue && rescue.shouldReset(residual)) {
             session?.reset()
             driftRescues++
+            aimStats.rescues++
+            sinceWipe = 0
         }
 
         // Sample the step for the *next* tick. `.clone reload` can close this model from another
@@ -566,6 +704,21 @@ open class CloneAngleSmooth(
         private val logger = clientLogger("AI/CloneSmooth")
 
         private const val NOTIFICATION_INTERVAL = 5000L
+
+        /** Engaged ticks per [aimLog] line: ten seconds of fighting. */
+        private const val AIM_LOG_WINDOW = 200
+
+        /** What [aimLog] counts as "just after a wipe": half a second of fresh memory. */
+        private const val AIM_LOG_COLD_TICKS = 10
+
+        /** Range buckets of [aimLog], a block each from the eyes to the box centre; the last is open. */
+        private const val AIM_LOG_RANGES = 5
+
+        /** Boxed-distance edges (blocks) [aimLog] sorts losses into: KillAura's reach is 3. */
+        private val LOSS_RANGES = listOf(3.0, 4.0, 6.0)
+
+        /** Gap lengths (ticks) [aimLog] sorts re-engagements into. */
+        private val GAP_BUCKETS = listOf(2, 5, 20)
         private const val MAX_TICKS = 30
 
         /** Slack past the box centre so the ray reaches the near face. Matches the recorder's. */
