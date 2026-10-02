@@ -21,7 +21,6 @@ package net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.seq
 
 import net.ccbluex.liquidbounce.features.module.MinecraftShortcuts
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.AnchorSettings
-import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.CycleSettings
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.DetonateHand
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.SwitchMode
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.aim.AuraRotation
@@ -36,7 +35,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.scan.b
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.scan.isReplaceInPlace
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.state.AnchorLedger
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.world.AnchorView
-import net.ccbluex.liquidbounce.utils.block.BlockChangeAcks
+import net.ccbluex.liquidbounce.utils.block.PendingPlacements
 import net.ccbluex.liquidbounce.utils.block.isInteractable
 import net.ccbluex.liquidbounce.utils.client.SilentHotbar
 import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
@@ -110,8 +109,8 @@ class AnchorPlan(
  * The cell's WORTH is NOT re-scored. That is the same rule `MineJob.stillValid` states: the ranking prices a
  * candidate against every other candidate of the tick, and re-running it mid-cycle would abandon a cycle the
  * moment a better cell appears - after two of its three interactions were already paid for. "This is taking too
- * long" is `Cycle.MaxTicks`' job, and there is deliberately no `Interrupt` setting, because abandoning after the
- * charge burns a glowstone and the whole cycle is only three ticks.
+ * long" is the cycle budget's job (`ModuleAutoAnchor.cycleBudget`), and there is deliberately no `Interrupt`
+ * setting, because abandoning after the charge burns a glowstone and the whole cycle is only three ticks.
  *
  * ### Aborting is free
  * A use has NO abort packet (unlike a dig, which owes an `ABORT_DESTROY_BLOCK`), so [abort] sends nothing and the
@@ -134,7 +133,6 @@ class AnchorPlan(
 @Suppress("TooManyFunctions")
 class AnchorJob(
     private val settings: AnchorSettings,
-    private val cycle: CycleSettings,
     private val executor: AnchorExecutor,
 ) : MinecraftShortcuts {
 
@@ -144,7 +142,7 @@ class AnchorJob(
     /** Which of the three interactions the cycle is on; `IDLE` when there is no cycle. For the render only. */
     val phase: AnchorPhase get() = flow.phase
 
-    /** Ticks the CURRENT phase has been waiting, against `Cycle.MaxTicks`. For the render only. */
+    /** Ticks the CURRENT phase has been waiting, against the cycle budget. For the render only. */
     val phaseTicks: Int get() = flow.phaseTicks
 
     /** The cell of the running cycle, null while idle. */
@@ -167,20 +165,6 @@ class AnchorJob(
     /** The victim the cell was scored against; only used as the rotation pipeline's reset-detection entity. */
     private var entity: LivingEntity? = null
 
-    /**
-     * Sequence of the last `ServerboundUseItemOnPacket` this module put on the wire, reported by the hub from the
-     * outgoing packet itself ([onOwnUseItemOn]); [NO_SEQUENCE] until then. Reset before every executor call, so it
-     * can only ever name the packet of THAT call.
-     */
-    private var lastUseSequence = NO_SEQUENCE
-
-    /**
-     * Our placements the server has not answered yet, by cell; see [placementConfirmed]. Deliberately NOT per cycle:
-     * a cycle aborted before its charge leaves an anchor the next cycle enters at CHARGE, and that charge must wait
-     * just the same. Pruned every [plan]; cleared only by [reset].
-     */
-    private val unconfirmed = HashMap<BlockPos, PendingPlacement>()
-
     /** The job owns this tick: the hub starts no new cycle and files no other rotation while this holds. */
     val active: Boolean
         get() = flow.active
@@ -192,7 +176,7 @@ class AnchorJob(
      * This is the ONLY condition under which the module may pin the view. `AuraRotation.hold` re-requests the
      * rotation already on the wire, which freezes the camera where it stands and fights the player's own mouse;
      * doing that for a cell we have not committed to yet turns an unreachable candidate into a permanent view
-     * lock, because the cycle just restarts on it every `Cycle.MaxTicks`.
+     * lock, because the cycle just restarts on it every cycle budget.
      */
     val engaged: Boolean
         get() = flow.active && flow.engaged
@@ -216,17 +200,18 @@ class AnchorJob(
      * Decides this tick, at the module's PLAN step. [best] is the search's head and is only looked at when nothing
      * is running. Returns null when the job owns nothing this tick - then the hub lets the rotation return.
      *
-     * [slack] is `AuraRotation.slackDegrees`, the per-axis deviation the rotation pipeline may still add on the
-     * wire; [rayIgnore] the LookThrough filter.
+     * [maxTicks] is this tick's cycle budget (`ModuleAutoAnchor.cycleBudget`, ping-derived, so it is passed in
+     * rather than read from a setting); [slack] is `AuraRotation.slackDegrees`, the per-axis deviation the rotation
+     * pipeline may still add on the wire; [rayIgnore] the LookThrough filter.
      */
     fun plan(
         view: AnchorView,
         ledger: AnchorLedger,
         best: AnchorCandidate?,
+        maxTicks: Int,
         slack: Float,
         rayIgnore: (Entity) -> Boolean,
     ): AnchorPlan? {
-        pruneConfirmations(view.tick)
         if (!flow.active) {
             clearCycle()
             val candidate = best ?: return null
@@ -237,13 +222,13 @@ class AnchorJob(
             selfClick = candidate.selfClick
             entity = candidate.target.entity
         }
-        return tickActive(view, ledger, slack, rayIgnore)
+        return tickActive(view, ledger, maxTicks, slack, rayIgnore)
     }
 
     /**
      * Performs [plan] at the module's EXECUTE step and advances the flow when - and only when - the packet
      * actually left ([AnchorExecReport.sent]). A rejected tick leaves the phase untouched and is retried on the
-     * next one, priced by `Cycle.MaxTicks`.
+     * next one, priced by the cycle budget.
      */
     fun execute(
         plan: AnchorPlan,
@@ -255,53 +240,20 @@ class AnchorJob(
             return AnchorExecReport(AnchorMove.NONE, sent = false, reason = null)
         }
 
-        lastUseSequence = NO_SEQUENCE
         val report = executor.execute(plan, view, rayIgnore, allowUse)
         if (report.sent) {
-            if (plan.move == AnchorMove.PLACE) {
-                unconfirmed[plan.cell.immutable()] = PendingPlacement(lastUseSequence, view.tick)
-            }
             flow.onSent(plan.move)
         }
         return report
     }
 
     /**
-     * The hub saw one of OUR `ServerboundUseItemOnPacket`s leave. Outgoing `PacketEvent`s fire synchronously on the
-     * sending thread and `EventManager.callEvent` runs every handler whether or not an earlier one cancelled it, so
-     * this is called from inside [execute]'s own executor call, before it returns.
+     * Whether the anchor at [pos] is in Grim's world as well as on our screen ([CellReading.placementConfirmed];
+     * `AnchorFlow`, "Our anchor is not Grim's until...") - false while a placement our client made there, by this
+     * module, by the player's own hand or by any other module, still waits for the server's answer
+     * ([PendingPlacements], where the reasoning and its limits live).
      */
-    fun onOwnUseItemOn(sequence: Int) {
-        lastUseSequence = sequence
-    }
-
-    /**
-     * Whether the server's answer to our placement at [pos] has been processed, i.e. the anchor is in Grim's world
-     * as well as on our screen ([CellReading.placementConfirmed]; `AnchorFlow`, "Our anchor is not Grim's
-     * until..."). True for a cell we have no pending placement on.
-     *
-     * The answer is the `ClientboundBlockChangedAckPacket` covering the placement's sequence ([BlockChangeAcks], fed
-     * at the RETURN of `ClientLevel.handleBlockChangedAck` on the main thread). The server sends it after the block
-     * updates of that click (`ServerGamePacketListenerImpl.java:293-297` vs `:1361-1362`) and Grim applies a block
-     * update at our pong for the transaction bound to it (`BasePacketWorldReader.java:155-166`), so a processed ack
-     * means that pong left before anything we send next. That chain assumes pongs flow: `PingSpoof` holds the
-     * incoming pings and Timer `SlowBoost` the outgoing pongs, and with either one running the ack can arrive while
-     * Grim still lacks the anchor.
-     */
-    private fun placementConfirmed(pos: BlockPos): Boolean = pos !in unconfirmed
-
-    /**
-     * Drops every pending placement the server has answered, or that has waited [CONFIRM_TIMEOUT_TICKS] - the
-     * backstop for a sequence that was never seen (it cannot be matched) and for a connection whose answers stall.
-     * Runs at the head of every [plan], before any reading is taken.
-     */
-    private fun pruneConfirmations(tick: Int) {
-        if (unconfirmed.isEmpty()) return
-        unconfirmed.values.removeIf { placed ->
-            val answered = placed.sequence != NO_SEQUENCE && BlockChangeAcks.isProcessed(world, placed.sequence)
-            answered || tick - placed.tick > CONFIRM_TIMEOUT_TICKS
-        }
-    }
+    private fun placementConfirmed(pos: BlockPos): Boolean = !PendingPlacements.isAwaitingServer(pos)
 
     /**
      * Abandons the running cycle but KEEPS [AnchorFlow]'s wall clock of the last send, so `Anchor.Delay` keeps
@@ -322,8 +274,6 @@ class AnchorJob(
     fun reset() {
         flow.reset()
         clearCycle()
-        unconfirmed.clear()
-        lastUseSequence = NO_SEQUENCE
     }
 
     /** The per-cycle bookkeeping, which [AnchorFlow.begin] re-establishes; the flow's clock is not touched. */
@@ -339,6 +289,7 @@ class AnchorJob(
     private fun tickActive(
         view: AnchorView,
         ledger: AnchorLedger,
+        maxTicks: Int,
         slack: Float,
         rayIgnore: (Entity) -> Boolean,
     ): AnchorPlan? {
@@ -346,7 +297,7 @@ class AnchorJob(
         if (ledger.isExcluded(pos)) return abort()
 
         val reading = readCell(view, pos)
-        val move = flow.tick(reading, cycle.maxTicks, settings.delay.toLong())
+        val move = flow.tick(reading, maxTicks, settings.delay.toLong())
         return dress(view, ledger, pos, move, reading, slack, rayIgnore) ?: abort()
     }
 
@@ -475,7 +426,7 @@ class AnchorJob(
      * the normal case from the second tick of a cycle on, and the shape `DuplicateRotPlace` rewards (class KDoc).
      *
      * A search that finds nothing also answers null: the tick is still the job's, the hub holds the current
-     * rotation and `Cycle.MaxTicks` prices the wait.
+     * rotation and the cycle budget prices the wait.
      */
     private fun lookFor(
         view: AnchorView,
@@ -622,24 +573,8 @@ class AnchorJob(
 
         /** Rays one look point search may trace; the budget `MineJob` gives its own searches. */
         const val LOOK_BUDGET = 96
-
-        /**
-         * No `UseItemOn` sequence known. Real ones start at 1: the counter starts at 0 and is incremented before
-         * use (`net/minecraft/client/multiplayer/prediction/BlockStatePredictionHandler.java:55-56`).
-         */
-        const val NO_SEQUENCE = -1
-
-        /**
-         * Ticks a pending placement may wait for the server's answer before [pruneConfirmations] stops waiting.
-         * Two seconds: an ack normally arrives within a round trip plus one server tick, so reaching this means
-         * the answer is not coming (a sequence we never saw) or the connection is stalling.
-         */
-        const val CONFIRM_TIMEOUT_TICKS = 40
     }
 }
-
-/** One placement of ours the server has not answered yet: its `UseItemOn` [sequence] and the module [tick] it left. */
-private class PendingPlacement(val sequence: Int, val tick: Int)
 
 /** The hotbar slot holding [item], subject to [restrictSlot]; null when the phase cannot be paid for. */
 internal fun hotbarSlotFor(item: Item, switchMode: SwitchMode): HotbarItemSlot? =

@@ -37,6 +37,7 @@ import net.ccbluex.liquidbounce.render.renderEnvironmentForWorld
 import net.ccbluex.liquidbounce.render.withPositionRelativeToCamera
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
+import net.ccbluex.liquidbounce.utils.block.PendingPlacements
 import net.ccbluex.liquidbounce.utils.combat.autoanchor.AnchorAimSearch
 import net.ccbluex.liquidbounce.utils.combat.autoanchor.RotationConvergenceTracker
 import net.ccbluex.liquidbounce.utils.client.SilentHotbar
@@ -720,6 +721,15 @@ object ModuleAnchorOptimizer : ClientModule("AnchorOptimizer", ModuleCategories.
         // Vanilla's own server-side leniency check (reach + 1.0). The Grim FarPlace clamp is the
         // scan's `blockInteractionRange - 0.05`, applied in [rejectReason] on the same tick.
         if (!player.isWithinBlockInteractionRange(anchor, 1.0)) {
+            return
+        }
+
+        // Grim AirLiquidPlace: an anchor our client placed is in Grim's world only once the server has answered the
+        // placement - Grim skips writing it when an entity is near, or when a check cancelled it - and a click
+        // before then reads as a click on air ([PendingPlacements]). Held here, ahead of the swap and the OnTick
+        // spoof, so the tick sends nothing at all; the aim and the sequence stay as they are.
+        if (PendingPlacements.isAwaitingServer(anchor)) {
+            debug { "the server has not answered our placement of this anchor yet" }
             return
         }
 

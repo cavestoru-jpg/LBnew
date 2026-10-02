@@ -42,7 +42,7 @@ class AnchorFlowTest {
 
     private val flow = AnchorFlow { now }
 
-    /** `CycleSettings.MaxTicks`, the setting's own default - only the deadline tests reach it. */
+    /** `ModuleAutoAnchor.CYCLE_BASE_TICKS`, the budget at zero ping - only the deadline tests reach it. */
     private val maxTicks = 20
 
     /** A deadline small enough to walk to in a test. */

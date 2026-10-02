@@ -896,9 +896,21 @@ CLAIM to be verified, not a result.
   - Take the aim ONCE per cycle and hold it. `DuplicateRotPlace` arms only on a repeated yaw delta
     above 2 degrees, so clicking one cell three ticks running is the SAFE shape and re-aiming
     before every click is the dangerous one.
-  - The cycle is never re-scored mid-flight; "this is taking too long" is `Cycle.MaxTicks`' job.
+  - The cycle is never re-scored mid-flight; "this is taking too long" is the cycle budget's job
+    (`cycleBudget` = 20 ticks + ping ticks, ping capped at 40).
     There is deliberately no Interrupt setting — aborting after the charge burns a glowstone, and
     an abandoned cycle leaves a standing charged anchor, which is worth MORE than it cost.
+  - **No `Recharge` and no `Cycle` group any more** (2026-09-26, the user: the module's job is anchors at the
+    enemy's feet plus the damage count; knobs like these belong in the logic). Found from the user's log +
+    `modules.json`: a saved `Recharge = False` left only already-charged anchors acceptable, so a whole fight
+    logged `idle | -` with no reason, and `MaxTicks = 5` was shorter than the ack wait below, which is charged
+    to the SAME counter (`AnchorFlow.tick`, step 2). Baked in: charging is always on (missing glowstone still
+    restricts the search to charged anchors); the budget is `CYCLE_BASE_TICKS` (20, the old default) + ping
+    ticks, because the wait for our placement's ack grows with ping and a fixed budget shrinks under it;
+    `detonateTimeout` is always `ping + 2`; dud window 100 ticks and latch after 2 are constants. Do not bring
+    any of them back as settings - a saved wrong value silently disables the module. The pure classes
+    (`AnchorFlow.tick(maxTicks)`, `AnchorLedger.onTickStart`) still take them as PARAMETERS, for the tests.
+    `ModuleAnchorOptimizer` has its OWN `Recharge` and was not touched.
   - The detonating hand prefers a TOTEM (on the `DEATH_PROTECTION` component, not the item id).
     `checkTotemDeathProtection` reads the MAIN hand first and `bad_respawn_point` does not bypass
     invulnerability, so the totem pops on our own blast. `ModuleAnchorOptimizer` does the same.

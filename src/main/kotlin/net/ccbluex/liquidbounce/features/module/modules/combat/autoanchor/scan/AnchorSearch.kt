@@ -116,9 +116,9 @@ fun anchorEntry(charge: Int?, replaceable: Boolean): AnchorEntry? = when {
  *
  * - [canPlace]: a respawn anchor is reachable in the hotbar (`Items.RESPAWN_ANCHOR`).
  * - [canCharge]: glowstone is reachable in the hotbar (`Items.GLOWSTONE`, the only fuel -
- *   `RespawnAnchorBlock.isRespawnFuel`, `net/minecraft/world/level/block/RespawnAnchorBlock.java:125-127`) AND
- *   `AnchorSettings.recharge` is on. The setting belongs here rather than in a later gate: with charging switched
- *   off, a cell we would place an anchor on and then never charge is worthless, so it must not be proposed at all.
+ *   `RespawnAnchorBlock.isRespawnFuel`, `net/minecraft/world/level/block/RespawnAnchorBlock.java:125-127`). Without
+ *   it a cell we would place an anchor on and then never charge is worthless, so it must not be proposed at all.
+ *   Charging itself is always on; the `Recharge` switch that could veto it was removed 2026-09-26.
  *
  * The detonating click needs no item at all - the block takes the click before the item does
  * (`MultiPlayerGameMode.performUseItemOn`, `net/minecraft/client/multiplayer/MultiPlayerGameMode.java:347-354`) -

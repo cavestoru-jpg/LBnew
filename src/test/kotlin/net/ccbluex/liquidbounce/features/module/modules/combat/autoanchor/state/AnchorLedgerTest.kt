@@ -46,7 +46,7 @@ class AnchorLedgerTest {
 
     private var now = 10_000L
 
-    /** `CycleSettings` defaults small enough to walk to; two duds in a row latch. */
+    /** Ledger windows small enough to walk to; two duds in a row latch, like `ModuleAutoAnchor.DUD_LIMIT`. */
     private val detonateTimeout = 2
     private val dudTicks = 5
     private val dudLimit = 2
@@ -170,7 +170,7 @@ class AnchorLedgerTest {
         assertEquals(1, ledger.dudStreak)
     }
 
-    /** The dud mark is a window, not a life sentence: it expires after `CycleSettings.dudTicks`. */
+    /** The dud mark is a window, not a life sentence: it expires after `dudTicks` (`DUD_TICKS` in game). */
     @Test
     fun `a dud mark expires after dudTicks`() {
         val ledger = ledgerAt(0)

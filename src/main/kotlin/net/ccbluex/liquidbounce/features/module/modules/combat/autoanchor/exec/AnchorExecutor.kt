@@ -21,6 +21,7 @@ package net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.exec
 
 import net.ccbluex.liquidbounce.features.module.MinecraftShortcuts
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.AnchorSettings
+import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.RotationSettings
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.aim.AuraRotation
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.aim.RayTests
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.seq.AnchorMove
@@ -130,7 +131,10 @@ data class AnchorExecReport(val move: AnchorMove, val sent: Boolean, val reason:
 /** Range the miss classifier probes with: beyond any legal `Anchor.Range`, so only the aim decides. */
 private const val MISS_PROBE_RANGE = 8.0
 
-class AnchorExecutor(private val settings: AnchorSettings) : MinecraftShortcuts {
+class AnchorExecutor(
+    private val settings: AnchorSettings,
+    private val rotationSettings: RotationSettings,
+) : MinecraftShortcuts {
 
     private val range: Double
         get() = settings.reach.toDouble()
@@ -165,6 +169,14 @@ class AnchorExecutor(private val settings: AnchorSettings) : MinecraftShortcuts 
                 ?.takeIf { plan.face == null || it.direction == plan.face }
         } ?: return AnchorExecReport(move, sent = false, reason = missReason(view, plan, rayIgnore))
 
+        // `Rotation.Settle`: the rotation already on the wire has to land on the block as well. That is the one
+        // `RotationPlace` casts when the flying reaches Grim late and on its pre-flying leg (see the setting). Only a
+        // hit on the block is asked of it - the check intercepts the box and never reads the face - and the hit that
+        // goes on the wire is still the one found above.
+        if (rotationSettings.settle && !wireLandsOn(view, plan, rayIgnore)) {
+            return AnchorExecReport(move, sent = false, reason = "settling: the rotation on the wire misses")
+        }
+
         // `useItemOn` sends the packet inside `startPrediction` whatever the interaction returns, so from here on
         // the tick's one block interaction is spent and `sent` is true even for a client-side refusal.
         val result = interactBlock(hit, InteractionHand.MAIN_HAND, SwingMode.DO_NOT_HIDE)
@@ -183,7 +195,7 @@ class AnchorExecutor(private val settings: AnchorSettings) : MinecraftShortcuts 
      *   admits a cell on that same box distance (`AnchorSearch.range`), so seeing this means the world moved
      *   between PLAN and EXECUTE - usually the player did.
      * - the aim is simply not on the block yet. Normal for a tick or two with `RotationMode.SMOOTH`, and the
-     *   cycle's own `Cycle.MaxTicks` prices it.
+     *   cycle's own tick budget prices it.
      * - the aim IS on the block, but the point it lands on is past `Range`. This is the gap the box distance
      *   cannot see: the nearest corner is in reach and the face we can actually aim at is not.
      * - something stands in between and `ThroughBlocks` is off.
@@ -240,6 +252,10 @@ class AnchorExecutor(private val settings: AnchorSettings) : MinecraftShortcuts 
         // Never sent, only ray-tested and used to build the hit vector; both halves are already on the grid.
         return test(Rotation(lastYaw, aim.pitch, isNormalized = true))
     }
+
+    /** The rotation already on the wire ([AuraRotation.wire]) lands on the clicked block; see `Rotation.Settle`. */
+    private fun wireLandsOn(view: AnchorView, plan: AnchorPlan, rayIgnore: (Entity) -> Boolean): Boolean =
+        RayTests.hitsBlock(view.eye, AuraRotation.wire, plan.clickPos, range, rayIgnore, settings.throughBlocks) != null
 
     /** Gates every flavour shares (see the class KDoc), null when open. */
     private fun commonGate(): String? = when {

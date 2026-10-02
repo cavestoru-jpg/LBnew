@@ -123,10 +123,10 @@ import java.util.concurrent.ConcurrentLinkedQueue
  *   Grim drain its queue early with `hasLook = false`, `PacketPlayerDigging.java:109`, `GrimPlayer.java:444-445`).
  * - when the exact ray misses the outgoing rotation (Dither noise), NOTHING is sent that tick and the next one
  *   retries with the rotation by then on the wire.
- * - our placement is followed by NOTHING on that anchor until the server's block-change ack for it has been
- *   processed: Grim may not have written the anchor into its own world, and a charge before its answer would be
- *   a click on air (`AnchorFlow`, "Our anchor is not Grim's until..."). The sequence the ack is matched against is
- *   read off our own outgoing packet in [observeOutgoing].
+ * - an anchor our client placed - by this module or by hand - is not clicked until the server's block-change ack
+ *   for the placement has been processed: Grim may not have written it into its own world, and a charge before
+ *   that answer would be a click on air (`AnchorFlow`, "Our anchor is not Grim's until...";
+ *   `utils/block/PendingPlacements`).
  *
  * **There is never a second block interaction in a tick.** All three moves are `ServerboundUseItemOnPacket` and
  * `PacketOrderI` allows one per tick, so a full cycle is three ticks and cannot be compressed. That is the
@@ -139,7 +139,7 @@ import java.util.concurrent.ConcurrentLinkedQueue
  *   `false`. `Anchor.AnyDimension` overrides it for a server whose data disagrees with its behaviour.
  * - **Dud latch.** The positional form of `canSetSpawn` cannot be read by a client
  *   (`RespawnAnchorBlock.java:172-174`), so [AnchorLedger] counts detonations that produced no observable
- *   explosion and latches after `Cycle.DudLimit` of them. [consumeLatchNotice] prints the verdict once.
+ *   explosion and latches after [DUD_LIMIT] of them. [consumeLatchNotice] prints the verdict once.
  * - **Glowstone in the OFFHAND.** `RespawnAnchorBlock.useItemOn` returns `PASS` instead of
  *   `TRY_WITH_EMPTY_HAND` when `hand == MAIN_HAND && isRespawnFuel(offhand) && canBeCharged(state)` (`:93-95`).
  *   `PASS` is neither `consumesAction()` nor a `TryEmptyHandInteraction`, so `performUseItemOn` never reaches
@@ -213,7 +213,6 @@ import java.util.concurrent.ConcurrentLinkedQueue
 object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
 
     val anchor = tree(AnchorSettings())
-    val cycle = tree(CycleSettings())
     val rotation = tree(RotationSettings())
 
     /**
@@ -241,10 +240,13 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
 
     private val intake = PacketIntake()
     private val ledger = AnchorLedger()
-    private val job = AnchorJob(anchor, cycle, AnchorExecutor(anchor))
+    private val job = AnchorJob(anchor, AnchorExecutor(anchor, rotation))
 
     /** Client ticks since the last reset (the ledger's clock). */
     private var tick = 0
+
+    /** This tick's cycle budget ([cycleBudget]); read by the render for the progress ribbon. */
+    private var cycleTicks = CYCLE_BASE_TICKS
 
     /**
      * The victim this tick's cycle is aimed at, or null when the module has nothing to do. Published for the same
@@ -382,10 +384,11 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
         guardLevel()
         tick++
         val pingTicks = Math.round(player.ping / MS_PER_TICK).toInt()
+        cycleTicks = cycleBudget(pingTicks)
         // The ledger stamps everything with its own clock, so it has to advance BEFORE the drain, or the drained
         // packets are dated one tick early and every timeout they touch is one tick short.
         ledger.onTickStart(
-            tick, detonateTimeout(pingTicks), cycle.dudTicks, cycle.dudLimit,
+            tick, detonateTimeout(pingTicks), DUD_TICKS, DUD_LIMIT,
             blastShadowTicks = pingTicks + BLAST_SHADOW_MARGIN_TICKS,
         )
         intake.drainInto(ledger)
@@ -448,6 +451,7 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
             view = view,
             ledger = ledger,
             best = candidate,
+            maxTicks = cycleTicks,
             slack = AuraRotation.slackDegrees(rotation),
             rayIgnore = ignore,
         )
@@ -639,12 +643,18 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
      * a candidate the sequencer would refuse for want of an item must never be proposed, or the module starves on
      * cycles it keeps rejecting. The slot lookup is the sequencer's own ([hotbarSlotFor]), so the two agree by
      * construction, `SwitchMode.NONE` included.
+     *
+     * Charging is not optional. It used to be (`Anchor.Recharge`, removed 2026-09-26): switched off, every NEW cell
+     * and every uncharged anchor failed [AnchorAmmo.affords], which left the module detonating only anchors somebody
+     * else had charged - a saved `false` made it look dead in a fight (`idle` on every tick, no reason printed).
+     * Glowstone missing from the hotbar still restricts it to charged anchors, which is the only case where that
+     * restriction means something.
      */
     private fun ammo(): AnchorAmmo {
         val mode = anchor.switchMode
         return AnchorAmmo(
             canPlace = hotbarSlotFor(Items.RESPAWN_ANCHOR, mode) != null,
-            canCharge = anchor.recharge && hotbarSlotFor(Items.GLOWSTONE, mode) != null,
+            canCharge = hotbarSlotFor(Items.GLOWSTONE, mode) != null,
         )
     }
 
@@ -685,9 +695,33 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
         return latency + if (job.active) job.remaining else DETONATE_ONLY
     }
 
-    /** `Cycle.DetonateTimeout`, or `ping + 2` ticks when it is left at `0`. */
-    private fun detonateTimeout(pingTicks: Int): Int =
-        if (cycle.detonateTimeout > 0) cycle.detonateTimeout else pingTicks + DETONATE_TIMEOUT_EXTRA
+    /**
+     * Ticks a detonated cell stays excluded from the search, and the window inside which its explosion must be
+     * observed: `ping + 2`, the shape the crystal ledger uses for a chain-removed crystal.
+     *
+     * After the detonating click the anchor is still drawn locally - the client branch of
+     * `RespawnAnchorBlock.useWithoutItem` returns `CONSUME`
+     * (`net/minecraft/world/level/block/RespawnAnchorBlock.java:120-122`) and `ClientLevel.explode` has an empty
+     * body (`net/minecraft/client/multiplayer/ClientLevel.java:1045-1060`) - so without this the search
+     * re-proposes the same anchor every tick until the server's removal arrives. The two
+     * are one window on purpose: `AnchorLedger` turns a detonation that reaches this age with neither a
+     * `ClientboundExplodePacket` nor a vanished anchor into a DUD, and a cell whose detonation is still unexplained
+     * must stay hidden. It was a setting (`Cycle.DetonateTimeout`, `0` = this formula) until 2026-09-26.
+     */
+    private fun detonateTimeout(pingTicks: Int): Int = pingTicks + DETONATE_TIMEOUT_EXTRA
+
+    /**
+     * Ticks one cycle may run before it is abandoned: [CYCLE_BASE_TICKS] of slack plus the round trip.
+     *
+     * The round trip is in the budget because the cycle WAITS for it: after our placement, the charge is held until
+     * the server's block-change ack for it has been processed (`AnchorFlow`, "Our anchor is not Grim's until...";
+     * `utils/block/PendingPlacements`), and those ticks are charged to the same counter as the clicks
+     * (`AnchorFlow.tick`, step 2). A fixed budget therefore shrinks with ping, and a small one aborts every placing
+     * cycle before its charge: that was the 2026-09-26 log, `Cycle.MaxTicks = 5` on a server whose ack takes longer
+     * than the two or three ticks that left. Capped at [MAX_WAIT_TICKS], the point where `PendingPlacements` stops
+     * waiting anyway, so a garbage ping reading cannot keep a dead cycle alive.
+     */
+    private fun cycleBudget(pingTicks: Int): Int = CYCLE_BASE_TICKS + pingTicks.coerceIn(0, MAX_WAIT_TICKS)
 
     /**
      * Resets everything when `mc.level` is no longer the level the state was built on. The `WorldChangeEvent`
@@ -753,7 +787,7 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
             phase = job.phase,
             remaining = job.remaining,
             phaseTicks = job.phaseTicks,
-            maxPhaseTicks = cycle.maxTicks,
+            maxPhaseTicks = cycleTicks,
             charge = cell?.let { view.anchorCharge(it) },
             target = entity,
             targetState = entry?.state,
@@ -857,7 +891,7 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
         // rotation, so calling it freezes the camera where it stands and overrides the player's own mouse. That is
         // only earned once the cycle has actually sent an interaction and the remaining clicks depend on the aim
         // staying put; before that, holding a cell we can never finish is a permanent view lock, because the cycle
-        // restarts on the same candidate every `Cycle.MaxTicks`. So: no engagement, no hold - the manager releases
+        // restarts on the same candidate every [cycleBudget]. So: no engagement, no hold - the manager releases
         // and the view goes back to the player.
         if (!job.engaged) return
 
@@ -881,11 +915,7 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
             foreignEntitySeen = false
             return
         }
-        if (ownSend) {
-            // The placement's sequence, which the charge waits on when Grim may not hold the anchor yet.
-            if (packet is ServerboundUseItemOnPacket) job.onOwnUseItemOn(packet.sequence)
-            return
-        }
+        if (ownSend) return
 
         when (packet) {
             is ServerboundUseItemOnPacket, is ServerboundUseItemPacket -> foreignUseSeen = true
@@ -1035,6 +1065,39 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
 
     /** `ping + 2` ticks, the shape the crystal ledger uses for a chain-removed crystal ([detonateTimeout]). */
     private const val DETONATE_TIMEOUT_EXTRA = 2
+
+    /**
+     * The fixed part of [cycleBudget]. A cycle is three interactions at one per tick, so three is the floor and the
+     * rest is slack for re-validation misses (the ray no longer lands, the slot was not free, the tick already
+     * carried a click). One second: past that the world has changed enough that re-scanning beats waiting.
+     * Abandoning is free - a use has no ABORT packet, and an abandoned cycle leaves a standing anchor worth more
+     * than it cost - which is what makes a finite budget safe. It is the old `Cycle.MaxTicks` default.
+     */
+    private const val CYCLE_BASE_TICKS = 20
+
+    /** `PendingPlacements`' own 2 s give-up, in ticks: the longest a cycle can usefully wait for an ack. */
+    private const val MAX_WAIT_TICKS = 40
+
+    /**
+     * Ticks a cell whose detonation produced no observable explosion stays excluded from the search.
+     *
+     * A dud is what a dimension where anchors do NOT explode looks like from the client: `canSetSpawn` is read
+     * positionally on a `ServerLevel` (`RespawnAnchorBlock.java:172-174`) and the client can only consult the
+     * DIMENSION-level `RESPAWN_ANCHOR_WORKS` value, which a server may set per position or simply lie about. Five
+     * seconds is generous on purpose: this is a backstop for a wrong reading, not a latency budget. The positive
+     * signal is exact when it comes - `ClientboundExplodePacket` carries the centre, and
+     * `badRespawnPointExplosion(boomPos)` puts that same centre in the damage source
+     * (`net/minecraft/world/damagesource/DamageSources.java:278-280`) - and one arriving late retracts the verdict.
+     * Was `Cycle.DudTicks` until 2026-09-26.
+     */
+    private const val DUD_TICKS = 100
+
+    /**
+     * Consecutive duds that stand detonation down until the world changes. Two, not one: a single dud is explained
+     * by a lost packet or by a block broken under us between the click and the blast; two in a row is systematic,
+     * and looping on it is useless and loud. Was `Cycle.DudLimit` until 2026-09-26.
+     */
+    private const val DUD_LIMIT = 2
 
     /**
      * How long after another module's block interaction this one keeps standing down.

@@ -41,7 +41,7 @@ import net.minecraft.world.entity.LivingEntity
  * @param face the placement face, or null for the replace-in-place form and for charge/detonate.
  * @param phase which of the three interactions the cycle is on; `IDLE` when there is no cycle.
  * @param remaining interactions - and therefore ticks - still needed before the blast: 3 / 2 / 1 / 0.
- * @param phaseTicks how long the current phase has waited, against [maxPhaseTicks] (`Cycle.MaxTicks`). The pair
+ * @param phaseTicks how long the current phase has waited, against [maxPhaseTicks] (the cycle budget). The pair
  *   is what the ribbon's countdown arc draws, so a stalling cycle is visible BEFORE it aborts.
  * @param charge the anchor's `RespawnAnchorBlock.CHARGE` at [cell], or null when no anchor stands there. Read
  *   straight from the blockstate, which the client predicts, so the pips react on the same frame as the click.

@@ -92,14 +92,14 @@ private class Blast(
  *    never had - it had to time its removals out.
  * 2. [onAnchorGone] - the cell stopped reading as a `RespawnAnchorBlock`. Slightly weaker (someone could have
  *    mined it) but conclusive enough: either way there is nothing left to detonate.
- * 3. Timeout in [onTickStart] - neither arrived within `CycleSettings.detonateTimeout` ticks. That is a **DUD**.
+ * 3. Timeout in [onTickStart] - neither arrived within `ModuleAutoAnchor.detonateTimeout` ticks. That is a **DUD**.
  *
  * ### The dud latch - the empirical backstop for the dimension question
  * `RespawnAnchorBlock.canSetSpawn` reads `RESPAWN_ANCHOR_WORKS` POSITIONALLY on a `ServerLevel` (`:172-174`), and
  * the client can only consult the dimension-level value. The primary gate stays `Level.respawnAnchorWorks` plus
  * the `AnyDimension` override (owned by the module hub); this is belt and braces for a server that lies or that
- * varies the attribute per position. A dud cell is excluded for `CycleSettings.dudTicks`, and after
- * `CycleSettings.dudLimit` CONSECUTIVE duds [latched] goes true and [consumeLatchNotice] lets the hub say so
+ * varies the attribute per position. A dud cell is excluded for `ModuleAutoAnchor.DUD_TICKS`, and after
+ * `ModuleAutoAnchor.DUD_LIMIT` CONSECUTIVE duds [latched] goes true and [consumeLatchNotice] lets the hub say so
  * exactly once. Any confirmed detonation resets the streak; a LATE explosion that matches a cell already written
  * off retracts the dud and the latch with it ([onExplosion] second leg), because that is positive proof anchors do
  * explode here.
@@ -305,7 +305,7 @@ class AnchorLedger(private val clock: () -> Long = System::currentTimeMillis) {
     /** A detonation for [pos] is still unaccounted for: the cell is invisible to the search and the sequencer. */
     fun isDetonating(pos: BlockPos): Boolean = pending.containsKey(pos.asLong())
 
-    /** [pos] detonated without any observable explosion and is still inside its `CycleSettings.dudTicks` window. */
+    /** [pos] detonated without any observable explosion and is still inside its `ModuleAutoAnchor.DUD_TICKS` window. */
     fun isDud(pos: BlockPos): Boolean = duds.containsKey(pos.asLong())
 
     /** The search filter: a cell is skipped while a detonation is in flight or while it is a known dud. */

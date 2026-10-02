@@ -297,17 +297,6 @@ class AnchorSettings : ValueGroup("Anchor") {
     val newAnchorGain by float("NewAnchorGain", 25f, 0f..200f, "%")
 
     /**
-     * Charge an anchor that is not charged yet.
-     *
-     * Turning it off restricts the module to anchors that already carry `CHARGE >= 1`
-     * (`RespawnAnchorBlock.java:101`: `useWithoutItem` requires `CHARGE != 0`), i.e. detonate-only on anchors
-     * somebody else charged. It belongs in the search's ammo test rather than in a later check, because a cell we
-     * would place an anchor on and then never charge is worthless: refusing it in the search is what stops the
-     * module proposing cycles the sequencer keeps rejecting.
-     */
-    val recharge by boolean("Recharge", true)
-
-    /**
      * Act even where the dimension says respawn anchors WORK, i.e. set spawn instead of exploding.
      *
      * The primary gate is `Level.respawnAnchorWorks` (`utils/world/WorldExtensions.kt:47-48`), which reads
@@ -407,71 +396,6 @@ class AnchorSettings : ValueGroup("Anchor") {
 }
 
 /**
- * The cycle budget: how long one place/charge/detonate sequence may run and how the module notices that its
- * detonations do nothing.
- *
- * The detonation is the one step the client cannot predict. The client branch of
- * `RespawnAnchorBlock.useWithoutItem` is `return InteractionResult.CONSUME`
- * (`net/minecraft/world/level/block/RespawnAnchorBlock.java:120-122`) and `ClientLevel.explode` has an empty body
- * (`net/minecraft/client/multiplayer/ClientLevel.java:1045-1060`), so the anchor stays standing on screen until
- * the server's block update arrives. Everything in this group exists because of that blind window.
- */
-class CycleSettings : ValueGroup("Cycle") {
-
-    /**
-     * Ticks one cycle may run before it is abandoned.
-     *
-     * A cycle is three interactions at one per tick, so three ticks is the floor and everything above is slack for
-     * re-validation misses (the ray no longer lands, the slot was not free, the tick already carried a click).
-     * 20 is one second: past that the world has changed enough that re-scanning beats waiting.
-     *
-     * Abandoning is free, which is what makes a tight budget safe: a use has no ABORT packet, and an abandoned
-     * cycle leaves a standing charged anchor, which is worth MORE than it cost. That is the opposite of an
-     * abandoned crystal cycle.
-     */
-    val maxTicks by int("MaxTicks", 20, 3..100, "ticks")
-
-    /**
-     * Ticks a detonated cell stays excluded from the search; `0` derives it from the ping.
-     *
-     * After the detonate click the anchor is still visible locally (class KDoc), so without this the search
-     * proposes the same anchor every tick until the server's removal arrives, and the module re-detonates a block
-     * that is already gone. `0` means `ping + 2` ticks, the shape the crystal ledger uses for a chain-removed
-     * crystal; a fixed value is for servers whose ping reading is useless.
-     *
-     * This is also the window inside which an explosion must be observed: `AnchorLedger` turns a pending
-     * detonation that reaches this age with neither a `ClientboundExplodePacket` nor a vanished anchor into a
-     * DUD. The two are one window on purpose - a cell whose detonation is still unexplained must stay hidden,
-     * or the search re-proposes it and the module clicks it again.
-     */
-    val detonateTimeout by int("DetonateTimeout", 0, 0..40, "ticks")
-
-    /**
-     * Ticks a cell whose detonation produced no observable explosion stays excluded from the search.
-     *
-     * A dud is what a dimension where anchors do NOT explode looks like from the client: `canSetSpawn` is read
-     * positionally on a `ServerLevel` (`RespawnAnchorBlock.java:172-174`) and the client can only consult the
-     * DIMENSION-level `RESPAWN_ANCHOR_WORKS` value, which a server may set per position or simply lie about. Five
-     * seconds is generous on purpose - this is a backstop for a wrong reading, not a latency budget.
-     *
-     * The positive signal is unambiguous when it comes: `ClientboundExplodePacket` is a record whose first field
-     * is `Vec3 center`, broadcast to everyone within 64 blocks, and `badRespawnPointExplosion(boomPos)` puts that
-     * same centre in the damage source (`net/minecraft/world/damagesource/DamageSources.java:278-280`), so a hit
-     * can be attributed by exact comparison of the centre. One arriving late even retracts the verdict.
-     */
-    val dudTicks by int("DudTicks", 100, 20..400, "ticks")
-
-    /**
-     * How many duds in a row disable the module's detonation until the world changes.
-     *
-     * Two, not one: a single dud is explainable by a lost packet or by a block broken under us between the click
-     * and the blast. Two in a row is a systematic answer, i.e. the dimension really does not explode anchors here,
-     * and looping forever on that is both useless and loud.
-     */
-    val dudLimit by int("DudLimit", 2, 1..10)
-}
-
-/**
  * Speed envelope of [RotationMode.SMOOTH]: how fast the aim turns towards a look point, how fast it hands the view
  * back to the player, and when the hand-back counts as finished. All of it is dead weight in [RotationMode.SNAP],
  * which is why it sits in its own node.
@@ -516,6 +440,21 @@ class RotationSettings : ValueGroup("Rotation") {
 
     /** Ticks the rotation is kept after the last action; long enough to span a whole three-tick cycle. */
     val holdTicks by int("HoldTicks", 5, 1..20, "ticks")
+
+    /**
+     * Click only once the rotation ALREADY on the wire lands on the block too, not just the one this tick's
+     * movement packet will carry. Off by default: vanilla clicks in the tick its rotation first goes out, and so
+     * does the module without this.
+     *
+     * What it buys is a click every one of `RotationPlace`'s evaluation paths accepts. The normal one casts the new
+     * rotation at post-flying, but Grim moves the flying's rotation into `yaw` for the drain only when the click
+     * arrived less than 15 ms before it (`events/packets/CheckManagerListener.java:110-116`, assigned for good at
+     * `:711-713`), and the pre-flying leg - armed for up to ten interactions by ONE post-flying miss of ANY module,
+     * the buffer being per player - casts the previous rotation (`scaffolding/RotationPlace.java:43-49, 86-89`).
+     * Both of those see only the rotation already on the wire. The price is one tick at the start of every cycle
+     * that has to turn; a held aim costs nothing, because then the two rotations are the same.
+     */
+    val settle by boolean("Settle", false)
 
     /** Movement correction applied while the aim is overridden. */
     val movementCorrection by enumChoice("MovementCorrection", MovementCorrection.SILENT)

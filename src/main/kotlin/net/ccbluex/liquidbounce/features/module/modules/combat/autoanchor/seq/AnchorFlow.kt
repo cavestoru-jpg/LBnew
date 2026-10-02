@@ -144,7 +144,8 @@ class CellReading(
  * about one round trip after the click. A charge in between is a click on air.
  *
  * None of those conditions can be mirrored exactly from the client, so the gate does not try: a resolved
- * placement of ours enters [AnchorPhase.CHARGE] with [awaitingServer] set, and no click leaves until the shell
+ * placement of ours enters [AnchorPhase.CHARGE] with [awaitingServer] set - and so does a cycle that [begin]s on an
+ * anchor our client placed some other way, by hand or in an abandoned cycle - and no click leaves until the shell
  * reports [CellReading.placementConfirmed]. The shell reports it on the `ClientboundBlockChangedAckPacket` covering
  * the placement's sequence: the server sends that ack from its next connection tick
  * (`ServerGamePacketListenerImpl.java:293-297`), AFTER the block updates it sent while handling the click
@@ -182,7 +183,7 @@ class AnchorFlow(private val clock: () -> Long = System::currentTimeMillis) {
     /**
      * Ticks this cycle has owned since [begin], AIM ticks included - a cell no rotation can reach costs the module
      * exactly as much as a slow one, and only a deadline that covers the aim can end that. This is what
-     * `CycleSettings.maxTicks` is charged against.
+     * the cycle budget (`ModuleAutoAnchor.cycleBudget`, passed in as `maxTicks`) is charged against.
      */
     var ticks: Int = 0
         private set
@@ -267,7 +268,7 @@ class AnchorFlow(private val clock: () -> Long = System::currentTimeMillis) {
         ticks = 0
         phaseTicks = 0
         pending = false
-        // An anchor we placed in an earlier, abandoned cycle is still ours to wait for.
+        // An anchor our client placed outside this cycle - by hand, or in an abandoned cycle - is waited for too.
         awaitingServer = reading.isAnchor && !reading.placementConfirmed
         committed = false
         engaged = false
@@ -385,7 +386,7 @@ class AnchorFlow(private val clock: () -> Long = System::currentTimeMillis) {
      *
      * @return true when the phase advanced (the caller may emit the NEW phase's move this same tick), false when
      * the interaction is not visible yet - the phase stays put and the next tick retries it, priced by
-     * `CycleSettings.maxTicks`.
+     * the cycle budget.
      */
     private fun resolve(reading: CellReading): Boolean = when (phase) {
         AnchorPhase.PLACE -> reading.isAnchor.also {

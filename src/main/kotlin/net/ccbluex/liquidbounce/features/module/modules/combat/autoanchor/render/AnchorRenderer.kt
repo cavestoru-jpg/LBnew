@@ -60,7 +60,7 @@ import net.minecraft.world.phys.Vec3
  *    current one is lit and pulsing, the finished ones are steady, the pending ones are faint. Because
  *    `PacketOrderI` allows exactly ONE block interaction per tick, a full cycle takes three ticks and the ribbon
  *    literally beats at the module's rhythm - 150 ms bottom to top. Under it, a ground arc closes as the phase's
- *    tick budget burns, so a cycle that is stuck is visible BEFORE `Cycle.MaxTicks` aborts it.
+ *    tick budget burns, so a cycle that is stuck is visible BEFORE the budget aborts it.
  * 3. **The charge pips.** Four notches reading `RespawnAnchorBlock.CHARGE`. The charge is predicted client-side
  *    (`ClientLevel.setBlock`'s prediction path), so a pip fills on the same frame the click leaves - and a
  *    stranger's anchor already sitting at charge 2 is visible as a one-click opportunity rather than a three-tick
@@ -372,7 +372,7 @@ object AnchorRenderer {
 
     /**
      * A ground arc closing as the current phase burns its tick budget - a cycle that has stopped making progress
-     * is visible before `Cycle.MaxTicks` gives up on it, which is the difference between "slow" and "stuck".
+     * is visible before the cycle budget gives up on it, which is the difference between "slow" and "stuck".
      *
      * Drawn as an outline ring scaled by the remaining budget rather than a swept arc: the ring shrinking towards
      * the cell reads as a countdown from any angle, where a sweep only reads correctly from above.

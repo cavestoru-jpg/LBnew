@@ -72,6 +72,7 @@ import net.ccbluex.liquidbounce.script.ScriptManager
 import net.ccbluex.liquidbounce.utils.aiming.PostRotationExecutor
 import net.ccbluex.liquidbounce.utils.aiming.RotationManager
 import net.ccbluex.liquidbounce.utils.block.ChunkScanner
+import net.ccbluex.liquidbounce.utils.block.PendingPlacements
 import net.ccbluex.liquidbounce.utils.client.GitInfo
 import net.ccbluex.liquidbounce.utils.client.InteractionTracker
 import net.ccbluex.liquidbounce.utils.client.ServerObserver
@@ -277,6 +278,7 @@ object LiquidBounce : EventListener {
         FriendManager
         InventoryManager
         OffhandSyncTracker
+        PendingPlacements
         EnderChestInventoryTracker
         ActiveServerList
         ConfigSystem.root(ClientAccountManager)
