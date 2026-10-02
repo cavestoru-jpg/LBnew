@@ -32,6 +32,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.exec.A
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.exec.consumesUse
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.scan.AnchorCandidate
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.scan.blockDistanceSq
+import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.scan.coversFace
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.scan.isReplaceInPlace
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.state.AnchorLedger
 import net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor.world.AnchorView
@@ -396,7 +397,9 @@ class AnchorJob(
      * `BlockPlaceContext` puts the block at `hit.getBlockPos().relative(hit.getDirection())`
      * (`net/minecraft/world/item/context/BlockPlaceContext.java:31-37, 54-57`). The direction is frozen in
      * [clickDir] once chosen, so the aim can be held for the rest of the cycle, and re-tested for clickability
-     * every tick - a neighbour someone mined away invalidates it and the next clickable one is taken.
+     * every tick - a neighbour someone mined away invalidates it and the next clickable one is taken. A face the
+     * cell's own block covers is never taken ([isClickFace]): the snow on top of the block beneath hides that
+     * block's top face from every ray, and the neighbour-first order used to commit a whole cycle to it.
      *
      * Replace-in-place form: click the CELL, whose current block the anchor replaces (`replaceClicked`, `:36,
      * 54-61`). The face is then null, because vanilla reads no direction once that flag is set - the same
@@ -412,9 +415,9 @@ class AnchorJob(
             return if (inRange(view, pos) && !shadowed(view, ledger, pos)) ClickTarget(pos, null) else null
         }
 
-        val frozen = clickDir?.takeIf { isClickable(view, ledger, pos.relative(it)) }
+        val frozen = clickDir?.takeIf { isClickFace(view, ledger, pos, it) }
         val dir = frozen
-            ?: Direction.entries.firstOrNull { hasFace(it) && isClickable(view, ledger, pos.relative(it)) }
+            ?: Direction.entries.firstOrNull { hasFace(it) && isClickFace(view, ledger, pos, it) }
         clickDir = dir
         if (dir != null) return ClickTarget(pos.relative(dir), dir.opposite)
 
@@ -520,6 +523,18 @@ class AnchorJob(
 
     /** Whether the candidate reported [dir] as a placement face; see [AnchorCandidate.clickFaces]. */
     private fun hasFace(dir: Direction): Boolean = (faces and (1 shl dir.ordinal)) != 0
+
+    /**
+     * The relative form through [dir] for the running cycle: the neighbour `cell.relative(dir)` is [isClickable] and,
+     * when the candidate offered the replace-in-place form ([selfClick]), the block standing in [cell] does not cover
+     * the face it would be clicked on (`AnchorSearch.coversFace`). The search already left such a face out of
+     * [faces]; it is re-tested here with the rest so the frozen [clickDir] cannot outlive a block that appeared in
+     * the cell mid-cycle - a click on a covered face never lands without `ThroughBlocks`. Without [selfClick] the
+     * face is kept, exactly as the search keeps it: dropping it could then cost the placement.
+     */
+    private fun isClickFace(view: AnchorView, ledger: AnchorLedger, cell: BlockPos, dir: Direction): Boolean =
+        isClickable(view, ledger, cell.relative(dir)) &&
+            !(selfClick && coversFace(world, cell, view.state(cell), dir, CollisionContext.of(player)))
 
     /**
      * `AnchorSearch.isClickable` for the running cycle: a neighbour inside `Anchor.Range` that the anchor will not

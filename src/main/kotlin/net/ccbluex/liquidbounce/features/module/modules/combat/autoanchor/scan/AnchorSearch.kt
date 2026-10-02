@@ -38,6 +38,7 @@ import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
 import net.minecraft.util.Mth
 import net.minecraft.world.level.BlockGetter
+import net.minecraft.world.level.block.Block
 import net.minecraft.world.level.block.state.BlockState
 import net.minecraft.world.phys.Vec3
 import net.minecraft.world.phys.shapes.CollisionContext
@@ -486,8 +487,8 @@ class AnchorSearch(
     private fun admit(cell: Cell): Boolean {
         if (cell.entry.kind == AnchorKind.EXISTING) return true
 
-        cell.faces = clickFaces(cell.pos)
         cell.selfClick = isSelfClickable(cell.pos)
+        cell.faces = clickFaces(cell.pos, cell.selfClick)
         return (cell.faces != 0 || cell.selfClick) && view.isUnobstructed(cell.pos)
     }
 
@@ -499,13 +500,19 @@ class AnchorSearch(
      * (`net/minecraft/world/item/context/BlockPlaceContext.java:31-37, 54-57`) puts the block at
      * `hit.getBlockPos().relative(hit.getDirection())` unless the clicked block itself `canBeReplaced(context)`, so
      * a cell at [block] is placed by clicking a NON-replaceable neighbour `block.relative(dir)` on the face
-     * `dir.getOpposite()` (`net/minecraft/core/Direction.java:175`).
+     * `dir.getOpposite()` (`net/minecraft/core/Direction.java:175`) - unless the block already standing in [block]
+     * covers that face ([coversFace]: the snow on top of the block beneath), in which case no ray can reach it and,
+     * when [selfClickable], the cell itself is the click ([isSelfClickable]). Without the self-click the covered face
+     * is kept: dropping it could then cost the placement, keeping it costs at most the look point search.
      */
-    private fun clickFaces(block: BlockPos): Int {
+    private fun clickFaces(block: BlockPos, selfClickable: Boolean): Int {
+        val state = view.state(block)
         var mask = 0
         for (dir in Direction.entries) {
             neighbour.setWithOffset(block, dir)
-            if (isClickable(neighbour)) mask = mask or (1 shl dir.ordinal)
+            if (!isClickable(neighbour)) continue
+            if (selfClickable && coversFace(world, block, state, dir, pickContext)) continue
+            mask = mask or (1 shl dir.ordinal)
         }
         return mask
     }
@@ -682,6 +689,50 @@ internal fun isReplaceInPlace(
     if (!replaceable || state.isAir) return false
     if (state.isInteractable && !sneaking) return false
     return !state.getShape(level, pos, context).isEmpty
+}
+
+/**
+ * Whether the block standing in [pos] lies over the neighbour's face towards it ENTIRELY, so that face - `pos.relative
+ * (dir)` clicked on `dir.getOpposite()`, the relative placement form - cannot be picked.
+ *
+ * Both OUTLINE shapes (`ClipContext.Block.OUTLINE`, `net/minecraft/world/level/ClipContext.java:58`) have to be full
+ * on the plane the two cells share: `Block.isFaceFull` (`net/minecraft/world/level/block/Block.java:345-348`) of the
+ * block in [pos] towards [dir] and of the neighbour towards `dir.getOpposite()`. `VoxelShape.getFaceShape`
+ * (`net/minecraft/world/phys/shapes/VoxelShape.java:199-232`) slices a shape just inside that boundary, so a full face
+ * means the shape lies against the plane over the whole square with a non-zero thickness (a slab floating off the
+ * plane slices empty). Then the neighbour's face IS that square, and a ray reaching it comes from inside [pos] and
+ * crosses the block there first, so `BlockGetter.clip` stops on [pos] - `ReplaceInPlaceTest` checks this against
+ * vanilla's own clip. The neighbour half matters: a fire on a bottom slab covers the plane, but the slab's top is half
+ * a block below it and reachable from the side (found by a refutation audit, also in the test).
+ *
+ * This is the snow case. A one-layer snow (`SnowLayerBlock.java:31, 53-55`) and a fire (`BaseFireBlock.java:30`)
+ * are slabs glued to the floor of their cell, so they cover the TOP face of the block beneath - on open ground the
+ * only neighbour face the relative form had, and `AnchorJob` takes the neighbour form FIRST. With `ThroughBlocks`
+ * off no ray could ever land on that face, so a cycle on a snow-covered cell aimed at nothing until its budget ran
+ * out and the search proposed the same cell again; with it on, the click went out THROUGH the very block the anchor
+ * was about to replace - a click no vanilla client can produce - while the replace-in-place click on the slab itself
+ * ([isReplaceInPlace]) puts the anchor into the same cell with a ray that really ends there. Callers drop the face
+ * only when that click is available, so the rule can never cost a placement - not even for the one block that covers
+ * a face while refusing the self-click (a light block, a full cube to an operator holding light, `LightBlock.java:
+ * 64-66`, and on the `isInteractable` list for them, `utils/block/BlockExtensions.kt:716`).
+ *
+ * Air short-circuits: its shape is empty, which `getFaceShape` returns as is (`VoxelShape.java:200`).
+ *
+ * The crystal aura carries the same rule in `crystalaura/base/BasePlaceSearch.kt`, for the reason [isReplaceInPlace]
+ * gives.
+ */
+internal fun coversFace(
+    level: BlockGetter,
+    pos: BlockPos,
+    state: BlockState,
+    dir: Direction,
+    context: CollisionContext,
+): Boolean {
+    if (state.isAir || !Block.isFaceFull(state.getShape(level, pos, context), dir)) return false
+
+    val neighbour = pos.relative(dir)
+    val neighbourShape = level.getBlockState(neighbour).getShape(level, neighbour, context)
+    return Block.isFaceFull(neighbourShape, dir.opposite)
 }
 
 /**

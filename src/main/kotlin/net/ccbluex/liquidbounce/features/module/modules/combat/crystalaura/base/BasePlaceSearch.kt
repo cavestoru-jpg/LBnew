@@ -43,6 +43,7 @@ import net.minecraft.world.entity.boss.enderdragon.EndCrystal
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.Items
 import net.minecraft.world.level.BlockGetter
+import net.minecraft.world.level.block.Block
 import net.minecraft.world.level.block.Blocks
 import net.minecraft.world.level.block.state.BlockState
 import net.minecraft.world.phys.shapes.BooleanOp
@@ -118,6 +119,46 @@ internal fun isReplaceInPlace(
 }
 
 /**
+ * Whether the block standing in [pos] lies over the neighbour's face towards it ENTIRELY, so that face - `pos.relative
+ * (dir)` clicked on `dir.getOpposite()`, the relative placement form - cannot be picked.
+ *
+ * Both OUTLINE shapes (`ClipContext.Block.OUTLINE`, `net/minecraft/world/level/ClipContext.java:58`) have to be full
+ * on the plane the two cells share: `Block.isFaceFull` (`net/minecraft/world/level/block/Block.java:345-348`) of the
+ * block in [pos] towards [dir] and of the neighbour towards `dir.getOpposite()`. `VoxelShape.getFaceShape`
+ * (`net/minecraft/world/phys/shapes/VoxelShape.java:199-232`) slices a shape just inside that boundary, so a full face
+ * means the shape lies against the plane over the whole square with a non-zero thickness (a slab floating off the
+ * plane slices empty). Then the neighbour's face IS that square, and a ray reaching it comes from inside [pos] and
+ * crosses the block there first, so `BlockGetter.clip` stops on [pos] - `ReplaceInPlaceTest` checks this against
+ * vanilla's own clip. The neighbour half matters: a fire on a bottom slab covers the plane, but the slab's top is half
+ * a block below it and reachable from the side (found by a refutation audit, also in the test).
+ *
+ * This is the snow case. A one-layer snow (`SnowLayerBlock.java:31, 53-55`) and a fire (`BaseFireBlock.java:30`)
+ * are slabs glued to the floor of their cell, so they cover the TOP face of the block beneath - on open ground the
+ * only neighbour face the relative form had. Without this the search offered that face: with `ThroughBlocks` off
+ * every ray to it was spent on the slab instead, and with it on the click went out THROUGH the very block it was
+ * about to replace - a click no vanilla client can produce, while the replace-in-place click on the slab itself
+ * ([isReplaceInPlace]) puts the obsidian into the same cell with a ray that really ends there. Callers drop the face
+ * only when that click is available, so the rule can never cost a placement - not even for the one block that covers
+ * a face while refusing the self-click (a light block, a full cube to an operator holding light, `LightBlock.java:
+ * 64-66`, and on the `isInteractable` list for them, BlockExtensions.kt:716).
+ *
+ * Air short-circuits: its shape is empty, which `getFaceShape` returns as is (`VoxelShape.java:200`).
+ */
+internal fun coversFace(
+    level: BlockGetter,
+    pos: BlockPos,
+    state: BlockState,
+    dir: Direction,
+    context: CollisionContext,
+): Boolean {
+    if (state.isAir || !Block.isFaceFull(state.getShape(level, pos, context), dir)) return false
+
+    val neighbour = pos.relative(dir)
+    val neighbourShape = level.getBlockState(neighbour).getShape(level, neighbour, context)
+    return Block.isFaceFull(neighbourShape, dir.opposite)
+}
+
+/**
  * Finds an obsidian base to place so that a crystal on it beats the best direct placement by `settings.minGain`
  * percent. One instance per tick (it holds the tick's [WorldView]); main thread only.
  *
@@ -136,7 +177,8 @@ internal fun isReplaceInPlace(
  *   replaceable. It also matters for the aim: a full-footprint outline shape glued to the bottom of the base cell
  *   (a one-layer snow is 2/16 tall, `SnowLayerBlock.java:31, 53-55`; a fire 1/16, `BaseFireBlock.java:30`) sits
  *   flush against the top face of the DOWN neighbour, and that neighbour's UP face is the only clickable one left
- *   once [isBaseCell] has forced the cell above to be air.
+ *   once [isBaseCell] has forced the cell above to be air. That face is COVERED by the slab, so the relative form
+ *   does not offer it at all ([coversFace]); the slab itself is the click.
  *
  * `canPlace()` (`:59-61`) requires the destination to be replaceable, which for the relative form is:
  * `BlockBehaviour.canBeReplaced(state, context)` (`net/minecraft/world/level/block/state/BlockBehaviour.java:270-272`)
@@ -182,9 +224,10 @@ internal fun isReplaceInPlace(
  * is below the BEST effective damage found so far — no later cell can reach or tie it — exactly like
  * `ExplosionRanker.refine` (PlaceSearch.kt:360-375), a non-strict test keeping exact ties alive for the [BY_RANK]
  * tie-breaks. Only a drained cell pays the expensive admissions ([admit]), again cheapest first: click faces
- * (neighbour within `settings.range`, not replaceable, not interactable unless sneaking; a bit set of `Direction`
- * ordinals) and the replace-in-place test ([isSelfClickable]) → entity obstruction ([isUnobstructed]) →
- * [PlaceSearch.evaluate] (the rays). What survives is ordered like `PlaceSearch` (damage desc, self damage asc,
+ * (neighbour within `settings.range`, not replaceable, not interactable unless sneaking, its face not covered by the
+ * cell's own block ([coversFace]); a bit set of `Direction` ordinals) and the replace-in-place test
+ * ([isSelfClickable]) → entity obstruction ([isUnobstructed]) → [PlaceSearch.evaluate] (the rays). What survives
+ * is ordered like `PlaceSearch` (damage desc, self damage asc,
  * distance asc) and cut to the [LOOK_CANDIDATES] cells that get the ray budget of the look point search
  * ([LOOK_BUDGET] rays per search: `LookPoints.forFace` on the neighbours in `Direction` order, first hit wins, and
  * `LookPoints.forPlacement` on the cell itself for the replace-in-place form) — a selection made after refinement,
@@ -297,8 +340,8 @@ class BasePlaceSearch(
 
     /** Click targets, obstruction and the rays, cheapest first; the scored cell or null. */
     private fun admit(cell: Cell): ScoredCell? {
-        val faces = clickFaces(cell.pos)
         val self = isSelfClickable(cell.pos)
+        val faces = clickFaces(cell.pos, self)
         if ((faces == 0 && !self) || !isUnobstructed(cell.pos)) return null
         val candidate = score(cell.pos) ?: return null
         return ScoredCell(cell, faces, self, candidate)
@@ -325,12 +368,20 @@ class BasePlaceSearch(
     private fun isReplaceable(state: BlockState, pos: BlockPos): Boolean =
         state.isAir || state.canBeReplacedWith(pos, OBSIDIAN_STACK)
 
-    /** Bit set (`1 shl Direction.ordinal`) of the neighbours of [block] that can be clicked to place the base. */
-    private fun clickFaces(block: BlockPos): Int {
+    /**
+     * Bit set (`1 shl Direction.ordinal`) of the neighbours of [block] that can be clicked to place the base: a
+     * [isClickable] neighbour whose face towards [block] the block already standing there does not cover
+     * ([coversFace] - the snow on top of the block beneath). A covered face is dropped only when [selfClickable]:
+     * the replace-in-place click then takes its place, and without it the face is left to the look point search.
+     */
+    private fun clickFaces(block: BlockPos, selfClickable: Boolean): Int {
+        val state = view.state(block)
         var mask = 0
         for (dir in Direction.entries) {
             neighbour.setWithOffset(block, dir)
-            if (isClickable(neighbour)) mask = mask or (1 shl dir.ordinal)
+            if (!isClickable(neighbour)) continue
+            if (selfClickable && coversFace(world, block, state, dir, pickContext)) continue
+            mask = mask or (1 shl dir.ordinal)
         }
         return mask
     }
