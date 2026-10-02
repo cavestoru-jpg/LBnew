@@ -26,6 +26,7 @@ import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.movement.ModuleAvoidHazards
 import net.ccbluex.liquidbounce.features.module.modules.movement.noweb.modes.NoWebAir
 import net.ccbluex.liquidbounce.features.module.modules.movement.noweb.modes.NoWebGrimBreak
+import net.ccbluex.liquidbounce.features.module.modules.movement.noweb.modes.NoWebGrounded
 import net.ccbluex.liquidbounce.features.module.modules.movement.noweb.modes.NoWebIntave14
 import net.ccbluex.liquidbounce.features.module.modules.movement.noweb.modes.NoWebPlaceWater
 import net.ccbluex.liquidbounce.features.module.modules.movement.noweb.modes.NoWebStrafe
@@ -44,6 +45,7 @@ object ModuleNoWeb : ClientModule("NoWeb", ModuleCategories.MOVEMENT) {
         "Mode", NoWebAir, arrayOf(
             NoWebAir,
             NoWebGrimBreak,
+            NoWebGrounded,
             NoWebIntave14,
             NoWebPlaceWater,
             NoWebStrafe

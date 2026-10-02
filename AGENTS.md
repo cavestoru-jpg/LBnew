@@ -1075,6 +1075,32 @@ CLAIM to be verified, not a result.
     (`predictionengine/EntityFluidInteraction.java:81`). Entity pushes are an uncertainty allowance there
     (`PredictionEngine.java:490`), not verified to cover an ignored push. NOT playtested; the two new/changed
     mixin injections were checked against the 26.1.2 sources only, not applied in a running game.
+- `movement/noweb/modes/NoWebGrounded.kt` — **Grounded**, a NoWeb mode for the GroundedGrim fork
+  (2026-09-29; clone `C:\Users\caves\Music\GroundedGrim` HEAD `79b8651`, audited against it). The fork has NO
+  web-specific check; webs are enforced only by Simulation vs `stuckSpeedMultiplier` x0.25/x0.05
+  (`StuckSpeed.java:17`), offset >= 0.1 = immediate setback. Invariants, do NOT regress:
+  - **Movement is never modified on the wire** (strictest-config doctrine: `force-stuck-speed: true` default,
+    `GrimPlayer.java:281`). `CancelCollision` defaults OFF; ON is only for servers accepting un-slowed
+    movement (`force-stuck-speed: false` makes Grim offer the un-slowed candidate even deep in a web,
+    `PredictionEngine.java:942-946`). When off, the collision hook only RECORDS the web.
+  - The core is a proactive vanilla-shaped dig: webs scanned up to `ScanAhead` (2) blocks ahead plus the
+    collision callback; sword/shears only (0.125/tick = 8 ticks, `BlockBreakSpeed.java:286-312`); swing
+    before START and per dig tick; sequenced packets; STOP at full 1.0 progress, NOT the server's 0.7
+    (FastBreak `blockBreakBalance` charges `predictedTime - realTime`, `FastBreak.java:99-114`); 300 ms
+    FINISH->START (`FastBreak.java:82-91`); one dig at a time via `MiningClaim` (WrongBreak).
+  - **Dig face is geometric, never hardcoded** (LIVE `PositionBreakA.java:50-58` cancels a face the eye
+    position cannot see; a web is a full cube). ABORT stays `Direction.DOWN` (PositionBreakB).
+  - **Re-digging a just-stopped cell waits for the server's ack** (`BlockChangeAcks`, 2 s timeout) — Grim
+    predicts air on our STOP until the ack (`CheckManagerListener.java:824-828`) and LIVE `AirLiquidBreak`
+    cancels a dig into that window. The 300 ms gate alone loses to RTT > 300 ms.
+  - Stand-downs (experimental checks, kept cheap): frozen while `player.isUsingItem` (MultiActionsB/E) and
+    while `ModuleCrystalAura.lastActionMs` is inside the 40 ms window (PacketOrderI/MultiActionsF), mirrored
+    from SpeedMine. No ABORT is sent on a freeze.
+  - RotationBreak is DISABLED in this fork (`CheckManager.java:268`) — the dig files no rotations; do not add any.
+  - Crits inside webs are vanilla-legal (server drains packets before the level tick, so fallDistance is
+    still > 0 at attack time; `MinecraftServer.java:1033` vs `:1035`, `Player.canCriticalAttack`
+    `Player.java:1018-1028`; Grim's only crit check BehaviorE exempts stuck players) — no removal is needed
+    for crits. NOT playtested.
 - `render/ModuleHud.kt` — **HUD**, the ONLY HUD module (2026-09-24, the user's ask: merge every HUD into
   one, cut the browser HUD and the browser part of the client, and the very first native HUD). Every look
   is a `Mode` of `HUD -> Theme`: `Mursultan` (`MursultanHud`, default), `Hellhit` (`ModuleHellhitHud`),
