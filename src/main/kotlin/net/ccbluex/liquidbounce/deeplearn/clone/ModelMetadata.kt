@@ -118,6 +118,14 @@ data class ModelMetadata(
     val errorBucketWeights: FloatArray? = null,
 
     /**
+     * The range factor multiplied onto those weights (`CloneTickWeights.RANGE_EMPHASIS`): bucket
+     * bounds in blocks and the factor per bucket. Null on a model trained without one, which
+     * continuing it then keeps.
+     */
+    val rangeBucketEdges: FloatArray? = null,
+    val rangeBucketWeights: FloatArray? = null,
+
+    /**
      * The disengagement filter training ran under: how a stretch of ticks was recognised as the
      * player having stopped fighting, and what such a tick counted for.
      *
@@ -210,8 +218,17 @@ data class ModelMetadata(
     fun tickWeights(): CloneTickWeights? {
         val edges = errorBucketEdges ?: return null
         val weights = errorBucketWeights ?: return null
+        if (weights.size != edges.size + 1) {
+            return null
+        }
 
-        return CloneTickWeights(edges, weights).takeIf { weights.size == edges.size + 1 }
+        val rangeEdges = rangeBucketEdges
+        val rangeWeights = rangeBucketWeights
+        return if (rangeEdges != null && rangeWeights != null && rangeWeights.size == rangeEdges.size + 1) {
+            CloneTickWeights(edges, weights, rangeEdges, rangeWeights)
+        } else {
+            CloneTickWeights(edges, weights)
+        }
     }
 
     /**

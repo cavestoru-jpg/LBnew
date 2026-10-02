@@ -134,7 +134,9 @@ object CloneTrainer {
         /** L2 weight decay handed to Adam; `0` is none. */
         val weightDecay: Float = 0f,
         /** Spread of the previous-action augmentation, see [CloneBptt]. */
-        val actionNoise: Float = CloneBptt.ACTION_NOISE
+        val actionNoise: Float = CloneBptt.ACTION_NOISE,
+        /** Multiply the tick weights by [CloneTickWeights.RANGE_EMPHASIS]. Ignored when continuing a model. */
+        val rangeEmphasis: Boolean = false
     )
 
     /**
@@ -297,7 +299,7 @@ object CloneTrainer {
         // Continuing a model keeps its buckets instead of refitting them: the weights *are* half the
         // objective, and a recording that has grown since would otherwise silently move the target
         // the second run is aiming at. The same holds for which ticks are scored at all.
-        val weighting = previous?.tickWeights() ?: CloneTickWeights.fit(trainTensors)
+        val weighting = previous?.tickWeights() ?: CloneTickWeights.fit(trainTensors, byRange = options.rangeEmphasis)
         val heaviest = weighting.heaviest
         val disengaged = weighting.weights.lastIndex
         progress.onMessage(
@@ -310,6 +312,12 @@ object CloneTrainer {
                 weighting.weights[disengaged]
             )
         )
+        if (weighting.weighsRange) {
+            progress.onMessage(
+                "Range factor per block, 0-1 .. 6+: " +
+                    weighting.rangeWeights.joinToString(" ") { "%.2fx".format(it) }
+            )
+        }
 
         val disengagement = previous?.disengagement() ?: CloneDisengagement()
         val trainMarks = disengagement.markAll(trainTensors)
@@ -581,6 +589,8 @@ object CloneTrainer {
             approachSpeed = approachSpeed(trainTensors, trainMarks),
             errorBucketEdges = weighting.edges,
             errorBucketWeights = weighting.weights,
+            rangeBucketEdges = weighting.rangeEdges.takeIf { weighting.weighsRange },
+            rangeBucketWeights = weighting.rangeWeights.takeIf { weighting.weighsRange },
             disengageOpenDegrees = disengagement.openDegrees,
             disengageMinTicks = disengagement.minTicks,
             disengageMaxMeanStep = disengagement.maxMeanStep,

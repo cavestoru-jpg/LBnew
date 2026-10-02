@@ -398,7 +398,8 @@ class CloneBptt(
                     // Combined yaw+pitch angle, matching CloneTickWeights.countBuckets — weighting
                     // by yaw alone starved the look-down (pitch-heavy) ticks the clone is worst at.
                     val error = CloneTickWeights.errorOf(tensor.featureRows, source)
-                    weighting.weightFor(error) * marks.perTick[span.tensor][source]
+                    val distance = tensor.featureRows[source * FEATURES + FeatureSchema.F_DISTANCE]
+                    weighting.weightFor(error, distance) * marks.perTick[span.tensor][source]
                 }
             }
 

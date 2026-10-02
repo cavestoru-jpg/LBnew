@@ -21,6 +21,7 @@ package net.ccbluex.liquidbounce.deeplearn.clone
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.FEATURES
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.F_DELTA_PITCH
 import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.F_DELTA_YAW
+import net.ccbluex.liquidbounce.deeplearn.clone.FeatureSchema.F_DISTANCE
 import kotlin.math.hypot
 
 /**
@@ -52,10 +53,33 @@ class CloneTickWeights(
      * Weight per bucket, averaging exactly 1 over the ticks it was fitted on so the loss keeps the
      * magnitude it would have had with every tick counting once.
      */
-    val weights: FloatArray
+    val weights: FloatArray,
+
+    /**
+     * Upper bounds in blocks, eyes to box centre, of every range bucket but the last; empty when the
+     * table carries no range factor (every model trained before 2026-09-30).
+     */
+    val rangeEdges: FloatArray = FloatArray(0),
+
+    /**
+     * Factor per range bucket, multiplied onto [weights]; scaled so that the PRODUCT averages 1 over
+     * the ticks the table was fitted on. See [RANGE_EMPHASIS].
+     */
+    val rangeWeights: FloatArray = floatArrayOf(1f)
 ) {
 
-    fun weightFor(errorDegrees: Float) = weights[bucketOf(errorDegrees, edges)]
+    /**
+     * The weight of a tick [errorDegrees] off the target and [distance] blocks from it. A tick with
+     * no target carries distance 0 (`FeatureSchema.fillFromGeometry`) and gets no range factor.
+     */
+    fun weightFor(errorDegrees: Float, distance: Float): Float {
+        val range = if (distance > 0f) rangeWeights[bucketOf(distance, rangeEdges)] else 1f
+        return weights[bucketOf(errorDegrees, edges)] * range
+    }
+
+    /** Whether this table weights by range at all. */
+    val weighsRange: Boolean
+        get() = rangeEdges.isNotEmpty()
 
     /** The bucket the objective leans on hardest, for reporting what a run is being pulled toward. */
     val heaviest: Int
@@ -102,6 +126,24 @@ class CloneTickWeights(
          */
         val EMPHASIS = floatArrayOf(0.85f, 1f, 1.6f, 2f, 1f, 0.5f)
 
+        /** Range bucket bounds in blocks, eyes to box centre: 0-1, 1-2 ... 5-6, 6+. `HitboxHits`'s. */
+        val RANGE_EDGES = floatArrayOf(1f, 2f, 3f, 4f, 5f, 6f)
+
+        /**
+         * Relative emphasis per range bucket of [RANGE_EDGES], before scaling (2026-09-30).
+         *
+         * A GUESS in shape, fitted to one measurement and to be judged only by the per-range rollout:
+         * `8gail` against the player on 121 held-out fights, share of ticks on the box, clone minus
+         * player per bucket: +6.8, +5.5, -0.1, -3.1, -6.8, -12.7 and -5 to -7 past 6. The clone is
+         * better than the hand close and worse from the edge of reach out, the gap was already in
+         * the imitation model before any reinforcement (46 % against 63 % at 3-4 blocks in its own
+         * rollouts), and a reward reweighting on top (`CloneReinforce.Options.rangeMatching`) could
+         * not move it. Close ticks are the commonest; this tilts the loss off them. Past 6 blocks
+         * stays mild: much of it is a player walking away, which the angle table already scores
+         * down when it is also turned away.
+         */
+        val RANGE_EMPHASIS = floatArrayOf(0.8f, 0.9f, 1f, 1.3f, 1.6f, 1.6f, 1.2f)
+
         /**
          * Pairs [EMPHASIS] with the profile's own bucket occupancy so the table averages 1 over it.
          *
@@ -111,7 +153,12 @@ class CloneTickWeights(
          * the same reason the feature normalization is — a count taken over the held-out data folds
          * a property of it into the objective, and the held-out loss stops being a measurement.
          */
-        fun fit(tensors: List<FeatureSchema.RowSource>, edges: FloatArray = EDGES): CloneTickWeights {
+        fun fit(
+            tensors: List<FeatureSchema.RowSource>,
+            edges: FloatArray = EDGES,
+            /** Add the [RANGE_EMPHASIS] factor on top of the angle table. */
+            byRange: Boolean = false
+        ): CloneTickWeights {
             val counts = countBuckets(tensors, edges)
             val total = counts.sum()
             if (total == 0L) {
@@ -128,7 +175,31 @@ class CloneTickWeights(
             }
 
             val scale = if (mean > 0.0) (1.0 / mean).toFloat() else 1f
-            return CloneTickWeights(edges, FloatArray(weights.size) { weights[it] * scale })
+            val angleWeights = FloatArray(weights.size) { weights[it] * scale }
+            if (!byRange) {
+                return CloneTickWeights(edges, angleWeights)
+            }
+
+            // The range factor is scaled against the angle table it multiplies, so the product -
+            // what a tick actually counts for - still averages 1 over the training ticks.
+            var product = 0.0
+            var ticks = 0L
+            for (tensor in tensors) {
+                val rows = tensor.featureRows
+                for (i in 0 until tensor.rowCount) {
+                    val distance = rows[i * FEATURES + F_DISTANCE]
+                    val range = if (distance > 0f) RANGE_EMPHASIS[bucketOf(distance, RANGE_EDGES)] else 1f
+                    product += angleWeights[bucketOf(errorOf(rows, i), edges)].toDouble() * range
+                    ticks++
+                }
+            }
+            val rangeScale = if (product > 0.0) (ticks / product).toFloat() else 1f
+            return CloneTickWeights(
+                edges,
+                angleWeights,
+                RANGE_EDGES.copyOf(),
+                FloatArray(RANGE_EMPHASIS.size) { RANGE_EMPHASIS[it] * rangeScale }
+            )
         }
 
         /**
