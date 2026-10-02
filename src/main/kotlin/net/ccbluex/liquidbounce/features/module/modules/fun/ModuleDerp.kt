@@ -20,6 +20,7 @@ package net.ccbluex.liquidbounce.features.module.modules.`fun`
 
 import net.ccbluex.liquidbounce.config.types.group.Mode
 import net.ccbluex.liquidbounce.config.types.group.ModeValueGroup
+import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.tickHandler
 import net.ccbluex.liquidbounce.event.waitTicks
 import net.ccbluex.liquidbounce.features.module.ClientModule
@@ -121,24 +122,78 @@ object ModuleDerp : ClientModule("Derp", ModuleCategories.FUN) {
 
     }
 
+    /**
+     * Swings between a base yaw and the base plus [angle]: [yawForwardTicks] ticks on the base, then
+     * [yawBackwardTicks] ticks on the far side, and round again.
+     *
+     * The base is either an absolute world yaw ([Base.STATIC]) or the camera yaw plus an offset
+     * ([Base.OFFSET]) - the same two readings as [YawStatic] and [YawOffset], with the jitter on top.
+     * The defaults (Offset, 0°, 180°) are exactly the old behaviour of this mode: the camera yaw,
+     * then the camera yaw turned round. A swing centred on the base is Offset/Yaw at `-Angle / 2`.
+     *
+     * Only the PHASE is kept by the tick handler; the yaw itself is derived when it is read, so a
+     * change of the camera yaw or of a setting shows on the next request, not on the next phase.
+     */
     private object YawJitter : YawMode("Jitter") {
 
-        override var yaw = 0.0f
+        /**
+         * Declared ABOVE the values it hides so it sits at the top of the GUI. Safe: the hook fires
+         * only from `Value.set` (`config/types/Value.kt:236`), and `ChoiceListValue`'s `init` only
+         * checks the default (`config/types/list/ChoiceListValue.kt:41-43`), so it cannot run before
+         * the fields below exist. The `init` block covers the initial state.
+         */
+        private val baseMode by enumChoice("Base", Base.OFFSET)
+            .onChanged { syncBaseVisibility(it) }
+
+        private val staticYawValue = float("Yaw", 0f, -180f..180f, "°")
+        private val staticYaw by staticYawValue
+
+        private val offsetValue = float("Offset", 0f, -180f..180f, "°")
+        private val offset by offsetValue
+
+        private val angle by float("Angle", 180f, -180f..180f, "°")
 
         val yawForwardTicks by int("ForwardTicks", 2, 0..100, "ticks")
         val yawBackwardTicks by int("BackwardTicks", 2, 0..100, "ticks")
 
+        /** Whether the jitter is on its far side, i.e. [angle] is added to the base. */
+        private var backward = false
+
+        init {
+            syncBaseVisibility(baseMode)
+        }
+
+        private fun syncBaseVisibility(current: Base) {
+            staticYawValue.notAnOption(current != Base.STATIC)
+            offsetValue.notAnOption(current != Base.OFFSET)
+        }
+
+        override val yaw: Float
+            get() {
+                val baseYaw = when (baseMode) {
+                    Base.STATIC -> staticYaw
+                    Base.OFFSET -> player.yRot + offset
+                }
+
+                return if (backward) baseYaw + angle else baseYaw
+            }
+
         @Suppress("unused")
         val repeatable = tickHandler {
             repeat(yawForwardTicks) {
-                yaw = player.yRot
+                backward = false
                 waitTicks(1)
             }
 
             repeat(yawBackwardTicks) {
-                yaw = player.yRot + 180
+                backward = true
                 waitTicks(1)
             }
+        }
+
+        private enum class Base(override val tag: String) : Tagged {
+            STATIC("Static"),
+            OFFSET("Offset")
         }
 
     }
