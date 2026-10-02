@@ -2156,6 +2156,14 @@ $z.Dispose()
     until the next START. With the mirror ON, Fatigue III holds the first fast rebreak until ~13.6 min
     after the START (obsidian, diamond Eff V) instead of the server's ~9.5. Keep the swing after the STOP:
     the OFF path leans on it.
+  - `RebreakStops` (1..20, default 1, only under `Rebreak = Grim`; the user's ask 2026-09-25, knowingly
+    NOT Grim-safe above 1). After every regular STOP, `RebreakStops - 1` BLIND follow-up STOPs go out on
+    the next ticks, one per tick per action (`lastStopTick`), last in `update()` so a regular STOP takes
+    the tick. Blind = no ack gate, no rotation, whatever the client shows: they exist to catch a block
+    put back server-side before we see it. On Grim each one before the ack is `AirLiquidBreak` (cancel +
+    flag). Still refused on a lost `destroyPos` (`serverDigsAt`), out of reach, `AwaitCrystalAura`
+    (`isInstantRemining`), the aura's window and `OnEating = Grim`; the tool is picked for the block the
+    cell held at our STOP (`dugState`), because the server times the STOP against the hand.
   - NOT playtested.
 - `ModuleAnchorOptimizer.kt` (+ shared `utils/combat/autoanchor/` helpers) — fully automatic
   respawn-anchor charge/detonate cycle, Grim-audited 2026-08-26 against the clone (swarm audit,

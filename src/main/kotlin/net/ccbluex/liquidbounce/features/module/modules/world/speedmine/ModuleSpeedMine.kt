@@ -188,6 +188,23 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
     private val rebreakFastBreakCheckValue = boolean("RebreakFastBreakCheck", true)
     private val rebreakFastBreakCheck by rebreakFastBreakCheckValue
 
+    /**
+     * STOPs sent per rebreak ([Rebreak.GRIM]). 1 is the Grim-safe behaviour: one STOP per reappearance of the
+     * block, the next only after the server has answered it ([MineAction.serverAnsweredLastStop]).
+     *
+     * Above 1, every STOP of ours is followed by `RebreakStops - 1` more on the following ticks, one per tick, sent
+     * BLIND - whatever the client shows and without waiting for the server. The point is a block placed back
+     * server-side before we have even seen it: a blind STOP arriving after it breaks it a whole round trip earlier,
+     * and one arriving before it digs air, which the server ignores (`ServerPlayerGameMode.java:222`).
+     *
+     * NOT Grim-safe. Grim holds the cell as air from our FINISH until the server's ack of it
+     * (`events/packets/CheckManagerListener.java:786-790`, `utils/latency/CompensatedWorld.java:286-289`), so every
+     * follow-up sent before that ack is cancelled and flagged by `AirLiquidBreak` (LIVE,
+     * `checks/impl/breaking/AirLiquidBreak.java:58-75`). The user chose this for servers without Grim.
+     */
+    private val rebreakStopsValue = int("RebreakStops", 1, 1..MAX_REBREAK_STOPS)
+    private val rebreakStops by rebreakStopsValue
+
     init {
         syncRebreakSpeedVisibility(rebreak)
     }
@@ -195,6 +212,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
     private fun syncRebreakSpeedVisibility(current: Rebreak) {
         rebreakSpeedValue.notAnOption(current != Rebreak.GRIM)
         rebreakFastBreakCheckValue.notAnOption(current != Rebreak.GRIM)
+        rebreakStopsValue.notAnOption(current != Rebreak.GRIM)
     }
 
     private val awaitAutoCrystal by boolean("AwaitCrystalAura", true)
@@ -809,11 +827,13 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             }
     }
 
-    private fun toolSlot(pos: BlockPos): ItemSlot? {
+    private fun toolSlot(pos: BlockPos): ItemSlot? = toolFor(world.getBlockState(pos))
+
+    /** [toolSlot] for a known [state], e.g. the block a cell held before it was broken ([MineAction.sendFollowUpStop]). */
+    private fun toolFor(state: BlockState): ItemSlot? {
         if (!switchTool) {
             return null
         }
-        val state = world.getBlockState(pos)
         if (state.isAir) {
             return null
         }
@@ -1170,6 +1190,15 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         /** Set by [abandon]: another dig owns the server's `destroyPos` now, nothing of ours may follow. */
         private var abandoned = false
 
+        /** Blind STOPs still owed after the last one ([rebreakStops]); see [sendFollowUpStop]. */
+        private var followUpStops = 0
+
+        /** `player.tickCount` of this action's last STOP: at most one STOP per action per tick. */
+        private var lastStopTick = -1
+
+        /** The block this cell held at our last STOP - what a follow-up picks its tool for once the cell is air. */
+        private var dugState: BlockState? = null
+
         /**
          * Set once the action is dropped ([cancel], [abandon]). The ABORT / STOP that [sendStartSequence] scheduled a
          * tick after the START must not go out after that: an action evicted before its first tick (AutoCity feeding
@@ -1370,8 +1399,17 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                     (pos == mine.lastClickedBlock || mine.actions.size <= 1))
 
         /** Advances mining; returns true when the action should be removed. */
-        @Suppress("ReturnCount", "CognitiveComplexMethod", "LongMethod")
         fun update(async: Boolean = false): Boolean {
+            val remove = step(async)
+            // Follow-ups go LAST: a regular STOP sent this tick takes the tick, and they wait for the next one.
+            if (!remove && followUpStops > 0 && lastStopTick != mine.player.tickCount) {
+                sendFollowUpStop()
+            }
+            return remove
+        }
+
+        @Suppress("ReturnCount", "CognitiveComplexMethod", "LongMethod")
+        private fun step(async: Boolean): Boolean {
             if (abandoned) {
                 // Already dropped without an ABORT, see [abandon].
                 return true
@@ -1595,6 +1633,47 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             digActive = false
         }
 
+        /**
+         * One blind follow-up STOP ([rebreakStops] above 1, NOT Grim-safe - see the setting). Sent whatever the
+         * client shows at the cell, without the ack gate and without a rotation. Still refused when it could only do
+         * harm or nothing: another dig owns the server's `destroyPos` ([serverDigsAt] - `WrongBreak`, and the
+         * server would ignore it), the cell is out of reach, the crystal aura owns this tick window, or the tool
+         * could not be put in the hand (then retried next tick, not counted).
+         */
+        @Suppress("ReturnCount")
+        private fun sendFollowUpStop() {
+            // isInstantRemining also carries AwaitCrystalAura: no remining a block hovering over the aura's target.
+            if (ended || abandoned || !isInstantRemining() || !mine.inReach(pos) || !mine.serverDigsAt(pos)) {
+                followUpStops = 0
+                return
+            }
+            // Same pauses as the regular path: the crystal aura's tick window, and OnEating = Grim while eating.
+            if (mine.auraBusy() || (mine.player.isUsingItem && mine.pauseEat == OnEating.GRIM)) {
+                return
+            }
+            // The server times the STOP against the item in the hand: while the cell is air there is no block to
+            // pick a tool for, so it is picked for the block the cell held when we broke it.
+            val state = mine.world.getBlockState(pos)
+            val tool = if (state.isAir) dugState?.let { mine.toolFor(it) } else mine.toolSlot(pos)
+            val prevSlot = mine.player.inventory.selectedSlot
+            if (!mine.switchTo(tool, -1)) {
+                return
+            }
+
+            SwingMode.HIDE_CLIENT.swing(InteractionHand.MAIN_HAND)
+            mine.sequenced { seq ->
+                ServerboundPlayerActionPacket(
+                    ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, pos, mine.faceOf(pos), seq
+                )
+            }
+            mine.lastStopMs = System.currentTimeMillis()
+            mine.lastBlockActionMs = mine.lastStopMs
+            lastStopTick = mine.player.tickCount
+            followUpStops--
+            mine.debugLine { "follow-up STOP ${pos.toShortString()}, $followUpStops left" }
+            mine.switchBack(prevSlot)
+        }
+
         private fun blockedByDoubleMine(): Boolean {
             val standing = mine.actions.filter { !mine.world.isEmptyBlock(it.pos) }
             return standing.size == 2 && standing.first() === this
@@ -1760,6 +1839,10 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             mine.lastBlockActionMs = mine.lastStopMs
             stopSentAt = mine.lastStopMs
             rebreakable = true
+            lastStopTick = mine.player.tickCount
+            dugState = state
+            // A new series of blind follow-ups after every regular STOP ([rebreakStops], Rebreak = Grim only).
+            followUpStops = if (mine.rebreak == Rebreak.GRIM) mine.rebreakStops - 1 else 0
             if (rebreak) {
                 mine.spendRebreak(mine.lastStopMs)
             }
@@ -1882,6 +1965,9 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
 
     /** [rebreakSpeed] ceiling; everything above [MAX_TICK_REBREAKS] runs per frame and is NOT Grim-safe. */
     private const val MAX_REBREAK_SPEED = 50
+
+    /** [rebreakStops] ceiling. */
+    private const val MAX_REBREAK_STOPS = 20
 
     /** See [MineAction.serverAnsweredLastStop]: a fallback for a STOP that never produced an ack. */
     private const val ACK_TIMEOUT_MS = 2000L
