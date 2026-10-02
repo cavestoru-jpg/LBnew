@@ -755,6 +755,17 @@ CLAIM to be verified, not a result.
     them: a `maxOf` cannot fix the case the setting exists for (equipment reported as empty, and 0
     loses every `max`). A victim genuinely better armoured than us is over-predicted; that is the
     accepted cost.
+  - **BasePlace never offers a neighbour face the base cell's own block covers** (`base/BasePlaceSearch.coversFace`,
+    2026-10-02, the user's report "trouble placing on blocks covered by one layer of snow"). A one-layer snow (or a
+    floor fire) is a slab glued to the floor of its cell, so it covers the TOP face of the block beneath and no
+    pick can end there (`ReplaceInPlaceTest` proves it with vanilla's `BlockGetter.clip`: 0 of 729 rays). Before,
+    `clickFaces` offered that face: with `ThroughBlocks` off its 32-ray look search was wasted on the slab, with it
+    on the obsidian went out THROUGH the very block it replaces. Two conditions, both load-bearing: BOTH outline
+    shapes must be `Block.isFaceFull` on the shared plane (a fire on a bottom slab covers the plane, but the slab's
+    top is half a block lower and reachable from the side - the refutation audit's counterexample), and a covered
+    face is dropped only when the cell is self-clickable, so the replace-in-place click always takes its place (a
+    light block held as a full cube by an operator would otherwise lose the placement). Do not "restore" the face
+    for ThroughBlocks.
 
   Known model limits (documented in the KDocs, not bugs to "fix"): a remote victim's Resistance
   amplifier is NEVER synced — hence `Place.AssumeResistance`. Absorption is unavailable for
@@ -880,6 +891,14 @@ CLAIM to be verified, not a result.
     `flagBuffer` -> the pre-flying leg cancels every first-of-cycle click (aimed and clicked in one
     tick) for ~10 interactions. `FarPlace` is the milder half. `Range` still goes to 5.5 in the GUI;
     it simply cannot exceed the attribute any more.
+  - **A neighbour face the cell's own block covers is never a placement target** (`scan/AnchorSearch.coversFace`,
+    used by `clickFaces` and re-tested every tick by `AnchorJob.isClickFace`; 2026-10-02, the user's report about
+    snow). A one-layer snow covers the top face of the block beneath it, and `AnchorJob.clickTarget` takes the
+    NEIGHBOUR form first: with `ThroughBlocks` off no ray could land on that face (vanilla clip, 0 of 729 rays in
+    `ReplaceInPlaceTest`), so every cycle on a snow-covered cell aimed at nothing until its budget ran out and the
+    search proposed the same cell again; with it on the anchor went out THROUGH the snow it replaces. Now the snow
+    itself is clicked (replace-in-place), same cell, vanilla-shaped ray. Same two conditions as CrystalAura's copy
+    (both shapes full on the shared plane; dropped only while `selfClick` holds). NOT playtested.
   - Stands down while `InventoryManager.isInventoryOpenServerSide` (PLAN and again at EXECUTE):
     TotemGuard `InventoryA` fails `PLAYER_BLOCK_PLACEMENT` ("place") and `HELD_ITEM_CHANGE`
     ("change slot") while a container is open. Grim has no such check. Residue: a slot switch filed
