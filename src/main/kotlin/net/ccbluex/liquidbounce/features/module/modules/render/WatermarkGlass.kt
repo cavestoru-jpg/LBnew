@@ -92,6 +92,22 @@ object WatermarkGlass {
         }
     }
 
+    /** False for good once the capture textures could not be created; do not mark a blur then. */
+    val isAvailable: Boolean get() = !failed
+
+    /**
+     * The capture another caller already requested this frame, WITHOUT touching its strength or
+     * passes - [request] overwrites both and the last caller in a frame wins, which let a late
+     * caller silently change a HUD theme's blur. `null` when nothing is pending.
+     */
+    fun pendingSetup(): TextureSetup? {
+        if (!requested || failed) {
+            return null
+        }
+        val view = blurredView ?: return null
+        return TextureSetup.singleTexture(view, RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR))
+    }
+
     /** Texture size of the blur capture, for UV mapping. */
     val textureWidth: Int get() = texWidth
     val textureHeight: Int get() = texHeight

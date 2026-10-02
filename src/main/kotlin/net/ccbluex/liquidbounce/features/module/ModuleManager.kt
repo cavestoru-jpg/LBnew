@@ -271,6 +271,9 @@ import net.ccbluex.liquidbounce.features.module.modules.render.ModuleProphuntESP
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleProtectionZones
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleQuickPerspectiveSwap
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleRadar
+import net.ccbluex.liquidbounce.features.module.modules.render.waypoints.ModuleMinimap
+import net.ccbluex.liquidbounce.features.module.modules.render.waypoints.ModuleWaypoints
+import net.ccbluex.liquidbounce.features.module.modules.render.waypoints.ModuleWorldMap
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleRotations
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleSilentHotbar
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleSaturation
@@ -804,6 +807,9 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
             { ModuleProphuntESP },
             { ModuleQuickPerspectiveSwap },
             { ModuleRadar },
+            { ModuleWaypoints },
+            { ModuleMinimap },
+            { ModuleWorldMap },
             { ModuleRotations },
             { ModuleSilentHotbar },
             { ModuleSpeedometer },

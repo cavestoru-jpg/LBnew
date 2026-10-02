@@ -49,6 +49,7 @@ import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandCenter
 import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandCoordinates
 import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandGoto
 import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandNav
+import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandWaypoint
 import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandStop
 import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandPing
 import net.ccbluex.liquidbounce.features.command.commands.ingame.CommandFakeGameMode
@@ -177,6 +178,7 @@ object CommandManager : Collection<Command> by commandSet {
             CommandMarketplace,
             CommandGoto,
             CommandNav,
+            CommandWaypoint,
             CommandStop
         )
 

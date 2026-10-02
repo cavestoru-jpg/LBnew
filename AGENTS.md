@@ -1196,6 +1196,114 @@ CLAIM to be verified, not a result.
       switch; the avatar's red flash follows `hurtTime / hurtDuration` (`LivingEntity.java:461-462`,
       `:1843-1844`).
     - NOT playtested.
+- `render/waypoints/` — **Waypoints**, **Minimap** and the world map screen (2026-09-27, the user's ask:
+  mark places for yourself, a minimap that collects the world map where waypoints are placed and zoomed,
+  everything bound to the server IP, the waypoint look left to us). ORIGINAL code. The upstream
+  `MinimapHudComponent` / `ChunkRenderer` deleted in `f158f85` were read (`git show f158f85^:...`) for the
+  colour-capture idea only; nothing is shared. Sends NO packets, so there is no Grim surface.
+  Layout: `MapIdentity` (server/dimension keys, folders), `WaypointStore` (per-server JSON), `WaypointGraphics`
+  (the shared Glass look, marker, arrow, capsule), `ModuleWorldMap` (bind M opens the map; `Collect` is the capture
+  switch), `ModuleMinimap` (HUD only), `WorldMapScreen`, `ModuleWaypoints` (beam, ground ring, screen marker,
+  `AddKey`), `map/` (`MapTile`, `MapSampler`, `BlockTopColors`, `WorldMapStore`, `ConvexClip`), plus
+  `command/commands/ingame/CommandWaypoint` (`.waypoint`, alias `.wp`).
+  Storage: `<LiquidBounce>/worldmap/<serverKey>/waypoints.json` and `.../map/<dimension>/<rx>.<rz>.png|.hgt`
+  (512x512 blocks per tile, the vanilla region grid; `.hgt` is a gzip of 512x512 shorts). Invariants, do NOT regress:
+  - **The key is the typed address, normalised** (case, trailing dot, `:25565` stripped); singleplayer is keyed by
+    its save folder. KNOWN LIMIT, told to the user: two addresses of one server are two stores, and a proxy network
+    (lobby + survival behind one address) shares ONE store per dimension id, so its worlds draw over each other.
+  - **Capture is main-thread and budgeted** (`CAPTURE_BUDGET_NANOS`, 2.5 ms per tick) from `ChunkLoadEvent`,
+    `BlockChangeEvent` and `ChunkDeltaUpdateEvent` - all fired on the main thread (`handleLevelChunkWithLight` et al.
+    re-dispatch through `PacketUtils.ensureRunningOnSameThread` before their RETURN). Deliberately NOT
+    `ChunkScanner`, which samples chunks on coroutine threads while the main thread writes them. A block change
+    re-samples its column plus the south and east neighbours (their slope shading reads it); a change more than 24
+    blocks under the captured surface is ignored (mining does not churn the map). Only while WorldMap's `Collect`
+    is on (default ON).
+  - **Colours are the world seen from above, not vanilla's map palette** (`BlockTopColors`, 2026-09-27, the user's
+    ask for a real top view): the average of the block's TOP-face texture (UP quads of its baked model
+    `ModelManager.getBlockStateModelSet().get(state)`, else an unculled up-facing quad, else any unculled quad, else
+    the particle sprite), multiplied by the biome tint when the quad has a `tintIndex`. The texture is read from the
+    resource manager by the sprite's name (`textures/<path>.png`), so resource packs apply and no private field or
+    atlas readback is needed; pixels under 10 % alpha are skipped. Cached per state and per sprite, cleared on
+    `ResourceReloadEvent`. Which blocks are looked THROUGH still follows vanilla (`MapColor.NONE`: air, glass,
+    barriers), so a glass roof shows what is under it. Water and lava use their still textures; water's tint is
+    `BiomeColors.getAverageWaterColor`, NOT the block tint source - `BlockColors` registers only
+    `waterParticles()` for `Blocks.WATER` (`BlockColors.java:42`), whose `colorInWorld` is -1.
+  - **In 26.1.2 a GUI element with `bounds == null` is silently DROPPED** (`GuiRenderState.findAppropriateNode`
+    returns false) and elements are layered by their bounds, so every custom element here passes real bounds. And
+    `drawCustomElement`'s vertex callback runs DEFERRED, at GUI render time (`LambdaSimpleGuiElementRenderState.
+    buildVertices`), so it may only capture data nobody mutates afterwards - the minimap bakes each clipped piece into
+    fresh arrays because `ConvexClip` reuses its buffers for the next tile. Both mistakes were in the first draft.
+  - **GUI pipelines cull back faces** (`RenderPipeline` builder default `cull = true`): quads go in vanilla `fill`'s
+    screen order (a diamond as top, left, bottom, right) and `ModuleMinimap.fanAsQuads` fixes each triangle's winding.
+  - **Round, rotating minimap without an offscreen target:** the view polygon is mapped to world space, clipped
+    against every tile it overlaps (`ConvexClip`, Sutherland-Hodgman, convex in = convex out) and each piece is drawn
+    as a fan with that tile's texture. `ConvexClipTest` checks the pieces tile the view exactly at any rotation.
+  - **Tiles are never closed while a frame is drawing**, because an element extracted earlier in the frame may
+    reference the texture: the tick handler (eviction, capture off, context switch), shutdown, and a context switch
+    noticed at the START of a map draw (`beginFrame`, before that frame draws any tile) are the only closers.
+    Eviction is LRU above 64 resident tiles and never touches a tile used in the last 3 s.
+  - **The IO thread only ever sees `TileSnapshot` copies** (a live tile can be evicted and freed while its save is
+    queued; writing a freed native image is a crash). One daemon thread, FIFO, so a load queued after a save of the
+    same tile reads the saved file. Writes go to `.tmp` and are moved into place.
+  - **Far waypoints:** the beam is scaled towards the eye beyond `min(160, safeDistance)` blocks (same picture), and
+    screen markers are projected from at most `min(128, safeDistance)` because `WorldToScreen.calculateScreenPos`
+    returns null past the far plane. `safeDistance` is 80 % of the far plane's lower bound
+    (`Camera.update`: `max(renderDistance * 16 * 4, cloudRange * 16)`), ~102 blocks at render distance 2.
+  - The look ("beacon pin"): additive beam through terrain (thin core in a wide halo, fading upwards, breathing,
+    fading out when stood in), a faceted diamond marker with a name + distance capsule, coordinates added only while
+    the marker is near the crosshair, a turning dashed ground ring within 48 blocks (depth-tested). The minimap and
+    the world map use the same diamond.
+  - **Panels are in the Glass HUD's language** (`WaypointGraphics`, the user's ask 2026-09-27: rounder, like HUD
+    Glass): its Classic palette hard-coded (body gradient 150/175 alpha, lavender accent, info grey), a soft shadow,
+    a hairline rim, and the REAL blur of `WatermarkGlass` under HUD panels. Radii are larger than Glass's 4.5 on
+    purpose: panels 12, controls 8, text in capsules, the square minimap at 22 % of its side.
+    **`WaypointGraphics.glass` marks the frame's blur only with no screen open or the chat open**
+    (`ChatScreen.extractBackground` is empty): while a capture is pending `MixinGuiRenderState` swallows every other
+    `blurBeforeThisStratum`, so a mark under a menu would take the menu's own background blur away. It skips the mark
+    when a capture is already pending and catches vanilla's "Can only blur once per frame" (someone marked without
+    `WatermarkGlass`) - never call `WatermarkGlass.request` without a mark that succeeded, or `requested` sticks and
+    swallows blur marks for good. When a capture is already pending it takes `WatermarkGlass.pendingSetup()` instead
+    of calling `request` (which overwrites strength and passes, last caller wins - it used to drop Hud3/HudTest/
+    Hellhit to one pass), and it marks nothing once `WatermarkGlass.isAvailable` is false (a mark without a capture
+    makes vanilla blur the whole frame in place). KNOWN, PRE-EXISTING, NOT FIXED: `WatermarkGlass` forces its radius
+    through the menu-blur option after `GameRenderer` has already filled the `MenuBlurRadius` global for the frame,
+    and `blur.json` passes `Radius 0`, so every native HUD's glass actually uses the player's vanilla "Menu
+    Background Blur" setting (found by the 2026-09-27 audit, affects Hud2/Hud3/HudTest/Hellhit alike). The world map screen draws the same panels SOLID: with the Glass HUD active the
+    frame's capture is taken before the HUD stratum, i.e. of the world, not of the map under the panels.
+  - **The map opens through `mc.schedule`, never directly.** `KeyboardKeyEvent` (which also dispatches module
+    binds) fires BEFORE `KeyboardHandler.keyPress` reads `minecraft.screen` (`MixinKeyboardHandler`, GETFIELD
+    ordinal 0, vanilla `KeyboardHandler.java:450`), so a screen set there receives the same press in `keyPressed` -
+    and the same key closes the map. `.waypoint map` defers the same way.
+  - **`ModuleWorldMap` is a push-button like ClickGUI** (`disableActivation = true`, default bind M), so the key
+    works whatever else is on. It opens from BOTH `onEnabled` and `onDisabled`, skipping `AutoConfig.loadingNow`:
+    a click outside a world leaves the raw state on (`ClientModule.onToggled` returns before `disableActivation`
+    applies), and then the first in-world press is an `onDisabled`; the loading guard keeps ModuleManager's
+    first-join replay and the Unhook sweep from opening it, and `HideAppearance.isDestructed` keeps self-destruct
+    (which disables modules outside a config load) from opening it. The scheduled open only replaces nothing or a
+    ClickGUI screen: a container the server opened in that frame would otherwise stay open server-side.
+    **The bind closes the map only after its key was RELEASED since opening** (`WorldMapScreen.closeArmed`):
+    vanilla forwards key REPEAT (action 2) to `Screen.keyPressed`, so holding M past the OS repeat delay opened and
+    closed it; the close also checks the bind's modifiers. The first playtest had an EMPTY map because capture used
+    to follow the HUD minimap, which was off - capture and the key are WorldMap's now, never the minimap's.
+  - **Capture follows WorldMap's `Collect`, polled every tick** (`WorldMapStore.collectWhile`), not pushed from
+    callbacks: `ClientModule.onToggled` returns early outside a world. Not capturing, every tile idle for 3 s is
+    released.
+  - **The on-disk tile index is per FOLDER for the whole session** (`diskIndex`), fed by queued saves: a folder
+    listing on re-entering a dimension would miss a tile whose first save is still queued, and a blank tile would
+    overwrite it.
+  - **The world map cannot zoom out past what 36 tiles cover** (`WorldMapScreen.minZoom`, floor 0.25 at 960x540
+    GUI units): every tile in view is held in memory and there is no downsampled level, so a big GUI area would
+    otherwise pin ~170 tiles (~425 MB). If zooming further out is ever wanted, the answer is a LOD layer, not a
+    bigger cap.
+  - **`WorldMapScreen` implements `ClickGuiSearchAware`**: InventoryMove passes movement keys in any non-container
+    screen (`ModuleInventoryMove.shouldHandleInputs`), so without it typing a waypoint name walks the player.
+  - A `waypoints.json` that fails to parse is renamed to `waypoints.json.broken-<ms>` before anything can save
+    over it.
+  - Known, accepted: zoomed far out the map shimmers (single mip level) and LINEAR sampling darkens exploration
+    edges slightly (alpha-0 black texels); dragging `Waypoints -> Scale` bakes a glyph atlas per whole GUI px.
+  - NOT playtested. Verified: compile, 9 unit tests (`ConvexClipTest`, `MapIdentityTest`), one refutation audit
+    by a fresh agent (its findings above are fixed; the rest of its checks confirmed the GUI-layering, winding,
+    threading and minimap-math invariants listed here).
 - `render/ModuleCrystalView.kt` — crystal model tweaks (size / yTranslate /
   spin / bounce; author ccetl), added with the crystal rework.
 - `world/speedmine/ModuleSpeedMine.kt` — HellHit SpeedMine port. Cross-module dig arbitration
