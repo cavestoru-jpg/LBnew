@@ -115,8 +115,15 @@ import kotlin.math.sign
  *    run through `wrapDegrees`. The source does neither. Pitch is not circular, and with the current
  *    pitch at -90 and the target at +90 the source's `wrapDegrees(180) = -180` (`Mth.java:217-218`) steps to
  *    `-90 - 180 · adj`, a pitch vanilla can never hold (`Entity.turn` clamps it, `Entity.java:499`).
- *    With both ends in ±90 the step lies between them, so no clamp of the result is needed; for every
- *    other difference the two are identical.
+ *    For every other difference the two are identical.
+ *  - **The resulting pitch is clamped to ±90° too, and that clamp is LOAD-BEARING.** Both ends in
+ *    ±90 do NOT keep the result there in Float: `90 - c` rounds up by 2^-17 once `|90 - c| >= 128`,
+ *    and when the grid truncation keeps that whole difference `c + step` lands on 90.0000076
+ *    (reproduced: c = -89.40001678, sensitivity 0.5, adj 1 -> 90.00000762939453). Grim's
+ *    `BadPacketsD` (LIVE, `badpackets/BadPacketsD.java:12`, `:26-34`) flags AND cancels any rotation
+ *    packet with `pitch > 90`, and at that pitch a sub-count residual truncates to zero, so it would
+ *    repeat on every rotation packet. The clamp moves the step off the grid by ~1e-5° at the pole
+ *    only, which is what vanilla's own clamp at `Entity.java:499` does to a real mouse there.
  *
  * ## Hand-back
  *
@@ -271,7 +278,8 @@ class ShardAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Shard", parent,
         val gcd = RotationUtil.gcd
         return Rotation(
             currentRotation.yaw + truncateToGrid(yawDiff * adjYaw, gcd),
-            currentRotation.pitch + truncateToGrid(pitchDiff * adjPitch, gcd),
+            // Clamped: Float rounding alone can overshoot the pole (class KDoc, BadPacketsD).
+            (currentRotation.pitch + truncateToGrid(pitchDiff * adjPitch, gcd)).coerceIn(-90f, 90f),
             isNormalized = true
         )
     }
