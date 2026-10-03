@@ -37,8 +37,7 @@ import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
 import net.ccbluex.liquidbounce.utils.inventory.InventoryAction
 import net.ccbluex.liquidbounce.utils.inventory.PlayerInventoryConstraints
 import net.ccbluex.liquidbounce.utils.inventory.Slots
-import net.ccbluex.liquidbounce.utils.network.sendHeldItemChange
-import net.ccbluex.liquidbounce.utils.network.sendSwapItemWithOffhand
+import net.ccbluex.liquidbounce.utils.network.sendSwapHotbarSlotWithOffhand
 import net.minecraft.world.InteractionHand
 import org.lwjgl.glfw.GLFW
 
@@ -260,17 +259,11 @@ object ModuleItemBind : ClientModule("ItemBind", ModuleCategories.PLAYER) {
         Slots.Inventory.findSlot { stack -> stack.item === item && isPreferredStack(stack) }
             ?: Slots.Inventory.findSlot(item)
 
-    /** Instant offhand swap of a hotbar slot via packets (held change → swap → held change). */
-    private fun swapHotbarWithOffhand(slotIndex: Int) {
-        val current = SilentHotbar.serversideSlot
-        if (slotIndex != current) {
-            network.sendHeldItemChange(slotIndex)
-        }
-        network.sendSwapItemWithOffhand()
-        if (slotIndex != current) {
-            network.sendHeldItemChange(current)
-        }
-    }
+    /**
+     * Instant offhand swap of a hotbar slot via packets (held change → swap → held change), bracketed with the slot
+     * the server holds - see the helper for why that is not `SilentHotbar.serversideSlot`.
+     */
+    private fun swapHotbarWithOffhand(slotIndex: Int) = network.sendSwapHotbarSlotWithOffhand(slotIndex)
 
     override fun onDisabled() {
         SilentHotbar.resetSlot(this)

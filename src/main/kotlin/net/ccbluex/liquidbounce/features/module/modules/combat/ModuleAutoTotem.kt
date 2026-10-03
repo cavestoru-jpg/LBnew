@@ -45,8 +45,7 @@ import net.ccbluex.liquidbounce.utils.inventory.OffhandSyncTracker
 import net.ccbluex.liquidbounce.utils.inventory.PlayerInventoryConstraints
 import net.ccbluex.liquidbounce.utils.inventory.Slots
 import net.ccbluex.liquidbounce.utils.item.getEnchantmentCount
-import net.ccbluex.liquidbounce.utils.network.sendHeldItemChange
-import net.ccbluex.liquidbounce.utils.network.sendSwapItemWithOffhand
+import net.ccbluex.liquidbounce.utils.network.sendSwapHotbarSlotWithOffhand
 import net.ccbluex.liquidbounce.utils.raytracing.rayTraceCollidingBlocks
 import net.minecraft.core.BlockPos
 import net.minecraft.network.protocol.Packet
@@ -864,9 +863,10 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
      * that slot.
      *
      * The three packets are the same shape `player/offhand/ModuleOffhand`'s SMART switch sends, and
-     * the held slot they move around is the SERVER's - [SilentHotbar.serversideSlot], not
-     * `Inventory.selected`. Those two differ whenever any module holds a silent slot, and restoring
-     * to the client's field instead would hand the server a slot it never had.
+     * the held slot they move around is the one the SERVER holds - the carried-item tracker's
+     * `carriedIndex` (`sendSwapHotbarSlotWithOffhand`), not `Inventory.selected` and not
+     * [SilentHotbar.serversideSlot] either: the first is the client's slot, the second is what the
+     * tracker will announce LATER this tick, after a module took or released a silent slot.
      *
      * [armSwapWindow] is deliberately NOT called: it opens the window for a click that has been
      * SCHEDULED but not sent, and there is no such phase here - the action is on the wire the moment
@@ -918,16 +918,9 @@ object ModuleAutoTotem : ClientModule("AutoTotem", ModuleCategories.COMBAT) {
             return
         }
 
-        val selected = SilentHotbar.serversideSlot
-        if (selected != index) {
-            network.sendHeldItemChange(index)
-        }
-
-        network.sendSwapItemWithOffhand()
-
-        if (selected != index) {
-            network.sendHeldItemChange(selected)
-        }
+        // Bracketed with the tracker's `carriedIndex`, the slot the server holds right now - see the helper for why
+        // `SilentHotbar.serversideSlot`, which this used, is off by a tick whenever a silent slot changed this tick.
+        network.sendSwapHotbarSlotWithOffhand(index)
 
         tasksDelay.reset()
         jitter.release()

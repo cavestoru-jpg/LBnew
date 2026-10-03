@@ -109,6 +109,41 @@ fun ClientCommonPacketListenerImpl.sendHeldItemChange(slot: Int) {
     send(ServerboundSetCarriedItemPacket(slot))
 }
 
+/**
+ * Vanilla's offhand key pressed on hotbar slot [slot] without selecting it: `SetCarriedItem(slot)` ->
+ * `SWAP_ITEM_WITH_OFFHAND` -> `SetCarriedItem` back, both brackets skipped when the server already holds [slot].
+ *
+ * "Back" is the slot the server HOLDS: the carried-item tracker's `carriedIndex`, which only
+ * `ensureHasSentCarriedItem` moves (`MultiPlayerGameMode.java:311-316` in 26.1.2). Neither `inventory.selectedSlot`
+ * (the client's own slot) nor `SilentHotbar.serversideSlot` is that. The latter is what the tracker WILL announce at
+ * `gameMode.tick()`, and a module that took a silent slot earlier in this tick (CrystalAura's PLAN, inside
+ * `RotationManager`'s FIRST_PRIORITY tick handler) or whose silent slot just expired (`SilentHotbar`'s own 1001
+ * handler) has moved it already. Bracketing with it then either skipped the `SetCarriedItem` and swapped the slot the
+ * server really held, or ended on the slot the tracker was about to send, which then went out a second time - a
+ * duplicate `SetCarriedItem`, flagged and cancelled by Grim's BadPacketsA (live). Ending on `carriedIndex` keeps the
+ * tracker right, so nothing else needs announcing this tick.
+ *
+ * `carriedIndex` is synced FIRST through vanilla's own `ensureHasSentCarriedItem`: a server-forced slot
+ * (`ClientboundSetHeldSlotPacket`) moves only `Inventory.selected` (`ClientPacketListener.java:732-736`), so until
+ * `gameMode.tick()` the field can name a slot the server no longer holds. The call sends exactly the
+ * `SetCarriedItem` the tracker would have sent at its next `gameMode.tick()` anyway, only sooner.
+ *
+ * The client does not predict the swap; the server's slot updates bring it.
+ */
+fun ClientCommonPacketListenerImpl.sendSwapHotbarSlotWithOffhand(slot: Int) {
+    interaction.ensureHasSentCarriedItem()
+    val held = interaction.carriedIndex
+    if (held != slot) {
+        sendHeldItemChange(slot)
+    }
+
+    sendSwapItemWithOffhand()
+
+    if (held != slot) {
+        sendHeldItemChange(held)
+    }
+}
+
 fun ClientCommonPacketListenerImpl.sendCloseInventory() {
     send(ServerboundContainerClosePacket(0))
 }

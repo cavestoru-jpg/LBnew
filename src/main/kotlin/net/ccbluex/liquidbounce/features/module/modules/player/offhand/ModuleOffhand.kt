@@ -34,11 +34,10 @@ import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.ModuleSca
 import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.ScaffoldBlockItemSelection
 import net.ccbluex.liquidbounce.utils.client.Chronometer
 import net.ccbluex.liquidbounce.utils.client.isNewerThanOrEquals1_16
-import net.ccbluex.liquidbounce.utils.network.sendHeldItemChange
 import net.ccbluex.liquidbounce.features.module.modules.combat.totem.SwapDebug
 import net.ccbluex.liquidbounce.features.module.modules.combat.totem.SwapJitter
 import net.ccbluex.liquidbounce.features.module.modules.combat.totem.SwapQuiet
-import net.ccbluex.liquidbounce.utils.network.sendSwapItemWithOffhand
+import net.ccbluex.liquidbounce.utils.network.sendSwapHotbarSlotWithOffhand
 import net.ccbluex.liquidbounce.utils.client.usesViaFabricPlus
 import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
 import net.ccbluex.liquidbounce.utils.inventory.InventoryAction
@@ -288,16 +287,18 @@ object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases 
         }
 
         return if (smart && from is HotbarItemSlot) {
-            val selectedSlot = player.inventory.selectedSlot
-            val targetSlot = from.inventorySlot
-            if (selectedSlot != targetSlot) {
-                network.sendHeldItemChange(targetSlot)
-            }
-            network.sendSwapItemWithOffhand()
-            if (selectedSlot != targetSlot) {
-                network.sendHeldItemChange(selectedSlot)
-            }
+            // Bracketed with the slot the SERVER holds. This used `inventory.selectedSlot`, the client's own slot,
+            // which differs whenever another module holds a silent slot (`MixinInventory` never redirects
+            // `getSelectedSlot`): the burst then either skipped the first `SetCarriedItem` and swapped the silent
+            // slot's item into the offhand, or ended on a slot the vanilla tracker does not know it sent. See the
+            // helper for why `SilentHotbar.serversideSlot` is not the answer either.
+            network.sendSwapHotbarSlotWithOffhand(from.inventorySlot)
             emptyList()
+        } else if (smart && HotbarItemSlot.OFFHAND.canBeSwapTarget) {
+            // Not in the hotbar: one `SWAP` click on the stack with the offhand button (1.16+), the shape `SWITCH`
+            // sends. It used to fall through to the 2-3 click `PICKUP` chain below, which carries the item on the
+            // cursor between clicks and is the one shape TotemGuard's AutoTotemA can see.
+            listOf(InventoryAction.Click.performSwap(from = from, to = HotbarItemSlot.OFFHAND))
         } else {
             buildList(3) {
                 this += InventoryAction.Click.performPickup(slot = from)
@@ -447,8 +448,8 @@ object ModuleOffhand : ClientModule("Offhand", ModuleCategories.PLAYER, aliases 
     @Suppress("unused")
     private enum class SwitchMode(override val tag: String) : Tagged {
         /**
-         * Pickup, but it performs a SWAP_ITEM_WITH_OFFHAND action whenever possible to send fewer packets.
-         * Works on all versions.
+         * A SWAP_ITEM_WITH_OFFHAND action for a hotbar item, otherwise one SWAP click like [SWITCH] (1.16+)
+         * or, on older servers, the [PICKUP] chain. Works on all versions.
          *
          * It's not the default because some servers kick you when you perform a SWAP_ITEM_WITH_OFFHAND action
          * often and quickly.
