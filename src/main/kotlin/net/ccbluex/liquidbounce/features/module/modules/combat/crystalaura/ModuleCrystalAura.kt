@@ -596,7 +596,7 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
 
     /**
      * The engine `Mine.Engine` asks for. When it asks for SpeedMine and `ModuleSpeedMine` cannot dig for us (switched
-     * off, in `Damage` mode, or with DoubleMine / NCPAir rebreak - `auraCompatible`): null - no AutoMine this tick -
+     * off, in `Damage` mode, or with NCPAir rebreak - `auraCompatible`): null - no AutoMine this tick -
      * with `RequireSpeedMine` on, the vanilla engine with it off. Either way it is said once, the way `ModuleAutoCity`
      * says it, rather than left to look like a dig that simply never starts, and said again only after SpeedMine was
      * there in between.
@@ -616,7 +616,7 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
                 "digging the vanilla way until then."
             }
             chat(
-                "AutoMine: enable SpeedMine in Packet mode (without DoubleMine and NCPAir rebreak) and the aura " +
+                "AutoMine: enable SpeedMine in Packet mode (without NCPAir rebreak) and the aura " +
                     "keeps placing while it digs - $meanwhile",
                 this
             )

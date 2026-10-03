@@ -333,8 +333,11 @@ internal class PacketMineFlow {
  * - The dig of the current cell is marked `auraOwned` every tick it is read (`markForAura`) - also one the player
  *   started first and the job merely adopted. While marked, the module sends no STOP of its own for it and no blind
  *   `RebreakStops` follow-ups after ours, each of which would take a tick from the aura exactly when the pocket
- *   opened; the scheduled STOP of `StartMode = Stop` is skipped too. DoubleMine and `Rebreak = NCPAir` send dig
- *   packets the aura cannot account for, so the engine is not used with them (`ModuleSpeedMine.auraCompatible`).
+ *   opened; the scheduled STOP of `StartMode = Stop` is skipped too. `Rebreak = NCPAir` sends dig packets the aura
+ *   cannot account for, so the engine is not used with it (`ModuleSpeedMine.auraCompatible`). DoubleMine is (since
+ *   2026-10-03): its START + ABORT + STOP leaves inside the job's own START tick, and a cell of ours the server ends up
+ *   finishing by itself - the player STARTed another block after ours - gets no STOP (`auraFinishBlocker` refuses it)
+ *   and is finished by SpeedMine's tool hold, so the job just waits for it like for any dig.
  * - The BASE cell of a pocket is released once it is gone (`releaseForAura`): with `Rebreak = Grim` the module keeps
  *   breaking whatever reappears there, and the obsidian `BasePlace` puts in next is exactly that. Every other cell is
  *   handed back (`handBackFromAura`) and keeps its rebreak - re-breaking a block put back into the crystal's cell

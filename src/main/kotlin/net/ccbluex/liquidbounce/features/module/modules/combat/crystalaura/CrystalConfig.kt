@@ -461,7 +461,7 @@ class MineSettings(parent: EventListener) : ToggleableValueGroup(parent, "AutoMi
 
     /**
      * [MineEngine.SPEED_MINE] only: with `ModuleSpeedMine` unable to dig for the aura (switched off, or on but not in
-     * `Packet` mode, or with DoubleMine / NCPAir rebreak - `ModuleSpeedMine.auraCompatible`), skip AutoMine altogether
+     * `Packet` mode, or with NCPAir rebreak - `ModuleSpeedMine.auraCompatible`), skip AutoMine altogether
      * and plan as if it were off, instead of digging the vanilla way (2026-10-03, the user's ask). Off restores that
      * fallback to [MineEngine.VANILLA], which owns every tick of the dig.
      */

@@ -30,7 +30,9 @@ import net.ccbluex.liquidbounce.event.events.WorldRenderEvent
 import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
+import net.ccbluex.liquidbounce.features.module.modules.combat.ModuleAutoTotem
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.ModuleCrystalAura
+import net.ccbluex.liquidbounce.features.module.modules.combat.totem.ModuleMainHandTotem
 import net.ccbluex.liquidbounce.features.module.modules.render.ModuleFreeCam
 import net.ccbluex.liquidbounce.render.drawBox
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
@@ -49,6 +51,7 @@ import net.ccbluex.liquidbounce.utils.client.SilentHotbar
 import net.ccbluex.liquidbounce.utils.client.chat
 import net.ccbluex.liquidbounce.utils.collection.blockSortedSetOf
 import net.ccbluex.liquidbounce.utils.entity.anyHorizontal
+import net.ccbluex.liquidbounce.utils.entity.ping
 import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
 import net.ccbluex.liquidbounce.utils.inventory.InventoryAction
 import net.ccbluex.liquidbounce.utils.inventory.InventoryItemSlot
@@ -221,6 +224,13 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
     // design, and the instant STOP of the first block lands its full predicted dig time
     // on the FastBreak balance (STABLE) — plus MultiBreak / MultiActions exposure on
     // servers with experimental-checks: true.
+    //
+    // How it digs two blocks: every START goes out as START + ABORT + STOP. The early STOP arms the server's single
+    // `hasDelayedDestroy` for that cell when none is armed (`ServerPlayerGameMode.java:231-236`), and the server then
+    // finishes that block BY ITSELF - on the first server tick where the item in the hand times the ticks since its
+    // START reaches 1.0 (`:111-119`, `:134-136`). The next START moves `destroyPos` to the second block, which the
+    // normal STOP finishes. So the first block needs the TOOL IN THE HAND ON A SERVER TICK after its time - not a STOP
+    // (one for a cell that is no longer `destroyPos` is ignored, `:219`). See [serverDelayed] and [holdFor].
     private val doubleMine by boolean("DoubleMine", false)
     private val startMode by enumChoice("StartMode", StartMode.ABORT)
     private val factor by float("Factor", 1f, 0.5f..3f)
@@ -359,6 +369,66 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
 
     private class DigAnchor(val pos: BlockPos, val level: WeakReference<ClientLevel>)
 
+    /**
+     * DoubleMine: the cell whose `hasDelayedDestroy` the server is running - the mirror of `ServerPlayerGameMode`'s
+     * `hasDelayedDestroy` / `delayedDestroyPos`. Set when a STOP of ours arms it ([MineAction.sendDoubleMineStart],
+     * [MineAction.armServerDelayed]); the server clears its own only when the cell turns to air (`:113-114` - an ABORT
+     * does not, a new START does not), and this one is cleared when the CLIENT sees the cell air
+     * ([maintainDelayedHold]). There is ONE: while it is armed, the early STOP of every other START is dropped
+     * (`if (!this.hasDelayedDestroy)`).
+     *
+     * Known desyncs, all of them costing at most one wasted tool hold: [reset] clears it (toggle, world change,
+     * respawn) while the server's survives a dimension change (`ServerPlayer.setServerLevel` keeps the game mode); a
+     * cell in a chunk the client unloaded reads as air; a START the server ignored (spawn protection, `mayInteract`)
+     * still arms the mirror.
+     */
+    private var serverDelayed: BlockPos? = null
+
+    /**
+     * DoubleMine: the mirror of the server's `destroyPos` - the cell of the last START on the wire, whoever sent it,
+     * EXCEPT an insta-break START, which the server answers with `destroyAndAck` before it would move `destroyPos`
+     * (`ServerPlayerGameMode.java:203-204`). [lastDigAnchor] moves on those and on an ABORT as well, so it cannot
+     * answer "would a STOP for this cell be taken". Written by [sendPacketHandler]; [instaStartInFlight] marks our
+     * own insta START.
+     */
+    @Volatile
+    private var serverDestroyPos: BlockPos? = null
+    private var instaStartInFlight = false
+
+    /**
+     * DoubleMine: the delayed dig whose tool we keep in the hand ([requestDelayedHold]), the hotbar slot held, the slot
+     * the player goes back to when the hold ends, and the wall clock it gives up at. One hold per dig: an expired one
+     * marks the dig ([MineAction.holdExpired]) and the dig is dropped rather than held again.
+     */
+    private var holdFor: MineAction? = null
+    private var holdSlot = -1
+    private var holdHomeSlot = -1
+    private var holdUntilMs = 0L
+
+    /**
+     * DoubleMine: a hold's slot restore that had to wait - the player was using an item (a slot change stops the use,
+     * `ServerGamePacketListenerImpl.java:1448-1449`) or an inventory swap was still out. Applied by
+     * [maintainDelayedHold] once neither holds, and only while the hand is still on [pendingRestoreFrom]: a slot the
+     * player picked meanwhile wins.
+     */
+    private var pendingRestore = -1
+    private var pendingRestoreFrom = -1
+
+    /**
+     * The target of a `switchBack` a STOP scheduled a tick or two out ([MineAction.breakBlock]) and that has not run
+     * yet. A hold that starts in that gap takes its home slot from here - the hand still shows the tool the STOP
+     * switched to.
+     */
+    private var pendingSwitchBack = -1
+
+    /**
+     * The slot a dig captures to go back to: the player's own slot, or - during a DoubleMine hold, when the hand
+     * holds the hold's tool - the slot the hold will hand back. Capturing the tool slot there is what used to leave
+     * the player on it once the hold had ended.
+     */
+    private fun restingSlot(): Int =
+        if (holdFor != null && holdHomeSlot in 0..8) holdHomeSlot else player.inventory.selectedSlot
+
     /** Whether the last START/ABORT on the wire was for [pos] in the current level (see [lastDigAnchor]). */
     private fun serverDigsAt(pos: BlockPos): Boolean {
         val anchor = lastDigAnchor ?: return false
@@ -441,6 +511,17 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         pendingInstantRemines.clear()
         unconfirmedBreaks.clear()
         lastDigAnchor = null
+        serverDelayed = null
+        serverDestroyPos = null
+        if (holdFor != null && mc.player != null && mc.connection != null) {
+            restoreAfterHold(holdHomeSlot)
+        }
+        holdFor = null
+        holdSlot = -1
+        holdHomeSlot = -1
+        pendingRestore = -1
+        pendingRestoreFrom = -1
+        pendingSwitchBack = -1
         rebreakCredit = 1f
         lastRebreakAt = 0L
         SilentHotbar.resetSlot(this)
@@ -554,6 +635,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         stopRequests.clear()
 
         actions.removeIf { it.update() }
+        maintainDelayedHold()
 
         if (debug && actions.isNotEmpty()) {
             debugLog("state") {
@@ -627,6 +709,9 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         ) {
             // Any sender, this module included: see [lastDigAnchor].
             lastDigAnchor = mc.level?.let { DigAnchor(digPacket.pos.immutable(), WeakReference(it)) }
+            if (digPacket.action == ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK && !instaStartInFlight) {
+                serverDestroyPos = digPacket.pos.immutable()
+            }
         }
 
         if (event.origin == TransferOrigin.OUTGOING &&
@@ -670,13 +755,18 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
     }
 
     /**
-     * Whether the module can dig for the aura at all: enabled, in the mode that sends dig packets, and not in a mode
-     * that sends dig packets of its own the aura cannot account for - DoubleMine (START, ABORT and STOP from one
-     * call) and `Rebreak = NCPAir` (an ABORT, a STOP and a START right behind every STOP). Both are NCP modes and
-     * not Grim-safe by design anyway (class KDoc).
+     * Whether the module can dig for the aura at all: enabled, in the mode that sends dig packets, and not with
+     * `Rebreak = NCPAir`, which sends an ABORT, a STOP and a START right behind every STOP - dig packets the aura
+     * cannot account for. Not Grim-safe by design anyway (class KDoc).
+     *
+     * DoubleMine is allowed since 2026-10-03 (the user's ask). Its START + ABORT + STOP leaves inside the aura's own
+     * START tick, which carries nothing else; a dig of the aura's that the server finishes by itself - because
+     * another START moved `destroyPos` away - is refused a STOP of ours ([MineAction.finishedByServer]) and finished
+     * by the tool hold like any other; and the aura does not START over two digs of the player's
+     * ([digsElsewhereForOthers]).
      */
     internal val auraCompatible: Boolean
-        get() = running && mode == Mode.PACKET && !doubleMine && rebreak != Rebreak.NCP_AIR
+        get() = running && mode == Mode.PACKET && rebreak != Rebreak.NCP_AIR
 
     /**
      * Marks the action on [pos] as the aura's ([MineAction.auraOwned]), whoever started it - a block the player
@@ -703,8 +793,12 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
      * would take turns sending STARTs for ever. A rebreak watcher (a dig whose STOP is out, `digActive` false) is
      * not counted - nothing is lost by evicting it.
      */
-    internal fun digsElsewhereForOthers(pos: BlockPos): Boolean =
-        actions.any { it.pos != pos && !it.auraOwned && it.digActive }
+    internal fun digsElsewhereForOthers(pos: BlockPos): Boolean {
+        val others = actions.count { it.pos != pos && !it.auraOwned && it.digActive }
+        // DoubleMine keeps two digs, so one of the player's leaves room for the aura's; two would make [startMine]
+        // evict one of them.
+        return if (doubleMine) others >= 2 else others >= 1
+    }
 
     /**
      * Why the aura may NOT send the STOP for [pos] with [stack] in the hand, or null when it may: the action exists,
@@ -725,7 +819,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         val action = actions.firstOrNull { it.pos == pos } ?: return "no action"
         val stack = tool?.itemStack ?: player.mainHandItem
         action.auraFinishBlocker(stack)?.let { return it }
-        return action.breakBlock(tool, player.inventory.selectedSlot, face, auraOwnsTick = true)
+        return action.breakBlock(tool, restingSlot(), face, auraOwnsTick = true)
     }
 
     /**
@@ -804,11 +898,8 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                 }
             }
 
-            if (doubleMine && actions.size >= 2) {
-                (actions.firstOrNull { it.pos == lastClickedBlock } ?: actions.first()).let {
-                    it.cancel()
-                    actions.remove(it)
-                }
+            if (doubleMine) {
+                makeRoomForDoubleMine(pos)
             }
 
             lastClickedBlock = pos
@@ -819,6 +910,26 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             }
             actions.add(MineAction(pos, direction))
             player.swing(InteractionHand.MAIN_HAND)
+        }
+    }
+
+    /**
+     * DoubleMine, before the START of [pos]: with two digs already, the last clicked one goes (the player's newest
+     * click replaces it, the older one stays with the server's delayed destroy). THEN, if the delayed destroy is
+     * free, the dig standing on `destroyPos` gets it with an early STOP of its own ([MineAction.armServerDelayed]):
+     * this START moves `destroyPos`, a STOP for that dig would be ignored from then on, and this START's own early
+     * STOP would take the free slot - leaving the old dig finished by nothing. Evicting first, so the slot is never
+     * handed to a dig that is dropped the next line.
+     */
+    private fun makeRoomForDoubleMine(pos: BlockPos) {
+        if (actions.size >= 2) {
+            (actions.firstOrNull { it.pos == lastClickedBlock } ?: actions.first()).let {
+                it.cancel()
+                actions.remove(it)
+            }
+        }
+        if (serverDelayed == null) {
+            actions.firstOrNull { it.pos == serverDestroyPos && it.pos != pos }?.armServerDelayed()
         }
     }
 
@@ -1089,6 +1200,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
     }
 
     private fun switchBack(prevSlot: Int) {
+        if (prevSlot == pendingSwitchBack) pendingSwitchBack = -1
         val swapped = swappedTool
         if (swapped != null) {
             // Grim MultiActionsC (STABLE, see switchTo): defer the swap-back while the
@@ -1103,10 +1215,122 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             ).performAction()
             swappedTool = null
         } else if (prevSlot in 0..8 && prevSlot != player.inventory.selectedSlot) {
+            // DoubleMine hold: the tool stays until the server has finished the delayed block; the slot this call
+            // wanted is the one the hold gives back ([maintainDelayedHold]). An inventory swap-back above is NOT held:
+            // the selected slot does not move during a hold, so it still pairs with the slot it was swapped into.
+            if (holdFor != null) {
+                if (prevSlot != holdSlot) holdHomeSlot = prevSlot
+                return
+            }
             player.inventory.selectedSlot = prevSlot
             // See switchTo: vanilla-tracked sync only, no duplicate packets (BadPacketsA).
             withInternalSwap { interaction.ensureHasSentCarriedItem() }
         }
+    }
+
+    /**
+     * DoubleMine: puts [tool] in the hand for the delayed dig [action] ONCE and leaves it there until
+     * [maintainDelayedHold] sees the block gone, the action dropped, or [holdUntilMs] pass: our ping twice (the
+     * server took the START a little later than we sent it, and its block update has to come back) plus the larger of
+     * [DELAYED_HOLD_SLACK_MS] and [DELAYED_HOLD_SLACK_SHARE] % of the dig ([dueAfterMs]). One hold per dig and one at
+     * a time (there is one delayed destroy). The hand is never fought for: a slot change by anyone else - the player,
+     * another module's NORMAL switch, a dig of ours with a different tool - ends the hold on the spot, without a
+     * restore, and drops the dig.
+     *
+     * Held only with a HOTBAR tool and only while `SwitchTool` is on: an inventory tool would need a container swap to
+     * come and go around a hold of seconds, and with `SwitchTool` off there is nothing to hold. Not started while an
+     * inventory swap of another dig is outstanding (its swap-back pairs with the selected slot, which the hold moves)
+     * and not started while the player uses an item - a slot change would stop eating or blocking; the restore at its
+     * end waits for the same reason ([pendingRestore]).
+     *
+     * Known gap: while another module holds a silent slot (the crystal aura's crystal, `Place.Switch = Silent`),
+     * `ensureHasSentCarriedItem` announces THAT slot and not ours (AGENTS.md, "Slot changes"), so the server sees no
+     * tool on those ticks and finishes the block on the first tick it does - or, if the hold runs out first, the next
+     * time a tool is in the hand.
+     */
+    private fun requestDelayedHold(action: MineAction, tool: ItemSlot?, dueAfterMs: Long) {
+        if (holdFor === action) {
+            // Somebody moved the hand off the tool - the player's scroll, another module's NORMAL switch (a totem
+            // going in): the hand is theirs. The hold ends there and is not fought for; the dig is dropped.
+            if (player.inventory.selectedSlot != holdSlot) endDelayedHold(expired = true, restore = false)
+            return
+        }
+        val idx = (tool as? HotbarItemSlot)?.hotbarIndex
+        if (idx == null || !switchTool) {
+            debugLog("hold") { "DoubleMine: no hotbar tool to hold for ${action.pos.toShortString()}" }
+            return
+        }
+        if (player.isUsingItem || holdFor != null || swappedTool != null) return
+        // A totem feature holding the hand (MainHandTotem, AutoTotem's swap in flight): even the one switch a hold
+        // makes would take the totem out of it server-side.
+        if (ModuleMainHandTotem.isBusy || ModuleAutoTotem.isSwapping) return
+        holdFor = action
+        holdSlot = idx
+        holdHomeSlot = pendingSwitchBack.takeIf { it in 0..8 } ?: player.inventory.selectedSlot
+        // Proportional slack: the server counts its own ticks, so below 20 TPS a long dig comes due late - by 4 % of it
+        // at 19.2 TPS, 10 % at 18; 15 % of the dig keeps a 9 s obsidian dig covered down to about 17 TPS.
+        val slack = maxOf(DELAYED_HOLD_SLACK_MS, dueAfterMs * DELAYED_HOLD_SLACK_SHARE / 100)
+        holdUntilMs = System.currentTimeMillis() + player.ping * 2L + slack
+        debugLine { "DoubleMine: ${action.pos.toShortString()} is due, holding ${describeSlot(tool)} for it" }
+        if (player.inventory.selectedSlot != idx) {
+            player.inventory.selectedSlot = idx
+            withInternalSwap { interaction.ensureHasSentCarriedItem() }
+        }
+    }
+
+    /**
+     * Ends a hold whose block is gone or whose time is up, applies a restore that had to wait, and forgets a delayed
+     * destroy the client sees finished.
+     */
+    private fun maintainDelayedHold() {
+        serverDelayed?.let { if (world.isEmptyBlock(it)) serverDelayed = null }
+        if (pendingRestore in 0..8 && !player.isUsingItem && swappedTool == null) {
+            if (player.inventory.selectedSlot == pendingRestoreFrom) setSlot(pendingRestore)
+            pendingRestore = -1
+            pendingRestoreFrom = -1
+        }
+        val action = holdFor ?: return
+        val gone = action.finished || world.isEmptyBlock(action.pos)
+        val expired = System.currentTimeMillis() > holdUntilMs
+        if (!gone && !expired) return
+        debugLine {
+            val what = if (gone) "finished, tool released" else "still standing, hold ran out - dropped"
+            "DoubleMine: ${action.pos.toShortString()} $what"
+        }
+        endDelayedHold(expired = !gone, restore = true)
+    }
+
+    /**
+     * Ends the hold. [expired] marks its dig so it is dropped rather than held again; [restore] hands the hand back
+     * to the home slot ([restoreAfterHold]) - not when somebody else already moved it.
+     */
+    private fun endDelayedHold(expired: Boolean, restore: Boolean) {
+        val action = holdFor ?: return
+        if (expired) action.holdExpired = true
+        val home = holdHomeSlot
+        holdFor = null
+        holdHomeSlot = -1
+        if (restore) restoreAfterHold(home)
+        holdSlot = -1
+    }
+
+    /**
+     * Back to [home] from the hold's slot - now, or once the player has stopped using an item and no inventory swap is
+     * out ([pendingRestore]). Only while the hand is still on the hold's slot.
+     */
+    private fun restoreAfterHold(home: Int) {
+        if (home !in 0..8 || player.inventory.selectedSlot != holdSlot || home == holdSlot) return
+        if (player.isUsingItem || swappedTool != null) {
+            pendingRestore = home
+            pendingRestoreFrom = holdSlot
+            return
+        }
+        setSlot(home)
+    }
+
+    private fun setSlot(slot: Int) {
+        player.inventory.selectedSlot = slot
+        withInternalSwap { interaction.ensureHasSentCarriedItem() }
     }
 
     private fun sequenced(supplier: (Int) -> ServerboundPlayerActionPacket) {
@@ -1343,7 +1567,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
 
         private fun start(direction: Direction?) {
             val startDirection = direction ?: mine.player.direction
-            val prevSlot = mine.player.inventory.selectedSlot
+            val prevSlot = mine.restingSlot()
             val pickSlot = mine.toolSlot(pos)
 
             // Grim AirLiquidBreak (STABLE, fires at default config): the server breaks an
@@ -1369,10 +1593,16 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                     // path bypasses the client swing cooldown).
                     SwingMode.HIDE_CLIENT.swing(InteractionHand.MAIN_HAND)
                     abortSent = false
-                    mine.sequenced { seq ->
-                        ServerboundPlayerActionPacket(
-                            ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, pos, startDirection, seq
-                        )
+                    // Answered with `destroyAndAck`, never a new `destroyPos` (see [serverDestroyPos]).
+                    mine.instaStartInFlight = true
+                    try {
+                        mine.sequenced { seq ->
+                            ServerboundPlayerActionPacket(
+                                ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, pos, startDirection, seq
+                            )
+                        }
+                    } finally {
+                        mine.instaStartInFlight = false
                     }
                     mine.lastBlockActionMs = System.currentTimeMillis()
                     if (swapForInsta) {
@@ -1505,11 +1735,87 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                 )
             }
             sendAbort()
+            // The server's verdict on this STOP, read before it goes: at 0.7 or more it destroys the block outright,
+            // below that it arms its single delayed destroy here - unless one is armed already, which drops it.
+            val state = mine.world.getBlockState(pos)
+            val atOnce = !state.isAir &&
+                mine.vanillaProgress(pos, state, mine.player.mainHandItem) >= SERVER_BREAK_THRESHOLD
             mine.sequenced { seq ->
                 ServerboundPlayerActionPacket(
                     ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, pos, startDirection, seq
                 )
             }
+            // Beyond reach the server drops the packets outright (`ServerPlayerGameMode.java:155`): nothing is armed.
+            if (!atOnce && !state.isAir && mine.serverDelayed == null && mine.inReach(pos)) {
+                mine.serverDelayed = pos
+                mine.debugLine { "DoubleMine: the server finishes ${pos.toShortString()} by itself" }
+            }
+        }
+
+        /**
+         * DoubleMine: this cell is the server's delayed destroy ([serverDelayed]) and a later START moved `destroyPos`
+         * off it, so a STOP of ours would be ignored (`ServerPlayerGameMode.java:219`). While it is still `destroyPos`
+         * (no other START since) the ordinary STOP is the faster way and stays allowed.
+         */
+        val finishedByServer: Boolean
+            get() = mine.doubleMine && !ended && !abandoned && pos == mine.serverDelayed && pos != mine.serverDestroyPos
+
+        /**
+         * DoubleMine: a live dig of ours on a standing cell that is neither the server's `destroyPos` nor its delayed
+         * destroy - another START moved `destroyPos` away while the delayed slot was taken, so nothing will finish it.
+         * [startMine] hands the free slot over before it can happen ([armServerDelayed]); what is left (a START of
+         * another module's, a desync) is dropped.
+         */
+        private val orphaned: Boolean
+            get() = mine.doubleMine && digActive && !ended && !abandoned && !instaCompleted &&
+                pos != mine.serverDelayed && pos != mine.serverDestroyPos && !mine.world.isEmptyBlock(pos)
+
+        /** Set when this dig's one tool hold ran out with the block still standing ([maintainDelayedHold]). */
+        var holdExpired = false
+
+        /**
+         * DoubleMine: gives the server's free delayed destroy to this dig with an early STOP, before a START elsewhere
+         * moves `destroyPos` off it. A dig already at 0.7 is simply destroyed by it (`ServerPlayerGameMode.java:224`).
+         */
+        fun armServerDelayed() {
+            // Beyond reach the server drops the STOP (`ServerPlayerGameMode.java:155`) and the mirror would arm a cell
+            // the server never will - every later dig would then read as an orphan.
+            if (ended || abandoned || !digActive || !mine.inReach(pos)) return
+            val state = mine.world.getBlockState(pos)
+            if (state.isAir) return
+            val elapsedTicks = ((System.currentTimeMillis() - lastStartAt) / MS_PER_TICK).toInt()
+            val atOnce = mine.vanillaProgress(pos, state, mine.player.mainHandItem) * (elapsedTicks + 1) >=
+                SERVER_BREAK_THRESHOLD
+            // Grim NoSwingBreak (experimental): every window with a dig packet carries an ANIMATION before it.
+            SwingMode.HIDE_CLIENT.swing(InteractionHand.MAIN_HAND)
+            mine.sequenced { seq ->
+                ServerboundPlayerActionPacket(
+                    ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK, pos, mine.faceOf(pos), seq
+                )
+            }
+            if (atOnce) {
+                // Destroyed outright: the FINISH->START pacing counts from here like from any STOP.
+                mine.lastStopMs = System.currentTimeMillis()
+            } else {
+                mine.serverDelayed = pos
+                mine.debugLine { "DoubleMine: ${pos.toShortString()} handed to the server's delayed destroy" }
+            }
+        }
+
+        /** Ended or dropped: nothing of this action's may go out any more. */
+        val finished: Boolean
+            get() = ended || abandoned
+
+        /**
+         * The server's delayed destroy of this cell is due with [tool] in the hand: `getDestroyProgress(tool) *
+         * (ticks since our START + 1) >= 1.0` - the full 1.0, not the STOP's 0.7 (`ServerPlayerGameMode.java:116-117`).
+         * Counted from OUR send time, so the server, which took the START a little later, reaches it a little later;
+         * the hold covers that ([requestDelayedHold]).
+         */
+        private fun delayedDue(state: BlockState, tool: ItemSlot?): Boolean {
+            if (state.isAir) return false
+            val elapsedTicks = ((System.currentTimeMillis() - lastStartAt) / MS_PER_TICK).toInt()
+            return mine.vanillaProgress(pos, state, mine.stackOf(tool)) * (elapsedTicks + 1) >= 1f
         }
 
         private fun shouldResend(now: Long): Boolean =
@@ -1604,6 +1910,33 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                 return false
             }
 
+            // DoubleMine: the server finishes this block by itself (see the `DoubleMine` setting). A STOP of ours
+            // would be ignored - `destroyPos` is elsewhere - so none is sent, the aura's included; what it needs is
+            // the tool in the hand on a server tick once its time has come, and that is [requestDelayedHold].
+            if (orphaned) {
+                // Neither `destroyPos` nor the delayed destroy: nothing will ever finish it. Dropped without a
+                // packet; a held click STARTs it again.
+                mine.debugLine { "DoubleMine: ${pos.toShortString()} has no dig on the server any more, dropped" }
+                abandon()
+                return true
+            }
+            if (finishedByServer) {
+                if (holdExpired) {
+                    // One hold per dig: the server may still finish it the next time a tool is in the hand.
+                    abandon()
+                    return true
+                }
+                val state = mine.world.getBlockState(pos)
+                if (progress < 1f) {
+                    prevProgress = progress
+                    progress += mine.strengthOf(pos, state, mine.stackOf(tool), mine.player.onGround())
+                }
+                if (delayedDue(state, tool)) {
+                    mine.requestDelayedHold(this, tool, System.currentTimeMillis() - lastStartAt)
+                }
+                return false
+            }
+
             val now = System.currentTimeMillis()
             if (shouldResend(now)) {
                 if (groundStates.isEmpty() || mine.rebreak != Rebreak.NCP_AIR) {
@@ -1678,7 +2011,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                             // (Grim RotationBreak, experimental).
                             val doBreak: () -> Unit = {
                                 breakBlock(
-                                    tool, mine.player.inventory.selectedSlot, mine.faceOf(pos),
+                                    tool, mine.restingSlot(), mine.faceOf(pos),
                                     rebreak = instantRemining,
                                 )
                             }
@@ -1696,7 +2029,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                             // Rotate=false elsewhere. The face falls back to the
                             // eye-facing direction on a raytrace miss (PositionBreakA).
                             breakBlock(
-                                tool, mine.player.inventory.selectedSlot, mine.faceOf(pos),
+                                tool, mine.restingSlot(), mine.faceOf(pos),
                                 rebreak = instantRemining,
                             )
                         }
@@ -1727,6 +2060,8 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         fun auraFinishBlocker(stack: ItemStack): String? {
             if (abandoned || ended) return "action ended"
             if (instaCompleted) return "broken on its START"
+            if (finishedByServer) return "the server finishes it (DoubleMine)"
+            if (orphaned) return "no dig on the server any more (DoubleMine)"
             if (blockedByDoubleMine()) return "DoubleMine holds it"
             if (mine.await && mine.unconfirmedBreaks.containsKey(pos)) return "awaiting the previous break"
 
@@ -1858,7 +2193,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             // pick a tool for, so it is picked for the block the cell held when we broke it.
             val state = mine.world.getBlockState(pos)
             val tool = if (state.isAir) dugState?.let { mine.toolFor(it) } else mine.toolSlot(pos)
-            val prevSlot = mine.player.inventory.selectedSlot
+            val prevSlot = mine.restingSlot()
             if (!mine.switchTo(tool, -1)) {
                 return
             }
@@ -1908,7 +2243,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             ) {
                 return
             }
-            breakBlock(mine.toolSlot(pos), mine.player.inventory.selectedSlot, mine.faceOf(pos), rebreak = true)
+            breakBlock(mine.toolSlot(pos), mine.restingSlot(), mine.faceOf(pos), rebreak = true)
         }
 
         /**
@@ -1931,6 +2266,10 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             // pending in `RotationManager`, and a STOP from it would land on a cell that is no longer ours.
             if (abandoned || ended) {
                 return "action ended"
+            }
+            // Ignored by the server (`destroyPos` is elsewhere) and `WrongBreak` on Grim; see [finishedByServer].
+            if (finishedByServer) {
+                return "the server finishes it (DoubleMine)"
             }
 
             // Grim PacketOrderI / MultiActionsF (experimental): the crystal aura's attack/place
@@ -2104,6 +2443,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
 
             val delay = if ((mine.doubleMine && mineBreaks < 1) || mine.swapDelay) 1 else 0
             if (delay != 0) {
+                mine.pendingSwitchBack = prevSlot
                 mine.schedule(delay) { mine.switchBack(prevSlot) }
             } else {
                 mine.switchBack(prevSlot)
@@ -2178,6 +2518,17 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
      * `destroyProgress >= 0.7F` on the STOP. This, not 1.0, is the margin the module lives on.
      */
     private const val SERVER_BREAK_THRESHOLD = 0.7f
+
+    /**
+     * DoubleMine: how long a tool hold lasts past twice our ping ([requestDelayedHold]). Twenty ticks: the server
+     * checks once per tick, so a few would do on a steady connection; the rest absorbs jitter. A hold that runs out
+     * drops its dig - the server may still finish the block the next time a tool is in the hand, but we do not hold
+     * again.
+     */
+    private const val DELAYED_HOLD_SLACK_MS = 1000L
+
+    /** DoubleMine: the share of the dig's own length the hold adds when that is more than [DELAYED_HOLD_SLACK_MS]. */
+    private const val DELAYED_HOLD_SLACK_SHARE = 15L
 
     private const val MS_PER_TICK = 50L
 
