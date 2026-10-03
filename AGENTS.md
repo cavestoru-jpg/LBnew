@@ -743,6 +743,56 @@ CLAIM to be verified, not a result.
     `MineJob` additionally refuses to start, and refuses its `START`, while `interaction.isDestroying` is true
     without our own `START` behind it (`foreignDigInProgress`, 2026-09-20). Without that, `doBreak` on another
     cell takes vanilla's retarget path and emits their `ABORT` and our `START` from one call.
+  - **`Mine.Engine = SpeedMine` (default; `mine/PacketMineJob.kt`, 2026-10-02, the user's ask: "while the packet
+    SpeedMine works you can place crystals, blocks and so on").** The vanilla engine above owns EVERY tick of a dig
+    (the swing-only middle ticks too), so the aura is frozen for the whole dig. The packet engine hands the cell to
+    `ModuleSpeedMine` and takes only the ticks that carry a dig packet of OURS: aim + START, aim + STOP. Both engines
+    implement `mine/AutoMineEngine` - `plan` returns a `MinePlan` exactly on the ticks the dig takes, null otherwise,
+    and the hub plans no attack/use on those ticks. Invariants, do NOT regress:
+    - **The aura sends the START and the first STOP itself** (`ModuleSpeedMine.startForAura` / `finishForAura`, from
+      EXECUTE, with the face of the aura's own ray on the OUTGOING rotation - `PositionBreakA`, `RotationBreak`). Left
+      to SpeedMine, the STOP starves: its `whenReached` only runs for the TOP rotation request
+      (`RotationManager.kt:225-230`), the aura sits above it at 35 vs 30 whenever a crystal is in range, and its tool
+      switch is announced as the aura's silent slot instead. On the FINISH tick the hub holds the best HOTBAR tool as
+      the aura's own silent slot, so `gameMode.tick()` announces it before the STOP and SpeedMine's own
+      `switchTo`/`switchBack` send nothing.
+    - **Whether the STOP may go is asked BEFORE the tick is taken** (`auraFinishBlocker`: the STOP's own gates -
+      `serverDigsAt`, SpeedMine's own pace (`strengthOf` with `Factor`) times the ticks since the START, the FastBreak
+      mirror, the server's 0.7 test - all run for the stack the aura is about to hold), so a STOP that would be held
+      never costs the aura a tick. NOT SpeedMine's `progress`: it accumulates for SpeedMine's own tool pick, which is
+      the aura's crystal whenever `SwitchTool` is off or the durability filter refuses the pick (audit finding C).
+    - **SpeedMine sends NO STOP of its own while the aura holds the dig** (`MineAction.step`: `if (auraOwned) return
+      false`; `sendScheduledStop` skips it too). Its rotation request would otherwise sit unconsumed under the aura's
+      and fire the first tick the aura asks for none - a second STOP into the air Grim predicts until the ack
+      (`AirLiquidBreak`, LIVE). Keyed on the FLAG, not on `mineBreaks` (a STOP of ours that did not take leaves
+      `mineBreaks` at 1 with the aura still on the cell - audit finding B). The flag is set EVERY tick the job reads
+      the dig (`markForAura`), so a dig the player started first is adopted owned (finding A). So every way out of a
+      packet job hands the dig back: a broken cell `handBackFromAura` (its rebreak runs again), a standing one
+      `releaseForAura` on `giveUp` / `reset`; `stop` (a stand-down) is a deliberate no-op pause. A dig another START
+      moved the server off is dropped by SpeedMine's `step` itself (the STOP-side `abandon` can never run for an
+      owned dig - finding E), so the job sees it gone and restarts.
+    - **No blind `RebreakStops` after an aura-owned STOP** (`auraOwned`): each is a dig packet in its own tick, and the
+      aura stands down for such a tick - exactly when the pocket opened. DoubleMine and `Rebreak = NCPAir` send dig
+      packets the aura cannot account for, so the engine refuses them (`ModuleSpeedMine.auraCompatible`).
+    - `MineAction.breakBlock` returns on `ended` as well as `abandoned`, and `releaseForAura` abandons in every case:
+      a `whenReached` still pending for a cancelled or released dig must send nothing.
+    - `Mine.Tool = Normal` resets the aura's own silent slot first (both engines; finding G): a leftover silent crystal
+      slot from `Place.Switch = Silent` wins in `ensureHasSentCarriedItem` and the dig was timed against a crystal.
+    - **Our own obsidian is never rebroken.** With `Rebreak = Grim`/`InstantAsync` SpeedMine breaks whatever reappears
+      in a cell it dug, and the obsidian block update is precisely its trigger. The BASE cell of a pocket is released
+      once it is gone, and `ActionExecutor.placeBase` releases any SpeedMine dig on the cell before every base click.
+      The crystal cell is handed back and keeps its rebreak (it keeps the pocket open) until SpeedMine's next START
+      evicts that dig - a two-cell pocket's second cell does.
+    - A ready aura action goes first at most `MAX_DEFER_TICKS` (2) ticks in a row, then the dig takes the tick
+      (no starvation either way); a tick the job does not want ends the run. 3 refusals in a row back off 5 ticks. `Mine.MaxTicks` counts TAKEN ticks only;
+      the wall wait is bounded by the dig's predicted time AS IF SPENT IN THE AIR (a jumped fight would otherwise end
+      every dig) plus pacing, ping and slack; a cell predicted beyond 200 ticks standing is not started; a job whose
+      victim is no longer a target ends (no new pocket is searched while one runs). `Interrupt` is hidden here.
+    - Needs `SpeedMine` enabled in `Packet` mode; otherwise the vanilla engine digs and the hub says so once.
+    - KNOWN COSTS: SpeedMine's `StartMode = Abort` sends its ABORT at the next tick head, so a START costs the aura
+      that tick too (foreign dig seen). AutoCity feeding SpeedMine at the same time evicts our dig (bounded restarts).
+      SpeedMine's own REBREAKS (after the first STOP) still use its rotation path and can starve under the aura's aim -
+      pre-existing, not changed. NOT playtested.
 
   - `Player.canHarmPlayer` is modelled in `WorldView.skipOf` / `selfSkip` (2026-09-20): a crystal WE
     detonate carries US as the causing entity (`EndCrystal.hurtServer` → `explosion(this,
@@ -766,6 +816,35 @@ CLAIM to be verified, not a result.
     face is dropped only when the cell is self-clickable, so the replace-in-place click always takes its place (a
     light block held as a full cube by an operator would otherwise lose the placement). Do not "restore" the face
     for ThroughBlocks.
+  - **A crystal the aura will not detonate must never hold the module** (2026-10-03, the user's report "places, but
+    never detonates", log: one placement, then seconds of `idle try=--`). Two defects of one family, both
+    pre-existing: with `SameTick` off a break candidate suppressed the tick's use BEFORE `resolve` tested its aim, so
+    a crystal no ray picks left every tick with neither action; and `wastedByOwnBlast` counted every own crystal in
+    break reach, so one the break rules REFUSED forbade every placement within 12 blocks of it for up to
+    `OWN_TICKS` (600). Invariants, do NOT regress:
+    - `breakBest` is the first crystal of `BreakSearch.ranked()` that `TickPlanner.canAim` admits (`searchTick`);
+      the accepted ones it refused go to `Searches.unaimable`. `canAim` is exactly `attackHits` + `attackLook`'s
+      `forCrystal` fallback on the same inputs, so `resolve`'s drop-the-attack path is now a guard, not a mechanism.
+      An IdPredict phantom is tested the same way inside `decide`.
+    - `wastedByOwnBlast` (`Standing.protects`): with a `breakBest`, standing crystals not known `unaimable` count
+      as before. A crystal the aura is not detonating (no `breakBest`, or `unaimable`) counts only for
+      `standingWaitTicks` = place prediction horizon + 2 after its spawn (`CrystalLedger.ownAge`), then not. NOT
+      "never": the first cut skipped such crystals outright, and the refutation audit showed the stack that makes -
+      with `Predict` on a crystal placed for where the target WILL be is routinely refused at its spawn (the break
+      side predicts a shorter way ahead) and becomes the attack once the target arrives; placing in its blast
+      meanwhile stacks crystals one detonation then throws away. NOT "always" either: that was the 30 s stall.
+    - A placement is refused when the crystal it would spawn cannot be picked from the current eye
+      (`canAimSpawn` = `hitsPhantomBox` / `forPhantomBox` on `ExplosionMath.crystalBox`, the tick's attack crystal
+      ignored): `PlaceSearch`'s `breakReachSq` is a BOX distance, a lower bound, so a crystal behind the target's
+      body, behind a wall a `ThroughBlocks` placement went through, or with only a corner in reach used to be placed
+      and then stood undetonatable. The filter runs in `searchTick` BEFORE the ranking's head is taken, so BasePlace
+      and AutoMine measure MinGain against a placement this tick can actually make.
+    - `Debug`: an idle line with no break candidate ends in `| standing: noaim#<id> refused#<id>` for our crystals in
+      reach - the first thing to read on a "does not detonate" report.
+    - KNOWN LIMITS: BasePlace's and AutoMine's own crystal cells are not run through `canAimSpawn`; the ranker caps
+      finalists at 8, so with `ThroughBlocks` on and the best 8 cells all behind a wall nothing is placed even if a
+      9th would do (idle, not a stall - nothing is left standing). Worst case adds ~1.6k ray picks a tick (8 crystal
+      aim tests + 8 spawn aim tests); the sustained case is ~600 with `ThroughBlocks` next to walls. NOT playtested.
 
   Known model limits (documented in the KDocs, not bugs to "fix"): a remote victim's Resistance
   amplifier is NEVER synced — hence `Place.AssumeResistance`. Absorption is unavailable for
@@ -2183,6 +2262,16 @@ $z.Dispose()
     flag). Still refused on a lost `destroyPos` (`serverDigsAt`), out of reach, `AwaitCrystalAura`
     (`isInstantRemining`), the aura's window and `OnEating = Grim`; the tool is picked for the block the
     cell held at our STOP (`dugState`), because the server times the STOP against the hand.
+  - **Crystal aura API (2026-10-02, CrystalAura `Mine.Engine = SpeedMine`, see that entry):** `startForAura`,
+    `markForAura`, `handBackFromAura`, `auraFinishBlocker`, `finishForAura`, `releaseForAura`, `ticksToFinish`,
+    `auraCompatible`. `breakBlock` returns its hold reason (null = sent) and takes `auraOwnsTick`, which skips only the
+    `auraBusy` window (the aura calls from a tick it planned no other click in; that window would read its previous
+    tick). `auraFinishBlocker` must stay the SAME gates as `breakBlock`, run for a given stack (plus the module's own
+    pace for that stack in place of `progress`) - if a gate is added to one, add it to the other. While `auraOwned`
+    the dig gets no STOP from `step`, no scheduled `StartMode = Stop` STOP and no blind follow-ups (the aura sends
+    every STOP), and `step` drops it if another START moved the server off it; after `handBackFromAura` it is an
+    ordinary dig again. `releaseForAura` removes and abandons the action at once (the instant remine is drained
+    BEFORE `stopRequests` in the tick handler) and sends an ABORT only for a live dig on a standing block.
   - NOT playtested.
 - `ModuleAnchorOptimizer.kt` (+ shared `utils/combat/autoanchor/` helpers) — fully automatic
   respawn-anchor charge/detonate cycle, Grim-audited 2026-08-26 against the clone (swarm audit,
