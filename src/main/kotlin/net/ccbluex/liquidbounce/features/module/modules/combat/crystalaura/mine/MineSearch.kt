@@ -137,9 +137,11 @@ internal const val CLEAR_IMPOSSIBLE = -1
  * - the damage bound ([PlaceSearch.upperBound], pure arithmetic; `0` or below the MinGain floor → out).
  *
  * Survivors are queued by bound and drained in descending bound by [refine], which stops as soon as the next bound
- * is below the BEST effective damage found so far — the bound is an upper bound, so no later cell can reach or tie
- * it. The test is non-strict, keeping exact ties alive for the [BY_RANK] tie-breaks; this is the cutoff of
- * `ExplosionRanker.refine` (PlaceSearch.kt:360-375) and of `BasePlaceSearch.refine` verbatim. Only a drained cell
+ * is below the BEST RANK found so far ([rankOf]: the damage, discounted when the plan still needs obsidian) — rank
+ * <= damage <= bound, so no later cell can reach or tie it. The test is non-strict, keeping exact ties alive for the
+ * [BY_RANK] tie-breaks; with no plan that needs obsidian it is the cutoff of `ExplosionRanker.refine`
+ * (PlaceSearch.kt:360-375) and of `BasePlaceSearch.refine`. Since the rank can sit below the damage, the cutoff is
+ * lower than it used to be and [MAX_REFINED] binds a little more often. Only a drained cell
  * pays [admit]: the click neighbour scan (up to 6 `getBlockState` plus a `BlockPlaceContext` each) and then the
  * rays of [score].
  *
@@ -316,7 +318,7 @@ class MineSearch(
 
     /**
      * Drains [heap] in descending bound, admitting and scoring each cell and keeping plans at or above [floor],
-     * until the next bound is below the BEST effective damage found so far (see the class KDoc). The survivors are
+     * until the next bound is below the BEST rank found so far (see the class KDoc). The survivors are
      * returned in [BY_RANK] order.
      *
      * Two things bound the drain, and the first is what makes the second almost never bind.
@@ -334,20 +336,40 @@ class MineSearch(
      */
     private fun refine(heap: PriorityQueue<Cell>, floor: Float): List<Scored> {
         val scored = ArrayList<Scored>()
-        var bestEffective = floor
+        // The cutoff is the best RANK so far (and never below the floor every plan has to reach). A later cell can only
+        // win with a higher rank, its rank is at most its damage and its damage at most its bound - so a bound below
+        // the cutoff still ends the drain exactly, and with no plan that needs obsidian it is the old damage cutoff.
+        var cutoff = floor
         var drained = 0
         var next = heap.poll()
-        while (next != null && next.bound >= bestEffective && drained < MAX_REFINED) {
+        while (next != null && next.bound >= cutoff && drained < MAX_REFINED) {
             drained++
             val target = admit(next)
             if (target != null && target.candidate.damage.effective >= floor) {
-                scored += Scored(next, target)
-                bestEffective = maxOf(bestEffective, target.candidate.damage.effective)
+                val entry = Scored(next, target, rankOf(target))
+                scored += entry
+                cutoff = maxOf(cutoff, entry.rank)
             }
             next = heap.poll()
         }
         scored.sortWith(BY_RANK)
         return scored
+    }
+
+    /**
+     * What a plan is worth in the ranking: its damage, discounted by `BasePlace.MinGain` when the obsidian still has to
+     * go in ([MineTarget.click] non-null; null means the base already IS obsidian or bedrock, see [admit]).
+     *
+     * A pocket on standing obsidian is the dig and nothing else; any other pocket is the dig PLUS a base placement -
+     * the same extra step `BasePlaceSearch` prices against a direct placement with exactly this setting (a base must
+     * beat it by `MinGain` %). Two pockets differ by that step and nothing more, so the one that needs it has to beat
+     * the one that does not by the same margin. Before 2026-10-03 the ranking compared raw damage, with "breaks fewer
+     * cells" only as a tie-break after self damage: a block sitting on obsidian - one dig, then the crystal straight
+     * on - lost to an equal pocket elsewhere that needed the obsidian too (the user's report).
+     */
+    private fun rankOf(target: MineTarget): Float {
+        val damage = target.candidate.damage.effective
+        return if (target.click == null) damage else damage / (1f + baseSettings.minGain / PERCENT_OF_ONE)
     }
 
     /**
@@ -446,8 +468,8 @@ class MineSearch(
     /** A cell that passed the geometry, state and bound checks of [collect]; the heap is ordered by [bound]. */
     private class Cell(val pos: BlockPos, val distSq: Double, val bound: Float, val mask: Int)
 
-    /** A [Cell] that passed [admit], with the plan it produced. */
-    private class Scored(val cell: Cell, val target: MineTarget)
+    /** A [Cell] that passed [admit], with the plan it produced and its [rankOf]. */
+    private class Scored(val cell: Cell, val target: MineTarget, val rank: Float)
 
     private companion object {
 
@@ -467,14 +489,19 @@ class MineSearch(
         val BY_BOUND: Comparator<Cell> = compareByDescending { it.bound }
 
         /**
-         * `BasePlaceSearch.BY_RANK` with one term added: at equal damage the plan that breaks FEWER cells wins,
-         * because every extra cell is another dig plus the ~300 ms `FINISHED_DIGGING` to `START_DIGGING` pacing
-         * Grim's `FastBreak` (`checks/impl/breaking/FastBreak.java:81-94`) requires, spent unable to act.
+         * By [rankOf] (damage, with the obsidian a pocket still needs priced in), then the plan that needs NO
+         * obsidian, then `BasePlaceSearch.BY_RANK`'s self damage, then the plan that breaks FEWER cells - every extra
+         * cell is another dig plus the ~300 ms `FINISHED_DIGGING` to `START_DIGGING` pacing Grim's `FastBreak`
+         * (`checks/impl/breaking/FastBreak.java:81-94`) requires, spent unable to act - then distance.
          */
-        val BY_RANK: Comparator<Scored> = compareByDescending<Scored> { it.target.candidate.damage.effective }
+        val BY_RANK: Comparator<Scored> = compareByDescending<Scored> { it.rank }
+            .thenBy { it.target.click != null }
             .thenBy { it.target.candidate.selfDamage.effective }
             .thenBy { it.target.cells.size }
             .thenBy { it.cell.distSq }
+
+        /** `MinGain` settings are percentages. */
+        const val PERCENT_OF_ONE = 100f
     }
 }
 
