@@ -1088,6 +1088,23 @@ CLAIM to be verified, not a result.
     its budget ends on the budget and re-enters later, and re-aims after the interruption (the
     once-per-cycle aim is broken for that cycle - `DuplicateRotPlace` is experimental).
   - NOT playtested. No new packet is sent; the change only withholds packets.
+  - **A dropped item never blocks a placement** (`utils/block/BlockExtensions.kt`, `isBlockedByEntities` and
+    `isBlockedByEntitiesReturnCrystal`, i.e. every `BlockPlacer` module; 2026-10-03, the user's report "Surround reacts
+    very slowly, especially in cpvp"). Before, ANY entity box in the cell made the placer skip it, and a block the
+    enemy mines drops itself into its own cell with a 10-tick pickup delay (`Block.java:407-413`, `:435`;
+    `ItemEntity.java:389-390`), so every mined surround block was refilled >= 500 ms + half a round trip late, and a
+    cell with loot in it (inventory full) stayed open. Items are the ONE entity class both sides ignore: the server
+    refuses only `blocksBuilding` entities (`EntityGetter.java:37-42`), Grim does not track items
+    (`CompensatedEntities.java:173-174`). Keep every OTHER entity blocking: an XP orb or an arrow does not stop the
+    server, but Grim then leaves the cell air until the server's block update (`BlockPlace.java:567-586`), and a click
+    against that block inside the window is `AirLiquidPlace` (LIVE). The same drop still stops the enemy's CRYSTAL
+    (`EndCrystalItem.java:37-38` refuses any entity), which is the race this wins. NOT playtested.
+  - Known, NOT fixed (2026-10-03): `Instant` places from the incoming `PacketEvent`, which fires on the NETTY thread
+    (`MixinConnection.genericsFtw` HEAD) before the main thread applies the block update, and it only runs under
+    `RotationMode = None` - do not recommend it. `Features.EXTEND` is dead: `getEntitySurround` tests `it !in blocked`
+    where `it` is the hole cell it has just added to `blocked`, so it never adds a block. The crystal destroyer gates
+    on `serverRotation` (aim already on the wire), so a crystal in a surround cell costs two ticks plus a round trip
+    before the cell is free.
 - `world/timer/TimerSlowBoost.kt` — **SlowBoost**, a fourth mode of the upstream `ModuleTimer`
   (2026-09-21, the user supplied godweer's `TimerSpooky` / `TimerGrimSP` and asked for the
   principle). Slow phase banks Grim timer credit, boost phase spends it; the bank only exists
