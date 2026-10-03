@@ -772,8 +772,11 @@ CLAIM to be verified, not a result.
       moved the server off is dropped by SpeedMine's `step` itself (the STOP-side `abandon` can never run for an
       owned dig - finding E), so the job sees it gone and restarts.
     - **No blind `RebreakStops` after an aura-owned STOP** (`auraOwned`): each is a dig packet in its own tick, and the
-      aura stands down for such a tick - exactly when the pocket opened. DoubleMine and `Rebreak = NCPAir` send dig
-      packets the aura cannot account for, so the engine refuses them (`ModuleSpeedMine.auraCompatible`).
+      aura stands down for such a tick - exactly when the pocket opened. `Rebreak = NCPAir` sends dig packets the aura
+      cannot account for, so the engine refuses it (`ModuleSpeedMine.auraCompatible`). DoubleMine is ALLOWED since
+      2026-10-03 (the user's ask): its START + ABORT + STOP leaves inside the job's own START tick; an aura cell the
+      server ends up finishing by itself gets no STOP (`auraFinishBlocker`: `finishedByServer`) and is finished by
+      SpeedMine's tool hold; the aura does not START over TWO digs of the player's (`digsElsewhereForOthers`).
     - `MineAction.breakBlock` returns on `ended` as well as `abandoned`, and `releaseForAura` abandons in every case:
       a `whenReached` still pending for a cancelled or released dig must send nothing.
     - `Mine.Tool = Normal` resets the aura's own silent slot first (both engines; finding G): a leftover silent crystal
@@ -816,6 +819,13 @@ CLAIM to be verified, not a result.
     prints `| mine ref=… need=… has=…`. Known gap: a crystal of ours standing on a spot the break rules refuse or
     cannot aim at is in neither `breakBest` nor pending and blocks its own column, so it adds nothing to the
     reference. NOT playtested.
+  - **A pocket on standing obsidian outranks one that still needs obsidian by `BasePlace.MinGain`** (`MineSearch.rankOf`,
+    2026-10-03, the user's report: a block sitting on obsidian - one dig, then the crystal straight on - lost to an
+    equal pocket elsewhere). The second pocket is the same dig PLUS a base placement, the step `BasePlaceSearch` prices
+    against a direct placement with that very setting, so its damage is divided by `1 + BasePlace.MinGain / 100` for
+    the ranking (never for the MinGain floor, which stays raw damage). `refine`'s cutoff is the best RANK (>= the
+    floor): rank <= damage <= bound, so a bound below it still ends the drain exactly. Ties: rank, then "needs no
+    obsidian", then self damage, cells, distance. NOT playtested.
   - **Every dug pocket fills with its own drop.** `EndCrystalItem.useOn` refuses ANY entity in the crystal column
     (`EndCrystalItem.java:37-39`), item entities included; the broken block's drop lands in the pocket and pushes
     itself out of the obsidian upwards (`ItemEntity.java:137-139`), i.e. into that column. A real opponent next to
@@ -2319,6 +2329,51 @@ $z.Dispose()
     every STOP), and `step` drops it if another START moved the server off it; after `handBackFromAura` it is an
     ordinary dig again. `releaseForAura` removes and abandons the action at once (the instant remine is drained
     BEFORE `stopRequests` in the tick handler) and sends an ABORT only for a live dig on a standing block.
+  - **DoubleMine, the server's delayed destroy (2026-10-03, the user's report "DoubleMine does not work").** Read from
+    `ServerPlayerGameMode` (26.1.2): every DoubleMine START is START + ABORT + STOP; that early STOP arms the server's
+    ONE `hasDelayedDestroy` when none is armed (`:231-236`), and the server then breaks that cell by itself on the
+    first server tick where `getDestroyProgress(ITEM IN HAND) * (ticks since its START + 1) >= 1.0` (`:111-119`,
+    `:134-136` - the full 1.0, not the STOP's 0.7). The next START moves `destroyPos`, and a STOP for any other cell is
+    ignored (`:219`). The port (like HellHit's original, `C:\Users\caves\Downloads\SpeedMine.kt`) held the tool for
+    one or two ticks after the SECOND block's STOP and otherwise sent the first block a STOP the server ignores (plus,
+    with `RebreakStops`, its blind follow-ups) and then dropped it - so the first block broke only when that short hold
+    happened to fall on a server tick after its time. Now, do NOT regress:
+    - Two mirrors. `serverDelayed` = the server's armed cell: set when a STOP of ours arms it (`sendDoubleMineStart`,
+      `armServerDelayed`), cleared only when the client sees the cell air (`maintainDelayedHold`) and on `reset`.
+      `serverDestroyPos` = the last START on the wire from ANY sender EXCEPT an insta START (the server answers that
+      with `destroyAndAck`, `destroyPos` does not move; our own is flagged `instaStartInFlight`). Do NOT use
+      `lastDigAnchor` for this: it also moves on an ABORT and an insta START.
+    - `MineAction.finishedByServer` = DoubleMine, cell == `serverDelayed`, cell != `serverDestroyPos`. Such a cell
+      gets NO STOP from any path (`step` branch, `breakBlock` guard, `auraFinishBlocker`).
+    - `startMine` (`makeRoomForDoubleMine`) first evicts as before, THEN hands a FREE delayed slot to the dig standing
+      on `serverDestroyPos` with an early STOP (`armServerDelayed`, only in reach - beyond it the server drops the
+      packet, `:155`, and the mirror would be poisoned) before the new START moves `destroyPos` - otherwise the new
+      START's own early STOP takes the slot and the old dig is finished by nothing. What is left orphaned (neither cell
+      - a foreign START, a desync) is `abandon()`ed without packets; a held click STARTs it again. `armServerDelayed`
+      may send that STOP for an aura-held dig too: it is the one way to keep it, against the "no STOP of SpeedMine's
+      own while the aura holds the dig" rule - accepted, DoubleMine is not a Grim mode.
+    - The hold (`requestDelayedHold`): once due (`delayedDue`: vanilla progress with the tool, x (ticks since our
+      START + 1) >= 1.0) the HOTBAR tool is put in the hand ONCE and left there until the cell is air, the action is
+      dropped, or `ping * 2 + max(1 s, 15 % of the dig)` passes (the share covers a server below 20 TPS, which counts
+      its own ticks). ONE hold per dig: an expired hold marks `holdExpired` and the dig is dropped, never held again
+      (the first cut re-held every tick after expiry and pinned the slot for good - refutation audit). NEVER fought
+      for: a slot change by anyone else (the player, another module's NORMAL switch, a dig of ours with another tool)
+      ends the hold on the spot without a restore (the second cut re-asserted every tick and would have kept a NORMAL
+      MainHandTotem's totem out of the hand - second audit). Not started with `SwitchTool` off, with an inventory
+      tool, while an inventory swap is outstanding (`swappedTool`), while the player uses an item, or while
+      `ModuleMainHandTotem.isBusy` / `ModuleAutoTotem.isSwapping`.
+    - The slot to go back to: every capture uses `restingSlot()` (the player's slot, or during a hold the slot the
+      hold hands back); a hold that starts while a STOP's delayed `switchBack` is pending takes that target
+      (`pendingSwitchBack`); `switchBack` during a hold records its target as `holdHomeSlot` instead of switching, and
+      an inventory swap-back is NOT held (the selected slot does not move during a hold, so it still pairs). The
+      restore at the end waits while the player uses an item or an inventory swap is out (`pendingRestore`), and is
+      skipped if the hand is no longer on the hold's slot; `reset()` restores too.
+    - Known desyncs, each costing at most one wasted hold: `reset` clears the mirrors while the server keeps its
+      delayed destroy across a toggle or a dimension change (`ServerPlayer.setServerLevel` keeps the game mode); a cell
+      in an unloaded client chunk reads air; a START the server ignored (spawn protection) still arms the mirror.
+    - Known gap: while another module holds a SilentHotbar slot (the crystal aura's crystal) `ensureHasSentCarriedItem`
+      announces that slot, so the server sees no tool on those ticks and finishes the block on the first one it does.
+    - NOT playtested; NOT Grim-safe (DoubleMine never was, see the setting note).
   - NOT playtested.
 - `ModuleAnchorOptimizer.kt` (+ shared `utils/combat/autoanchor/` helpers) — fully automatic
   respawn-anchor charge/detonate cycle, Grim-audited 2026-08-26 against the clone (swarm audit,
