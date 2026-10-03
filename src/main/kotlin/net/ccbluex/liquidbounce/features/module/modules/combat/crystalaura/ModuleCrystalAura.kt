@@ -57,6 +57,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.scan.
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.scan.PlaceCandidate
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.scan.PlaceSearch
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.state.CrystalLedger
+import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.world.TargetEntry
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.world.WorldView
 import net.ccbluex.liquidbounce.features.module.modules.world.ModuleSurround
 import net.ccbluex.liquidbounce.render.FontFace
@@ -946,8 +947,11 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
         val columns = placeColumnIgnore(breakBest, canAttack)
         val placeSearch = PlaceSearch(view, calc, place, ledger, columns, brk.range)
         val spawnIgnore = spawnRayIgnore(breakBest?.crystal?.takeIf { canAttack }, rayIgnore)
+        val spawnTally = SpawnTally()
         val places = placeSearch.candidates()
-            .filter { planner.canAimSpawn(view.eye, wire, it.pos, spawnIgnore) }
+            .filter { candidate ->
+                planner.canAimSpawn(view.eye, wire, candidate.pos, spawnIgnore).also { if (!it) spawnTally.refused++ }
+            }
             .iterator()
         val placeBest = if (places.hasNext()) places.next() else null
         val basePlan = if (basePlace.running) {
@@ -964,7 +968,17 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
             sequenceOf(placeBest) + places.asSequence()
         }
         val standingWaitTicks = placePredictTicks(pingTicks) + STANDING_WAIT_SLACK_TICKS
-        return Searches(breakBest, unaimable, standingWaitTicks, candidates, basePlan, wire, placeSearch, placeBest)
+        return Searches(
+            breakBest = breakBest,
+            unaimable = unaimable,
+            standingWaitTicks = standingWaitTicks,
+            placeCandidates = candidates,
+            basePlan = basePlan,
+            wire = wire,
+            placeSearch = placeSearch,
+            placeBest = placeBest,
+            spawnTally = spawnTally,
+        )
     }
 
     /**
@@ -1110,7 +1124,8 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
             // The attack gate closes the attack at PLAN (see `planTick`), so a tick it holds reads as no attack at
             // all; say which gate it was.
             val gate = executor.attackGate()?.takeIf { searches.breakBest != null }
-            line + (if (gate == null) "" else " | attack held: $gate") + standingNote(searches)
+            line + (if (gate == null) "" else " | attack held: $gate") + placeNote(plan, searches) +
+                standingNote(searches)
         }
         if (!debug) return
 
@@ -1131,14 +1146,68 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
         val view = lastView ?: return ""
         val reach = brk.range.toDouble()
         val out = StringBuilder()
+        var calc: DamageCalculator? = null
         for (crystal in view.crystals) {
             val id = crystal.id
             if (!ledger.isOwn(id) || ledger.isAttacked(id) || ledger.isExpectedRemoved(id)) continue
             if (crystal.boundingBox.distanceToSqr(view.eye) >= reach * reach) continue
-            val why = if (searches.unaimable.any { it === crystal }) "noaim" else "refused"
-            out.append(' ').append(why).append('#').append(id)
+            if (searches.unaimable.any { it === crystal }) {
+                out.append(" noaim#").append(id)
+            } else {
+                val model = calc ?: DamageCalculator(brk.iFrames == IFrameMode.RESPECT).also { calc = it }
+                out.append(" refused#").append(id).append(refusedDetail(crystal, view, model))
+            }
         }
         return if (out.isEmpty()) "" else " | standing:$out"
+    }
+
+    /**
+     * The numbers behind one `refused` verdict, re-derived with the break rules' own model: `t` the best target
+     * damage at its `breakState` (what the break rules compared with `MinDamage`), `p` the same target at its
+     * `placeState` (what the placement was accepted on), `s` our own damage (`MaxSelfDamage`), `it` / `lh` the
+     * target's i-frame inputs (`invulnerableTime` after latency, the ledger's lastHurt estimate) and `df` how far
+     * apart the two predicted feet are. A refusal with `t` and `s` both inside the thresholds came from something
+     * other than the damage (the ranker's caps). Added 2026-10-03, after a log that showed crystals placed at
+     * 27-35 damage and then refused, with nothing to say why.
+     */
+    private fun refusedDetail(crystal: EndCrystal, view: WorldView, calc: DamageCalculator): String {
+        val center = crystal.position()
+        var target: TargetEntry? = null
+        var atBreak = 0f
+        for (entry in view.targets) {
+            val damage = calc.damage(center, entry.breakState, entry.source).effective
+            if (target == null || damage > atBreak) {
+                target = entry
+                atBreak = damage
+            }
+        }
+        target ?: return "(no target)"
+        val atPlace = calc.damage(center, target.placeState, target.source).effective
+        val self = calc.damage(center, view.self, view.selfSource).effective
+        val state = target.breakState
+        val lastHurt = state.lastHurt?.let { String.format(Locale.ROOT, "%.1f", it) } ?: "-"
+        val shift = state.feet.distanceTo(target.placeState.feet)
+        return String.format(
+            Locale.ROOT, "(t=%.1f p=%.1f s=%.1f it=%d lh=%s df=%.2f)",
+            atBreak, atPlace, self, state.invulnerableTime, lastHurt, shift,
+        )
+    }
+
+    /**
+     * For a tick with neither an attack nor a use: why no placement. `none` - the ranking was empty (no base cell
+     * in range passes damage, column and reach); `noaim xN` - every candidate pulled was refused by
+     * `TickPlanner.canAimSpawn`; `held` - a placement was available and the planner held it (a standing or pending
+     * crystal of ours whose blast would waste it, `Place.Delay`, no crystal slot).
+     */
+    private fun placeNote(decided: TickPlan, searches: Searches): String {
+        if (decided.hasAttack || decided.hasUse) return ""
+        val head = searches.placeBest
+        val refused = searches.spawnTally.refused
+        return when {
+            head != null -> " | place: held (best " + head.pos.toShortString() + ")"
+            refused > 0 -> " | place: noaim x$refused"
+            else -> " | place: none"
+        }
     }
 
     /** The EXECUTE step (class KDoc); a plan is executed at most once. */
@@ -1407,7 +1476,14 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
         val placeSearch: PlaceSearch,
         /** The head of [placeCandidates], already materialised; the MinGain reference of both mined searches. */
         val placeBest: PlaceCandidate?,
+        /** Placements `TickPlanner.canAimSpawn` refused while the ranking was pulled (`Debug` only). */
+        val spawnTally: SpawnTally,
     )
+
+    /** A counter the lazy placement filter of [searchTick] writes as the planner pulls it. */
+    private class SpawnTally {
+        var refused = 0
+    }
 
     private const val MS_PER_TICK = 50.0
     private const val ATTACK_TIMEOUT_EXTRA = 2
