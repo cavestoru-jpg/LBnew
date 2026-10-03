@@ -52,6 +52,7 @@ import net.minecraft.world.InteractionResult.Success
 import net.minecraft.world.InteractionResult.SwingSource
 import net.minecraft.world.entity.Entity
 import net.minecraft.world.entity.boss.enderdragon.EndCrystal
+import net.minecraft.world.entity.item.ItemEntity
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.item.context.BlockPlaceContext
 import net.minecraft.world.level.BlockGetter
@@ -724,11 +725,33 @@ fun Block?.isInteractable(blockState: BlockState?): Boolean {
 
 val BlockState?.isInteractable: Boolean get() = this?.block?.isInteractable(this) ?: false
 
+/**
+ * Whether an entity in this cell stops a BLOCK placement into it. Every caller places blocks; a crystal placement has
+ * its own, stricter rule (below) and must not use this.
+ *
+ * A dropped item never counts, because it is the one kind of entity that neither side refuses a placement for:
+ * - the server refuses only for a `blocksBuilding` entity whose box meets the block's collision shape
+ *   (`BlockItem.canPlace` -> `EntityGetter.isUnobstructed`, `BlockItem.java:132-135`, `EntityGetter.java:37-42`),
+ *   and `ItemEntity` never sets that flag (its writers: `LivingEntity.java:289`, `EndCrystal.java:32`,
+ *   `PrimedTnt.java:60`, `ArmorStand.java:592`, `FallingBlockEntity.java:83`, `Strider.java:90`, `AbstractBoat.java:87`,
+ *   `AbstractMinecart.java:102`);
+ * - Grim skips writing our block into its own world for any entity it tracks (`BlockPlace.java:567-586`) and does not
+ *   track items at all (`CompensatedEntities.java:173-174`).
+ * Every other entity still counts, `blocksBuilding` or not. An XP orb or an arrow does not stop the server, but Grim
+ * would leave the cell air until the server's block update, and a click of ours against that block inside the window
+ * reads air to `AirLiquidPlace` (LIVE, cancels).
+ *
+ * Why items matter: a block another player mines drops itself into its own cell (`Block.popResource`,
+ * `Block.java:407-413`) with a 10-tick pickup delay (`Block.java:435`, `ItemEntity.java:389-390`), so a Surround that
+ * treated the drop as an obstacle refilled every mined block half a second late, and a cell with loot lying in it
+ * stayed open until somebody picked it up. The same drop DOES stop a crystal - `EndCrystalItem.useOn` refuses any
+ * entity at all (`EndCrystalItem.java:37-38`) - so it keeps the enemy out of the cell while our block goes in.
+ */
 fun BlockPos.isBlockedByEntities(): Boolean {
     val posBox = FULL_BOX + this
     // TODO: optimize this
     return world.entitiesForRendering().any {
-        it.boundingBox.intersects(posBox)
+        it !is ItemEntity && it.boundingBox.intersects(posBox)
     }
 }
 
@@ -741,7 +764,8 @@ inline fun BlockPos.getBlockingEntities(include: (Entity) -> Boolean = { true })
 }
 
 /**
- * Like [isBlockedByEntities] but it returns a blocking end crystal if present.
+ * Like [isBlockedByEntities] but it returns a blocking end crystal if present. Dropped items never block, for the
+ * reasons given there.
  */
 fun BlockPos.isBlockedByEntitiesReturnCrystal(
     box: AABB = FULL_BOX,
@@ -751,7 +775,7 @@ fun BlockPos.isBlockedByEntitiesReturnCrystal(
 
     val posBox = box + this
     world.entitiesForRendering().forEach {
-        if (it.boundingBox.intersects(posBox) && (excludeIds == null || it.id !in excludeIds)) {
+        if (it !is ItemEntity && it.boundingBox.intersects(posBox) && (excludeIds == null || it.id !in excludeIds)) {
             if (it is EndCrystal) {
                 return BooleanObjectPair.of(true, it)
             }
