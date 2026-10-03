@@ -466,24 +466,21 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
         val view = captureView(pingTicks)
         lastView = view
         if (view.targets.isEmpty()) {
-            plan = null
-            target = null
-            minePlan = null
-            miner.reset()
-            packetMiner.reset()
-            visuals = null
-            restoreNormalSlot()
+            idleWithoutTargets()
             return
         }
 
         val ignore = rayIgnoreFor(place.lookThrough)
         rayIgnore = ignore
-        val canAttack = breakChrono.hasAtLeastElapsed(brk.delay.toLong())
-        val searches = searchTick(view, canAttack)
+        val attackGated = executor.attackGate() != null
+        val canAttack = !attackGated && breakChrono.hasAtLeastElapsed(brk.delay.toLong())
+        val searches = searchTick(view, canAttack, ignore, pingTicks)
         val decided = planner.decide(
             view = view,
             ledger = ledger,
             breakBest = searches.breakBest,
+            attackGated = attackGated,
+            standingWaitTicks = searches.standingWaitTicks,
             placeCandidates = searches.placeCandidates,
             basePlan = searches.basePlan,
             wire = searches.wire,
@@ -509,7 +506,18 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
             requestMineRotation(mine)
         }
         if (held) AuraDebug.log(this, debug) { "holding: Surround is placing" }
-        debugPlan(decided, mine)
+        debugPlan(decided, mine, searches)
+    }
+
+    /** No target this tick: nothing planned, both dig engines and the visuals cleared, a NORMAL switch handed back. */
+    private fun idleWithoutTargets() {
+        plan = null
+        target = null
+        minePlan = null
+        miner.reset()
+        packetMiner.reset()
+        visuals = null
+        restoreNormalSlot()
     }
 
     /**
@@ -888,21 +896,56 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
      * `best()` had, and it is the candidate `BasePlaceSearch` needs: its MinGain floor is defined against the best
      * placement DIRECTLY available, not against whatever the planner ends up settling for. The tail stays lazy and
      * is walked by `TickPlanner.decide` alone.
+     *
+     * The break candidate is the first crystal of the break ranking that [TickPlanner.canAim] admits, and the ones
+     * it refused on the way go to [Searches.unaimable]. Everything downstream treats `breakBest` as the crystal
+     * that IS about to be hit - its column is freed for the placement search ([placeColumnIgnore]), the aim is
+     * held for it ([requestRotation]), and with `SameTick` off it takes the tick's use - so a crystal no ray can
+     * pick may not be it: until 2026-10-03 one such crystal froze the module for as long as it stood.
+     *
+     * The placement ranking is walked through [TickPlanner.canAimSpawn] before its head is taken, for the same
+     * reason the other way round: a placement whose crystal no ray could pick is not one this tick has, so it may
+     * neither be planned nor serve as BasePlace's and AutoMine's MinGain reference. The base plan's own crystal
+     * cell gets the same test (its obsidian is not there yet, which only ever lets a ray from BELOW pass that the
+     * real block would stop). AutoMine's cells do not.
+     *
+     * Cost, per crystal or cell the walks pass: an aim test (one wire pick, then at most `TickPlanner.BUDGET`
+     * look rays) plus the self damage of its tie group; both walks stop at the first admitted entry and are
+     * bounded by `ExplosionRanker.MAX_FINALISTS`. A crystal the ranking lists once per target is aim-tested once.
      */
-    private fun searchTick(view: WorldView, canAttack: Boolean): Searches {
+    private fun searchTick(
+        view: WorldView,
+        canAttack: Boolean,
+        rayIgnore: (Entity) -> Boolean,
+        pingTicks: Int,
+    ): Searches {
         val calc = DamageCalculator(brk.iFrames == IFrameMode.RESPECT)
         val breaks = BreakSearch(view, calc, place, brk, ledger)
         breakSearch = breaks
-        val breakBest = breaks.best()
+        val wire = AuraRotation.wire
+        val unaimable = ArrayList<EndCrystal>(0)
+        var breakBest: BreakCandidate? = null
+        for (candidate in breaks.ranked()) {
+            val crystal = candidate.crystal
+            if (unaimable.any { it === crystal }) continue
+            if (planner.canAim(view, wire, crystal, rayIgnore)) {
+                breakBest = candidate
+                break
+            }
+            unaimable += crystal
+        }
         val columns = placeColumnIgnore(breakBest, canAttack)
         val placeSearch = PlaceSearch(view, calc, place, ledger, columns, brk.range)
-        val places = placeSearch.candidates().iterator()
+        val spawnIgnore = spawnRayIgnore(breakBest?.crystal?.takeIf { canAttack }, rayIgnore)
+        val places = placeSearch.candidates()
+            .filter { planner.canAimSpawn(view.eye, wire, it.pos, spawnIgnore) }
+            .iterator()
         val placeBest = if (places.hasNext()) places.next() else null
-        val wire = AuraRotation.wire
         val basePlan = if (basePlace.running) {
             val slack = AuraRotation.slackDegrees(rotation)
             BasePlaceSearch(view, placeSearch, basePlace, columns, wire, slack, place.throughBlocks)
                 .best(placeBest)
+                ?.takeIf { planner.canAimSpawn(view.eye, wire, it.block, spawnIgnore) }
         } else {
             null
         }
@@ -911,7 +954,8 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
         } else {
             sequenceOf(placeBest) + places.asSequence()
         }
-        return Searches(breakBest, candidates, basePlan, wire, placeSearch, placeBest)
+        val standingWaitTicks = placePredictTicks(pingTicks) + STANDING_WAIT_SLACK_TICKS
+        return Searches(breakBest, unaimable, standingWaitTicks, candidates, basePlan, wire, placeSearch, placeBest)
     }
 
     /**
@@ -939,6 +983,21 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
 
         return { entity ->
             columnIgnore(entity) ||
+                (entity is EndCrystal && ExplosionMath.distanceFraction(entity.position(), center) <= 1.0)
+        }
+    }
+
+    /**
+     * Pick filter for [TickPlanner.canAimSpawn]: [rayIgnore] plus every crystal this tick's attack on [dying] removes -
+     * [dying] itself and the crystals inside its blast, which the explosion removes without detonating them. The
+     * same predicate [placeColumnIgnore] applies to the columns, for the same reason: the attack precedes the use in
+     * the tick, so by the time the placement's crystal could be hit those are gone.
+     */
+    private fun spawnRayIgnore(dying: EndCrystal?, rayIgnore: (Entity) -> Boolean): (Entity) -> Boolean {
+        dying ?: return rayIgnore
+        val center = dying.position()
+        return { entity ->
+            rayIgnore(entity) ||
                 (entity is EndCrystal && ExplosionMath.distanceFraction(entity.position(), center) <= 1.0)
         }
     }
@@ -1030,20 +1089,47 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
         }
     }
 
-    private fun debugPlan(plan: TickPlan, mine: MinePlan?) {
+    private fun debugPlan(plan: TickPlan, mine: MinePlan?, searches: Searches) {
         AuraDebug.log(this, debug) {
             // The packet engine is active on most ticks it does NOT take, so its state goes on those lines too.
             val job = mineJob?.takeIf { it.active || mine != null }
-            when {
+            val line = when {
                 job == null -> plan.describe()
                 mine == null -> job.describe() + " | " + plan.describe()
                 else -> job.describe() + " " + mine.move.name + " | " + plan.describe()
             }
+            // The attack gate closes the attack at PLAN (see `planTick`), so a tick it holds reads as no attack at
+            // all; say which gate it was.
+            val gate = executor.attackGate()?.takeIf { searches.breakBest != null }
+            line + (if (gate == null) "" else " | attack held: $gate") + standingNote(searches)
         }
         if (!debug) return
 
         plan.attack?.let { AuraDebug.crossCheck(this, true, it.center, it.target, it.damage, forBreak = true) }
         plan.place?.let { AuraDebug.crossCheck(this, true, it.center, it.target, it.damage, forBreak = false) }
+    }
+
+    /**
+     * For a tick with no break candidate: the crystals of ours in break reach that the aura leaves standing, and
+     * why - `noaim` (the break rules accept it, but no ray picks it: `TickPlanner.canAim`) or `refused` (the break
+     * rules turned it down: MinDamage, MaxSelfDamage, AntiSuicide, or past the ranker's caps). Empty when there are
+     * none. The report this was added for (2026-10-03: "places, but never detonates") came with a log of bare
+     * `idle` lines, which cannot tell the two apart. The list is complete only when there is no `breakBest`,
+     * because `searchTick` stops walking the ranking at the first crystal it can aim at - hence the guard.
+     */
+    private fun standingNote(searches: Searches): String {
+        if (searches.breakBest != null) return ""
+        val view = lastView ?: return ""
+        val reach = brk.range.toDouble()
+        val out = StringBuilder()
+        for (crystal in view.crystals) {
+            val id = crystal.id
+            if (!ledger.isOwn(id) || ledger.isAttacked(id) || ledger.isExpectedRemoved(id)) continue
+            if (crystal.boundingBox.distanceToSqr(view.eye) >= reach * reach) continue
+            val why = if (searches.unaimable.any { it === crystal }) "noaim" else "refused"
+            out.append(' ').append(why).append('#').append(id)
+        }
+        return if (out.isEmpty()) "" else " | standing:$out"
     }
 
     /** The EXECUTE step (class KDoc); a plan is executed at most once. */
@@ -1301,6 +1387,10 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
      */
     private class Searches(
         val breakBest: BreakCandidate?,
+        /** Accepted crystals ranked above [breakBest] that `TickPlanner.canAim` refused (see [searchTick]). */
+        val unaimable: List<EndCrystal>,
+        /** `TickPlanner.decide`'s `standingWaitTicks`: the place prediction horizon plus slack. */
+        val standingWaitTicks: Int,
         val placeCandidates: Sequence<PlaceCandidate>,
         val basePlan: BasePlan?,
         val wire: Rotation,
@@ -1314,6 +1404,14 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
     private const val ATTACK_TIMEOUT_EXTRA = 2
     private const val PLACE_TIMEOUT_EXTRA = 1
     private const val PLACE_PREDICT_FACTOR = 1.5
+
+    /**
+     * Added to the place prediction horizon to give `TickPlanner.decide`'s `standingWaitTicks`: a crystal the aura
+     * is not detonating keeps protecting its blast that long after its spawn. Two ticks absorb the jitter between
+     * the horizon the crystal was placed for and the tick its acceptance actually turns, and cover a target body
+     * that hid it from every ray for a tick or two - `Predict = Off` waits exactly this long.
+     */
+    private const val STANDING_WAIT_SLACK_TICKS = 2
     private const val BREAK_PREDICT_FACTOR = 0.5
     private const val TAG_WINDOW_TICKS = 20
 

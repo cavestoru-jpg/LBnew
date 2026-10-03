@@ -205,6 +205,9 @@ class CrystalLedger {
     /** Whether [id] is a crystal we placed and whose spawn is at most [OWN_TICKS] ticks old (see the class KDoc). */
     fun isOwn(id: Int): Boolean = own.containsKey(id)
 
+    /** Ticks since the spawn that confirmed [id] as ours (0 on the spawn tick), null when [id] is not own. */
+    fun ownAge(id: Int): Int? = if (own.containsKey(id)) tick - own.get(id) else null
+
     /** Our lastHurt estimate for [entityId], null when unknown (never predicted, discarded or expired). */
     fun lastHurtEstimate(entityId: Int): Float? = lastHurt.get(entityId)?.damage
 
@@ -333,8 +336,9 @@ class CrystalLedger {
 
         /**
          * How long a confirmed own crystal stays own without an observed removal: 600 ticks, 30 s at 20 TPS. The
-         * only consumer is the `OnlyOwn` skip of `BreakSearch`, and a crystal that survived half a minute is not a
-         * placement of ours worth protecting any more; without the bound the map would only ever grow.
+         * consumers are the `OnlyOwn` skip of `BreakSearch` and `TickPlanner.wastedByOwnBlast`, and a crystal that
+         * survived half a minute is not a placement of ours worth protecting any more; without the bound the map
+         * would only ever grow.
          */
         const val OWN_TICKS = 600
 

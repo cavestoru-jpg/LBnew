@@ -187,6 +187,20 @@ class CrystalLedgerTest {
     }
 
     @Test
+    fun `ownAge counts from the spawn and is null for a crystal that is not own`() {
+        val ledger = ledgerAt(0)
+        ledger.markPlaced(above, null)
+        ledger.onTickStart(4, 10, 10)
+        assertNull(ledger.ownAge(100))
+        ledger.onSpawn(100, true, 1.5, 64.0, -2.5)
+        assertEquals(0, ledger.ownAge(100))
+        ledger.onTickStart(7, 10, 10)
+        assertEquals(3, ledger.ownAge(100))
+        ledger.onRemoved(100)
+        assertNull(ledger.ownAge(100))
+    }
+
+    @Test
     fun `pending placements expire after the place timeout`() {
         val ledger = ledgerAt(0, placeTimeout = 3)
         ledger.markPlaced(above, null)

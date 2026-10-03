@@ -71,9 +71,20 @@ class BreakSearch(
 
     /**
      * Best existing crystal to attack now (uses `TargetEntry.breakState`; skips attacked / expectedRemoved and, with
-     * OnlyOwn, foreign crystals), or null.
+     * OnlyOwn, foreign crystals), or null. The head of [ranked], at the same cost.
      */
-    fun best(): BreakCandidate? {
+    fun best(): BreakCandidate? = ranked().firstOrNull()
+
+    /**
+     * Every crystal the acceptance rules admit, best first, evaluated ON DEMAND (`ExplosionRanker.ranked`): the head
+     * costs what [best] costs, each further tie group one more self-damage evaluation per member. Every call builds
+     * and fills a ranker of its own (the ranker is single use, and the crystals are offered eagerly, here), so calls
+     * are independent but each one pays the full offer again; the returned sequence may be iterated only once.
+     *
+     * It exists so the caller can walk past a crystal it cannot AIM at: the ranking knows only damage, and a crystal
+     * no ray reaches is not an attack, it is a tick spent on nothing (`ModuleCrystalAura.searchTick`).
+     */
+    fun ranked(): Sequence<BreakCandidate> {
         val ranker = ExplosionRanker<EndCrystal>(
             view = view,
             calc = calc,
@@ -92,7 +103,7 @@ class BreakSearch(
                 ranker.offer(crystal, crystal.position(), distSq)
             }
         }
-        return ranker.best()?.let {
+        return ranker.ranked().map {
             BreakCandidate(crystal = it.key, center = it.center, target = it.target, damage = it.damage,
                 selfDamage = it.selfDamage)
         }

@@ -215,8 +215,11 @@ class TickPlan(
  * 2. A fails: the attack is offered anyway and the look is requested for it - with the request landing in THIS
  *    tick's movement packet, the executor's ray against the outgoing rotation is the one that decides. Look =
  *    `LookPoints.forPlacement` with the attack crystal when a placement is planned and that point serves the
- *    attack, else `forCrystal` / `forPhantomBox`. A crystal that no sampled ray can reach (null look) is dropped
- *    for this tick and the use is decided alone - it can never deadlock the placement.
+ *    attack, else `forCrystal` / `forPhantomBox`. A crystal that no sampled ray can reach never gets here: the
+ *    hub takes the first crystal of the break ranking that [TickPlanner.canAim] admits, and [TickPlanner.decide]
+ *    tests a phantom the same way, BEFORE the attack is allowed to suppress the use. The drop below (null look)
+ *    is the guard behind that, not the mechanism - on its own it left a tick with neither action whenever
+ *    `SameTick` was off, because the use had already been suppressed for the attack it dropped.
  *    The use is deliberately NOT offered while the attack is being re-aimed: should the attack's exact ray miss
  *    while the use's hits, a crystal placed within 12 blocks of one that is attacked a tick later is chain-removed
  *    WITHOUT exploding (`EndCrystal.hurtServer`, `EndCrystal.java:95-99`: only a non-explosion damage source
@@ -256,7 +259,8 @@ class TickPlanner(
 
     /**
      * Decides this tick. [breakBest] / [placeCandidates] / [basePlan] are the search results, [wire] the rotation on
-     * the wire, [canAttack] / [canUse] the delay gates, [sameTick] whether an attack and a use may share this tick
+     * the wire, [canAttack] / [canUse] the hub's attack and use gates (see [attackGated]), [sameTick] whether an
+     * attack and a use may share this tick
      * (the hub resolves `SameTick` and its safe mode), [crystalSlot] / [obsidianSlot] the slots holding the items
      * (null when absent) and [rayIgnore] the LookThrough filter for the pick rays.
      *
@@ -264,13 +268,28 @@ class TickPlanner(
      * (the search made it), each further element costs one 45-ray self-damage evaluation, and this method pulls
      * exactly as far as it must - not at all when the tick cannot use a crystal anyway, one element in the common
      * case, further ones only while [wastedByOwnBlast] keeps refusing. [resolve] carries the same iterator on for
-     * the look-point demotion, so a tick can never pull the chain twice.
+     * the look-point demotion, so a tick can never pull the chain twice. The hub has already dropped every
+     * candidate [canAimSpawn] refuses, so the head it measured MinGain against is one this tick can use.
+     *
+     * [breakBest] must be an attack [canAim] admits (the hub walks `BreakSearch.ranked` with [canAim]), and
+     * [canAttack] must already include the executor's own attack gate (`ActionExecutor.attackGate`: miss time, a
+     * disabled item, a minimum attack charge, a piercing weapon). Both preconditions keep an attack from costing
+     * the tick its use: with `sameTick` off a planned attack suppresses the use BEFORE anything tests whether the
+     * attack can go, so an attack that never goes left the tick with neither action - every tick, for as long as
+     * the crystal stood (in game 2026-10-03: a placement, then seconds of `idle` next to a crystal that was never
+     * hit). An IdPredict phantom is tested here with [canAimBox] for the same reason.
+     *
+     * [attackGated]: the attack gate is what closed [canAttack] (as opposed to the break delay). [standingWaitTicks]:
+     * how long after its spawn a standing crystal the aura is not detonating still protects its blast. Both feed
+     * [wastedByOwnBlast].
      */
     @Suppress("LongParameterList")
     fun decide(
         view: WorldView,
         ledger: CrystalLedger,
         breakBest: BreakCandidate?,
+        attackGated: Boolean,
+        standingWaitTicks: Int,
         placeCandidates: Sequence<PlaceCandidate>,
         basePlan: BasePlan?,
         wire: Rotation,
@@ -282,12 +301,18 @@ class TickPlanner(
         rayIgnore: (Entity) -> Boolean,
     ): TickPlan {
         val attack = breakBest?.takeIf { canAttack }
-        val phantom = if (canAttack && attack == null) phantomAttack(ledger) else null
+        val phantom = if (canAttack && attack == null) {
+            phantomAttack(ledger)?.takeIf { canAimBox(view.eye, wire, it.box, rayIgnore) }
+        } else {
+            null
+        }
         val hasAttack = attack != null || phantom != null
         val useAllowed = canUse && (sameTick || !hasAttack)
         val plannedBase = basePlan?.takeIf { useAllowed && usable(obsidianSlot) }
         val places = if (useAllowed && usable(crystalSlot)) {
-            placeCandidates.filterNot { wastedByOwnBlast(view, ledger, it, attack?.crystal, phantom) }.iterator()
+            val standing = Standing(breakBest?.crystal?.takeIf { !attackGated }, standingWaitTicks)
+            placeCandidates.filterNot { wastedByOwnBlast(view, ledger, it, standing, attack?.crystal, phantom) }
+                .iterator()
         } else {
             emptyList<PlaceCandidate>().iterator()
         }
@@ -420,11 +445,32 @@ class TickPlanner(
      * a standing crystal and the pending placement alike - because we cannot detonate it, so waiting on it would
      * stall the aura instead of protecting it. The pending branch used to skip that range test, which froze every
      * placement within 12 blocks for the whole pending window whenever one landed out of detonation reach.
+     *
+     * Every other standing crystal is one the aura is NOT detonating this tick, and the rule used to treat each of
+     * them as one about to go: refused by the break rules (MinDamage, MaxSelfDamage, AntiSuicide), refused by
+     * [canAim], or simply not the best. Counting such a crystal refused every placement within 12 blocks of it -
+     * i.e. around the target - for as long as it stood, up to the 600 ticks an own mark lives
+     * (`CrystalLedger.OWN_TICKS`): the 2026-10-03 report, a placement and then seconds of `idle`. Not counting it
+     * at all is wrong the other way: a crystal placed for where the target WILL be (`Place.Predict`) is routinely
+     * refused at its spawn, because the break side predicts a shorter way ahead, and it becomes the attack once
+     * the target arrives - placing in its blast meanwhile stacks crystals one detonation then throws away (the
+     * refutation audit's counterexample to the first cut of this fix). So it protects its blast for
+     * `Standing.waitTicks` after its spawn and not after - generous on purpose: the window is counted from the
+     * spawn, so it outlasts the place prediction horizon by the time the placement took to come back.
+     *
+     * The one exception is `Standing.held`: the break candidate while the break DELAY alone keeps it from being hit,
+     * which is a crystal that will go off within `Break.Delay`. While the executor's attack gate is what holds it
+     * ([decide]'s `attackGated`), it gets the age rule like any other: that gate can stay shut indefinitely (a
+     * piercing weapon in the main hand), and a crystal held through it would freeze the placements that could
+     * re-open it. Known residue, `SameTick` only: an older crystal the break rules accept but rank below the one
+     * attacked this tick no longer protects its blast, so a placement there can be thrown away by its detonation.
      */
+    @Suppress("LongParameterList")
     private fun wastedByOwnBlast(
         view: WorldView,
         ledger: CrystalLedger,
         candidate: PlaceCandidate,
+        standing: Standing,
         detonating: EndCrystal?,
         phantom: PhantomAttack?,
     ): Boolean {
@@ -445,7 +491,8 @@ class TickPlanner(
                 !ledger.isAttacked(crystal.id) &&
                 !ledger.isExpectedRemoved(crystal.id) &&
                 crystal.boundingBox.distanceToSqr(view.eye) < reachSq &&
-                inBlast(crystal.position(), candidate.center)
+                inBlast(crystal.position(), candidate.center) &&
+                standing.protects(crystal, ledger)
         }
     }
 
@@ -484,6 +531,53 @@ class TickPlanner(
 
         val obsidian = pending.above.below()
         return PhantomAttack(id, ExplosionMath.crystalBox(obsidian), ExplosionMath.crystalCenter(obsidian))
+    }
+
+    /**
+     * Whether [crystal] can be attacked from [view]'s eye this tick: the [wire] already picks it, or the look point
+     * search finds a rotation that does. These are the two tests [resolve] runs before it drops an attack for want
+     * of an aim - `attackHits`, then `attackLook`, whose last resort is this same `forCrystal` search on the same
+     * inputs - so an attack admitted here is never dropped there, which is the precondition [decide] relies on.
+     */
+    fun canAim(view: WorldView, wire: Rotation, crystal: EndCrystal, rayIgnore: (Entity) -> Boolean): Boolean {
+        val eye = view.eye
+        if (RayTests.hitsCrystal(eye, wire, crystal, breakRange, ignoreExcept(crystal, rayIgnore)) != null) {
+            return true
+        }
+        val slack = AuraRotation.slackDegrees(rotation)
+        return LookPoints.forCrystal(eye, wire, crystal, breakRange, rayIgnore, slack, BUDGET) != null
+    }
+
+    /**
+     * Whether the crystal a placement on [obsidian] spawns could be attacked from where we stand: [canAimBox] on
+     * `ExplosionMath.crystalBox(obsidian)`, the box the crystal will have (`EndCrystalItem.java:42` puts it at
+     * `(above.x + 0.5, above.y, above.z + 0.5)`).
+     *
+     * `PlaceSearch` admits a cell by the BOX distance of that crystal to the eye, which is only a lower bound of the
+     * pick: a crystal whose reachable part is the far side of the target's own body, a corner sticking into the
+     * break range, or the inside of a wall a `ThroughBlocks` placement went through passes it and then stands there
+     * with no ray that picks it. That crystal is not merely lost: it is the one [canAim] keeps refusing tick after
+     * tick. The test is the geometry of NOW, read twice too strictly or too loosely: we may have stepped by the time
+     * the spawn arrives, and the target's body is tested where it stands, not where `Predict` expects it.
+     * [ignore] is the caller's pick filter, which must also pass the crystals this tick's attack removes - the
+     * attacked one and the ones its blast chain-removes, gone before the placement is handled (see
+     * `ModuleCrystalAura.placeColumnIgnore`).
+     *
+     * The hub runs it on the placement ranking BEFORE that ranking's head becomes the MinGain reference of
+     * BasePlace and AutoMine: a head nobody could detonate would otherwise set the bar their plans must beat.
+     */
+    fun canAimSpawn(eye: Vec3, wire: Rotation, obsidian: BlockPos, ignore: (Entity) -> Boolean): Boolean =
+        canAimBox(eye, wire, ExplosionMath.crystalBox(obsidian), ignore)
+
+    /**
+     * [canAim] for a crystal box with no entity behind it (an IdPredict phantom, a placement not made yet):
+     * `RayTests.hitsPhantomBox` on the wire, else `LookPoints.forPhantomBox`. For a phantom these are again
+     * exactly the tests of [resolve] (`attackHits`, then the phantom branch of `attackLook`).
+     */
+    private fun canAimBox(eye: Vec3, wire: Rotation, box: AABB, ignore: (Entity) -> Boolean): Boolean {
+        if (RayTests.hitsPhantomBox(eye, wire, box, breakRange, ignore) != null) return true
+        val slack = AuraRotation.slackDegrees(rotation)
+        return LookPoints.forPhantomBox(eye, wire, box, breakRange, ignore, slack, BUDGET) != null
     }
 
     /** A slot can be used: present and, with [SwitchMode.NONE], already held server-side. */
@@ -664,6 +758,21 @@ private class Draft(
 
     /** The same tick with the placement demoted to the ranker's next candidate ([TickPlanner.aimUse]). */
     fun withPlace(place: PlaceCandidate): Draft = Draft(attack, phantom, place, base, slot)
+}
+
+/**
+ * What [TickPlanner.wastedByOwnBlast] needs to know about the standing crystals this tick: [held], the break
+ * candidate while only the break delay keeps it from being hit (null otherwise), and [waitTicks], how long after
+ * its spawn any other crystal still protects its blast.
+ */
+private class Standing(val held: EndCrystal?, val waitTicks: Int) {
+
+    /** Whether [crystal] (own, unattacked, in reach) is to be treated as one that will still be detonated. */
+    fun protects(crystal: EndCrystal, ledger: CrystalLedger): Boolean {
+        if (crystal === held) return true
+        val age = ledger.ownAge(crystal.id) ?: return false
+        return age <= waitTicks
+    }
 }
 
 /** The next element, or null when the chain is exhausted - `firstOrNull()` for an iterator we keep walking. */

@@ -293,8 +293,16 @@ class ActionExecutor(
         return attackPhantom(phantom, view, ledger, breakSearch, aim, rayIgnore)
     }
 
-    /** `Minecraft.startAttack` gates (`Minecraft.java:1674, 1693-1702`), null when open; see [attackRangeGate]. */
-    private fun attackGate(): String? {
+    /**
+     * `Minecraft.startAttack` gates (`Minecraft.java:1674, 1693-1702`), null when open; see [attackRangeGate].
+     *
+     * Also read by the hub at PLAN, so that an attack this gate would refuse is never planned: with `SameTick` off a
+     * planned attack takes the tick's use, and one that never leaves takes it every tick (`TickPlanner.decide`).
+     * Both reads see the same state: `missTime` is decremented only AFTER `handleKeybinds` returns
+     * (`Minecraft.java:1865-1868`), `InputHandleEvent` fires at that return, and the main hand changes between the
+     * two only when the plan switches the slot for a use, i.e. only on a `SameTick` tick.
+     */
+    fun attackGate(): String? {
         if (mc.missTime > 0 && !brk.ignoreMissTime) return "miss time"
 
         val held = player.getItemInHand(InteractionHand.MAIN_HAND)
