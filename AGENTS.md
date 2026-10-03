@@ -795,7 +795,7 @@ CLAIM to be verified, not a result.
       (default ON, shown only under `Engine = SpeedMine`; 2026-10-03, the user's ask) skips AutoMine altogether - the
       tick plans exactly as with AutoMine off and a running job of either engine is reset; OFF falls back to the
       vanilla engine. Either way the hub says so once. "Cannot dig for us" includes SpeedMine switched ON in a mode
-      the engine refuses (Damage, DoubleMine, NCPAir), not only switched off.
+      the engine refuses (Damage, NCPAir rebreak), not only switched off.
     - KNOWN COSTS: SpeedMine's `StartMode = Abort` sends its ABORT at the next tick head, so a START costs the aura
       that tick too (foreign dig seen). AutoCity feeding SpeedMine at the same time evicts our dig (bounded restarts).
       SpeedMine's own REBREAKS (after the first STOP) still use its rotation path and can starve under the aura's aim -
@@ -876,14 +876,22 @@ CLAIM to be verified, not a result.
     - A placement is refused when the crystal it would spawn cannot be picked from the current eye
       (`canAimSpawn` = `hitsPhantomBox` / `forPhantomBox` on `ExplosionMath.crystalBox`, the tick's attack crystal
       ignored): `PlaceSearch`'s `breakReachSq` is a BOX distance, a lower bound, so a crystal behind the target's
-      body, behind a wall a `ThroughBlocks` placement went through, or with only a corner in reach used to be placed
-      and then stood undetonatable. The filter runs in `searchTick` BEFORE the ranking's head is taken, so BasePlace
-      and AutoMine measure MinGain against a placement this tick can actually make.
+      body, behind a block, or with only a corner in reach used to be placed and then stood undetonatable. The
+      filter runs in `searchTick` BEFORE the ranking's head is taken, so BasePlace and AutoMine measure MinGain
+      against a placement this tick can actually make.
+    - **With `ThroughBlocks` on, the ATTACK rays ignore blocks too** (`RayTests.hitsCrystal` / `hitsPhantomBox` and
+      their `LookPoints` searches take `throughBlocks`; 2026-10-03, the user's report "it does not place through
+      blocks at all though it is on"). The first cut of `canAimSpawn` applied the crystal's occlusion to placements
+      the setting had sent through that very wall, so it refused nearly all of them. Legal: the server tests an
+      attack's range only (`ServerGamePacketListenerImpl.handleAttack`, `:1768`) and Grim's `Reach` intercepts the
+      look ray with the target box only (`checks/impl/combat/Reach.java:293`). ENTITIES on the ray still mask the
+      crystal (`LookThrough`). Do NOT split the attack half back out: a through-wall placement whose crystal cannot
+      be attacked is exactly the "places but never detonates" stall. NOT playtested.
     - `Debug`: an idle line with no break candidate ends in `| standing: noaim#<id> refused#<id>` for our crystals in
       reach - the first thing to read on a "does not detonate" report.
     - KNOWN LIMITS: BasePlace's and AutoMine's own crystal cells are not run through `canAimSpawn`; the ranker caps
-      finalists at 8, so with `ThroughBlocks` on and the best 8 cells all behind a wall nothing is placed even if a
-      9th would do (idle, not a stall - nothing is left standing). Worst case adds ~1.6k ray picks a tick (8 crystal
+      finalists at 8, so with the best 8 cells all behind the target's body or out of the pick's reach nothing is
+      placed even if a 9th would do (idle, not a stall - nothing is left standing). Worst case adds ~1.6k ray picks a tick (8 crystal
       aim tests + 8 spawn aim tests); the sustained case is ~600 with `ThroughBlocks` next to walls. NOT playtested.
 
   Known model limits (documented in the KDocs, not bugs to "fix"): a remote victim's Resistance
@@ -895,9 +903,10 @@ CLAIM to be verified, not a result.
   - `Place.AssumeArmor` (Off/Protection/Full) — servers that obfuscate equipment make
     `getArmorValue()` read 0 and the enchantment list read as a DECOY. Substitutes our own values
     (a replacement, not a floor: a fake Protection IV would survive a `max`).
-  - `Place.ThroughBlocks` (default OFF) — acts on occluded blocks. Neither the vanilla server nor
-    Grim traces the world between eye and target (`RotationPlace.didRayTraceHit` intercepts the
-    TARGET box only). The one action in this module a vanilla client cannot produce.
+  - `Place.ThroughBlocks` (default OFF) — acts on occluded blocks AND attacks occluded crystals (since
+    2026-10-03). Neither the vanilla server nor Grim traces the world between eye and target
+    (`RotationPlace.didRayTraceHit` intercepts the TARGET box only; `Reach` the same for attacks). The one
+    action in this module a vanilla client cannot produce.
   - `Break.IgnoreMissTime` (default ON) — vanilla's `missTime = 10` after a whiffed click froze
     detonation for half a second. It is a client-side input lockout; no server or Grim rule reads it.
   - `Break.IdPredict` (default OFF) — attacks a predicted entity id and can earn an
@@ -1112,21 +1121,27 @@ CLAIM to be verified, not a result.
     (same reasoning as `ModuleAutoWeb` and `ModuleAnchorOptimizer`). KillAura holds its attack on the
     `canAttack` line; CrystalAura and AutoAnchor skip their slot switch in PLAN (`surroundHolds()`) and drop
     the plan at EXECUTE. Do NOT route this through their `standDownReason()` - that idles the rotation.
-  - **EXECUTE must ask again.** The placer schedules at `RotationUpdateEvent` priority -20, after the
-    auras' PLAN at 0, so the first tick of a burst is visible only from EXECUTE. KillAura's tick handler
-    runs after the whole `RotationUpdateEvent` and sees it fresh.
-  - **`isActing` = `BlockPlacer.isWorking`, never "the queue is non-empty":** Surround re-queues every cell
-    of the hole each tick, filled ones included. WORKING = a `UseItemOn`/`UseItem` of the placer on the
-    wire < 250 ms ago (stamped from the PACKET under an `ownSend` bracket), or a placement scheduled this
-    tick or the last. The scheduled half lapses after `MAX_PENDING_TICKS` (20) scheduled ticks with no
-    placement: a cell the rotation can never land on would otherwise hold three modules forever.
+  - **EXECUTE must ask again.** The placement leaves from `PostRotationExecutor`'s `GameTickEvent` handler,
+    `FIRST_PRIORITY` like `RotationManager`'s (which runs the auras' PLAN), so their order is undefined and a
+    placement of this tick may be visible only from EXECUTE. KillAura's tick handler runs after both.
+  - **`isActing` = `BlockPlacer.isPlacing` = a `UseItemOn`/`UseItem` of the placer in the CURRENT Grim tick
+    window** (set from the PACKET under an `ownSend` bracket, cleared where Grim ends the window: every movement
+    packet, and `ClientTickEnd` ONLY on a tick that sent no movement packet - `GrimProcessor.java:81-90`; clearing
+    on every `ClientTickEnd` dropped a `PostMove` placement before any aura could read it). Nothing wider - the user's rule, 2026-10-03: "Surround holds only for the block placement,
+    not while it is on". Until then it also covered 250 ms after every placement and every tick a placement was
+    merely SCHEDULED (rotation still turning), and with `DisableOn` empty Surround rebuilds around the player
+    wherever they step, so in a moving fight that held the three auras almost permanently (the user's log: 309
+    `holding: Surround is placing` in one session). The wider window bought nothing: the aim is Surround's by
+    priority anyway and the auras verify every click against the outgoing rotation. Do not bring back a
+    "scheduled" or time-based half.
   - The placer's crystal destroyer is raised to the placer's priority when that is above
     `IMPORTANT_FOR_USAGE_3` (only Surround's is): at 35 it TIED CrystalAura, and a tie has no defined
     winner. Placer and destroyer share one rotation provider, so between themselves the later request
     still wins, as before.
-  - COST: a surround burst costs the auras its length plus 250 ms of clicks; an AutoAnchor cycle held past
-    its budget ends on the budget and re-enters later, and re-aims after the interruption (the
-    once-per-cycle aim is broken for that cycle - `DuplicateRotPlace` is experimental).
+  - COST: a placement costs the auras the clicks of its own tick window; while Surround turns onto a cell they
+    lose the AIM (priority), not the click. An AutoAnchor cycle that loses its aim long enough ends on its budget
+    and re-enters later, and re-aims after the interruption (the once-per-cycle aim is broken for that cycle -
+    `DuplicateRotPlace` is experimental).
   - NOT playtested. No new packet is sent; the change only withholds packets.
   - **A dropped item never blocks a placement** (`utils/block/BlockExtensions.kt`, `isBlockedByEntities` and
     `isBlockedByEntitiesReturnCrystal`, i.e. every `BlockPlacer` module; 2026-10-03, the user's report "Surround reacts
