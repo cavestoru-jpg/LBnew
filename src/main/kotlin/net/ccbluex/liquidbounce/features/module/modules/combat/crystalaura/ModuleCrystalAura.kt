@@ -42,10 +42,12 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.debug
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.exec.ActionExecutor
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.exec.TickPlan
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.exec.TickPlanner
+import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.mine.AutoMineEngine
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.mine.MineJob
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.mine.MinePlan
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.mine.MineSearch
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.mine.MineTarget
+import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.mine.PacketMineJob
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.net.PacketIntake
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.render.AuraRenderer
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.render.AuraTargetRenderer
@@ -63,6 +65,7 @@ import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.client.Chronometer
 import net.ccbluex.liquidbounce.utils.client.FloatValueProvider
 import net.ccbluex.liquidbounce.utils.client.SilentHotbar
+import net.ccbluex.liquidbounce.utils.client.chat
 import net.ccbluex.liquidbounce.utils.combat.TargetPriority
 import net.ccbluex.liquidbounce.utils.combat.TargetTracker
 import net.ccbluex.liquidbounce.utils.entity.ping
@@ -210,6 +213,19 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
      * `MultiActionsF.java:78-92`).
      */
     private val miner = MineJob(basePlace.mine, place)
+
+    /**
+     * The SpeedMine engine of AutoMine (`mine/PacketMineJob.kt`, `Mine.Engine = SpeedMine`): it takes only the ticks
+     * that carry its START and its STOP, and the aura keeps every tick of the dig in between. Same PLAN contract as
+     * [miner]; [mineEngine] decides which of the two runs.
+     */
+    private val packetMiner = PacketMineJob(basePlace.mine, place)
+
+    /** The engine whose plan [minePlan] holds, so EXECUTE hands the plan back to the job that made it. */
+    private var mineJob: AutoMineEngine? = null
+
+    /** The "enable SpeedMine" hint of [mineEngine] was given and the engine has not become available since. */
+    private var speedMineHinted = false
 
     /** Client ticks since the last reset (the ledger's clock). */
     private var tick = 0
@@ -454,6 +470,7 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
             target = null
             minePlan = null
             miner.reset()
+            packetMiner.reset()
             visuals = null
             restoreNormalSlot()
             return
@@ -525,10 +542,41 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
     ): MinePlan? {
         if (!basePlace.mine.running) {
             if (miner.active) miner.reset()
+            if (packetMiner.active) packetMiner.reset()
+            mineJob = null
             return null
         }
-        val target = if (miner.active || decided.attempting) null else mineTarget(view, searches)
-        return miner.plan(view, target, decided.attempting, AuraRotation.slackDegrees(rotation), ignore)
+        val job = mineEngine()
+        // A change of engine mid-job (the setting, or SpeedMine switched on or off) ends the other one's job.
+        val other = if (job === miner) packetMiner else miner
+        if (other.active) other.reset()
+
+        mineJob = job
+        val target = if (job.active || decided.attempting) null else mineTarget(view, searches)
+        return job.plan(view, target, decided.attempting, AuraRotation.slackDegrees(rotation), ignore)
+    }
+
+    /**
+     * The engine `Mine.Engine` asks for - or the vanilla one when it asks for SpeedMine and `ModuleSpeedMine` cannot
+     * dig for us (switched off, in `Damage` mode, or with DoubleMine / NCPAir rebreak - `auraCompatible`). That
+     * fallback is said once, the way `ModuleAutoCity` says it, rather
+     * than left to look like a dig that simply never starts, and said again only after SpeedMine was there in between.
+     */
+    private fun mineEngine(): AutoMineEngine {
+        if (basePlace.mine.engine != MineEngine.SPEED_MINE) return miner
+        if (packetMiner.available) {
+            speedMineHinted = false
+            return packetMiner
+        }
+        if (!speedMineHinted) {
+            speedMineHinted = true
+            chat(
+                "AutoMine: enable SpeedMine in Packet mode (without DoubleMine and NCPAir rebreak) and the aura " +
+                    "keeps placing while it digs - digging the vanilla way until then.",
+                this
+            )
+        }
+        return miner
     }
 
     private fun mineTarget(view: WorldView, searches: Searches): MineTarget? = MineSearch(
@@ -567,7 +615,12 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
 
         when (basePlace.mine.tool) {
             SwitchMode.SILENT -> SilentHotbar.selectSlotSilently(this, index, TOOL_HOLD_TICKS)
-            SwitchMode.NORMAL -> normalSwitch(index)
+            SwitchMode.NORMAL -> {
+                // A silent slot of ours left over from the placements (`Place.Switch = Silent`) would win over the
+                // visible one in `ensureHasSentCarriedItem` and keep the crystal in the server's hand for the dig.
+                SilentHotbar.resetSlot(this)
+                normalSwitch(index)
+            }
             SwitchMode.NONE -> restoreNormalSlot()
         }
     }
@@ -701,8 +754,10 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
         plan = null
         minePlan = null
         // `stop`, not `reset`: a stand-down is a pause we expect to return from, and `reset` would also clear the
-        // miner's restart cooldown - see `MineJob.stop`.
+        // miner's restart cooldown - see `MineJob.stop`. The packet engine's `stop` keeps its job outright: the dig
+        // lives in `ModuleSpeedMine` meanwhile (`PacketMineJob.stop`).
         miner.stop()
+        packetMiner.stop()
         // The victim goes with the plan. `ModuleAutoCity` reads this field and PREFERS it over its own nearest
         // enemy, with no liveness or range test of its own, so leaving it set meant that while a screen was open
         // or a totem was swapping it kept mining the surround of whoever we last aimed at - dead or gone.
@@ -977,7 +1032,13 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
 
     private fun debugPlan(plan: TickPlan, mine: MinePlan?) {
         AuraDebug.log(this, debug) {
-            if (mine == null) plan.describe() else miner.describe() + " " + mine.move.name + " | " + plan.describe()
+            // The packet engine is active on most ticks it does NOT take, so its state goes on those lines too.
+            val job = mineJob?.takeIf { it.active || mine != null }
+            when {
+                job == null -> plan.describe()
+                mine == null -> job.describe() + " | " + plan.describe()
+                else -> job.describe() + " " + mine.move.name + " | " + plan.describe()
+            }
         }
         if (!debug) return
 
@@ -1075,10 +1136,14 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
      */
     private fun executeMine(mine: MinePlan) {
         val view = lastView ?: return
+        val job = mineJob ?: return
         val allowDig = !foreignUseSeen && !foreignDigSeen && !foreignEntitySeen && !HandSwapGate.holdsDigs
+        // The packet engine's START and STOP leave from `ModuleSpeedMine` inside this call, so the bracket marks
+        // them as ours exactly like the vanilla engine's `doBreak`: `lastActionMs` takes them, and they are not
+        // read back as a foreign dig that would stand the aura down for the rest of the tick.
         ownSend = true
         val report = try {
-            miner.execute(mine, view, rayIgnore, allowDig, foreignDigSeen)
+            job.execute(mine, view, rayIgnore, allowDig, foreignDigSeen)
         } finally {
             ownSend = false
         }
@@ -1193,6 +1258,8 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
         ledger.reset()
         intake.reset()
         miner.reset()
+        packetMiner.reset()
+        mineJob = null
         // A new world is a new tick window; without this the modules reading it keep yielding to a burst that
         // happened before the disconnect for the rest of `ACTING_MS`.
         lastActionMs = 0L

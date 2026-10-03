@@ -69,6 +69,18 @@ enum class SwitchMode(override val tag: String) : Tagged {
     NONE("None")
 }
 
+/** What breaks the cells of an AutoMine plan; see [MineSettings.engine]. */
+enum class MineEngine(override val tag: String) : Tagged {
+    /** Vanilla's own progressive breaking (`mine/MineJob.kt`): every tick of the dig belongs to it. */
+    VANILLA("Vanilla"),
+
+    /**
+     * Packet mining through `ModuleSpeedMine` (`mine/PacketMineJob.kt`): only the START and the STOP take a tick,
+     * everything between them is the aura's.
+     */
+    SPEED_MINE("SpeedMine"),
+}
+
 /** Which entities the placement pick ray may pass through when aiming at the base block. */
 enum class LookThrough(override val tag: String) : Tagged {
     /** Vanilla pick: any pickable entity in front of the block cancels the placement. */
@@ -426,6 +438,24 @@ class BasePlaceSettings(parent: EventListener) : ToggleableValueGroup(parent, "B
 class MineSettings(parent: EventListener) : ToggleableValueGroup(parent, "AutoMine", false) {
 
     /**
+     * What breaks the cells (2026-10-02, the user's ask: "while the packet SpeedMine works you can place crystals,
+     * blocks and so on").
+     *
+     * [MineEngine.VANILLA] drives `continueDestroyBlock` every tick, and every one of those ticks is the dig's:
+     * `PacketOrderI` counts the swing-only middle ticks as well, so the aura neither places nor attacks for the whole
+     * dig. [MineEngine.SPEED_MINE] hands the cell to `ModuleSpeedMine`'s packet mining, which needs exactly two dig
+     * packets: the START and the STOP. Only the ticks that carry them (and the aim that leads to them) are the
+     * dig's; the aura keeps every tick in between - see `PacketMineJob`.
+     *
+     * Needs `SpeedMine` enabled in `Packet` mode. Without it the vanilla engine digs and a hint says why.
+     *
+     * Declared ABOVE [interrupt], which it hides: safe because the hook fires only from `Value.set`, never while the
+     * group is being constructed, and the `init` below covers the initial state (AGENTS.md, "Settings style").
+     */
+    val engine by enumChoice("Engine", MineEngine.SPEED_MINE)
+        .onChanged { syncEngineVisibility(it) }
+
+    /**
      * How many cells may be cleared to open ONE base.
      *
      * 1 is the flat-ground case (break the ground block next to the enemy, the obsidian goes into the hole), 2 is
@@ -438,8 +468,9 @@ class MineSettings(parent: EventListener) : ToggleableValueGroup(parent, "AutoMi
      * How much better, in percent, the mined placement must be than the best placement available RIGHT NOW.
      *
      * The floor is `best.damage.effective * (1 + MinGain / 100)`, the shape `BasePlaceSettings.minGain` uses. It is
-     * higher than the base-place default because a dig costs whole ticks in which the aura can neither place nor
-     * attack, so a mined spot must be clearly worth waiting for and must never displace something we can do now.
+     * higher than the base-place default because a dig costs time - and with [MineEngine.VANILLA] whole ticks in which
+     * the aura can neither place nor attack - so a mined spot must be clearly worth waiting for and must never
+     * displace something we can do now.
      */
     val minGain by float("MinGain", 30f, 0f..200f, "%")
 
@@ -467,22 +498,37 @@ class MineSettings(parent: EventListener) : ToggleableValueGroup(parent, "AutoMi
     val tool by enumChoice("Tool", SwitchMode.SILENT)
 
     /**
-     * Give up on a cell that is still not broken after this many ticks.
+     * Give up on a cell that has cost the aura this many ticks.
      *
-     * A cell can simply be too slow to be worth it: obsidian with the wrong tool is about 167 ticks, and the aura
-     * would spend every one of them unable to attack or place. This is the hard ceiling; the real cost of a
-     * two-cell pocket is `dig + 300 ms + dig`, the `FINISHED_DIGGING` to `START_DIGGING` pacing Grim's `FastBreak`
-     * requires.
+     * A cell can simply be too slow to be worth it: obsidian with the wrong tool is about 167 ticks, and with the
+     * vanilla engine the aura would spend every one of them unable to attack or place. This is the hard ceiling;
+     * the real cost of a two-cell pocket is `dig + 300 ms + dig`, the `FINISHED_DIGGING` to `START_DIGGING` pacing
+     * Grim's `FastBreak` requires.
+     *
+     * Same meaning with [MineEngine.SPEED_MINE], where only the ticks the dig TAKES from the aura are counted (the
+     * aim and the START, the aim and the STOP); how long the block itself takes is bounded by the dig's own
+     * predicted time instead (`PacketMineJob`).
      */
     val maxTicks by int("MaxTicks", 40, 5..200, "ticks")
+
+    private val interruptValue = boolean("Interrupt", true)
 
     /**
      * Abort the dig the moment the aura has a placement or an attack it can execute right now.
      *
      * Digging must never cost a crystal that was already available. With this off the job keeps its ticks until the
-     * cell is broken or [maxTicks] runs out.
+     * cell is broken or [maxTicks] runs out. Vanilla engine only: the SpeedMine engine takes so few ticks that it
+     * simply lets a ready action go first, at most a couple of ticks in a row (`PacketMineJob`).
      */
-    val interrupt by boolean("Interrupt", true)
+    val interrupt by interruptValue
+
+    init {
+        syncEngineVisibility(engine)
+    }
+
+    private fun syncEngineVisibility(current: MineEngine) {
+        interruptValue.notAnOption(current != MineEngine.VANILLA)
+    }
 }
 
 /**

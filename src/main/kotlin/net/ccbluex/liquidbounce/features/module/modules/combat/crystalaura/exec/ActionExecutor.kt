@@ -31,6 +31,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.scan.
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.scan.PlaceCandidate
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.state.CrystalLedger
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.world.WorldView
+import net.ccbluex.liquidbounce.features.module.modules.world.speedmine.ModuleSpeedMine
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.block.SwingMode
 import net.ccbluex.liquidbounce.utils.block.canBeReplacedWith
@@ -605,6 +606,12 @@ class ActionExecutor(
             RayTests.hitsBlock(view.eye, rot, base.clickPos, baseRange, ignore, place.throughBlocks)
                 ?.takeIf { base.face == null || it.direction == base.face }
         } ?: return "base ray misses"
+
+        // A `ModuleSpeedMine` dig left on this cell - a cell we or the player broke - would break the obsidian again:
+        // with `Rebreak = Grim` it watches the cell after its STOP, and `InstantAsync` fires on exactly the obsidian
+        // block update the server sends for this placement. Released before the click, so the update finds nothing.
+        // For an air cell the dig is over and the release sends nothing (`ModuleSpeedMine.releaseForAura`).
+        ModuleSpeedMine.releaseForAura(base.block)
 
         val result = interactBlock(hit, InteractionHand.MAIN_HAND, SwingMode.DO_NOT_HIDE)
         return if (result is InteractionResult.Success) null else "base not placed ($result)"

@@ -27,7 +27,6 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.aim.A
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.aim.LookPoint
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.aim.LookPoints
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.aim.RayTests
-import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.scan.blockDistanceSq
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.world.WorldView
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.block.MiningClaim
@@ -77,6 +76,12 @@ enum class MineMove {
 
     /** The job owns the tick and ends it with `interaction.stopDestroyBlock()`. */
     ABORT,
+
+    /** [PacketMineJob] owns the tick: aim at the cell and hand it to `ModuleSpeedMine` (swing + START). */
+    START,
+
+    /** [PacketMineJob] owns the tick: aim at the cell, hold the tool, and have `ModuleSpeedMine` send the STOP. */
+    FINISH,
 }
 
 /**
@@ -358,7 +363,7 @@ internal class MineFlow(private val clock: () -> Long = System::currentTimeMilli
 class MineJob(
     private val settings: MineSettings,
     private val place: PlaceSettings,
-) : MinecraftShortcuts {
+) : MinecraftShortcuts, AutoMineEngine {
 
     /** The pure state machine; everything headlessly testable lives there and is exercised by `MineFlowTest`. */
     private val flow = MineFlow()
@@ -375,7 +380,7 @@ class MineJob(
     private var aborting = false
 
     /** The job owns this tick; the hub plans no attack and no use while this holds. */
-    val active: Boolean
+    override val active: Boolean
         get() = flow.active
 
     /**
@@ -387,7 +392,7 @@ class MineJob(
         get() = !aborting && MiningClaim.isHeldBy(this)
 
     /** One-liner for the module's `Debug` tracing. */
-    fun describe(): String {
+    override fun describe(): String {
         val current = target ?: return "mine idle" + if (cooldown > 0) " cd=$cooldown" else ""
         val cell = current.cells.getOrNull(flow.cell)
         val where = if (cell == null) "-" else "(${cell.x} ${cell.y} ${cell.z})"
@@ -404,7 +409,7 @@ class MineJob(
      * gives up the moment such an action appears - paying the `ABORT` its own tick and then refusing to start
      * again for [INTERRUPT_COOLDOWN_TICKS].
      */
-    fun plan(
+    override fun plan(
         view: WorldView,
         target: MineTarget?,
         auraOffers: Boolean,
@@ -459,7 +464,7 @@ class MineJob(
      * Returns a one-line report for the module's `Debug` log; null is never returned so the trace always says why
      * a tick sent nothing.
      */
-    fun execute(
+    override fun execute(
         plan: MinePlan,
         view: WorldView,
         rayIgnore: (Entity) -> Boolean,
@@ -533,12 +538,12 @@ class MineJob(
      * The claim is still released. Holding it through a stand-down would keep `cancelsBreaking` true, which
      * suppresses EVERY `stopDestroyBlock` in the client, including the one that would end somebody else's dig.
      */
-    fun stop() {
+    override fun stop() {
         endJob()
     }
 
     /** Drops the job, its claim and its cooldown; called from the module's own reset (disable, world, level). */
-    fun reset() {
+    override fun reset() {
         stop()
         cooldown = 0
     }
@@ -682,19 +687,8 @@ class MineJob(
      * `Mine.Interrupt`'s job, and "this is taking too long" is `Mine.MaxTicks`'.
      */
     private fun stillValid(view: WorldView, cell: BlockPos): Boolean {
-        if (blockDistanceSq(cell.x, cell.y, cell.z, view.eye) >= digRangeSq) return false
-        if (!isDiggable(world, cell, view.state(cell))) return false
-
         val plan = target ?: return false
-        val crystalCell = plan.base.above()
-        if (plan.cells.first() == crystalCell &&
-            fluidWouldFlowInto(world, crystalCell.x, crystalCell.y, crystalCell.z, scratch)
-        ) {
-            return false
-        }
-
-        val cells = plan.cells
-        return (0 until flow.cell).all { view.state(cells[it]).isAir }
+        return plan.stillHolds(view, cell, flow.cell, digRangeSq, scratch)
     }
 
     /**

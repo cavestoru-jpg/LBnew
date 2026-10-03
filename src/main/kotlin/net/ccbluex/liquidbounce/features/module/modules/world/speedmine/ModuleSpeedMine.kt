@@ -652,6 +652,117 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
 
     fun alreadyActing(blockPos: BlockPos) = actions.any { it.pos == blockPos }
 
+    // --- Crystal aura AutoMine (`Mine.Engine = SpeedMine`, crystalaura/mine/PacketMineJob.kt) ----------------------
+    //
+    // The aura drives the two dig packets that need its aim and its tick - the START and the regular STOP - and
+    // leaves every tick in between to its own crystals. Everything else stays here: the claim, the pacing, the
+    // FastBreak mirror, the STOP's server-side acceptance test, the ABORT that `StartMode` schedules, the rebreak.
+    // Main thread only, like the tick handler that owns [actions].
+
+    /**
+     * [startMine] for the aura, with the face the aura's own ray landed on (so it is one the eye can see, Grim
+     * `PositionBreakA`, LIVE). True when an action now digs [pos], whether started here or already running - a
+     * block the player clicked first is adopted. The action is marked [MineAction.auraOwned].
+     */
+    internal fun startForAura(pos: BlockPos, face: Direction): Boolean {
+        startMine(pos, face)
+        return markForAura(pos)
+    }
+
+    /**
+     * Whether the module can dig for the aura at all: enabled, in the mode that sends dig packets, and not in a mode
+     * that sends dig packets of its own the aura cannot account for - DoubleMine (START, ABORT and STOP from one
+     * call) and `Rebreak = NCPAir` (an ABORT, a STOP and a START right behind every STOP). Both are NCP modes and
+     * not Grim-safe by design anyway (class KDoc).
+     */
+    internal val auraCompatible: Boolean
+        get() = running && mode == Mode.PACKET && !doubleMine && rebreak != Rebreak.NCP_AIR
+
+    /**
+     * Marks the action on [pos] as the aura's ([MineAction.auraOwned]), whoever started it - a block the player
+     * clicked first is adopted. False when there is none. Idempotent; the aura calls it every tick it reads the dig.
+     */
+    internal fun markForAura(pos: BlockPos): Boolean {
+        val action = actions.firstOrNull { it.pos == pos } ?: return false
+        action.auraOwned = true
+        return true
+    }
+
+    /**
+     * The aura is done with [pos] - the cell is broken and stays open - and gives the dig back: rebreaks of whatever
+     * reappears there run as for any dig of this module's from now on.
+     */
+    internal fun handBackFromAura(pos: BlockPos) {
+        actions.firstOrNull { it.pos == pos }?.auraOwned = false
+    }
+
+    /**
+     * A dig the aura does not own is live on a cell other than [pos] - the player's own click, most often. The aura
+     * does not START over it: without DoubleMine [startMine] evicts the oldest action, so its START would end the
+     * player's dig, the player's held click would START it again on the next tick and evict the aura's, and the two
+     * would take turns sending STARTs for ever. A rebreak watcher (a dig whose STOP is out, `digActive` false) is
+     * not counted - nothing is lost by evicting it.
+     */
+    internal fun digsElsewhereForOthers(pos: BlockPos): Boolean =
+        actions.any { it.pos != pos && !it.auraOwned && it.digActive }
+
+    /**
+     * Why the aura may NOT send the STOP for [pos] with [stack] in the hand, or null when it may: the action exists,
+     * its progress is full, and the gates [MineAction.breakBlock] would apply all pass for that stack - evaluated
+     * BEFORE the aura spends a tick on it. See [MineAction.auraFinishBlocker].
+     */
+    internal fun auraFinishBlocker(pos: BlockPos, stack: ItemStack): String? {
+        val action = actions.firstOrNull { it.pos == pos } ?: return "no action"
+        return action.auraFinishBlocker(stack)
+    }
+
+    /**
+     * Sends the STOP for [pos] NOW, in a tick the aura owns: no other click of the aura goes with it, and the aura
+     * holds [tool] silently, so the server already has it in the hand. Null when the STOP went out, otherwise why it
+     * was held (the same gates as the module's own STOP, minus the aura's tick window - see [MineAction.breakBlock]).
+     */
+    internal fun finishForAura(pos: BlockPos, face: Direction, tool: HotbarItemSlot?): String? {
+        val action = actions.firstOrNull { it.pos == pos } ?: return "no action"
+        val stack = tool?.itemStack ?: player.mainHandItem
+        action.auraFinishBlocker(stack)?.let { return it }
+        return action.breakBlock(tool, player.inventory.selectedSlot, face, auraOwnsTick = true)
+    }
+
+    /**
+     * Drops the action on [pos] WITHOUT the rebreak that would otherwise follow it.
+     *
+     * The aura calls this for a cell it is about to fill itself - the base cell of a mined pocket, or any cell an
+     * obsidian base is placed into. With `Rebreak = Grim` the action outlives the break and breaks again whatever
+     * reappears in the cell, and `InstantAsync` fires on exactly the obsidian block update our own placement
+     * produces ([receivePacketHandler]) - so without this the module would mine the aura's own base the moment the
+     * server confirmed it. Removed at once rather than through [stopMining]: the instant remine is drained at the
+     * head of [tickHandler], BEFORE the stop requests.
+     *
+     * A dig that is still live on a standing block is ended with [MineAction.cancel] (its ABORT, if one is still
+     * owed); once the block is gone nothing is owed and [MineAction.abandon] sends nothing.
+     */
+    internal fun releaseForAura(pos: BlockPos) {
+        val action = actions.firstOrNull { it.pos == pos } ?: return
+        if (action.digActive && !world.isEmptyBlock(pos)) action.cancel()
+        // Abandoned in every case, so a `whenReached` of ours still pending for it sends nothing
+        // ([MineAction.breakBlock]).
+        action.abandon()
+        actions.remove(action)
+        if (lastClickedBlock == pos) lastClickedBlock = null
+        debugLine { "released ${pos.toShortString()} for the crystal aura" }
+    }
+
+    /**
+     * Ticks until this module's own progress for a dig of [pos] with [stack] reaches 1, the point it finishes at
+     * ([strengthOf], `Factor` included), with the player standing ([onGround]) or in the air for the whole dig - a
+     * dig runs five times slower off the ground (`digSpeed`). Null when the block cannot be dug with it at all.
+     */
+    internal fun ticksToFinish(pos: BlockPos, stack: ItemStack, onGround: Boolean): Int? {
+        val state = world.getBlockState(pos)
+        val perTick = strengthOf(pos, state, stack, onGround)
+        return if (perTick > 0f) ceil(1.0 / perTick).toInt() else null
+    }
+
     fun startMine(pos: BlockPos, direction: Direction?) {
         if (!canBreak(pos) || player.abilities.instabuild || mode == Mode.DAMAGE) return
 
@@ -1215,6 +1326,15 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         var digActive = false
             private set
 
+        /**
+         * The crystal aura's AutoMine drives this dig ([startForAura]). Two consequences:
+         * - its FIRST STOP is the aura's to send ([finishForAura]); [step] files none of its own (see there);
+         * - no blind follow-up STOPs ([rebreakStops]) go out after the regular one: each of them is a dig packet in its
+         *   own tick, the aura stands down for a tick that carries one (`PacketOrderI`), and they would fall exactly
+         *   on the ticks in which the pocket just opened and the crystal should go in - up to 19 of them in a row.
+         */
+        var auraOwned = false
+
         private val mine = ModuleSpeedMine
 
         init {
@@ -1352,7 +1472,10 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
 
         /** The scheduled [StartMode.STOP] STOP, one tick after the START. */
         private fun sendScheduledStop(startDirection: Direction) {
-            if (ended) {
+            // An aura-held dig gets its STOP from the aura ([auraOwned]); this early one would charge the whole dig
+            // time to Grim's FastBreak balance on top (`FastBreak`, LIVE). Checked when it runs: the flag is set
+            // right after the START that scheduled it.
+            if (ended || auraOwned) {
                 return
             }
             // Grim PacketOrderI / MultiActionsF (experimental): the crystal aura's attack/place
@@ -1412,6 +1535,15 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         private fun step(async: Boolean): Boolean {
             if (abandoned) {
                 // Already dropped without an ABORT, see [abandon].
+                return true
+            }
+
+            // An aura-held dig sends no STOP of its own, so the `abandon()` of [breakBlock] for a dig whose
+            // `destroyPos` another START moved away can never run for it. Done here instead, so the aura sees the dig
+            // gone and starts it over rather than waiting on a STOP that would break nothing (`WrongBreak`).
+            if (auraOwned && digActive && !mine.doubleMine && !mine.serverDigsAt(pos)) {
+                mine.debugLog("drop") { "drop ${pos.toShortString()}: another dig moved the server off it" }
+                abandon()
                 return true
             }
 
@@ -1505,6 +1637,17 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             }
 
             if (progress >= 1 || instantRemining) {
+                // While the crystal aura holds this dig it sends every STOP of it itself ([finishForAura]). Filing ours
+                // as well would leave a rotation request behind whose `whenReached` - single use, never consumed while
+                // the aura outranks it - fires the first tick the aura asks for no rotation: a SECOND STOP for a cell
+                // the aura already finished, into the air Grim predicts until the server answers (`AirLiquidBreak`,
+                // LIVE). Keyed on the flag and not on `mineBreaks`: a STOP of the aura's that did not take leaves
+                // `mineBreaks` at 1 with the aura still on the cell. The aura clears the flag when it is done with the
+                // cell ([handBackFromAura]) or drops the dig ([releaseForAura]); rebreaks run as for any dig after
+                // that.
+                if (auraOwned) {
+                    return false
+                }
                 val activeCount = mine.actions.count { !mine.world.isEmptyBlock(it.pos) }
                 val isBlockedDoubleMine = firstActive != null && firstActive == this && activeCount == 2
                 if (!isBlockedDoubleMine) {
@@ -1533,7 +1676,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                             // instant-remine) path takes the same rotation route — the
                             // 1-tick delay keeps the aim on the wire for the dig packets
                             // (Grim RotationBreak, experimental).
-                            val doBreak = {
+                            val doBreak: () -> Unit = {
                                 breakBlock(
                                     tool, mine.player.inventory.selectedSlot, mine.faceOf(pos),
                                     rebreak = instantRemining,
@@ -1564,6 +1707,66 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                 progress += mine.strengthOf(pos, mine.world.getBlockState(pos), digStack, mine.player.onGround())
             }
             return false
+        }
+
+        /**
+         * Why the aura may NOT finish this dig now with [stack] in the hand, or null when it may - the gates of
+         * [breakBlock], run for [stack] instead of the hand and without a single side effect, so the aura can ask
+         * BEFORE it spends a tick on the STOP:
+         * - nothing ended the dig, the insta-break gate did not already complete it, DoubleMine does not hold it,
+         *   `Await` does not hold it;
+         * - the block still stands, and the last START/ABORT on the wire is ours on this cell ([serverDigsAt],
+         *   `WrongBreak`);
+         * - the dig is full at this module's own pace, for [stack] ([timingBlocker]);
+         * - the FastBreak mirror has room for it ([estFastBreakBalance]);
+         * - the server would accept it: `getDestroyProgress(stack) * (ticksSpentDestroying + 1) >= 0.7`
+         *   (`ServerPlayerGameMode.handleBlockBreakAction`, STOP branch). [breakBlock] asks this of the hand the
+         *   server really has; here it is asked of the stack the aura is about to put there.
+         */
+        @Suppress("ReturnCount")
+        fun auraFinishBlocker(stack: ItemStack): String? {
+            if (abandoned || ended) return "action ended"
+            if (instaCompleted) return "broken on its START"
+            if (blockedByDoubleMine()) return "DoubleMine holds it"
+            if (mine.await && mine.unconfirmedBreaks.containsKey(pos)) return "awaiting the previous break"
+
+            val state = mine.world.getBlockState(pos)
+            if (state.isAir || state.liquid()) return "the block is gone"
+            if (!mine.doubleMine && !mine.serverDigsAt(pos)) return "another dig moved the server off it"
+
+            return timingBlocker(state, stack)
+        }
+
+        /**
+         * The timing gates of [auraFinishBlocker], all for [stack]:
+         * - the dig is full at this module's own pace - `strengthOf` (`Factor` included, the current ground state, as
+         *   the server reads it at the STOP) times the ticks since the START reaching 1. Not [progress]: that one is
+         *   accumulated for the tool THIS module would pick ([toolSlot]), which is not the aura's - and is the item in
+         *   the hand, i.e. the aura's crystal, whenever `SwitchTool` is off or the durability filter refuses the pick;
+         * - the FastBreak mirror has room for it;
+         * - the server's own 0.7 test passes.
+         */
+        private fun timingBlocker(state: BlockState, stack: ItemStack): String? {
+            val now = System.currentTimeMillis()
+            val elapsedTicks = ((now - lastStartAt) / MS_PER_TICK).toInt()
+            val own = mine.strengthOf(pos, state, stack, mine.player.onGround()) * (elapsedTicks + 1)
+            if (own < 1f) return "progress ${"%.2f".format(own)}"
+
+            val damage = mine.vanillaProgress(pos, state, stack)
+            if (damage <= 0f) return null
+
+            if (damage < 1f) {
+                val diff = ceil(1.0 / damage) * MS_PER_TICK - (now - lastStartAt)
+                if (diff > FAST_BREAK_TOLERANCE_MS && mine.estFastBreakBalance + diff > FAST_BREAK_BUDGET) {
+                    return "FastBreak budget"
+                }
+            }
+            val reached = damage * (elapsedTicks + 1)
+            return if (reached < SERVER_BREAK_THRESHOLD) {
+                "the server would refuse it yet (${"%.2f".format(reached)} of 0.70)"
+            } else {
+                null
+            }
         }
 
         fun isInstantRemining() = mineBreaks > 0 && mine.rebreak == Rebreak.GRIM &&
@@ -1708,17 +1911,33 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             breakBlock(mine.toolSlot(pos), mine.player.inventory.selectedSlot, mine.faceOf(pos), rebreak = true)
         }
 
-        @Suppress("ReturnCount")
-        private fun breakBlock(tool: ItemSlot?, prevSlot: Int, dir: Direction, rebreak: Boolean = false) {
-            if (abandoned) {
-                return
+        /**
+         * Sends the regular STOP once every gate passes. Null when it went out, otherwise the reason it was held -
+         * read by [finishForAura]; the module's own callers ignore it and retry from [step] as before.
+         *
+         * [auraOwnsTick]: the crystal aura calls this from a tick it planned NO other click in, so the
+         * [auraBusy] window - which exists to keep this STOP out of a tick the aura acted in - would only read the
+         * aura's PREVIOUS tick (two ticks can fall inside 40 ms when the client catches up) and is skipped.
+         */
+        @Suppress("ReturnCount", "LongMethod", "CyclomaticComplexMethod")
+        internal fun breakBlock(
+            tool: ItemSlot?,
+            prevSlot: Int,
+            dir: Direction,
+            rebreak: Boolean = false,
+            auraOwnsTick: Boolean = false,
+        ): String? {
+            // `ended` as well: an action that was cancelled or released may still have a `whenReached` of ours
+            // pending in `RotationManager`, and a STOP from it would land on a cell that is no longer ours.
+            if (abandoned || ended) {
+                return "action ended"
             }
 
             // Grim PacketOrderI / MultiActionsF (experimental): the crystal aura's attack/place
             // shares this tick-window — defer the whole break; update() retries next tick.
-            if (mine.auraBusy()) {
+            if (!auraOwnsTick && mine.auraBusy()) {
                 mine.debugLog("aura") { "hold ${pos.toShortString()}: the crystal aura owns this tick window" }
-                return
+                return "the crystal aura owns this tick window"
             }
 
             // The break may run a tick after it was decided (whenReached) or from the frame path, so the cell is
@@ -1727,7 +1946,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             val state = mine.world.getBlockState(pos)
             if (state.isAir || state.liquid()) {
                 mine.debugLog("gone") { "hold ${pos.toShortString()}: the block is gone" }
-                return
+                return "the block is gone"
             }
 
             // Every STOP rides on the `destroyPos` our START left on the server (see [lastDigAnchor]); once another
@@ -1736,11 +1955,11 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             if (!mine.doubleMine && !mine.serverDigsAt(pos)) {
                 mine.debugLog("drop") { "drop ${pos.toShortString()}: another dig moved the server off it" }
                 abandon()
-                return
+                return "another dig moved the server off it"
             }
 
             if (rebreak && rebreakVerdict(System.currentTimeMillis()) != RebreakVerdict.GO) {
-                return
+                return "rebreak held"
             }
 
             // Grim FastBreak (STABLE), finish branch of FastBreak.java: the server predicts
@@ -1760,12 +1979,14 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             } else {
                 null
             }
-            if (fastBreakDiff != null && fastBreakDiff > 25 && mine.estFastBreakBalance + fastBreakDiff > 800) {
+            if (fastBreakDiff != null && fastBreakDiff > FAST_BREAK_TOLERANCE_MS &&
+                mine.estFastBreakBalance + fastBreakDiff > FAST_BREAK_BUDGET
+            ) {
                 mine.debugLog("budget") {
                     "hold ${pos.toShortString()}: FastBreak budget " +
                         "${mine.estFastBreakBalance.toInt()} + ${fastBreakDiff.toInt()} ms over 800"
                 }
-                return
+                return "FastBreak budget"
             }
 
             // The server evaluates the STOP against the item in the main hand AT THAT MOMENT
@@ -1776,7 +1997,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             // the block at the full vanilla time, which reads in game as "SpeedMine does nothing".
             if (!mine.switchTo(tool, -1)) {
                 mine.debugLog("swap") { "hold ${pos.toShortString()}: tool swap refused (moving)" }
-                return
+                return "tool swap refused (moving)"
             }
 
             // The server's own acceptance test, run before the packet instead of after it
@@ -1806,7 +2027,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                         "${"%.3f".format(serverDamage * (elapsedTicks + 1))} after $elapsedTicks ticks, " +
                         "needs 0.70 (timed for ${mine.stackOf(tool).hoverName.string})"
                 }
-                return
+                return "the server would refuse it"
             }
 
             // Only now, past every gate: a break that was deferred costs the server nothing and
@@ -1814,7 +2035,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             // would charge every retry of the same dig again and inflate the mirror into a
             // permanent refusal.
             if (fastBreakDiff != null) {
-                if (fastBreakDiff > 25) {
+                if (fastBreakDiff > FAST_BREAK_TOLERANCE_MS) {
                     mine.estFastBreakBalance += fastBreakDiff.toFloat()
                 } else {
                     mine.estFastBreakBalance *= 0.9f
@@ -1841,8 +2062,9 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             rebreakable = true
             lastStopTick = mine.player.tickCount
             dugState = state
-            // A new series of blind follow-ups after every regular STOP ([rebreakStops], Rebreak = Grim only).
-            followUpStops = if (mine.rebreak == Rebreak.GRIM) mine.rebreakStops - 1 else 0
+            // A new series of blind follow-ups after every regular STOP ([rebreakStops], Rebreak = Grim only) - but
+            // not on a dig the crystal aura drives ([auraOwned]): those ticks belong to the crystal going in.
+            followUpStops = if (mine.rebreak == Rebreak.GRIM && !auraOwned) mine.rebreakStops - 1 else 0
             if (rebreak) {
                 mine.spendRebreak(mine.lastStopMs)
             }
@@ -1901,6 +2123,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                     mine.stopMining(pos)
                 }
             }
+            return null
         }
 
         /** Reset progress and re-open the break (used by reset-on-switch). */
@@ -1971,6 +2194,15 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
 
     /** See [MineAction.serverAnsweredLastStop]: a fallback for a STOP that never produced an ack. */
     private const val ACK_TIMEOUT_MS = 2000L
+
+    /**
+     * Grim `FastBreak`'s finish branch: a dig more than this many ms faster than its predicted time is charged to the
+     * balance, anything closer decays it by 0.9 (see [MineAction.breakBlock]).
+     */
+    private const val FAST_BREAK_TOLERANCE_MS = 25
+
+    /** The mirror's ceiling for [estFastBreakBalance]; Grim flags above 1000 (see [MineAction.breakBlock]). */
+    private const val FAST_BREAK_BUDGET = 800
 
     enum class Mode(override val tag: String) : Tagged {
         PACKET("Packet"),

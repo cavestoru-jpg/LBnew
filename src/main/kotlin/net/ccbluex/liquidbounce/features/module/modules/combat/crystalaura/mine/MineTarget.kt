@@ -20,6 +20,9 @@
 package net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.mine
 
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.scan.PlaceCandidate
+import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.scan.blockDistanceSq
+import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.world.WorldView
+import net.ccbluex.liquidbounce.utils.client.world
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
 
@@ -69,4 +72,31 @@ data class MineTarget(
     val cells: List<BlockPos>,
     val click: BaseClick?,
     val candidate: PlaceCandidate,
-)
+) {
+
+    /**
+     * Re-validation of this plan against the live world while [cell] - `cells[cellIndex]` - is being dug, shared by
+     * both engines (`MineJob.stillValid` has the reasoning): the cell is still inside [digRangeSq] of the eye, it can
+     * still be mined into air ([isDiggable]), nothing has appeared that would flood the cell the crystal needs
+     * ([fluidWouldFlowInto], asked only when the plan clears that cell itself), and every cell before it is still air.
+     */
+    internal fun stillHolds(
+        view: WorldView,
+        cell: BlockPos,
+        cellIndex: Int,
+        digRangeSq: Double,
+        scratch: BlockPos.MutableBlockPos,
+    ): Boolean {
+        if (blockDistanceSq(cell.x, cell.y, cell.z, view.eye) >= digRangeSq) return false
+        if (!isDiggable(world, cell, view.state(cell))) return false
+
+        val crystalCell = base.above()
+        if (cells.first() == crystalCell &&
+            fluidWouldFlowInto(world, crystalCell.x, crystalCell.y, crystalCell.z, scratch)
+        ) {
+            return false
+        }
+
+        return (0 until cellIndex).all { view.state(cells[it]).isAir }
+    }
+}
