@@ -45,15 +45,53 @@ import net.minecraft.world.item.Items
  *
  * Automatically refills your hotbar with items from your inventory when the count drops to a certain threshold.
  *
+ * [Method.SWAP] (the default since 2026-10-03, after the user's report that the refill clicked with the mouse instead
+ * of swapping into the slot) refills with ONE `SWAP` click: the inventory stack is clicked with the hotbar slot's
+ * number key, the two stacks trade places and the cursor is never used (`AbstractContainerMenu.doClick`, the `SWAP`
+ * branch, `:477-513` in 26.1.2). [Method.PICK_UP] is upstream's cursor top-up: two or three `PICKUP` clicks,
+ * `ClickDelay` apart, with the stack riding on the cursor in between. Besides being two to three times slower, a click
+ * of that chain lost on the way (Grim's `MultiActionsC` cancels any click while sprinting, moving or sneaking) leaves
+ * the client holding a cursor stack the server never picked up, and the chain's next click then reaches the server
+ * with a different cursor than the client predicted.
+ *
+ * A swap replaces a stack, it cannot top one up: the low stack goes to where the full one was. So a swap into a
+ * non-empty slot fires only for a stack above `ItemThreshold` and larger than the slot, and takes the largest. Once
+ * only remnants (stacks at or below the threshold) are left, the slot is used up first and then refilled from the
+ * biggest of them - never a click that gains nothing, so never a click that repeats every cycle.
+ *
  * @author ccetl
  */
 object ModuleReplenish : ClientModule("Replenish", ModuleCategories.PLAYER, aliases = listOf("Refill")) {
     private val constraints = tree(PlayerInventoryConstraints())
+
+    /**
+     * Declared above [featuresValue], which its hook hides, so it sits at the top of the GUI. Safe: `onChanged` only
+     * fires from `Value.set`, never while the module is constructed, and the `init` below covers the initial state
+     * (the same arrangement as `ModuleAimbot.Mode`).
+     */
+    private val method by enumChoice("Method", Method.SWAP)
+        .onChanged { syncFeaturesVisibility(it) }
+
     private val itemThreshold by int("ItemThreshold", 5, 0..63)
     private val delay by int("Delay", 40, 0..1000, "ms")
     private val replenishEmpty by boolean("ReplenishEmpty", true)
-    private val features by multiEnumChoice("Features", Features.CLEANUP)
+
+    /**
+     * How [Method.PICK_UP] merges. A swap always moves one whole stack, so none of these applies to it and they are
+     * hidden under [Method.SWAP]. On a server older than 1.16 the offhand cannot be a swap target and is topped up by
+     * pickup even under [Method.SWAP] - with the plain largest-first refill, never with these hidden settings.
+     */
+    private val featuresValue = multiEnumChoice("Features", Features.CLEANUP)
+    private val features by featuresValue
+
     private val insideOf by multiEnumChoice<InsideOf>("InsideOf")
+
+    init {
+        syncFeaturesVisibility(method)
+    }
+
+    private fun syncFeaturesVisibility(current: Method) =
+        featuresValue.notAnOption(current != Method.PICK_UP)
 
     private val trackedHotbarItems = enumMapOf<HotbarItemSlot, ItemAndComponents>()
     private val chronometer = Chronometer()
@@ -125,40 +163,55 @@ object ModuleReplenish : ClientModule("Replenish", ModuleCategories.PLAYER, alia
             }
 
             inventorySlots.sortWith(ItemSlot.PREFER_MORE_ITEM)
-            val slotWithMaxCount = inventorySlots.first()
+            val currentCount = if (currentStackNotEmpty) itemStack.count else 0
 
-            if (Features.CLEANUP in features) {
-                // clean up small stacks first when cleanUp is enabled otherwise prioritize larger stacks
-                inventorySlots.reverse()
-            }
+            // The offhand is a swap target from 1.16 on only; older servers keep the pickup route for it
+            if (method == Method.SWAP && slot.canBeSwapTarget) {
+                val largest = inventorySlots.first().itemStack.count
 
-            // refill
-            when {
-                Features.USE_SWAP in features &&
-                    slot.canBeSwapTarget &&
-                    slotWithMaxCount.itemStack.count.let { it > itemStack.count && it > itemThreshold } ->
-                    event.schedule(
-                        constraints,
-                        Click.performSwap(from = slotWithMaxCount, to = slot)
-                    )
+                // A non-empty slot only takes a stack ABOVE the threshold. Every swap leaves the old low stack behind
+                // as a remnant (<= threshold), and with "larger than the slot" alone each remnant traded places with
+                // the slot one item later - a click for nearly every item used once the full stacks were gone (found
+                // by the refutation audit). Remnants are taken only into an EMPTY slot, the largest first.
+                // (A non-empty slot got here with `count <= threshold`, so above the threshold is also above the slot.)
+                if (currentStackNotEmpty && largest <= itemThreshold) {
+                    trackedHotbarItems[slot] = ItemAndComponents(itemStack)
+                    return@forEach
+                }
 
-                Features.USE_PICKUP_ALL in features && currentStackNotEmpty ->
-                    event.schedule(
-                        constraints,
-                        Click.performMergeStack(slot = slot),
-                    )
-
-                else -> event.scheduleNormalRefill(
-                    itemStack,
-                    if (currentStackNotEmpty) itemStack.count else 0,
-                    inventorySlots,
-                    slot,
-                )
+                event.schedule(constraints, Click.performSwap(from = inventorySlots.first(), to = slot))
+            } else if (method == Method.PICK_UP) {
+                event.schedulePickUp(itemStack, currentStackNotEmpty, currentCount, inventorySlots, slot)
+            } else {
+                event.scheduleNormalRefill(itemStack, currentCount, inventorySlots, slot)
             }
 
             trackedHotbarItems[slot] = ItemAndComponents(itemStack)
             return@handler
         }
+    }
+
+    /**
+     * [Method.PICK_UP], upstream's cursor top-up. [inventorySlots] comes sorted largest first.
+     */
+    private fun ScheduleInventoryActionEvent.schedulePickUp(
+        itemStack: ItemStack,
+        currentStackNotEmpty: Boolean,
+        currentCount: Int,
+        inventorySlots: MutableList<InventoryItemSlot>,
+        slot: HotbarItemSlot,
+    ) {
+        if (Features.USE_PICKUP_ALL in features && currentStackNotEmpty) {
+            schedule(constraints, Click.performMergeStack(slot = slot))
+            return
+        }
+
+        if (Features.CLEANUP in features) {
+            // clean up small stacks first when cleanUp is enabled otherwise prioritize larger stacks
+            inventorySlots.reverse()
+        }
+
+        scheduleNormalRefill(itemStack, currentCount, inventorySlots, slot)
     }
 
     private fun ScheduleInventoryActionEvent.scheduleNormalRefill(
@@ -175,7 +228,10 @@ object ModuleReplenish : ClientModule("Replenish", ModuleCategories.PLAYER, alia
             actions += Click.performPickup(slot = slot)
 
             if (neededToRefill < 0) {
-                actions += Click.performPickup(slot = slot)
+                // The rest goes back where it came from. This click used to hit the hotbar slot again, which is full
+                // by now: a full stack takes nothing (`Slot.safeInsert`, `:131-133` in 26.1.2), so the rest stayed on
+                // the cursor - and the `carried` guard at the top of the handler then stopped every later refill.
+                actions += Click.performPickup(slot = inventorySlot)
             }
 
             schedule(constraints, actions)
@@ -196,12 +252,22 @@ object ModuleReplenish : ClientModule("Replenish", ModuleCategories.PLAYER, alia
                 || mc.screen !is InventoryScreen
                 )
 
+    private enum class Method(
+        override val tag: String
+    ) : Tagged {
+        SWAP("Swap"),
+        PICK_UP("PickUp"),
+    }
+
+    /**
+     * `UseSwap` was a third entry until 2026-10-03; it is [Method.SWAP] now. A saved config that still lists it loads
+     * fine - an unknown tag is skipped (`MultiChoiceListValue.tryToEnable`).
+     */
     private enum class Features(
         override val tag: String
     ) : Tagged {
         CLEANUP("CleanUp"),
         USE_PICKUP_ALL("UsePickupAll"),
-        USE_SWAP("UseSwap"),
     }
 
     @Suppress("unused")
