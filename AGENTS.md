@@ -212,9 +212,12 @@ CLAIM to be verified, not a result.
       cycle whatever the health is. A container click on the critical path of the swap it feeds is
       the thing this route exists to remove; putting it back inside `condition()` regresses the
       whole point.
-    - The held slot moved around the action is `SilentHotbar.serversideSlot`, NOT
-      `Inventory.selected`. They differ whenever any module holds a silent slot, and restoring to
-      the client's field hands the server a slot it never had.
+    - The held slot moved around the action is the one the server HOLDS: the tracker's `carriedIndex`,
+      synced first by `ensureHasSentCarriedItem` (`utils/network/sendSwapHotbarSlotWithOffhand`,
+      2026-10-03). Not `Inventory.selected` (the client's slot) and not `SilentHotbar.serversideSlot`
+      either - that is what the tracker announces LATER this tick, after a module took or released a
+      silent slot; bracketing with it swapped the wrong slot or sent a duplicate `SetCarriedItem`
+      (BadPacketsA, live). This entry used to prescribe `serversideSlot`.
     - `armSwapWindow` is deliberately NOT called on this route. There is no scheduled-but-unsent
       phase (the action is on the wire immediately), `HandSwapGate` arms on
       `SWAP_ITEM_WITH_OFFHAND` by itself, and there is no unconfirmed phase either because a player
@@ -2172,6 +2175,37 @@ genuinely client-wide.
   tracker's slot source to `SilentHotbar.serversideSlot` while another
   module holds a SilentHotbar state — check it before assuming your slot
   goes out.
+  A `SetCarriedItem` -> `SWAP_ITEM_WITH_OFFHAND` -> `SetCarriedItem` burst goes through
+  `utils/network/sendSwapHotbarSlotWithOffhand`, which brackets with the slot the server HOLDS
+  (`carriedIndex`, synced first) - see its KDoc for why `serversideSlot` is a tick off.
+- **Moving an item between two player-inventory slots is ONE `SWAP` click, not a `PICKUP` chain**
+  (2026-10-03, the user's report "the refiller clicks with the mouse instead of a fast swap into the
+  slot"). A `SWAP` (`Click.performSwap`, button 0..8 = hotbar, 40 = offhand from 1.16) trades the
+  clicked slot with the button's slot and never touches the cursor (`AbstractContainerMenu.doClick`
+  `:477-513`). A `PICKUP` chain is 2-3 clicks `ClickDelay` apart with the stack on the cursor in
+  between, and a click cut out of it (Grim `MultiActionsC`, LIVE, cancels clicks while sprinting /
+  moving / sneaking) leaves client and server with different cursors. Converted that day:
+  `ModuleReplenish` (`Method = Swap`, the new default; `PickUp` kept as opt-in), AutoBuff `Refill`,
+  `ModuleOffhand` SMART's non-hotbar fallback, `ModuleAutoArmor` (worn piece -> replacement in the
+  hotbar). Invariants, do NOT regress:
+  - **A click that changes nothing is still sent** (`MultiPlayerGameMode.handleContainerInput`
+    `:452-469`), and `InventoryManager` re-asks after every click it sends and only leaves its loop on
+    an empty schedule. A chain that can be a no-op therefore clicks every `ClickDelay` FOREVER with the
+    inventory open server-side - which also stands CrystalAura / AutoAnchor down
+    (`isInventoryOpenServerSide`); at `ClickDelay = 0` it loops inside one tick (`waitTicks(0)` returns
+    at once and resets the 100-cycle guard). Found twice that day: AutoBuff `Refill` (offhand counted as
+    hotbar space, but a shift-click of a buff item never lands there; a player head went onto the HEAD
+    slot) and `AutoArmor` on a worn Curse of Binding piece. Before scheduling, make sure the click CAN
+    change something.
+  - Replenish's swap into a NON-empty slot needs a stack above `ItemThreshold`. Every swap leaves the
+    old low stack behind as a remnant; with "larger than the slot" alone the remnants traded places with
+    the slot nearly every item (refutation audit). Remnants refill an EMPTY slot only, largest first.
+  - Replenish `PickUp`'s third click puts the rest back into the SOURCE slot. It used to hit the full
+    hotbar slot, which takes nothing (`Slot.safeInsert` `:131-133`), so the rest stayed on the cursor and
+    the `carried` guard stopped every later refill.
+  - NOT done, offered to the user: Replenish, AutoBuff `Refill` and AutoArmor do not ask `SwapQuiet`, so
+    `MultiActionsC` still cancels their clicks while you sprint. A single `SWAP` makes a cancel cheap
+    (one predicted swap resynced) but does not prevent it. NOT playtested.
 - Outgoing `PacketEvent` fires synchronously on the sending thread, so a
   plain boolean guard around the module's own sends is a valid self-filter
   (pattern: SpeedMine `internalSwap`).
