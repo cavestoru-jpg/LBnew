@@ -548,13 +548,15 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
         decided: TickPlan,
         ignore: (Entity) -> Boolean,
     ): MinePlan? {
-        if (!basePlace.mine.running) {
+        // No engine: AutoMine is off, or it asks for SpeedMine, cannot have it and `RequireSpeedMine` says to plan
+        // without it - both mean "as if AutoMine were off", so a job of either engine still running ends here.
+        val job = if (basePlace.mine.running) mineEngine() else null
+        if (job == null) {
             if (miner.active) miner.reset()
             if (packetMiner.active) packetMiner.reset()
             mineJob = null
             return null
         }
-        val job = mineEngine()
         // A change of engine mid-job (the setting, or SpeedMine switched on or off) ends the other one's job.
         val other = if (job === miner) packetMiner else miner
         if (other.active) other.reset()
@@ -565,26 +567,33 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
     }
 
     /**
-     * The engine `Mine.Engine` asks for - or the vanilla one when it asks for SpeedMine and `ModuleSpeedMine` cannot
-     * dig for us (switched off, in `Damage` mode, or with DoubleMine / NCPAir rebreak - `auraCompatible`). That
-     * fallback is said once, the way `ModuleAutoCity` says it, rather
-     * than left to look like a dig that simply never starts, and said again only after SpeedMine was there in between.
+     * The engine `Mine.Engine` asks for. When it asks for SpeedMine and `ModuleSpeedMine` cannot dig for us (switched
+     * off, in `Damage` mode, or with DoubleMine / NCPAir rebreak - `auraCompatible`): null - no AutoMine this tick -
+     * with `RequireSpeedMine` on, the vanilla engine with it off. Either way it is said once, the way `ModuleAutoCity`
+     * says it, rather than left to look like a dig that simply never starts, and said again only after SpeedMine was
+     * there in between.
      */
-    private fun mineEngine(): AutoMineEngine {
+    private fun mineEngine(): AutoMineEngine? {
         if (basePlace.mine.engine != MineEngine.SPEED_MINE) return miner
         if (packetMiner.available) {
             speedMineHinted = false
             return packetMiner
         }
+        val require = basePlace.mine.requireSpeedMine
         if (!speedMineHinted) {
             speedMineHinted = true
+            val meanwhile = if (require) {
+                "AutoMine is skipped until then (RequireSpeedMine)."
+            } else {
+                "digging the vanilla way until then."
+            }
             chat(
                 "AutoMine: enable SpeedMine in Packet mode (without DoubleMine and NCPAir rebreak) and the aura " +
-                    "keeps placing while it digs - digging the vanilla way until then.",
+                    "keeps placing while it digs - $meanwhile",
                 this
             )
         }
-        return miner
+        return if (require) null else miner
     }
 
     private fun mineTarget(view: WorldView, searches: Searches): MineTarget? = MineSearch(

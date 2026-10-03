@@ -447,13 +447,25 @@ class MineSettings(parent: EventListener) : ToggleableValueGroup(parent, "AutoMi
      * packets: the START and the STOP. Only the ticks that carry them (and the aim that leads to them) are the
      * dig's; the aura keeps every tick in between - see `PacketMineJob`.
      *
-     * Needs `SpeedMine` enabled in `Packet` mode. Without it the vanilla engine digs and a hint says why.
+     * Needs `SpeedMine` enabled in `Packet` mode. Without it [requireSpeedMine] decides what happens, and a hint
+     * says which.
      *
-     * Declared ABOVE [interrupt], which it hides: safe because the hook fires only from `Value.set`, never while the
-     * group is being constructed, and the `init` below covers the initial state (AGENTS.md, "Settings style").
+     * Declared ABOVE [interrupt] and [requireSpeedMine], which it hides: safe because the hook fires only from
+     * `Value.set`, never while the group is being constructed, and the `init` below covers the initial state
+     * (AGENTS.md, "Settings style").
      */
     val engine by enumChoice("Engine", MineEngine.SPEED_MINE)
         .onChanged { syncEngineVisibility(it) }
+
+    private val requireSpeedMineValue = boolean("RequireSpeedMine", true)
+
+    /**
+     * [MineEngine.SPEED_MINE] only: with `ModuleSpeedMine` unable to dig for the aura (switched off, or on but not in
+     * `Packet` mode, or with DoubleMine / NCPAir rebreak - `ModuleSpeedMine.auraCompatible`), skip AutoMine altogether
+     * and plan as if it were off, instead of digging the vanilla way (2026-10-03, the user's ask). Off restores that
+     * fallback to [MineEngine.VANILLA], which owns every tick of the dig.
+     */
+    val requireSpeedMine by requireSpeedMineValue
 
     /**
      * How many cells may be cleared to open ONE base.
@@ -528,6 +540,7 @@ class MineSettings(parent: EventListener) : ToggleableValueGroup(parent, "AutoMi
 
     private fun syncEngineVisibility(current: MineEngine) {
         interruptValue.notAnOption(current != MineEngine.VANILLA)
+        requireSpeedMineValue.notAnOption(current != MineEngine.SPEED_MINE)
     }
 }
 
