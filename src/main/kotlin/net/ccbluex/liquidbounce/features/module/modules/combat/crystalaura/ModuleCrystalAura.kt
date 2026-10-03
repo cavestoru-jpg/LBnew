@@ -46,6 +46,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.mine.
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.mine.MineJob
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.mine.MinePlan
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.mine.MineSearch
+import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.mine.mineGainFloor
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.mine.MineTarget
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.mine.PacketMineJob
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.net.PacketIntake
@@ -227,6 +228,13 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
 
     /** The "enable SpeedMine" hint of [mineEngine] was given and the engine has not become available since. */
     private var speedMineHinted = false
+
+    /** The pocket an AutoMine job of ours opened last, kept in the MinGain reference for a while ([withoutMining]). */
+    private var openedPocket: OpenedPocket? = null
+
+    /** The MinGain reference and floor of the last [mineTick], for the `Debug` line; NaN when AutoMine did not run. */
+    private var mineReference = Float.NaN
+    private var mineFloor = Float.NaN
 
     /** Client ticks since the last reset (the ledger's clock). */
     private var tick = 0
@@ -539,9 +547,11 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
      * nothing this tick - digging must never displace an action that is ready now - and the job itself refuses to
      * start against an offer as well (the job re-checks it itself).
      *
-     * The search's MinGain floor is the best placement available WITHOUT digging: the head of the placement
-     * ranking, or, when `BasePlace` found a plan this tick, whichever of that plan's candidate and the direct one
-     * is better ([bestWithoutMining]) - the reference `MineSearch.best` documents.
+     * The MinGain reference is what the aura can do WITHOUT digging ([withoutMining]). It decides twice: a new pocket
+     * must beat it by `Mine.MinGain` to start (`MineSearch.best`, `mineGainFloor`), and a running one is given up
+     * once it is worth less than it (`keepAbove`, see `AutoMineEngine.plan` for why the two differ) - with the
+     * SpeedMine engine the aura keeps working every tick between the dig's two packets, so it may well find something
+     * as good meanwhile.
      */
     private fun mineTick(
         view: WorldView,
@@ -555,16 +565,33 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
         if (job == null) {
             if (miner.active) miner.reset()
             if (packetMiner.active) packetMiner.reset()
+            // A pocket finished just before AutoMine went off must not inflate the reference when it comes back.
+            miner.takeFinished()
+            packetMiner.takeFinished()
+            openedPocket = null
             mineJob = null
+            mineReference = Float.NaN
+            mineFloor = Float.NaN
             return null
         }
-        // A change of engine mid-job (the setting, or SpeedMine switched on or off) ends the other one's job.
+        // A change of engine mid-job (the setting, or SpeedMine switched on or off) ends the other one's job, and a
+        // pocket it finished before the switch is dropped rather than stamped whenever it is switched back to.
         val other = if (job === miner) packetMiner else miner
         if (other.active) other.reset()
+        other.takeFinished()
 
         mineJob = job
-        val target = if (job.active || decided.attempting) null else mineTarget(view, searches)
-        return job.plan(view, target, decided.attempting, AuraRotation.slackDegrees(rotation), ignore)
+        noteOpenedPocket(job)
+        val reference = withoutMining(searches)
+        mineReference = reference
+        mineFloor = mineGainFloor(reference, basePlace.mine.minGain)
+        val target = if (job.active || decided.attempting) null else mineTarget(view, searches, reference)
+        return job.plan(view, target, decided.attempting, AuraRotation.slackDegrees(rotation), ignore, reference)
+    }
+
+    /** Moves a pocket [job] has just finished into [openedPocket], stamped with this tick. */
+    private fun noteOpenedPocket(job: AutoMineEngine) {
+        job.takeFinished()?.let { openedPocket = OpenedPocket(it.candidate.damage.effective, tick) }
     }
 
     /**
@@ -597,7 +624,7 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
         return if (require) null else miner
     }
 
-    private fun mineTarget(view: WorldView, searches: Searches): MineTarget? = MineSearch(
+    private fun mineTarget(view: WorldView, searches: Searches, reference: Float): MineTarget? = MineSearch(
         view = view,
         placeSearch = searches.placeSearch,
         settings = basePlace.mine,
@@ -606,14 +633,41 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
         rayIgnore = rayIgnore,
         slackDeg = AuraRotation.slackDegrees(rotation),
         throughBlocks = place.throughBlocks,
-    ).best(bestWithoutMining(searches))
+    ).best(reference)
 
-    /** The best placement this tick offers without breaking anything: the base plan's candidate or the direct one. */
-    private fun bestWithoutMining(searches: Searches): PlaceCandidate? {
-        val direct = searches.placeBest
-        val base = searches.basePlan?.candidate ?: return direct
-
-        return if (direct != null && direct.damage.effective >= base.damage.effective) direct else base
+    /**
+     * What the aura can do this tick WITHOUT breaking anything, as target damage: the most of
+     * - the head of the placement ranking and the `BasePlace` plan (what it could place now);
+     * - the crystal it is about to hit (`breakBest`): the pedestal outlives the blast, so the next crystal goes on it;
+     * - its own placements still in flight (`CrystalLedger.pendingDamage`): their cells are invisible to the
+     *   ranking until the spawn is in, and a crystal standing on them is usually `breakBest` after that;
+     * - the pocket an AutoMine job just opened ([openedPocket]) for [OPENED_POCKET_TICKS]: the ranking cannot see it
+     *   until the obsidian is in AND the block we broke has left the crystal's column - the drop is an entity, and
+     *   `EndCrystalItem.useOn` refuses ANY entity there (`EndCrystalItem.java:37-39`); a dropped item pushes itself
+     *   out of the obsidian upwards (`ItemEntity.java:137-139`) and an opponent picks it up only after its 10-tick
+     *   pickup delay (`Block.java:435`, `ItemEntity.java:389-391`). A new dig started in that gap is one it never
+     *   weighed.
+     *
+     * NOT covered: a crystal of ours standing on a spot the break rules refuse or cannot aim at (it is neither
+     * `breakBest` nor pending, and it blocks its own column) - then the reference is what is left, possibly 0.
+     *
+     * Before 2026-10-03 only the first two counted. The other three are exactly the states the aura is in for most
+     * of a working crystal cycle, so the reference fell to 0 - "nothing available, any dig wins" - for a round trip
+     * after every placement and for the tick after every dug pocket, and AutoMine dug blocks worth no gain at all.
+     * The reference can only rise by this: it never lets a dig through that the old one refused.
+     */
+    private fun withoutMining(searches: Searches): Float {
+        var best = maxOf(
+            searches.placeBest?.damage?.effective ?: 0f,
+            searches.basePlan?.candidate?.damage?.effective ?: 0f,
+            searches.breakBest?.damage?.effective ?: 0f,
+            ledger.pendingDamage(),
+        )
+        val pocket = openedPocket
+        if (pocket != null) {
+            if (tick - pocket.tick in 0..OPENED_POCKET_TICKS) best = maxOf(best, pocket.damage) else openedPocket = null
+        }
+        return best
     }
 
     /**
@@ -776,6 +830,9 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
         // lives in `ModuleSpeedMine` meanwhile (`PacketMineJob.stop`).
         miner.stop()
         packetMiner.stop()
+        // A pocket finished on the tick before is stamped now, not whenever the stand-down ends.
+        noteOpenedPocket(miner)
+        noteOpenedPocket(packetMiner)
         // The victim goes with the plan. `ModuleAutoCity` reads this field and PREFERS it over its own nearest
         // enemy, with no liveness or range test of its own, so leaving it set meant that while a screen was open
         // or a totem was swapping it kept mining the surround of whoever we last aimed at - dead or gone.
@@ -1125,7 +1182,7 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
             // all; say which gate it was.
             val gate = executor.attackGate()?.takeIf { searches.breakBest != null }
             line + (if (gate == null) "" else " | attack held: $gate") + placeNote(plan, searches) +
-                standingNote(searches)
+                standingNote(searches) + mineNote()
         }
         if (!debug) return
 
@@ -1191,6 +1248,16 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
             Locale.ROOT, "(t=%.1f p=%.1f s=%.1f it=%d lh=%s df=%.2f)",
             atBreak, atPlace, self, state.invulnerableTime, lastHurt, shift,
         )
+    }
+
+    /**
+     * AutoMine's MinGain on this tick: `ref` what the aura can do without digging ([withoutMining]), `need` the damage
+     * a NEW dig must reach, `has` what the running job digs for. A running dig gives up once `has < ref`.
+     */
+    private fun mineNote(): String {
+        if (mineReference.isNaN()) return ""
+        val has = mineJob?.plannedDamage?.let { String.format(Locale.ROOT, " has=%.1f", it) } ?: ""
+        return String.format(Locale.ROOT, " | mine ref=%.1f need=%.1f", mineReference, mineFloor) + has
     }
 
     /**
@@ -1424,6 +1491,9 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
         miner.reset()
         packetMiner.reset()
         mineJob = null
+        openedPocket = null
+        mineReference = Float.NaN
+        mineFloor = Float.NaN
         // A new world is a new tick window; without this the modules reading it keep yielding to a burst that
         // happened before the disconnect for the rest of `ACTING_MS`.
         lastActionMs = 0L
@@ -1480,6 +1550,9 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
         val spawnTally: SpawnTally,
     )
 
+    /** A pocket an AutoMine job opened: what it was dug for, and when ([withoutMining]). */
+    private class OpenedPocket(val damage: Float, val tick: Int)
+
     /** A counter the lazy placement filter of [searchTick] writes as the planner pulls it. */
     private class SpawnTally {
         var refused = 0
@@ -1497,6 +1570,15 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
      * that hid it from every ray for a tick or two - `Predict = Off` waits exactly this long.
      */
     private const val STANDING_WAIT_SLACK_TICKS = 2
+
+    /**
+     * How long a pocket AutoMine just opened stays in the MinGain reference: one second - the obsidian (a few ticks)
+     * and an opponent picking our drop out of the crystal column (its 10-tick pickup delay, `withoutMining`) fit in
+     * it, and from then on the ranking sees the spot (and our crystal on it `pendingDamage` / `breakBest`). A pocket
+     * that stays blocked - no obsidian in the hotbar, or a drop nobody picks up, which is every pocket against
+     * `.fakeplayer` - stops holding the next dig back after this.
+     */
+    private const val OPENED_POCKET_TICKS = 20
     private const val BREAK_PREDICT_FACTOR = 0.5
     private const val TAG_WINDOW_TICKS = 20
 

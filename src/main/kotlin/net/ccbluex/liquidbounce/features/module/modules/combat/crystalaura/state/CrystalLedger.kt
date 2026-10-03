@@ -27,9 +27,10 @@ import net.minecraft.core.BlockPos
 /**
  * A placement we sent whose crystal is expected to appear at [above] (the block above the clicked obsidian),
  * sent on client tick [tick]. [predictedId] is [CrystalLedger.predictNextId] at send time (null when no prediction
- * was possible).
+ * was possible). [damage] is the target damage the placement was planned for (`PlaceCandidate.damage.effective`),
+ * 0 when unknown - see [CrystalLedger.pendingDamage].
  */
-data class PendingPlacement(val above: BlockPos, val tick: Int, val predictedId: Int?)
+data class PendingPlacement(val above: BlockPos, val tick: Int, val predictedId: Int?, val damage: Float = 0f)
 
 /**
  * Pure bookkeeping of what we did (attacks, placements, chain removals we expect) and what the server confirmed
@@ -191,9 +192,12 @@ class CrystalLedger {
         expectedRemoved.put(id, tick)
     }
 
-    /** We sent a placement whose crystal will stand at [above]; replaces an older pending placement for [above]. */
-    fun markPlaced(above: BlockPos, predictedId: Int?) {
-        pending.put(above.asLong(), PendingPlacement(above, tick, predictedId))
+    /**
+     * We sent a placement whose crystal will stand at [above], planned for [damage]; replaces an older pending
+     * placement for [above].
+     */
+    fun markPlaced(above: BlockPos, predictedId: Int?, damage: Float = 0f) {
+        pending.put(above.asLong(), PendingPlacement(above, tick, predictedId, damage))
     }
 
     fun isAttacked(id: Int): Boolean = attacked.containsKey(id)
@@ -218,6 +222,20 @@ class CrystalLedger {
         }
         val consecutive = spawnId1 == spawnId0 + 1 && spawnId2 == spawnId1 + 1
         return if (consecutive) maxSeenEntityId + 1 else null
+    }
+
+    /**
+     * The largest [PendingPlacement.damage] still pending, 0 when nothing is. While a placement of ours is in flight
+     * its cell is invisible to the placement search (`PlaceSearch` skips [isPending] cells), so without this the aura
+     * looks, for the length of a round trip, as if it had nothing to do - which is exactly when AutoMine used to
+     * start a dig its `MinGain` should have refused (2026-10-03).
+     */
+    fun pendingDamage(): Float {
+        var best = 0f
+        for (placement in pending.values) {
+            if (placement.damage > best) best = placement.damage
+        }
+        return best
     }
 
     /** Newest unconfirmed placement (highest send tick) or null. */

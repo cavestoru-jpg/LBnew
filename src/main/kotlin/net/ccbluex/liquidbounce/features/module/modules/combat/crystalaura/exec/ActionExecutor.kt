@@ -495,7 +495,7 @@ class ActionExecutor(
         }
         val reason = crystalOutcome(outcome, above, view, ledger)
         if (reason == null) {
-            ledger.markPlaced(above, ledger.predictNextId())
+            ledger.markPlaced(above, ledger.predictNextId(), candidate.damage.effective)
         }
         return reason
     }

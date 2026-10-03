@@ -36,12 +36,26 @@ interface AutoMineEngine {
     /** A job is in progress (it may still leave this tick to the aura). */
     val active: Boolean
 
+    /** The target damage of the placement the running job digs for, null when no job runs (`Debug`). */
+    val plannedDamage: Float?
+
     /** One-liner for the module's `Debug` trace. */
     fun describe(): String
 
     /**
      * Decides this tick at PLAN. [target] is a freshly searched plan, only looked at while nothing runs; [auraOffers]
-     * is whether the aura has an action ready THIS tick.
+     * is whether the aura has an action ready THIS tick. [keepAbove] is what the aura can do without digging (the
+     * hub's MinGain reference, 0 = nothing): a running job whose pocket was planned for LESS than that gives up the
+     * way it gives up on anything else - the dig would now cost more than it buys. Strictly less: with `MinGain = 0`
+     * a job may start at exactly the reference, and `<=` would give it up on the very tick it started, every cooldown
+     * (refutation audit). `PacketMineJob` does not give up once its STOP is out (`BREAKING`): the server breaks the
+     * block whatever happens next.
+     *
+     * Deliberately the bare reference and not the MinGain floor a new job needs to START (`mineGainFloor`). Once a
+     * dig is underway most of its cost is paid (with the SpeedMine engine the rest is one STOP tick), so it is worth
+     * finishing as long as it gains anything; and the band between the two thresholds is what keeps a job from being
+     * started, given up and started again from zero progress whenever the reference wobbles (the refutation audit's
+     * flap, 2026-10-03).
      */
     fun plan(
         view: WorldView,
@@ -49,6 +63,7 @@ interface AutoMineEngine {
         auraOffers: Boolean,
         slack: Float,
         rayIgnore: (Entity) -> Boolean,
+        keepAbove: Float,
     ): MinePlan?
 
     /**
@@ -68,4 +83,11 @@ interface AutoMineEngine {
 
     /** Forget everything: disable, a world change, no targets, a change of engine. */
     fun reset()
+
+    /**
+     * The plan of a job that broke ALL its cells since the last call, then forgotten; null otherwise (a give-up never
+     * reports one). The hub keeps that pocket in its MinGain reference for a while: until the obsidian is in and the
+     * dropped block has left the crystal's column, the placement ranking cannot see it.
+     */
+    fun takeFinished(): MineTarget?
 }

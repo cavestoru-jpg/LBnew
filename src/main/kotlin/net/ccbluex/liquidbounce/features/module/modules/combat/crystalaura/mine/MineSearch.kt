@@ -226,17 +226,15 @@ class MineSearch(
     /**
      * The best mined base, or null.
      *
-     * [bestExisting] is the best placement available WITHOUT digging — the head of `PlaceSearch.candidates()`, or,
-     * when `BasePlace` is on and found a plan this tick, whichever of that plan's candidate and the direct one is
-     * better. Passing it is what makes `Mine.MinGain` mean "better than anything we could do instead"; passing null
-     * says nothing at all is available, and then any accepted plan wins.
+     * [existingDamage] is what the aura can do WITHOUT digging (the hub's `withoutMining`: the placement ranking's
+     * head, a `BasePlace` plan, the crystal about to be hit, our placements in flight, a pocket we just opened).
+     * Passing it is what makes `Mine.MinGain` mean "better than anything we could do instead"; 0 says nothing at all
+     * is available, and then any accepted plan wins - so 0 must be the truth, not a gap in the reference
+     * (2026-10-03: a reference that saw only the direct ranking dropped to 0 for every tick our own crystal was in
+     * flight, and AutoMine dug pockets worth no gain at all).
      */
-    fun best(bestExisting: PlaceCandidate?): MineTarget? {
-        val floor = if (bestExisting == null) {
-            0f
-        } else {
-            bestExisting.damage.effective * (1f + settings.minGain / PERCENT)
-        }
+    fun best(existingDamage: Float): MineTarget? {
+        val floor = mineGainFloor(existingDamage, settings.minGain)
         return refine(collect(floor), floor).firstOrNull()?.target
     }
 
@@ -453,8 +451,6 @@ class MineSearch(
 
     private companion object {
 
-        const val PERCENT = 100f
-
         /** Rays one `LookPoints.forFace` call may trace in [MineSearch.aimable]. */
         const val LOOK_BUDGET = 16
 
@@ -614,3 +610,13 @@ internal fun isDiggable(level: BlockGetter, pos: BlockPos, state: BlockState): B
  * (`BrushableBlock.java:28`: `extends BaseEntityBlock implements Fallable`) and do NOT fall.
  */
 internal fun fallsWhenUnsupported(state: BlockState): Boolean = state.block is FallingBlock
+
+/**
+ * The damage a dug placement must reach: [existingDamage] raised by [minGainPercent] (`Mine.MinGain`), 0 when nothing
+ * exists. The one formula both the search ([MineSearch.best]) and the running jobs (`AutoMineEngine.plan`) use.
+ */
+internal fun mineGainFloor(existingDamage: Float, minGainPercent: Float): Float =
+    if (existingDamage <= 0f) 0f else existingDamage * (1f + minGainPercent / PERCENT_SCALE)
+
+/** `Mine.MinGain` is a percentage. */
+private const val PERCENT_SCALE = 100f

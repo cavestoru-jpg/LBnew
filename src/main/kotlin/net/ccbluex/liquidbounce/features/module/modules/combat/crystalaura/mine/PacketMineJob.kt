@@ -382,6 +382,12 @@ class PacketMineJob(
     override val active: Boolean
         get() = flow.active
 
+    override val plannedDamage: Float?
+        get() = target?.candidate?.damage?.effective
+
+    /** See [takeFinished]; set by [onCellBroken] when the last cell went. */
+    private var finished: MineTarget? = null
+
     /** `ModuleSpeedMine` is there to dig for the aura (`ModuleSpeedMine.auraCompatible`). */
     val available: Boolean
         get() = ModuleSpeedMine.auraCompatible
@@ -399,6 +405,7 @@ class PacketMineJob(
         auraOffers: Boolean,
         slack: Float,
         rayIgnore: (Entity) -> Boolean,
+        keepAbove: Float,
     ): MinePlan? {
         if (cooldown > 0) cooldown--
         if (!flow.active) {
@@ -409,8 +416,10 @@ class PacketMineJob(
             flow.begin(target.cells.size)
             beginCell(target.cells[0])
         }
-        return tickActive(view, auraOffers, slack, rayIgnore)
+        return tickActive(view, auraOffers, slack, rayIgnore, keepAbove)
     }
+
+    override fun takeFinished(): MineTarget? = finished.also { finished = null }
 
     @Suppress("ReturnCount")
     private fun tickActive(
@@ -418,6 +427,7 @@ class PacketMineJob(
         auraOffers: Boolean,
         slack: Float,
         rayIgnore: (Entity) -> Boolean,
+        keepAbove: Float,
     ): MinePlan? {
         val plan = target ?: return giveUp(null)
         val cell = plan.cells.getOrNull(flow.cell) ?: return giveUp(null)
@@ -434,6 +444,11 @@ class PacketMineJob(
         // the fight moved - and no new pocket is searched for while it runs. A victim that is no longer a target
         // (dead, gone, out of `Target.Range`) ends it.
         if (view.targets.none { it.entity === plan.candidate.target.entity }) return giveUp(cell)
+        // The pocket is now worth less than what the aura does meanwhile ([keepAbove], see
+        // `AutoMineEngine.plan`) - this engine leaves the aura every tick between its two packets, so the aura can
+        // well have found something as good while the block was still standing. Not once our STOP is out: the server
+        // breaks the block whatever we do now, and giving up would only lose the pocket from the bookkeeping.
+        if (flow.phase != PacketMinePhase.BREAKING && plan.candidate.damage.effective < keepAbove) return giveUp(cell)
         // The hand gates of a vanilla dig apply to a packet one as well (`MineJob.canDig`). While they are shut the
         // job neither takes a tick nor spends its budgets - the dig itself goes on in the engine, under its own
         // `OnEating` rule.
@@ -515,6 +530,7 @@ class PacketMineJob(
         flow.reset()
         endJob()
         cooldown = 0
+        finished = null
     }
 
     private fun onCellBroken(plan: MineTarget, cell: BlockPos) {
@@ -523,6 +539,7 @@ class PacketMineJob(
         if (cell == plan.base) ModuleSpeedMine.releaseForAura(cell) else ModuleSpeedMine.handBackFromAura(cell)
         flow.onCellGone()
         startFace = null
+        if (flow.phase == PacketMinePhase.DONE) finished = plan
         val next = plan.cells.getOrNull(flow.cell)
         if (flow.active && next != null) beginCell(next) else endJob()
     }

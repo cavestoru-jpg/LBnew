@@ -383,6 +383,12 @@ class MineJob(
     override val active: Boolean
         get() = flow.active
 
+    override val plannedDamage: Float?
+        get() = target?.candidate?.damage?.effective
+
+    /** See [takeFinished]; set by [observe] when the last cell went. */
+    private var finished: MineTarget? = null
+
     /**
      * Whether `CancelBlockBreakingEvent` must be cancelled right now: while the dig is ours, and never while we
      * are the ones calling `stopDestroyBlock`. The event is fired at the HEAD of that method
@@ -415,6 +421,7 @@ class MineJob(
         auraOffers: Boolean,
         slack: Float,
         rayIgnore: (Entity) -> Boolean,
+        keepAbove: Float,
     ): MinePlan? {
         if (cooldown > 0) cooldown--
         if (flow.started && !interaction.isDestroying) surrender()
@@ -425,8 +432,10 @@ class MineJob(
             this.target = target
             flow.begin(target.cells.size)
         }
-        return tickActive(view, auraOffers, slack, rayIgnore)
+        return tickActive(view, auraOffers, slack, rayIgnore, keepAbove)
     }
+
+    override fun takeFinished(): MineTarget? = finished.also { finished = null }
 
     /**
      * One tick of a running job: re-validate, renew the claim, ask [MineFlow] for the move and dress it with the
@@ -437,16 +446,21 @@ class MineJob(
         auraOffers: Boolean,
         slack: Float,
         rayIgnore: (Entity) -> Boolean,
+        keepAbove: Float,
     ): MinePlan? {
         val cell = currentCell()
         if (cell == null || !canDig() || !stillValid(view, cell) || !MiningClaim.claim(this, cell, CLAIM_TICKS)) {
             return abort(0)
         }
-        // Two ways to lose the tick with the same verdict. `Interrupt` is the setting: the aura offered a crystal
+        // Three ways to lose the tick with the same verdict. `Interrupt` is the setting: the aura offered a crystal
         // and outranks the dig. [foreignDigInProgress] is a dig of somebody else's that went live after we claimed
         // the cell and before we sent our own `START`; nothing is owed for it - `flow.started` is false - so the
-        // job ends without a packet. See [canStart] for why `MiningClaim` does not cover that case.
-        if (settings.interrupt && auraOffers || foreignDigInProgress()) return abort(INTERRUPT_COOLDOWN_TICKS)
+        // job ends without a packet. See [canStart] for why `MiningClaim` does not cover that case. And the third:
+        // the pocket is now worth less than what the aura can do meanwhile ([keepAbove], see `AutoMineEngine.plan`).
+        val noGain = (target?.candidate?.damage?.effective ?: 0f) < keepAbove
+        if (settings.interrupt && auraOffers || foreignDigInProgress() || noGain) {
+            return abort(INTERRUPT_COOLDOWN_TICKS)
+        }
 
         val move = flow.tick(settings.maxTicks, PACING_MS)
         if (move != MineMove.DIG && move != MineMove.HOLD) return abort(INTERRUPT_COOLDOWN_TICKS)
@@ -546,6 +560,7 @@ class MineJob(
     override fun reset() {
         stop()
         cooldown = 0
+        finished = null
     }
 
     /** Gives the claim back and forgets the target; the flow is already in a terminal phase when this runs. */
@@ -575,6 +590,7 @@ class MineJob(
         return when {
             destroyingBefore && !destroyingNow -> {
                 flow.onFinished(instant = false)
+                noteFinished()
                 "finished ${hit.blockPos.toShortString()}"
             }
             destroyingNow -> {
@@ -584,6 +600,7 @@ class MineJob(
             gone -> {
                 flow.onStarted(hit.direction)
                 flow.onFinished(instant = true)
+                noteFinished()
                 "instant ${hit.blockPos.toShortString()}"
             }
             else -> {
@@ -591,6 +608,11 @@ class MineJob(
                 "delay"
             }
         }
+    }
+
+    /** The last cell of the plan went: the pocket is open, see [takeFinished]. */
+    private fun noteFinished() {
+        if (flow.phase == MinePhase.DONE) finished = target
     }
 
     /**

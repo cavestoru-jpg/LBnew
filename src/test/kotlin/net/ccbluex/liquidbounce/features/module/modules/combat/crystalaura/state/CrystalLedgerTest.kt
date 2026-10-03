@@ -187,6 +187,19 @@ class CrystalLedgerTest {
     }
 
     @Test
+    fun `pendingDamage is the most a placement in flight is worth and lapses with it`() {
+        val ledger = ledgerAt(0, placeTimeout = 2)
+        assertEquals(0f, ledger.pendingDamage())
+        ledger.markPlaced(above, null, 18f)
+        ledger.markPlaced(BlockPos(5, 64, 5), null, 31f)
+        assertEquals(31f, ledger.pendingDamage())
+        ledger.onSpawn(100, true, 5.5, 64.0, 5.5)
+        assertEquals(18f, ledger.pendingDamage())
+        ledger.onTickStart(3, 10, 2)
+        assertEquals(0f, ledger.pendingDamage())
+    }
+
+    @Test
     fun `ownAge counts from the spawn and is null for a crystal that is not own`() {
         val ledger = ledgerAt(0)
         ledger.markPlaced(above, null)
