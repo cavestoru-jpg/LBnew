@@ -217,29 +217,25 @@ object ModuleSurround : ClientModule("Surround", ModuleCategories.WORLD, disable
     ))
 
     /**
-     * Whether Surround is WORKING right now: a placement went out in the last few ticks, or one is scheduled and its
-     * rotation is still turning onto the cell ([BlockPlacer.isWorking], which bounds that second half so it cannot
-     * stick).
+     * Whether a Surround placement is on the wire in the CURRENT tick window ([BlockPlacer.isPlacing]) - only that.
      *
      * This is the TOP of the aura chain, set by the user on 2026-09-27: **KillAura < AutoAnchor < CrystalAura <
-     * Surround**. The hole is what keeps us alive through the other three modules' fight, so while it is being
-     * rebuilt they wait.
+     * Surround**, narrowed by the user on 2026-10-03: Surround holds the others for its block placement only, not
+     * while it is switched on. Until then this also read true for 250 ms after every placement and on every tick a
+     * placement was merely scheduled, which with `DisableOn` empty (Surround rebuilds around the player wherever they
+     * step) was nearly the whole of a moving fight - see [BlockPlacer.isPlacing] for that history.
      *
      * Enforced on the PACKETS only, unlike the rest of the chain. The aim is already ours by priority - the placer
      * requests at `IMPORTANT_FOR_PLAYER_LIFE` (40) against CrystalAura's 35 and 30 for AutoAnchor and KillAura, and
      * its crystal destroyer is raised to the same 40 - so the three keep filing their rotations at their own
-     * priority and simply lose them. Abstaining there as well would only buy a reset tick every time a burst ends,
-     * the reason `ModuleAutoWeb` and `ModuleAnchorOptimizer` are arbitrated the same way. What they must not do is
-     * click: KillAura holds its attack (`canAttack`), CrystalAura and AutoAnchor hold their slot switch in PLAN and
-     * drop the plan at EXECUTE. Our placement leaves from `PostRotationExecutor` - the tick head, or right after the
-     * movement packet with `PostMove` - so it is the first click of its tick window either way, and the auras' clicks
-     * of that tick would be the second.
-     *
-     * Not "the queue is non-empty": `targetUpdater` re-queues every cell of the hole every tick, filled ones
-     * included, so that would read true for as long as the module is on.
+     * priority and simply lose them while we turn onto a cell. What they must not do is click in our tick window:
+     * KillAura holds its attack (`canAttack`), CrystalAura and AutoAnchor hold their slot switch in PLAN and drop the
+     * plan at EXECUTE. Our placement leaves from `PostRotationExecutor` - the tick head, before the auras' EXECUTE,
+     * or right after the movement packet with `PostMove`, i.e. at the head of the NEXT window, where the flag stays up
+     * until that window's movement packet - so it is the first click of its window either way.
      */
     val isActing: Boolean
-        get() = running && placer.isWorking
+        get() = running && placer.isPlacing
 
     private var addExtraLayerBlocks = false
     private var startY = 0.0

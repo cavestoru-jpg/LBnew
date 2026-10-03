@@ -530,15 +530,17 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
     }
 
     /**
-     * Whether `ModuleSurround` is placing - the top of the aura chain, above this module (user, 2026-09-27; see
+     * Whether a `ModuleSurround` placement is on the wire in this tick window - the top of the aura chain, above this
+     * module (user, 2026-09-27), and since 2026-10-03 for the placement itself only, not while Surround is on (see
      * `ModuleSurround.isActing`).
      *
      * Held on the PACKETS only. PLAN still files the rotation: it loses to the placer's `IMPORTANT_FOR_PLAYER_LIFE`
-     * (40) against our 35 anyway, and filing it means our plan is already top of the queue the tick the burst ends,
-     * instead of the aim passing through a reset first. The slot switch is held in PLAN - it is a packet, and it
-     * would flip the server's slot away from the obsidian between two placements - and the plan is dropped at
-     * EXECUTE. EXECUTE asks again because the placer schedules at `RotationUpdateEvent` priority -20, AFTER our PLAN
-     * at 0, so the first tick of a burst is only visible from EXECUTE.
+     * (40) against our 35 anyway, and filing it means our plan is already top of the queue the tick the placement is
+     * done, instead of the aim passing through a reset first. The slot switch is held in PLAN and the plan is dropped
+     * at EXECUTE. EXECUTE asks again because the placement leaves from `PostRotationExecutor`'s `GameTickEvent`
+     * handler, whose order against `RotationManager`'s (which runs our PLAN) is undefined - both are
+     * `FIRST_PRIORITY` - so a placement of this tick may only be visible from EXECUTE. `foreignUseSeen` would catch
+     * it there too; this keeps the slot switch and the dig job out of that window as well.
      */
     private fun surroundHolds(): Boolean = ModuleSurround.isActing
 

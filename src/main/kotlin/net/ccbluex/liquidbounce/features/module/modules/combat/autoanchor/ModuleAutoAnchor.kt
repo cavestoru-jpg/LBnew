@@ -466,16 +466,17 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
     }
 
     /**
-     * Whether `ModuleSurround` is placing - the top of the aura chain, above this module (user, 2026-09-27; see
+     * Whether a `ModuleSurround` placement is on the wire in this tick window - the top of the aura chain, above this
+     * module (user, 2026-09-27), and since 2026-10-03 for the placement itself only, not while Surround is on (see
      * `ModuleSurround.isActing`).
      *
      * Held on the PACKETS only, not through [standDownReason]: that path idles the module and files no rotation,
      * and the placer's `IMPORTANT_FOR_PLAYER_LIFE` (40) outranks our 30 anyway - filing it means the plan is already
-     * top of the queue the tick the burst ends instead of the aim passing through a reset first. The slot switch is
-     * held in PLAN (a packet, and it would flip the server's slot away from the obsidian between two placements) and
-     * the plan is dropped at EXECUTE, which asks again because the placer schedules at `RotationUpdateEvent`
-     * priority -20, AFTER our PLAN at 0. A cycle held for longer than its budget ends on the budget, as any stalled
-     * cycle does; the flow re-enters at the first missing step.
+     * top of the queue the tick the placement is done instead of the aim passing through a reset first. The slot
+     * switch is held in PLAN and the plan is dropped at EXECUTE, which asks again because the placement leaves from
+     * `PostRotationExecutor`'s `GameTickEvent` handler, whose order against `RotationManager`'s (which runs our PLAN)
+     * is undefined - both are `FIRST_PRIORITY`. A cycle held for longer than its budget ends on the budget, as any
+     * stalled cycle does; the flow re-enters at the first missing step.
      */
     private fun surroundHolds(): Boolean = ModuleSurround.isActing
 

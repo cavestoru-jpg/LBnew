@@ -63,6 +63,10 @@ import net.ccbluex.liquidbounce.utils.render.placement.PlacementRenderer
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
+import net.minecraft.network.protocol.Packet
+import net.minecraft.network.protocol.game.ServerboundClientTickEndPacket
+import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket
+import net.minecraft.network.protocol.game.ServerboundMoveVehiclePacket
 import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket
 import net.minecraft.network.protocol.game.ServerboundUseItemPacket
 import net.minecraft.world.item.BlockItem
@@ -161,68 +165,78 @@ class BlockPlacer(
     var ranAction = false
     private var sneakTimes = 0
 
-    /** Ticks of [targetUpdater] since construction; the clock [scheduledTick] is stamped with. */
-    private var tick = 0
-
-    /** Tick a placement was last scheduled in (a rotation filed or a task queued), [NEVER] when none is. */
-    private var scheduledTick = NEVER
-
-    /** Consecutive ticks with a placement scheduled and none sent; bounds the pending half of [isWorking]. */
-    private var pendingRun = 0
-
     /**
-     * Wall clock of the last `UseItemOn` / `UseItem` this placer put on the wire, 0 when none. Stamped from the
-     * PACKET ([placementObserver]) while [ownSend] brackets our own call, not from `doPlacement` returning: the
-     * vanilla call can decline without sending (world border). Volatile because the `Instant` path places from an
-     * incoming packet handler, i.e. possibly the netty thread.
+     * Whether a `UseItemOn` / `UseItem` of this placer went out in the CURRENT Grim tick window, i.e. after the last
+     * tick delimiter ([endsWindow]). Set from the PACKET ([placementObserver]) while [ownSend] brackets our own
+     * call, not from `doPlacement` returning: the vanilla call can decline without sending (world border). Volatile
+     * because the `Instant` path places from an incoming packet handler, i.e. possibly the netty thread.
      */
     @Volatile
-    private var lastPlacementMs = 0L
+    private var placedThisWindow = false
 
     @Volatile
     private var ownSend = false
 
-    private val placedRecently: Boolean
-        get() = System.currentTimeMillis() - lastPlacementMs < WORKING_MS
+    /** A movement packet went out since the last `ClientTickEnd` - Grim's `didSendMovementBeforeTickEnd`. */
+    @Volatile
+    private var movedBeforeTickEnd = false
 
     /**
-     * Whether this placer is WORKING - a placement went out less than [WORKING_MS] ago, or one is scheduled right
-     * now (this tick or the previous one) and simply has not been sent yet, typically because the rotation is still
-     * turning onto the cell. Not "the queue is non-empty": `ModuleSurround` re-queues every cell of the hole every
-     * tick, filled ones included, so the queue is never empty while it runs.
+     * Whether this placer has a placement on the wire in the current tick window - and nothing else. Only
+     * `ModuleSurround` reads it (the top of the aura chain, see `ModuleSurround.isActing`), and the user's rule
+     * (2026-10-03) is that Surround holds the other modules for its block PLACEMENT only, not while it is on.
      *
-     * The pending half is bounded by [MAX_PENDING_TICKS] consecutive ticks without a placement going out: a cell the
-     * rotation can never land on (a wall-range cell whose ray hits another block first, so `whenReached` never
-     * fires) would otherwise report WORKING forever, and `ModuleSurround.isActing` holds three other modules'
-     * clicks on it. A gate that holds other modules must never be able to stick.
-     *
-     * Only `ModuleSurround` reads it (the top of the aura chain, see `ModuleSurround.isActing`).
+     * Until that day it also covered the 250 ms after every placement and every tick a placement was merely
+     * scheduled (the rotation still turning onto the cell). With `DisableOn` empty Surround rebuilds around the player
+     * wherever they step, so in a moving fight that read true nearly all the time and froze CrystalAura, AutoAnchor
+     * and KillAura for as long as Surround was switched on (the user's log: 309 `holding: Surround is placing` lines
+     * in one session). Nothing needed the wider window: the AIM is Surround's by priority anyway (the auras verify
+     * their clicks against the outgoing rotation and send nothing while it is Surround's), and what a click of theirs
+     * must not share is the tick window of our `UseItemOn` - which is exactly this flag.
      */
-    val isWorking: Boolean
-        get() = module.running &&
-            (placedRecently || (scheduledTick >= tick - 1 && pendingRun <= MAX_PENDING_TICKS))
+    val isPlacing: Boolean
+        get() = module.running && placedThisWindow
 
     /**
-     * Stamps [lastPlacementMs] off our own interaction packets. Outgoing `PacketEvent`s fire synchronously on the
+     * Sets [placedThisWindow] on our own interaction packets and clears it at the end of every tick window
+     * ([endsWindow]), whoever sent the packet that ends it. Outgoing `PacketEvent`s fire synchronously on the
      * sending thread, so [ownSend] is a valid self-filter. Read at the default priority, i.e. before `BlinkManager`
      * cancels-and-queues at `FINAL_DECISION`: a placement held by FakeLag is still a placement of ours.
      */
     @Suppress("unused")
     private val placementObserver = handler<PacketEvent> { event ->
-        if (!ownSend || event.origin != TransferOrigin.OUTGOING) {
+        if (event.origin != TransferOrigin.OUTGOING) {
             return@handler
         }
 
         val packet = event.packet
-        if (packet is ServerboundUseItemOnPacket || packet is ServerboundUseItemPacket) {
-            lastPlacementMs = System.currentTimeMillis()
+        if (endsWindow(packet)) {
+            placedThisWindow = false
+        } else if (ownSend && (packet is ServerboundUseItemOnPacket || packet is ServerboundUseItemPacket)) {
+            placedThisWindow = true
         }
+    }
+
+    /**
+     * Whether [packet] closes a Grim tick window: a movement packet always; `ClientTickEnd` only on a tick that sent
+     * no movement packet before it. That is Grim's own rule (`checks/GrimProcessor.java:81-90`:
+     * `!player.packetStateData.didSendMovementBeforeTickEnd`, set by every flying,
+     * `events/packets/CheckManagerListener.java:750`, and reset at the tick end, `:578`). Treating every
+     * `ClientTickEnd` as a boundary broke `PostMove`: its placement goes out right after the movement packet and
+     * before `ClientTickEnd` (`Minecraft.java:1876` vs `:1925-1928`), so the flag dropped at once while Grim still
+     * counts that placement in the window the auras click into on the next tick (refutation audit, 2026-10-03).
+     */
+    private fun endsWindow(packet: Packet<*>): Boolean = when (packet) {
+        is ServerboundMovePlayerPacket, is ServerboundMoveVehiclePacket -> {
+            movedBeforeTickEnd = true
+            true
+        }
+        is ServerboundClientTickEndPacket -> !movedBeforeTickEnd.also { movedBeforeTickEnd = false }
+        else -> false
     }
 
     @Suppress("unused")
     private val targetUpdater = handler<RotationUpdateEvent>(priority = -20) {
-        tick++
-
         if (ticksToWait > 0) {
             ticksToWait--
         } else if (ranAction) {
@@ -368,7 +382,6 @@ class BlockPlacer(
                 sneakTimes = sneak.random()
             }
 
-            noteScheduled()
             if (rotationMode.activeMode(entry.booleanValue, pos, placementTarget)) {
                 return true
             }
@@ -377,19 +390,6 @@ class BlockPlacer(
         }
 
         return hasPlaced
-    }
-
-    /**
-     * Records that a placement was scheduled this tick (the pending half of [isWorking]). Counted once per tick. A
-     * placement sent within [WORKING_MS] restarts the run, so only scheduling that keeps producing nothing grows it.
-     */
-    private fun noteScheduled() {
-        if (scheduledTick == tick) {
-            return
-        }
-
-        pendingRun = if (scheduledTick == tick - 1 && !placedRecently) pendingRun + 1 else 1
-        scheduledTick = tick
     }
 
     private fun isBlocked(posAsLong: Long, itemStack: ItemStack): Boolean {
@@ -583,9 +583,8 @@ class BlockPlacer(
         sneakTimes = 0
         blocks.clear()
         inaccessible.clear()
-        scheduledTick = NEVER
-        pendingRun = 0
-        lastPlacementMs = 0L
+        placedThisWindow = false
+        movedBeforeTickEnd = false
     }
 
     override fun parent(): EventListener = module
@@ -593,16 +592,5 @@ class BlockPlacer(
     private enum class Ignore(override val tag: String) : Tagged {
         OPEN_INVENTORY("OpenInventory"),
         USING_ITEM("UsingItem")
-    }
-
-    private companion object {
-        /** How long after a placement of ours [isWorking] stays up. Five ticks, the auras' own `ACTING_MS`. */
-        const val WORKING_MS = 250L
-
-        /** Consecutive scheduled ticks without a placement after which the pending half of [isWorking] lapses. */
-        const val MAX_PENDING_TICKS = 20
-
-        /** [scheduledTick] while nothing is scheduled; compared, never subtracted from (it would overflow). */
-        const val NEVER = Int.MIN_VALUE
     }
 }
