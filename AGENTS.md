@@ -788,11 +788,41 @@ CLAIM to be verified, not a result.
       the wall wait is bounded by the dig's predicted time AS IF SPENT IN THE AIR (a jumped fight would otherwise end
       every dig) plus pacing, ping and slack; a cell predicted beyond 200 ticks standing is not started; a job whose
       victim is no longer a target ends (no new pocket is searched while one runs). `Interrupt` is hidden here.
-    - Needs `SpeedMine` enabled in `Packet` mode; otherwise the vanilla engine digs and the hub says so once.
+    - Needs `SpeedMine` enabled in `Packet` mode (`ModuleSpeedMine.auraCompatible`). Otherwise `Mine.RequireSpeedMine`
+      (default ON, shown only under `Engine = SpeedMine`; 2026-10-03, the user's ask) skips AutoMine altogether - the
+      tick plans exactly as with AutoMine off and a running job of either engine is reset; OFF falls back to the
+      vanilla engine. Either way the hub says so once. "Cannot dig for us" includes SpeedMine switched ON in a mode
+      the engine refuses (Damage, DoubleMine, NCPAir), not only switched off.
     - KNOWN COSTS: SpeedMine's `StartMode = Abort` sends its ABORT at the next tick head, so a START costs the aura
       that tick too (foreign dig seen). AutoCity feeding SpeedMine at the same time evicts our dig (bounded restarts).
       SpeedMine's own REBREAKS (after the first STOP) still use its rotation path and can starve under the aura's aim -
       pre-existing, not changed. NOT playtested.
+  - **`Mine.MinGain` is measured against everything the aura can do without digging, and held for the WHOLE dig**
+    (both engines; 2026-10-03, the user's report "it digs blocks that give no gain", log: a second pocket started
+    the tick after the first one opened). The reference (`ModuleCrystalAura.withoutMining`) is the most of the
+    placement ranking's head, the `BasePlace` plan, `breakBest` (its pedestal outlives the blast), our placements in
+    flight (`CrystalLedger.pendingDamage`, the damage `markPlaced` now records) and the pocket a job just opened
+    (`AutoMineEngine.takeFinished`, kept `OPENED_POCKET_TICKS` = 20 until `BasePlace` fills it). Before, only the
+    first two counted, so for a round trip after every placement and for the tick after every dug pocket the
+    reference was 0 and ANY dig passed. Two thresholds, on purpose: a NEW dig needs `mineGainFloor` (reference +
+    MinGain), a RUNNING one is given up only once it is worth LESS than the reference (`has < ref`, the `keepAbove`
+    of every `plan` call; strict, or `MinGain = 0` starts and drops the same pocket every cooldown), through the
+    engine's own path (`MineJob.abort` with the interrupt cooldown, `PacketMineJob.giveUp`, never once our STOP is
+    out). A give-up during the dig costs the aura that tick: SpeedMine's ABORT leaves from PLAN and reads as a
+    foreign dig. A finished pocket of the engine NOT in use, and `openedPocket` while AutoMine is off, are dropped. Most of a running dig's cost is paid, and the band between the two is what stops
+    start / give up / restart-from-zero whenever the reference wobbles (refutation audit, same day). The job is
+    judged by the damage its pocket was PLANNED for, not re-scored per tick - a re-score through
+    `PlaceSearch.evaluate` would read the pocket's own drop in the column (below) as "worthless" mid-dig. `Debug`
+    prints `| mine ref=… need=… has=…`. Known gap: a crystal of ours standing on a spot the break rules refuse or
+    cannot aim at is in neither `breakBest` nor pending and blocks its own column, so it adds nothing to the
+    reference. NOT playtested.
+  - **Every dug pocket fills with its own drop.** `EndCrystalItem.useOn` refuses ANY entity in the crystal column
+    (`EndCrystalItem.java:37-39`), item entities included; the broken block's drop lands in the pocket and pushes
+    itself out of the obsidian upwards (`ItemEntity.java:137-139`), i.e. into that column. A real opponent next to
+    it picks it up after the 10-tick pickup delay (`Block.java:435`, `ItemEntity.java:389-391`); `.fakeplayer`
+    never does (it is not a server entity), so in fake-player tests every pocket stays unusable until WE pick the
+    item up or it despawns, and AutoMine looks broken. Nothing in the aura handles items - `isColumnFree` simply
+    refuses the cell, which is correct.
 
   - `Player.canHarmPlayer` is modelled in `WorldView.skipOf` / `selfSkip` (2026-09-20): a crystal WE
     detonate carries US as the causing entity (`EndCrystal.hurtServer` → `explosion(this,
