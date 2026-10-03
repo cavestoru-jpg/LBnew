@@ -253,7 +253,10 @@ class TickPlanner(
     private val baseRange: Double
         get() = base.range.toDouble()
 
-    /** `PlaceSettings.ThroughBlocks`: the block rays stop caring what stands between the eye and the target. */
+    /**
+     * `PlaceSettings.ThroughBlocks`: the block rays AND the attack rays stop caring what blocks stand between the eye
+     * and the target (see `RayTests.hitsCrystal` for why the attack half is legal).
+     */
     private val throughBlocks: Boolean
         get() = place.throughBlocks
 
@@ -541,11 +544,12 @@ class TickPlanner(
      */
     fun canAim(view: WorldView, wire: Rotation, crystal: EndCrystal, rayIgnore: (Entity) -> Boolean): Boolean {
         val eye = view.eye
-        if (RayTests.hitsCrystal(eye, wire, crystal, breakRange, ignoreExcept(crystal, rayIgnore)) != null) {
+        val pickable = ignoreExcept(crystal, rayIgnore)
+        if (RayTests.hitsCrystal(eye, wire, crystal, breakRange, pickable, throughBlocks) != null) {
             return true
         }
         val slack = AuraRotation.slackDegrees(rotation)
-        return LookPoints.forCrystal(eye, wire, crystal, breakRange, rayIgnore, slack, BUDGET) != null
+        return LookPoints.forCrystal(eye, wire, crystal, breakRange, rayIgnore, slack, BUDGET, throughBlocks) != null
     }
 
     /**
@@ -555,10 +559,13 @@ class TickPlanner(
      *
      * `PlaceSearch` admits a cell by the BOX distance of that crystal to the eye, which is only a lower bound of the
      * pick: a crystal whose reachable part is the far side of the target's own body, a corner sticking into the
-     * break range, or the inside of a wall a `ThroughBlocks` placement went through passes it and then stands there
-     * with no ray that picks it. That crystal is not merely lost: it is the one [canAim] keeps refusing tick after
-     * tick. The test is the geometry of NOW, read twice too strictly or too loosely: we may have stepped by the time
-     * the spawn arrives, and the target's body is tested where it stands, not where `Predict` expects it.
+     * break range, or (with `ThroughBlocks` off) a crystal behind a block passes it and then stands there with no
+     * ray that picks it. That crystal is not merely lost: it is the one [canAim] keeps refusing tick after tick.
+     * With `ThroughBlocks` on the attack rays ignore blocks as well (`RayTests.hitsCrystal`), so a wall refuses
+     * nothing here: the first cut of this test (2026-10-03) applied the crystal's occlusion to placements that
+     * setting had sent through that very wall, and so refused nearly every one of them. The test is the geometry
+     * of NOW, read twice too strictly or too loosely: we may have stepped by the time the spawn arrives, and the
+     * target's body is tested where it stands, not where `Predict` expects it.
      * [ignore] is the caller's pick filter, which must also pass the crystals this tick's attack removes - the
      * attacked one and the ones its blast chain-removes, gone before the placement is handled (see
      * `ModuleCrystalAura.placeColumnIgnore`).
@@ -575,9 +582,9 @@ class TickPlanner(
      * exactly the tests of [resolve] (`attackHits`, then the phantom branch of `attackLook`).
      */
     private fun canAimBox(eye: Vec3, wire: Rotation, box: AABB, ignore: (Entity) -> Boolean): Boolean {
-        if (RayTests.hitsPhantomBox(eye, wire, box, breakRange, ignore) != null) return true
+        if (RayTests.hitsPhantomBox(eye, wire, box, breakRange, ignore, throughBlocks) != null) return true
         val slack = AuraRotation.slackDegrees(rotation)
-        return LookPoints.forPhantomBox(eye, wire, box, breakRange, ignore, slack, BUDGET) != null
+        return LookPoints.forPhantomBox(eye, wire, box, breakRange, ignore, slack, BUDGET, throughBlocks) != null
     }
 
     /** A slot can be used: present and, with [SwitchMode.NONE], already held server-side. */
@@ -591,11 +598,12 @@ class TickPlanner(
     private fun attackHits(eye: Vec3, wire: Rotation, draft: Draft, rayIgnore: (Entity) -> Boolean): Boolean {
         val crystal = draft.attack?.crystal
         if (crystal != null) {
-            return RayTests.hitsCrystal(eye, wire, crystal, breakRange, ignoreExcept(crystal, rayIgnore)) != null
+            val pickable = ignoreExcept(crystal, rayIgnore)
+            return RayTests.hitsCrystal(eye, wire, crystal, breakRange, pickable, throughBlocks) != null
         }
 
         val phantom = draft.phantom ?: return false
-        return RayTests.hitsPhantomBox(eye, wire, phantom.box, breakRange, rayIgnore) != null
+        return RayTests.hitsPhantomBox(eye, wire, phantom.box, breakRange, rayIgnore, throughBlocks) != null
     }
 
     /**
@@ -624,16 +632,17 @@ class TickPlanner(
         val place = draft.place
         if (crystal != null && place != null) {
             val serving = LookPoints.forPlacement(
-                eye, wire, place.pos, placeRange, crystal, breakRange, ignoreAlso(crystal, rayIgnore), slack, BUDGET
+                eye, wire, place.pos, placeRange, crystal, breakRange, ignoreAlso(crystal, rayIgnore), slack, BUDGET,
+                throughBlocks,
             )
             if (serving != null && serving.servesAttack) return serving
         }
         if (crystal != null) {
-            return LookPoints.forCrystal(eye, wire, crystal, breakRange, rayIgnore, slack, BUDGET)
+            return LookPoints.forCrystal(eye, wire, crystal, breakRange, rayIgnore, slack, BUDGET, throughBlocks)
         }
 
         val phantom = draft.phantom ?: return null
-        return LookPoints.forPhantomBox(eye, wire, phantom.box, breakRange, rayIgnore, slack, BUDGET)
+        return LookPoints.forPhantomBox(eye, wire, phantom.box, breakRange, rayIgnore, slack, BUDGET, throughBlocks)
     }
 
     /**

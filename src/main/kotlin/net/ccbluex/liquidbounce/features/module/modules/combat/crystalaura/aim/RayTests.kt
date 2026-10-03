@@ -110,6 +110,10 @@ object RayTests : MinecraftShortcuts {
      * `entityHit.location.distanceToSqr(from) < blockDistanceSq` (:1270), and each leg passes through
      * [filterHitResult] with its own range (:1271-1272).
      *
+     * [throughBlocks] (`PlaceSettings.ThroughBlocks`) replaces the block leg with the MISS `BlockGetter.clip` returns
+     * when nothing is in the way (`BlockGetter.java:78-81`), so only entities can mask the target; everything after it
+     * is unchanged.
+     *
      * @return a [BlockHitResult] (type BLOCK, or MISS with the vanilla miss location) or an [EntityHitResult].
      */
     fun pick(
@@ -118,11 +122,13 @@ object RayTests : MinecraftShortcuts {
         blockRange: Double,
         entityRange: Double,
         ignore: (Entity) -> Boolean,
+        throughBlocks: Boolean = false,
     ): HitResult {
         var maxDistance = maxOf(blockRange, entityRange)
         var maxDistanceSq = Mth.square(maxDistance)
         val direction = direction(rotation)
-        val blockHitResult = clipBlocks(eye, endPoint(eye, direction, maxDistance))
+        val end = endPoint(eye, direction, maxDistance)
+        val blockHitResult = if (throughBlocks) blocklessMiss(eye, end) else clipBlocks(eye, end)
         val blockDistanceSq = blockHitResult.location.distanceToSqr(eye)
         if (blockHitResult.type != HitResult.Type.MISS) {
             maxDistanceSq = blockDistanceSq
@@ -223,6 +229,12 @@ object RayTests : MinecraftShortcuts {
      * lose an entity whose clip point lies on that ray (the eye is inside the player box and the box is inflated by
      * 1.0). Crystals at or beyond [range] are rejected by [filterHitResult] here and by the `dd < maxValue` test of
      * `getEntityHitResult` (`ProjectileUtil.java:130`) in vanilla alike.
+     *
+     * [throughBlocks] (`PlaceSettings.ThroughBlocks`): no block masks the crystal, only entities still do (see
+     * [pick]). Neither side of the wire traces blocks for an attack: the server tests the range alone
+     * (`ServerGamePacketListenerImpl.handleAttack`, `ServerGamePacketListenerImpl.java:1768`,
+     * `isWithinAttackRange(mainHandItem, targetBounds, 3.0)`), and Grim's `Reach` intercepts the look ray with the
+     * target box only (`checks/impl/combat/Reach.java:293`, `ReachUtils.calculateIntercept(targetBox, ...)`).
      */
     fun hitsCrystal(
         eye: Vec3,
@@ -230,8 +242,9 @@ object RayTests : MinecraftShortcuts {
         crystal: Entity,
         range: Double,
         ignore: (Entity) -> Boolean,
+        throughBlocks: Boolean = false,
     ): EntityHitResult? {
-        val hit = pick(eye, rotation, range, range, ignore)
+        val hit = pick(eye, rotation, range, range, ignore, throughBlocks)
         return if (hit is EntityHitResult && hit.entity === crystal) hit else null
     }
 
@@ -266,6 +279,8 @@ object RayTests : MinecraftShortcuts {
      * block a point that is the eye itself, where vanilla would pick whichever such entity iterates last
      * (`ProjectileUtil.java:121-126`).
      *
+     * [throughBlocks] skips the block clip, as in [hitsCrystal].
+     *
      * @return the geometric hit point, or null when a block or another entity would be picked first.
      */
     fun hitsPhantomBox(
@@ -274,12 +289,15 @@ object RayTests : MinecraftShortcuts {
         box: AABB,
         range: Double,
         ignore: (Entity) -> Boolean,
+        throughBlocks: Boolean = false,
     ): Vec3? {
         val point = hitsBoxGeom(eye, rotation, box, range) ?: return null
         val pointDistanceSq = point.distanceToSqr(eye)
-        val blockHit = clipBlocks(eye, point)
-        if (blockHit.type != HitResult.Type.MISS && blockHit.location.distanceToSqr(eye) < pointDistanceSq) {
-            return null
+        if (!throughBlocks) {
+            val blockHit = clipBlocks(eye, point)
+            if (blockHit.type != HitResult.Type.MISS && blockHit.location.distanceToSqr(eye) < pointDistanceSq) {
+                return null
+            }
         }
 
         val searchBox = player.boundingBox.expandTowards(point.subtract(eye)).inflate(1.0, 1.0, 1.0)
@@ -311,6 +329,13 @@ object RayTests : MinecraftShortcuts {
      */
     private fun clipBlocks(from: Vec3, to: Vec3): BlockHitResult =
         world.clip(ClipContext(from, to, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player))
+
+    /** The MISS `BlockGetter.clip` returns for a segment that hits nothing (`BlockGetter.java:78-81`). */
+    private fun blocklessMiss(from: Vec3, to: Vec3): BlockHitResult {
+        val delta = from.subtract(to)
+        val direction = Direction.getApproximateNearest(delta.x, delta.y, delta.z)
+        return BlockHitResult.miss(to, direction, BlockPos.containing(to))
+    }
 
     /** `EntitySelector.CAN_BE_PICKED` (`EntitySelector.java:17`) narrowed by the caller's [ignore] filter. */
     private fun pickPredicate(ignore: (Entity) -> Boolean): Predicate<Entity> =

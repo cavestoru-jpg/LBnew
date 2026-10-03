@@ -149,7 +149,8 @@ object LookPoints {
         val pickable = ignoreExcept(attackCrystal, ignore)
         val hitsCrystal = MemoTest(left) { rotation ->
             RayTests.hitsCrystal(
-                eye = eye, rotation = rotation, crystal = attackCrystal, range = breakRange, ignore = pickable
+                eye = eye, rotation = rotation, crystal = attackCrystal, range = breakRange, ignore = pickable,
+                throughBlocks = throughBlocks,
             )
         }
         val serving = search(candidates, left, slackDeg) { rotation ->
@@ -198,7 +199,7 @@ object LookPoints {
      * Look point for attacking [crystal]: candidates on `crystal.boundingBox` ([boxCandidates]) ordered by angle,
      * tested with `RayTests.hitsCrystal(eye, rotation, crystal, breakRange, ignore')` where `ignore'` never ignores
      * [crystal] itself. [LookPoint.point] is the `EntityHitResult.location` of the centre ray; `face` and `blockPos`
-     * are null, `servesAttack` is true.
+     * are null, `servesAttack` is true. [throughBlocks] is `RayTests.hitsCrystal`'s.
      */
     fun forCrystal(
         eye: Vec3,
@@ -208,12 +209,14 @@ object LookPoints {
         ignore: (Entity) -> Boolean,
         slackDeg: Float,
         budget: Int,
+        throughBlocks: Boolean = false,
     ): LookPoint? {
         val left = Budget(budget)
         val pickable = ignoreExcept(crystal, ignore)
         val hitsCrystal = MemoTest(left) { rotation ->
             RayTests.hitsCrystal(
-                eye = eye, rotation = rotation, crystal = crystal, range = breakRange, ignore = pickable
+                eye = eye, rotation = rotation, crystal = crystal, range = breakRange, ignore = pickable,
+                throughBlocks = throughBlocks,
             )
         }
         val found = search(boxCandidates(crystal.boundingBox, Viewer(eye, wire)), left, slackDeg, hitsCrystal)
@@ -223,7 +226,7 @@ object LookPoints {
     /**
      * [forCrystal] for a crystal that does not exist yet (IdPredict): candidates on [box], tested with
      * `RayTests.hitsPhantomBox(eye, rotation, box, breakRange, ignore)`; [LookPoint.point] is the geometric entry point
-     * that test returns.
+     * that test returns. [throughBlocks] is `RayTests.hitsPhantomBox`'s.
      */
     fun forPhantomBox(
         eye: Vec3,
@@ -233,10 +236,14 @@ object LookPoints {
         ignore: (Entity) -> Boolean,
         slackDeg: Float,
         budget: Int,
+        throughBlocks: Boolean = false,
     ): LookPoint? {
         val left = Budget(budget)
         val hitsBox = MemoTest(left) { rotation ->
-            RayTests.hitsPhantomBox(eye = eye, rotation = rotation, box = box, range = breakRange, ignore = ignore)
+            RayTests.hitsPhantomBox(
+                eye = eye, rotation = rotation, box = box, range = breakRange, ignore = ignore,
+                throughBlocks = throughBlocks,
+            )
         }
         val found = search(boxCandidates(box, Viewer(eye, wire)), left, slackDeg, hitsBox)
         return found?.let { boxLookPoint(it, it.hit) }

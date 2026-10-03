@@ -212,8 +212,17 @@ class PlaceSettings : ValueGroup("Place") {
     val assumeArmor by enumChoice("AssumeArmor", ArmorAssumption.OFF)
 
     /**
-     * Act on blocks that other blocks hide: place and dig without a line of sight. Governs placements, the obsidian
-     * base and AutoMine alike.
+     * Act on targets that blocks hide: place, dig and DETONATE without a line of sight. Governs placements, the
+     * obsidian base, AutoMine and the attack on a crystal alike.
+     *
+     * The attack half was added on 2026-10-03, after the user's report that with this on "it does not place through
+     * blocks at all": the attack rays still stopped at blocks, so `TickPlanner.canAimSpawn` (which refuses a
+     * placement whose crystal no attack ray could pick) refused every placement that went through a wall, because
+     * the crystal it spawns stands behind that same wall. A placement and the attack that detonates it are one
+     * action here; without the attack half this setting placed crystals that could never be hit. The server tests
+     * an attack's range only (`ServerGamePacketListenerImpl.handleAttack`, `:1768`) and Grim's `Reach` intercepts
+     * the look ray with the target box only (`checks/impl/combat/Reach.java:293`); other ENTITIES on the ray still
+     * mask the crystal, as `LookThrough` decides.
      *
      * Nothing on the server side objects. `ServerGamePacketListenerImpl.handleUseItemOn` validates only
      * `isWithinBlockInteractionRange(pos, 1.0)` and that the hit location sits within +-1.0000001 of the block

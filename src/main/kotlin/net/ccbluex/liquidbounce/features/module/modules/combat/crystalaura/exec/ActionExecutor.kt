@@ -345,8 +345,9 @@ class ActionExecutor(
         if (!crystal.isAlive || world.getEntity(crystal.id) !== crystal) return "crystal gone"
         if (ledger.isAttacked(crystal.id)) return "crystal already attacked"
         val ignoreOther = ignoreExcept(crystal, rayIgnore)
-        val hit = byAim(aim) { RayTests.hitsCrystal(view.eye, it, crystal, breakRange, ignoreOther) }
-            ?: return "attack ray misses"
+        val hit = byAim(aim) {
+            RayTests.hitsCrystal(view.eye, it, crystal, breakRange, ignoreOther, place.throughBlocks)
+        } ?: return "attack ray misses"
         attackRangeGate(hit.location)?.let { return it }
 
         attackEntity(crystal, SwingMode.DO_NOT_HIDE)
@@ -370,7 +371,9 @@ class ActionExecutor(
     ): String? {
         if (world.getEntity(phantom.id) != null) return "predicted id already spawned"
         if (ledger.isAttacked(phantom.id)) return "phantom already attacked"
-        val point = byAim(aim) { RayTests.hitsPhantomBox(view.eye, it, phantom.box, breakRange, rayIgnore) }
+        val point = byAim(aim) {
+            RayTests.hitsPhantomBox(view.eye, it, phantom.box, breakRange, rayIgnore, place.throughBlocks)
+        }
             ?: return "phantom ray misses"
         attackRangeGate(point)?.let { return it }
 
