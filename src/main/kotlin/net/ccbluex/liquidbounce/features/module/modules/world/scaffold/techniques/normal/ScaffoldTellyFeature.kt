@@ -42,7 +42,7 @@ import net.ccbluex.liquidbounce.utils.entity.moving
 object ScaffoldTellyFeature : ToggleableValueGroup(ScaffoldNormalTechnique, "Telly", false) {
 
     val doNotAim: Boolean
-        get() = player.airTicks <= straightTicks &&
+        get() = player.airTicks <= effectiveStraightTicks &&
                 ticksUntilJump >= jumpTicks &&
                 !(ModuleScaffold.isTowering && aimOnTower)
 
@@ -52,11 +52,46 @@ object ScaffoldTellyFeature : ToggleableValueGroup(ScaffoldNormalTechnique, "Tel
 
     private var ticksUntilJump = 0
 
-    val resetMode by enumChoice("ResetMode", Mode.RESET)
-    private val straightTicks by int("Straight", 0, 0..5, "ticks")
+    private val resetModeValue = enumChoice("ResetMode", Mode.RESET)
+    val resetMode by resetModeValue
+
+    /** Hidden under [Mode.RANDOMIZED], which draws the forward time per jump instead. */
+    private val straightTicksValue = int("Straight", 0, 0..5, "ticks")
+    private val straightTicks by straightTicksValue
+
+    /** [straightTicks] is hidden under [Mode.RANDOMIZED], so its fallback (other RotationTimings) runs with 0. */
+    private val effectiveStraightTicks: Int
+        get() = if (resetMode == Mode.RANDOMIZED) 0 else straightTicks
     private val jumpTicksOpt by intRange("Jump", 0..0, 0..10, "ticks")
-    private val aimOnTower by boolean("AimOnTower", true)
+    internal val aimOnTower by boolean("AimOnTower", true)
     private var jumpTicks = jumpTicksOpt.random()
+
+    /**
+     * [Mode.RANDOMIZED] is in charge this tick. It drives only `RotationTiming = Normal` (the other timings aim from
+     * `ModuleScaffold`'s tick handler, outside the per-tick rotation request this mode is built on) with a movement
+     * correction its flight model holds for ([ScaffoldTellyRandomizer.supportsMovementCorrection]); anything else falls
+     * back to [Mode.RESET].
+     */
+    val randomizes: Boolean
+        get() = running && resetMode == Mode.RANDOMIZED &&
+            ModuleScaffold.ScaffoldRotationValueGroup.rotationTiming ==
+            ModuleScaffold.ScaffoldRotationValueGroup.RotationTimingMode.NORMAL &&
+            ScaffoldTellyRandomizer.supportsMovementCorrection
+
+    init {
+        tree(ScaffoldTellyRandomizer)
+
+        // Hooked here rather than on the declaration so the GUI order stays ResetMode first: by now every value the
+        // hook touches exists. It also fires on a config load (`Value.deserializeFrom` ends in `set`).
+        resetModeValue.onChanged { syncRandomizerVisibility(it) }
+        // A change hook does not cover the initial state.
+        syncRandomizerVisibility(resetMode)
+    }
+
+    private fun syncRandomizerVisibility(mode: Mode) {
+        straightTicksValue.notAnOption(mode == Mode.RANDOMIZED)
+        ScaffoldTellyRandomizer.notAnOption(mode != Mode.RANDOMIZED)
+    }
 
     @Suppress("unused")
     private val gameHandler = handler<GameTickEvent> {
@@ -71,11 +106,13 @@ object ScaffoldTellyFeature : ToggleableValueGroup(ScaffoldNormalTechnique, "Tel
             return@handler
         }
 
-        val isStraight = RotationManager.currentRotation == null || straightTicks == 0
+        val isStraight = RotationManager.currentRotation == null || effectiveStraightTicks == 0
 
-        when (resetMode) {
-            Mode.REVERSE -> event.jump = true
-            Mode.RESET -> if (isStraight && ticksUntilJump >= jumpTicks) event.jump = true
+        when {
+            // The sprint boost of a jump follows the silent yaw, so wait until we face forward again.
+            randomizes -> if (ScaffoldTellyRandomizer.facesForward && ticksUntilJump >= jumpTicks) event.jump = true
+            resetMode == Mode.REVERSE -> event.jump = true
+            else -> if (isStraight && ticksUntilJump >= jumpTicks) event.jump = true
         }
     }
 
@@ -87,7 +124,10 @@ object ScaffoldTellyFeature : ToggleableValueGroup(ScaffoldNormalTechnique, "Tel
 
     enum class Mode(override val tag: String) : Tagged {
         REVERSE("Reverse"),
-        RESET("Reset")
+        RESET("Reset"),
+
+        /** Per-jump randomised rhythm with derived bounds, see [ScaffoldTellyRandomizer]. */
+        RANDOMIZED("Randomized")
     }
 
 }

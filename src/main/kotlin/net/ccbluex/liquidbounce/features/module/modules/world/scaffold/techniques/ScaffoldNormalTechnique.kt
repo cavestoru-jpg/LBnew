@@ -29,6 +29,7 @@ import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.technique
 import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.techniques.normal.ScaffoldStabilizeMovementFeature
 import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.techniques.normal.ScaffoldTellyFeature
 import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.techniques.normal.ScaffoldTellyFeature.Mode
+import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.techniques.normal.ScaffoldTellyRandomizer
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.block.targetfinding.AimMode
 import net.ccbluex.liquidbounce.utils.block.targetfinding.AngleYawTargetPositionFactory
@@ -115,6 +116,10 @@ object ScaffoldNormalTechnique : ScaffoldTechnique("Normal") {
     }
 
     override fun getRotations(target: BlockPlacementTarget?): Rotation? {
+        if (ScaffoldTellyFeature.randomizes) {
+            return ScaffoldTellyRandomizer.rotation(target, ::aimAt)
+        }
+
         if (ScaffoldTellyFeature.enabled && ScaffoldTellyFeature.doNotAim) {
             return when (ScaffoldTellyFeature.resetMode) {
                 Mode.REVERSE -> Rotation(
@@ -122,10 +127,15 @@ object ScaffoldNormalTechnique : ScaffoldTechnique("Normal") {
                     if (player.xRot < 45f) 45f else player.xRot
                 )
 
-                Mode.RESET -> null
+                // RANDOMIZED lands here only under a RotationTiming it does not drive, see `randomizes`.
+                Mode.RESET, Mode.RANDOMIZED -> null
             }
         }
 
+        return aimAt(target)
+    }
+
+    private fun aimAt(target: BlockPlacementTarget?): Rotation? {
         if (requiresSight) {
             val target = target ?: return null
             val raycast = traceFromPlayer(rotation = target.rotation)

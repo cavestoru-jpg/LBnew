@@ -59,6 +59,8 @@ import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.technique
 import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.techniques.ScaffoldNormalTechnique
 import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.techniques.normal.ScaffoldDownFeature
 import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.techniques.normal.ScaffoldEagleFeature
+import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.techniques.normal.ScaffoldTellyFeature
+import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.techniques.normal.ScaffoldTellyRandomizer
 import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.tower.ScaffoldTowerHypixel
 import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.tower.ScaffoldTowerKarhu
 import net.ccbluex.liquidbounce.features.module.modules.world.scaffold.tower.ScaffoldTowerMotion
@@ -119,6 +121,10 @@ import kotlin.math.abs
 object ModuleScaffold : ClientModule("Scaffold", ModuleCategories.WORLD) {
 
     private val delay by intRange("Delay", 0..0, 0..40, "ticks")
+
+    /** Longest wait between two placements - the Telly randomizer's turn deadline budgets for it. */
+    internal val maxPlacementDelay: Int
+        get() = delay.last
     private val minDist by float("MinDist", 0.0f, 0.0f..0.25f)
     private val timer by float("Timer", 1f, 0.01f..10f)
 
@@ -341,6 +347,7 @@ object ModuleScaffold : ClientModule("Scaffold", ModuleCategories.WORLD) {
         NoFallBlink.waitUntilGround = false
         ScaffoldMovementPlanner.reset()
         ScaffoldMovementPrediction.reset()
+        ScaffoldTellyRandomizer.reset()
         SilentHotbar.resetSlot(this)
         nextBlock = null
         updateRenderCount(null)
@@ -408,14 +415,14 @@ object ModuleScaffold : ClientModule("Scaffold", ModuleCategories.WORLD) {
 
         // Do not aim yet in SKIP mode, since we want to aim at the block only when we are about to place it
         if (rotationTiming == NORMAL) {
-            val rotation = technique.getRotations(target)
+            val rotation = technique.getRotations(target) ?: return@handler
+            val plan = ScaffoldRotationValueGroup.toRotationTarget(rotation, considerInventory = considerInventory)
 
             RotationManager.setRotationTarget(
-                rotation ?: return@handler,
-                considerInventory = considerInventory,
-                valueGroup = ScaffoldRotationValueGroup,
-                provider = this@ModuleScaffold,
-                priority = Priority.IMPORTANT_FOR_PLAYER_LIFE
+                // The randomizer turns forward by NOT asking; that must start next tick, not after TicksUntilReset.
+                if (ScaffoldTellyFeature.randomizes) ScaffoldTellyRandomizer.expiringNextTick(plan) else plan,
+                priority = Priority.IMPORTANT_FOR_PLAYER_LIFE,
+                provider = this@ModuleScaffold
             )
         }
     }
