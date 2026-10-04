@@ -1163,6 +1163,42 @@ CLAIM to be verified, not a result.
     where `it` is the hole cell it has just added to `blocked`, so it never adds a block. The crystal destroyer gates
     on `serverRotation` (aim already on the wire), so a crystal in a surround cell costs two ticks plus a round trip
     before the cell is free.
+- `world/scaffold/techniques/normal/ScaffoldTellyRandomizer.kt` — Scaffold **Telly `ResetMode = Randomized`**
+  (2026-10-04, the user's ask, for Polar and Intave - "on Grim almost any scaffold works"). Per jump: face forward for
+  `MinForward`..deadline ticks, a coarse swing back (miss = 1.5..3 spreads), a correction onto the face, hold at least
+  `MinHold` ticks, turn forward before touchdown. `YawSpread` / `PitchSpread` (pitch much narrower, the user's spec).
+  Invariants, do NOT regress:
+  - **The upper bounds are derived, never settings** (the user's choice). A fresh `SimulatedPlayer` per air tick finds
+    touchdown (first step that lands or drops below the take-off row's top); the turn deadline is
+    `land - 1 - SAFETY_TICKS(2) - calculateTicks(aim) - 1(coarse) - (needed - 1) * (1 + Delay.max)`, the release window
+    `land - calculateTicks(player.rotation)`. Priorities: not falling > `MinHold` > speed.
+  - **Release on `Flight.supported` (the simulated touchdown lands), NOT on "the line's gaps are filled"**, and
+    `mayRelease` is evaluated even with no aim point. The first cut did both the other way: once the last gap was
+    filled the technique has no target (`TargetFinding.kt:255-260`), the hold never released and every jump landed
+    facing back; the scaffold also builds its own 4-connected path and may never fill a corner of the straight line.
+  - **The spread is anchored to the face CENTRE, not to the technique's aim.** `Stabilized`/`NearestRotation` aim at the
+    face point nearest the current server rotation (`FaceTargetPositionFactory.kt:122-126`), so an offset on top walks
+    across the face by the spread every tick. The technique's aim is only the fallback for a hidden face centre, and
+    then with no spread and no coarse miss.
+  - Every request expires after ONE tick (`expiringNextTick`, wrapped in `ModuleScaffold.rotationUpdateHandler`): the
+    stock Reset relies on `TicksUntilReset` (default 5), longer than a telly ground phase, so the return never started.
+  - The jump waits for `facesForward` (outgoing rotation within 1 degree of the camera): with Silent correction the
+    jump boost follows the silent yaw (`MixinLivingEntity.hookFixRotation`). While it waits nothing aims on the ground;
+    `Ledge` is the guard against walking off.
+  - Only `RotationTiming = Normal` with `MovementCorrection` Silent or Off is driven; anything else falls back to
+    Reset with `Straight = 0` (`Straight` is hidden under Randomized). Strict is excluded on purpose: its velocity
+    follows the silent yaw with the input untouched (`RotationManager.velocityHandler`), so W while aimed back flies
+    backwards and the camera-yaw flight model would call a landing supported that the player falls short of. Known:
+    the `Randomizer` group still shows under the unsupported combinations.
+  - `supported` = the simulated touchdown lands AND a column of the take-off row (or the one above) is under a point
+    0.15 inside the hitbox - a margin for the simulated path not being the real one. State from another flight is
+    dropped: a tick on which the mode did not run resets everything, and a row more than 1 below / 3 above the player
+    gives no prediction (= hold until touchdown). Deadline sums cap `calculateTicks` (Acceleration can return
+    `Int.MAX_VALUE`).
+  - `Debug` (ModuleDebug parameters `Telly.*`): phase, land, supported, needed, slack, held.
+  - HONEST SCOPE: Polar/Intave closed source, nothing checked against them; all distributions are GUESSES; the
+    simulated path is raw input along the camera yaw, the real one is rounded to 8 silent-frame directions (~22 deg).
+    Sends no packet of its own; placement still gated by Scaffold's own ray test (`RotationPlace`). NOT playtested.
 - `world/timer/TimerSlowBoost.kt` — **SlowBoost**, a fourth mode of the upstream `ModuleTimer`
   (2026-09-21, the user supplied godweer's `TimerSpooky` / `TimerGrimSP` and asked for the
   principle). Slow phase banks Grim timer credit, boost phase spends it; the bank only exists
