@@ -326,11 +326,14 @@ object CommandClone : Command.Factory {
                         .asText()
                 )
 
-            if (smooth.derivesTargetFromEntity || smooth is CloneAngleSmooth) {
+            if (smooth.derivesTargetFromEntity || smooth.requiresLiveTick || smooth is CloneAngleSmooth) {
                 throw CommandException(
                     if (smooth is CloneAngleSmooth) {
                         "Score the selected Clone model with .clone eval, not .clone evalmode."
                             .asText()
+                    } else if (smooth.requiresLiveTick) {
+                        ("'${smooth.name}' requires live ticks and cannot be advanced by an offline replay " +
+                            "on the same instance.").asText()
                     } else {
                         ("'${smooth.name}' takes its aim point from the live target rather than from the " +
                             "angle it is given, so it cannot be replayed over a recording.").asText()

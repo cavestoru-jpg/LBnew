@@ -64,4 +64,7 @@ abstract class AngleSmooth(
      * geometry and it will aim at whatever entity happens to be in the target instead.
      */
     open val derivesTargetFromEntity: Boolean get() = false
+
+    /** Tick-cached live state cannot be advanced by an offline replay on the same instance. */
+    open val requiresLiveTick: Boolean get() = false
 }

@@ -1670,6 +1670,35 @@ CLAIM to be verified, not a result.
   packets of its own". Uniform noise and a fixed flick period are a heuristic-anticheat mode, not a
   Grim/Shard-AI answer. The flick is a real look-away: KillAura only swings when the rotation hits,
   so ~2 ticks of attacks are skipped every 6 hits, as in the source.
+- `anglesmooth/impl/Test2AngleSmooth.kt` + `Test2AimMath.kt` — "Test2" (2026-10-07), an original
+  experimental Kalman + gradient Perlin mode. Registered for combat configs only; not a replacement
+  for Test/Shard. Invariants:
+  - Filters the CALLER's target angle, never re-picks a point or adds entity-position prediction.
+    Two constant-velocity [angle, angular velocity] Kalman filters; yaw innovations wrap, pitch
+    innovations do not. Joseph covariance update; innovation over 45 degrees resets the filter.
+    Filter/lead offset is capped at 3 degrees relative to the current observation.
+  - Seeded 1-D GRADIENT Perlin with quintic fade, independent yaw/pitch permutations; deterministic
+    and periodic at 256 cells, not a claim of non-repeating or human aim. Noise fades out over
+    30 degrees of acquisition error. Kalman and Perlin are separate nested toggleable groups.
+  - Filter/noise/controller advance once per player tick; entity identity changes, skipped/backwards
+    ticks, disable and the entity-null return discard state. calculateTicks is a PURE stationary,
+    noise-free estimate with four padding ticks (one tick if already within 0.5 degrees on both
+    axes, preserving KillAura ON_TICK's early return), not a guarantee for a moving target.
+  - The acceleration setting bounds the clean velocity ramp. Arrival/reversal clamps can brake
+    faster. Fail/ShortStop/Jitter are suppressed; combat output still passes through the existing
+    Rotation.normalize dither, so configured speed/acceleration do not strictly bound wire deltas.
+    RotationsValueGroup hides the three ignored groups with a mode-change hook and an initial
+    sync; this applies to every suppressing mode and preserves the groups' saved settings.
+  - No entity: bounded monotone 40/25-degree return, unwrapped pitch and continuous yaw, no filter
+    or noise, isNormalized=true so sub-quantum residuals reach zero without dither. Final Float
+    pitch is clamped to +/-90 (Grim BadPacketsD.java:26-34); yaw is never wrapped on emission
+    (AimModulo360.java:31). Sends no direct packets; keeps action ray/range and use-item gates.
+  - requiresLiveTick rejects .clone evalmode: that command advances the SAME config instance on
+    Dispatchers.Default, whereas this mode caches the live player's tick. Do not misuse
+    derivesTargetFromEntity for that restriction: Test2 accepts the caller's angle.
+  - Pure regression tests: Test2AimMathTest (tracking error, wrap/poles, noise continuity, state
+    reset/idempotence, step bounds, exact return, timing isolation). NOT playtested; no anticheat
+    verdict. Source checks describe bounds, not a guarantee of Grim compatibility.
 - `deeplearn/clone/` + `misc/clonerecorder/ModuleCloneRecorder.kt` +
   `anglesmooth/impl/CloneAngleSmooth.kt` — recurrent per-player aim clone (schema/data v5).
   **v5 is intentionally incompatible with earlier recordings and models.** Recorder invariants:

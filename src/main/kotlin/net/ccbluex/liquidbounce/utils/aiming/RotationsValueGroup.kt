@@ -37,6 +37,7 @@ import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.imp
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.NaturalAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.ShardAngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.SigmoidAngleSmooth
+import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.Test2AngleSmooth
 import net.ccbluex.liquidbounce.utils.client.RestrictedSingleUseAction
 import net.minecraft.world.entity.Entity
 
@@ -70,6 +71,7 @@ open class RotationsValueGroup(
             // alias). Without an entity it is a plain linear grid-truncated return, so it is safe
             // for non-combat callers too.
             ShardAngleSmooth(it),
+            if (combatSpecific) Test2AngleSmooth(it) else null,
             if (combatSpecific) CloneAngleSmooth(it) else null,
             // "Learned": replays the player's own recorded hand movement (.ai start / .ai create).
             // Combat only: the libraries are cut out of PvP recordings and need a live entity.
@@ -111,6 +113,19 @@ open class RotationsValueGroup(
     private val shortStop = if (combatSpecific) tree(ShortStopRotationProcessor(owner)) else null
     private val fail = if (combatSpecific) tree(FailRotationProcessor(owner)) else null
     private val jitter = if (combatSpecific) tree(JitterRotationProcessor(owner)) else null
+
+    init {
+        // Register after all three groups exist; mode changes also arrive while loading configs.
+        angleSmooth.onChanged { syncProcessorVisibility() }
+        syncProcessorVisibility()
+    }
+
+    private fun syncProcessorVisibility() {
+        val hidden = angleSmooth.activeMode.suppressesPostProcessors
+        shortStop?.notAnOption(hidden)
+        fail?.notAnOption(hidden)
+        jitter?.notAnOption(hidden)
+    }
 
     private val movementCorrection by enumChoice("MovementCorrection", movementCorrection)
     private val resetThreshold by float("ResetThreshold", 2f, 1f..180f)
