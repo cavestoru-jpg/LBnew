@@ -207,4 +207,27 @@ class KalmanPerlinPointMotionTest {
             assertTrue(point.x in 0.05..0.95 && point.y in 0.05..0.95 && point.z in 0.05..0.95)
         }
     }
+
+    @Test
+    fun `face wandering stays strictly inside margin and avoids clipped plateaus`() {
+        for (margin in listOf(0.05, 0.49)) {
+        val motion = KalmanPerlinPointMotion(12)
+        val identity = Any()
+        val settings = KalmanPerlinPointSettings(kalman = false, edgeMargin = margin)
+        val face = PointProportions(0.0, 1.0, 0.0)
+        var previous = motion.advance(1, identity, face, settings)
+        var same = 0
+        val values = mutableSetOf<Double>()
+        for (tick in 2..2000) {
+            val point = motion.advance(tick, identity, face, settings)
+            assertTrue(point.x > settings.edgeMargin && point.x < 1.0 - settings.edgeMargin)
+            assertTrue(point.y > settings.edgeMargin && point.y < 1.0 - settings.edgeMargin)
+            if (point.x == previous.x) same++
+            values += point.x
+            previous = point
+        }
+        assertTrue(same < 5, "Clipped plateaus: $same")
+        assertTrue(values.size > 1900)
+        }
+    }
 }

@@ -8,6 +8,7 @@ package net.ccbluex.liquidbounce.utils.aiming.point.features
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.Test2KalmanAxis
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl.Test2PerlinNoise
 import java.util.IdentityHashMap
+import kotlin.math.sqrt
 import kotlin.random.Random
 
 /** Coordinates relative to the current box, not world positions. */
@@ -56,12 +57,14 @@ internal class KalmanPerlinPointMotion(seed: Int) {
     private var lastTick: Int? = null
     private var access = 0L
 
-    private class Track(seed: Int, phase: Double) {
+    private class Track(seed: Int) {
         val filters = Array(3) { Test2KalmanAxis(circular = false) }
         private val random = Random(seed)
         val noise = Array(3) { Test2PerlinNoise(random.nextInt()) }
-        var phase = phase
-        var age = 0
+        val tempo = Test2PerlinNoise(random.nextInt())
+        val phases = DoubleArray(3) { random.nextDouble(0.0, PERLIN_PERIOD) }
+        val baselines = DoubleArray(3)
+        var tempoPhase = random.nextDouble(0.0, PERLIN_PERIOD)
         var lastTick: Int? = null
         var lastAccess = 0L
         var settings: KalmanPerlinPointSettings? = null
@@ -97,14 +100,13 @@ internal class KalmanPerlinPointMotion(seed: Int) {
 
         val measurement = doubleArrayOf(observation.x, observation.y, observation.z)
         val restarting = track.lastTick == null || track.settings != settings
-        if (restarting) track.age = 0
         val margin = settings.edgeMargin.coerceIn(0.0, 0.49)
-        val warmup = (track.age / NOISE_WARMUP_TICKS).coerceIn(0.0, 1.0)
         val result = DoubleArray(3) { axis ->
             val raw = measurement[axis].coerceIn(0.0, 1.0)
             val filter = track.filters[axis]
             if (restarting) {
                 filter.reset(raw * PERCENT, settings.measurementVariance)
+                track.baselines[axis] = track.noise[axis].sample(track.phases[axis])
             } else if (settings.kalman) {
                 filter.update(raw * PERCENT, settings.processVariance, settings.measurementVariance)
             }
@@ -112,11 +114,17 @@ internal class KalmanPerlinPointMotion(seed: Int) {
                 raw + (filter.angle / PERCENT - raw).coerceIn(-settings.maxLag, settings.maxLag)
             } else raw
             val amplitude = if (axis == 1) settings.verticalAmplitude else settings.horizontalAmplitude
-            val offset = if (settings.perlin) track.noise[axis].sample(track.phase) * amplitude * warmup else 0.0
-            (filtered + offset).coerceIn(margin, 1.0 - margin)
+            // Difference from the initial sample starts at zero without a fixed gain ramp.
+            val offset = if (settings.perlin) {
+                (track.noise[axis].sample(track.phases[axis]) - track.baselines[axis]) * amplitude * 0.5
+            } else 0.0
+            if (settings.perlin) softMargin(filtered + offset, margin) else filtered.coerceIn(margin, 1.0 - margin)
         }
-        track.age = (track.age + 1).coerceAtMost(NOISE_WARMUP_TICKS.toInt())
-        track.phase = (track.phase + settings.rate) % PERLIN_PERIOD
+        for (axis in 0..2) {
+            val tempo = 1.0 + 0.35 * track.tempo.sample(track.tempoPhase + axis * 37.37)
+            track.phases[axis] = (track.phases[axis] + settings.rate * tempo) % PERLIN_PERIOD
+        }
+        track.tempoPhase = (track.tempoPhase + settings.rate * 0.1) % PERLIN_PERIOD
         track.lastTick = tick
         track.settings = settings
         track.cached = PointProportions(result[0], result[1], result[2])
@@ -143,7 +151,7 @@ internal class KalmanPerlinPointMotion(seed: Int) {
                 .minByOrNull { it.value.lastAccess }?.key ?: return null
             tracks.remove(oldest)
         }
-        return Track(random.nextInt(), random.nextDouble(0.0, PERLIN_PERIOD)).also { tracks[identity] = it }
+        return Track(random.nextInt()).also { tracks[identity] = it }
     }
 
     private fun PointProportions.withMargin(edgeMargin: Double): PointProportions {
@@ -155,7 +163,19 @@ internal class KalmanPerlinPointMotion(seed: Int) {
     private companion object {
         const val PERCENT = 100.0
         const val PERLIN_PERIOD = 256.0
-        const val NOISE_WARMUP_TICKS = 5.0
         const val MAX_TRACKS = 64
+
+        // Smoothly compress excursions toward a face instead of clipping a half-cycle flat.
+        fun softMargin(value: Double, margin: Double): Double {
+            val high = 1.0 - margin
+            val softness = minOf(0.02, (high - margin) * 0.1)
+            // Algebraic tails survive rounding even for a .49 margin and face observations.
+            fun softplus(x: Double): Double {
+                val radius = sqrt(x * x + softness * softness)
+                return if (x >= 0.0) (x + radius) * 0.5 else
+                    softness * softness / (2.0 * (radius - x))
+            }
+            return (margin + softplus(value - margin) - softplus(value - high)).coerceIn(margin, high)
+        }
     }
 }

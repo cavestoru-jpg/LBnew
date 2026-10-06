@@ -26,7 +26,23 @@ internal data class Test2Settings(
     val yawNoise: Double = 0.35,
     val pitchNoise: Double = 0.18,
     val noiseRate: Double = 0.06,
-)
+) {
+    fun sanitized() = copy(
+        yawSpeed = yawSpeed.finiteIn(1.0, 120.0, 45.0),
+        pitchSpeed = pitchSpeed.finiteIn(1.0, 90.0, 25.0),
+        acceleration = acceleration.finiteIn(0.5, 30.0, 10.0),
+        response = response.finiteIn(0.1, 1.0, 0.45),
+        processVariance = processVariance.finiteIn(0.01, 5.0, 0.5),
+        measurementVariance = measurementVariance.finiteIn(0.01, 4.0, 0.25),
+        predictionTicks = predictionTicks.finiteIn(0.0, 1.0, 0.25),
+        yawNoise = yawNoise.finiteIn(0.0, 2.0, 0.35),
+        pitchNoise = pitchNoise.finiteIn(0.0, 1.0, 0.18),
+        noiseRate = noiseRate.finiteIn(0.005, 0.5, 0.06),
+    )
+
+    private fun Double.finiteIn(minimum: Double, maximum: Double, fallback: Double) =
+        if (isFinite()) coerceIn(minimum, maximum) else fallback
+}
 
 /** Wrap the error, never the emitted yaw. Pitch does not use this operation. */
 internal fun test2YawError(delta: Double): Double = delta - floor((delta + 180.0) / 360.0) * 360.0
@@ -105,25 +121,6 @@ internal class Test2PerlinNoise(seed: Int) {
     private fun gradient(index: Int) = if (permutation[index and 255] and 1 == 0) 1.0 else -1.0
 }
 
-/** Acceleration-limited approach, with an immediate stop at arrival or a reversed error. */
-internal class Test2AxisController {
-    private var velocity = 0.0
-
-    fun reset() {
-        velocity = 0.0
-    }
-
-    fun step(error: Double, speed: Double, acceleration: Double, response: Double): Double {
-        val desired = (error * response).coerceIn(-speed, speed)
-        velocity = (velocity + (desired - velocity).coerceIn(-acceleration, acceleration))
-            .coerceIn(-speed, speed)
-        // Do not carry momentum away from the new goal or past it. This stop can exceed the
-        // acceleration setting; the setting bounds the ramp, not this arrival/reversal clamp.
-        velocity = if (error >= 0.0) velocity.coerceIn(0.0, error) else velocity.coerceIn(error, 0.0)
-        return velocity
-    }
-}
-
 /** Pure tick-driven engine. An identity is the target entity; callers retain their own aim point. */
 internal class Test2AimMotion(seed: Int) {
     private val random = Random(seed)
@@ -137,11 +134,13 @@ internal class Test2AimMotion(seed: Int) {
     private var lastTick: Int? = null
     private var identity: Any? = null
     private var filtering = false
+    private var returning = false
     private var cached = Test2Angles(0.0, 0.0)
 
     fun reset() {
         lastTick = null
         identity = null
+        returning = false
         yawController.reset()
         pitchController.reset()
     }
@@ -151,19 +150,22 @@ internal class Test2AimMotion(seed: Int) {
         targetIdentity: Any,
         current: Test2Angles,
         target: Test2Angles,
-        settings: Test2Settings,
+        requestedSettings: Test2Settings,
+        quantum: Double = 0.0,
     ): Test2Angles {
         if (!target.yaw.isFinite() || !target.pitch.isFinite()) {
             reset()
             return current
         }
+        val settings = requestedSettings.sanitized()
         val previousTick = lastTick
-        val continuing = identity === targetIdentity && previousTick != null && tick - previousTick in 0..1
-        if (continuing && tick == previousTick) return cached
+        if (previousTick == tick) return cached
+        val consecutive = previousTick != null && tick.toLong() - previousTick.toLong() == 1L
+        val continuing = consecutive && identity === targetIdentity && !returning
+        if (!consecutive) reset()
 
         val measurement = Test2Angles(target.yaw, target.pitch.coerceIn(-90.0, 90.0))
         if (!continuing) {
-            reset()
             identity = targetIdentity
             yawNoise = Test2PerlinNoise(random.nextInt())
             pitchNoise = Test2PerlinNoise(random.nextInt())
@@ -177,6 +179,7 @@ internal class Test2AimMotion(seed: Int) {
             pitchFilter.update(measurement.pitch, settings.processVariance, settings.measurementVariance)
         }
         filtering = settings.kalman
+        returning = false
         lastTick = tick
         phase += settings.noiseRate
 
@@ -190,42 +193,63 @@ internal class Test2AimMotion(seed: Int) {
                 .coerceIn(-MAX_FILTER_OFFSET, MAX_FILTER_OFFSET)
         } else 0.0
         val distance = hypot(test2YawError(measurement.yaw - current.yaw), measurement.pitch - current.pitch)
-        val noiseScale = if (settings.perlin) (1.0 - distance / NOISE_FADE_ANGLE).coerceIn(0.0, 1.0) else 0.0
+        val relativeError = distance / NOISE_FADE_ANGLE
+        val noiseScale = if (settings.perlin) 1.0 / (1.0 + relativeError * relativeError) else 0.0
         val goalYaw = measurement.yaw + yawOffset + yawNoise.sample(phase) * settings.yawNoise * noiseScale
         val goalPitch = (measurement.pitch + pitchOffset +
             pitchNoise.sample(phase + 37.37) * settings.pitchNoise * noiseScale).coerceIn(-90.0, 90.0)
 
-        cached = Test2Angles(
-            current.yaw + yawController.step(
-                test2YawError(goalYaw - current.yaw), settings.yawSpeed, settings.acceleration, settings.response
-            ),
-            (current.pitch + pitchController.step(
-                goalPitch - current.pitch, settings.pitchSpeed, settings.acceleration, settings.response
-            )).coerceIn(-90.0, 90.0)
-        )
+        cached = move(current, Test2Angles(goalYaw, goalPitch), settings, quantum, exactEndpoint = false)
         return cached
+    }
+
+    /** Keep motor momentum across engagement -> return, but run no Kalman or Perlin on return. */
+    fun advanceReturn(
+        tick: Int,
+        current: Test2Angles,
+        target: Test2Angles,
+        requestedSettings: Test2Settings,
+        quantum: Double,
+    ): Test2Angles {
+        if (lastTick == tick) return cached
+        val previousTick = lastTick
+        if (previousTick == null || tick.toLong() - previousTick.toLong() != 1L) reset()
+        val settings = requestedSettings.sanitized()
+        returning = true
+        identity = null
+        lastTick = tick
+        cached = move(current, target, settings, quantum, exactEndpoint = true)
+        return cached
+    }
+
+    private fun move(
+        current: Test2Angles, target: Test2Angles, settings: Test2Settings, quantum: Double, exactEndpoint: Boolean,
+    ): Test2Angles {
+        val yawStep = yawController.step(test2YawError(target.yaw - current.yaw), settings.yawSpeed,
+            settings.acceleration, settings.response, quantum, exactEndpoint,
+            minimumResolution = Math.ulp(current.yaw.toFloat()).toDouble())
+        val pitchStep = pitchController.step(target.pitch.coerceIn(-90.0, 90.0) - current.pitch,
+            settings.pitchSpeed, settings.acceleration, settings.response, quantum, exactEndpoint,
+            minimumResolution = Math.ulp(current.pitch.toFloat()).toDouble())
+        val pitch = (current.pitch + pitchStep).coerceIn(-90.0, 90.0)
+        pitchController.constrainAtPitchBoundary(pitch - current.pitch)
+        return Test2Angles(current.yaw + yawStep, pitch)
     }
 
     companion object {
         private const val MAX_FILTER_OFFSET = 3.0
         private const val NOISE_FADE_ANGLE = 30.0
 
-        /** No filter, momentum or noise on hand-back; even a sub-quantum residual reaches zero. */
-        fun converge(current: Test2Angles, target: Test2Angles) = Test2Angles(
-            current.yaw + test2YawError(target.yaw - current.yaw).coerceIn(-40.0, 40.0),
-            (current.pitch + (target.pitch.coerceIn(-90.0, 90.0) - current.pitch).coerceIn(-25.0, 25.0))
-                .coerceIn(-90.0, 90.0)
-        )
-
         /** Stationary, noise-free timing estimate; never advances the engagement's filters/RNG. */
-        fun estimateTicks(current: Test2Angles, target: Test2Angles, settings: Test2Settings): Int {
+        fun estimateTicks(current: Test2Angles, target: Test2Angles, requestedSettings: Test2Settings): Int {
+            val settings = requestedSettings.sanitized()
             var yaw = abs(test2YawError(target.yaw - current.yaw))
             var pitch = abs(target.pitch.coerceIn(-90.0, 90.0) - current.pitch)
             if (yaw <= 0.5 && pitch <= 0.5) return 1
             val yawController = Test2AxisController()
             val pitchController = Test2AxisController()
             var ticks = 0
-            while (ticks < 200 && (yaw > 0.5 || pitch > 0.5)) {
+            while (ticks < 200 && (abs(yaw) > 0.5 || abs(pitch) > 0.5)) {
                 yaw -= yawController.step(yaw, settings.yawSpeed, settings.acceleration, settings.response)
                 pitch -= pitchController.step(pitch, settings.pitchSpeed, settings.acceleration, settings.response)
                 ticks++

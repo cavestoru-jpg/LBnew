@@ -87,8 +87,7 @@ import kotlin.math.sign
  *
  *  - Output is a whole number of mouse counts with `isNormalized = true` and the post-processors
  *    suppressed (as for Clone and Shard): the recorded microstructure IS the humanization, and
- *    Fail/ShortStop/Jitter or `Rotation.normalize`'s dither would put a hand-made signature on
- *    top of it.
+ *    Fail/ShortStop/Jitter would change the replayed movement.
  *  - A pause is exactly zero on the wire - [AiHumanizer.jitter] is applied to non-zero steps only.
  *  - With no entity (the hand-back, or a block) this mode is a linear grid-truncated return with a
  *    guaranteed one-count step, the same reasoning as Shard: a replay that is a fraction of the

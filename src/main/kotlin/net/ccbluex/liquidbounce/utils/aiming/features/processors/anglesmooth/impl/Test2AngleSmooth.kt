@@ -10,6 +10,7 @@ import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
 import net.ccbluex.liquidbounce.utils.aiming.RotationTarget
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.AngleSmooth
+import net.ccbluex.liquidbounce.utils.aiming.utils.RotationUtil
 import java.util.concurrent.ThreadLocalRandom
 
 /**
@@ -17,20 +18,17 @@ import java.util.concurrent.ThreadLocalRandom
  * Kalman equations: https://kalmanfilter.net/multiSummary.html; quintic gradient noise:
  * https://cs.nyu.edu/~perlin/noise/. Uses the caller's angle, never re-picks the live hitbox.
  *
- * No direct packets: RotationManager owns application, movement correction and normalization.
- * AimModulo360.java:31 requires a >320-degree yaw snap; our clean step is <=120 degrees and
- * emitted yaw is continuous. BadPacketsD.java:26-34 rejects pitch outside +/-90: clamp both ends.
- * Fail/ShortStop/Jitter are suppressed; normal engagement output still goes through the existing
- * Rotation.normalize dither, so speed/acceleration settings describe the CLEAN controller step.
- * On entity == null, return without noise/filter and bypass dither for exact convergence.
- *
- * This does NOT replace action ray/range gates (RotationPlace.java:66-75, ModuleKillAura.kt:484-503)
- * or use-item/movement agreement (BadPacketsJ.java:57-65). No human-aim or anticheat bypass claim.
- * No live playtest yet. Perlin is deterministic with a 256-cell period per engagement.
+ * No direct packets: RotationManager owns application and movement correction. The controller
+ * quantizes its own steps within speed/acceleration bounds; Float rounding and pitch limits apply.
+ * Return keeps motor momentum and the configured bounds, without filter/noise or threshold snaps.
+ * The final residual may be below half a mouse count so the camera can be released exactly.
+ * Fail/ShortStop/Jitter are suppressed. Caller action ray/range and use-item gates still apply.
+ * No human-aim or anticheat compatibility claim. Perlin has a 256-cell period per engagement.
  */
 class Test2AngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Test2", parent, aliases = listOf("test2")) {
     override val suppressesPostProcessors: Boolean get() = true
     override val requiresLiveTick: Boolean get() = true
+    override val preservesResetSteps: Boolean get() = true
 
     private val yawSpeed by float("YawSpeed", 45f, 1f..120f, "deg/tick")
     private val pitchSpeed by float("PitchSpeed", 25f, 1f..90f, "deg/tick")
@@ -64,10 +62,11 @@ class Test2AngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Test2", parent,
         val target = targetRotation.toAngles()
         val entity = rotationTarget.entity
         if (entity == null) {
-            motion.reset()
-            return Test2AimMotion.converge(current, target).toRotation(normalized = true)
+            return motion.advanceReturn(player.tickCount, current, target, settings(), RotationUtil.gcd)
+                .toRotation(normalized = true)
         }
-        return motion.advance(player.tickCount, entity, current, target, settings()).toRotation(normalized = false)
+        return motion.advance(player.tickCount, entity, current, target, settings(), RotationUtil.gcd)
+            .toRotation(normalized = true)
     }
 
     override fun calculateTicks(currentRotation: Rotation, targetRotation: Rotation): Int =

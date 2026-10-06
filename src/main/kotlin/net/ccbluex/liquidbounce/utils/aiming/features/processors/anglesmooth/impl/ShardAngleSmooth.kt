@@ -62,8 +62,8 @@ import kotlin.math.sign
  *    ±8° pitch (pitch clamped to ±89°), so the hand throws off the target and comes back.
  *  - **GCD truncation**: each axis' step is cut to a whole number of mouse counts, toward zero, the
  *    way the source does it (`finalYaw -= (finalYaw - lastYaw) % gcd`). Hence
- *    [suppressesPostProcessors] and `isNormalized = true`: Fail/ShortStop/Jitter and
- *    `Rotation.normalize`'s sub-quantum dither would each push the step off the grid.
+ *    [suppressesPostProcessors] and `isNormalized = true`: Fail/ShortStop/Jitter would change the
+ *    truncated step; normalization leaves it alone.
  *
  * The step runs once per TICK. INFERRED, not read: javelin's aura that calls it was not supplied.
  * The premises are the source's own names (`flickTicks` is decremented once per call) and the

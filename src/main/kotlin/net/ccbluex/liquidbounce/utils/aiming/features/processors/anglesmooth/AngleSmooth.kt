@@ -67,4 +67,7 @@ abstract class AngleSmooth(
 
     /** Tick-cached live state cannot be advanced by an offline replay on the same instance. */
     open val requiresLiveTick: Boolean get() = false
+
+    /** The manager must keep this smoother's bounded return instead of applying ResetThreshold. */
+    open val preservesResetSteps: Boolean get() = false
 }

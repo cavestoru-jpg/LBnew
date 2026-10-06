@@ -22,6 +22,7 @@ import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.aiming.features.MovementCorrection
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.RotationProcessor
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.ShortStopRotationProcessor
+import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.AngleSmooth
 import net.ccbluex.liquidbounce.utils.client.RestrictedSingleUseAction
 import net.ccbluex.liquidbounce.utils.client.player
 import net.ccbluex.liquidbounce.utils.entity.rotation
@@ -66,6 +67,9 @@ class RotationTarget(
       */
     val whenReached: RestrictedSingleUseAction? = null
 ) {
+
+    val preservesResetSteps: Boolean
+        get() = (processors.firstOrNull() as? AngleSmooth)?.preservesResetSteps == true
 
     /**
      * Calculates the next rotation to aim at.

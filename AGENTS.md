@@ -1662,7 +1662,7 @@ CLAIM to be verified, not a result.
   target entity with a STEERING rotation, and with `ElytraPredict` on and the target gliding that
   rotation is replaced by a lead aim at the target - the same as Sloth's `Predict` did.
   Invariants, do NOT regress: output is whole mouse counts, `isNormalized = true`,
-  `suppressesPostProcessors` (Fail/ShortStop/Jitter and `Rotation.normalize`'s dither would each push
+  `suppressesPostProcessors` (Fail/ShortStop/Jitter would each push
   it off the grid); with `entity == null` the mode does NOT run this algorithm - a fraction of the
   residual never lands exactly and `RotationManager` releases the override only once it does - so
   that path is a linear grid-truncated return with a guaranteed one-count step.
@@ -1678,21 +1678,32 @@ CLAIM to be verified, not a result.
     innovations do not. Joseph covariance update; innovation over 45 degrees resets the filter.
     Filter/lead offset is capped at 3 degrees relative to the current observation.
   - Seeded 1-D GRADIENT Perlin with quintic fade, independent yaw/pitch permutations; deterministic
-    and periodic at 256 cells, not a claim of non-repeating or human aim. Noise fades out over
-    30 degrees of acquisition error. Kalman and Perlin are separate nested toggleable groups.
-  - Filter/noise/controller advance once per player tick; entity identity changes, skipped/backwards
-    ticks, disable and the entity-null return discard state. calculateTicks is a PURE stationary,
+    and periodic at 256 cells, not a claim of non-repeating or human aim. Noise gain decreases
+    smoothly with acquisition error (half gain at 30 degrees), without a hard cutoff. Kalman and
+    Perlin are separate nested toggleable groups.
+  - Filter/noise/controller advance once per player tick; identity changes restart filter/noise,
+    but preserve motor momentum. Skipped/backwards ticks and disable discard all state.
+    calculateTicks is a PURE stationary,
     noise-free estimate with four padding ticks (one tick if already within 0.5 degrees on both
     axes, preserving KillAura ON_TICK's early return), not a guarantee for a moving target.
-  - The acceleration setting bounds the clean velocity ramp. Arrival/reversal clamps can brake
-    faster. Fail/ShortStop/Jitter are suppressed; combat output still passes through the existing
-    Rotation.normalize dither, so configured speed/acceleration do not strictly bound wire deltas.
+  - Test2AxisController uses smooth tanh saturation for desired velocity and acceleration;
+    reversals brake rather than zero momentum. Overshoot is possible. Steps are quantized INSIDE
+    speed/acceleration bounds, carrying sub-count motion forward to avoid stalls; minimum
+    effective acceleration is one emitted count. At large continuous yaw, the count quantum is
+    coarsened toward one Float ULP while retaining at least one count within the speed bound.
+    If Float ULP exceeds configured speed, no representable bounded step exists; convergence
+    is not guaranteed at that precision ceiling.
+    Float rounding,
+    a physical pitch-boundary clamp and the final sub-half-count return residual are exceptions.
+    Numeric settings are sanitized to GUI ranges. Fail/ShortStop/Jitter are suppressed.
     RotationsValueGroup hides the three ignored groups with a mode-change hook and an initial
     sync; this applies to every suppressing mode and preserves the groups' saved settings.
-  - No entity: bounded monotone 40/25-degree return, unwrapped pitch and continuous yaw, no filter
-    or noise, isNormalized=true so sub-quantum residuals reach zero without dither. Final Float
-    pitch is clamped to +/-90 (Grim BadPacketsD.java:26-34); yaw is never wrapped on emission
-    (AimModulo360.java:31). Sends no direct packets; keeps action ray/range and use-item gates.
+  - No entity: same configured motor and momentum, without filter/noise. preservesResetSteps
+    prevents RotationManager replacing its step with a ResetThreshold snap; that setting is hidden
+    with initial sync and a mode-change hook. Return lands exactly only below half a count with
+    bounded braking (half an effective count after Float resolution coarsening). Pitch is
+    unwrapped and clamped to +/-90; yaw is continuous. Sends no direct
+    packets; keeps action ray/range and use-item gates.
   - requiresLiveTick rejects .clone evalmode: that command advances the SAME config instance on
     Dispatchers.Default, whereas this mode caches the live player's tick. Do not misuse
     derivesTargetFromEntity for that restriction: Test2 accepts the caller's angle.
@@ -1707,11 +1718,14 @@ CLAIM to be verified, not a result.
     variance is percent^2, the 45-unit innovation reset is 45% of a side. Filter lag is capped
     relative to the incoming point; the edge-margin clamp can move it farther near a face.
   - Three independently seeded gradient Perlin axes; amplitudes are fractions of the respective
-    box sides. Five-tick warm-up, 256-cell period; no human/non-repetition claim. The input box
+    box sides. Offset is half the difference from an initial sample (zero at startup), without
+    a five-tick gain ramp. Separate phases and slow Perlin tempo modulation; each base noise has
+    a 256-cell period, no human/non-repetition claim. Algebraic soft margin compression avoids clipped
+    plateaus when Perlin is on; Kalman-only retains the margin clamp. The input box
     is preserved by identity and world coordinates are reconstructed on EVERY invocation.
   - Candidate probes have separate entity-identity state, cached once per target per player tick.
     Skipped/backwards ticks and disable clear history; settings changes restart filtering and
-    warm-up. Numeric inputs are sanitized to GUI bounds; non-finite settings use defaults.
+    noise baselines. Numeric inputs are sanitized to GUI bounds; non-finite settings use defaults.
     Entries expire after a skipped tick, with a 64-target capacity. Never evict an entry
     already used this tick: if all 64 are active, new candidates get the margin-clamped input
     without filtering/noise. Only unused entries from the preceding tick may be evicted by LRU.
@@ -2241,12 +2255,12 @@ genuinely client-wide.
 
 ## Cross-cutting gotchas
 
-- `Rotation.normalize()` does NOT snap to the exact sensitivity-GCD grid
-  anymore (that got detected): deltas are grid-rounded and then dithered with
-  ±5–40% sub-quantum triangular noise; zero deltas stay zero (no spurious rot
-  packets). The reset hand-off still lands exactly on the real rotation via
-  `isNormalized = true` (`realRotationContinuousWith`) — keep that bypass
-  intact when touching the reset path.
+- `Rotation.normalize()` rounds to sensitivity counts without independent off-grid noise.
+  Pitch errors are unwrapped, with final +/-90 clamping. Float rounding and the pitch boundary
+  prevent a claim of universally exact wire counts. Already-normalized modes keep their output.
+  Default reset hand-off uses `realRotationContinuousWith`; smoothers with preservesResetSteps
+  own their bounded exact endpoint instead. AimProcessor's feature extraction alone does not
+  establish that exact counts or noise are safer; model acceptance requires runtime evidence.
 - `PacketEvent` can fire on the NETTY thread (both directions): never touch
   the world or send game packets there — enqueue to a
   `ConcurrentLinkedQueue` and drain on the tick handler (pattern:

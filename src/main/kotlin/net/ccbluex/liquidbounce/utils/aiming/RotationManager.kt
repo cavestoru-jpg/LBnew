@@ -211,11 +211,9 @@ object RotationManager : EventListener {
                     currentRotation = null
                     previousRotationTarget = null
                 } else {
-                    // Keep smoothly returning. Once we are within the reset threshold we land
-                    // EXACTLY on the real rotation (kept yaw-continuous with the previous step so
-                    // there is no 360° wrap) instead of skipping the remaining residual - this
-                    // guarantees the next tick can release with a zero-delta hand-off.
-                    currentRotation = if (rotation.angleTo(playerRotation) <= activeRotationTarget.resetThreshold) {
+                    // Some smoothers own the exact endpoint and must retain their return limits.
+                    currentRotation = if (!activeRotationTarget.preservesResetSteps &&
+                        rotation.angleTo(playerRotation) <= activeRotationTarget.resetThreshold) {
                         realRotationContinuousWith(fromRotation, playerRotation)
                     } else {
                         rotation

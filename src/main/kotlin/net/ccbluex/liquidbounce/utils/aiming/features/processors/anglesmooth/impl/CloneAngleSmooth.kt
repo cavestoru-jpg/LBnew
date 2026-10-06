@@ -59,9 +59,8 @@ import kotlin.math.sqrt
  * Two consequences fall out of that and are load-bearing:
  *
  * - The output goes onto the sensitivity grid *exactly*, as an integer number of mouse counts,
- *   and is marked normalized so [Rotation.normalize] leaves it alone. The deliberate off-grid
- *   dither that protects the other modes from GCD analysis would here be a tell in its own right,
- *   because a real mouse cannot produce a fractional count.
+ *   and is marked normalized so [Rotation.normalize] leaves the replayed steps alone.
+ *   Float rounding and physical pitch boundaries can still leave fractional emitted counts.
  * - The post-processors are suppressed. Fail, ShortStop and Jitter add hand-made deviations on top,
  *   which is precisely the kind of signature the model exists to avoid — and the player's own
  *   misses and pauses are already in the sampled distribution.

@@ -94,8 +94,8 @@ import kotlin.math.sqrt
  *
  * Honest scope note: this is the guide-faithful *heuristic* mode — varied easing templates plus
  * noise — aimed at anticheats that check smoothness, acceleration patterns and repetition. It is
- * NOT built against distribution-level ML checks: its output is off the mouse-count grid (like
- * [NaturalAngleSmooth], the sub-quantum dither of [Rotation.normalize] applies), an easing set is
+ * NOT built against distribution-level ML checks: [Rotation.normalize] quantizes its output,
+ * but an easing set is
  * still a finite family of profiles, and no statistic here was fitted to a recorded player. For
  * Grim/Shard-class targets use Clone; those trade-offs are documented in its header.
  *
