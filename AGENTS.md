@@ -1699,6 +1699,30 @@ CLAIM to be verified, not a result.
   - Pure regression tests: Test2AimMathTest (tracking error, wrap/poles, noise continuity, state
     reset/idempotence, step bounds, exact return, timing isolation). NOT playtested; no anticheat
     verdict. Source checks describe bounds, not a guarantee of Grim compatibility.
+- `utils/aiming/point/features/PointProcessorKalmanPerlin.kt` + `KalmanPerlinPointMotion.kt` —
+  optional `AimPoint > KalmanPerlin` (2026-10-07). OFF by default, independent of Test2's angle
+  smoother; nested Kalman and Perlin groups can be toggled separately. Invariants:
+  - Filters proportions inside the CURRENT processor input box, not old world coordinates or
+    entity motion. Reuses Test2's non-circular Kalman axes in percent coordinates (0..100):
+    variance is percent^2, the 45-unit innovation reset is 45% of a side. Filter lag is capped
+    relative to the incoming point; the edge-margin clamp can move it farther near a face.
+  - Three independently seeded gradient Perlin axes; amplitudes are fractions of the respective
+    box sides. Five-tick warm-up, 256-cell period; no human/non-repetition claim. The input box
+    is preserved by identity and world coordinates are reconstructed on EVERY invocation.
+  - Candidate probes have separate entity-identity state, cached once per target per player tick.
+    Skipped/backwards ticks and disable clear history; settings changes restart filtering and
+    warm-up. Numeric inputs are sanitized to GUI bounds; non-finite settings use defaults.
+    Entries expire after a skipped tick, with a 64-target capacity. Never evict an entry
+    already used this tick: if all 64 are active, new candidates get the margin-clamped input
+    without filtering/noise. Only unused entries from the preceding tick may be evicted by LRU.
+  - Runs AFTER Sticky and BEFORE StayInHitbox. The latter can reduce/override wandering; it
+    retains final priority. Both subfeatures off returns the input point EXACTLY, without margin,
+    and hides EdgeMargin with initial sync and change hooks. Parent off skips the processor.
+  - Changes the caller's PREFERENCE only. KillAura raytraceBox/attack gates are unchanged; its
+    fanning modes can ignore the preference. Other PointTracker callers retain their own gates.
+    Existing earlier processors can modify the box; this feature preserves the box it receives.
+  - KalmanPerlinPointMotionTest covers filter error, noise bounds/continuity, moving/resized/flat
+    boxes, multiple target probes, resets, toggles and lag. NOT playtested, no anticheat verdict.
 - `deeplearn/clone/` + `misc/clonerecorder/ModuleCloneRecorder.kt` +
   `anglesmooth/impl/CloneAngleSmooth.kt` — recurrent per-player aim clone (schema/data v5).
   **v5 is intentionally incompatible with earlier recordings and models.** Recorder invariants:

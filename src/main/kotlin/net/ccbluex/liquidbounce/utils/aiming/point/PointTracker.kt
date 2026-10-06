@@ -31,6 +31,7 @@ import net.ccbluex.liquidbounce.utils.aiming.point.features.PointProcessorDelay
 import net.ccbluex.liquidbounce.utils.aiming.point.features.PointProcessorGaussian
 import net.ccbluex.liquidbounce.utils.aiming.point.features.PointProcessorLazy
 import net.ccbluex.liquidbounce.utils.aiming.point.features.PointProcessorJumpLead
+import net.ccbluex.liquidbounce.utils.aiming.point.features.PointProcessorKalmanPerlin
 import net.ccbluex.liquidbounce.utils.aiming.point.features.PointProcessorLearned
 import net.ccbluex.liquidbounce.utils.aiming.point.features.PointProcessorMotionLead
 import net.ccbluex.liquidbounce.utils.aiming.point.features.PointProcessorRandomJump
@@ -116,6 +117,9 @@ class PointTracker(val parent: EventListener) : ValueGroup("AimPoint"), EventLis
      */
     private val sticky = tree(PointProcessorSticky(this))
 
+    /** Smooths box-relative point coordinates and adds continuous, bounded Perlin wandering. */
+    private val kalmanPerlin = tree(PointProcessorKalmanPerlin(this))
+
     /**
      * Snaps the resolved aim point onto whatever the current crosshair-ray already hits inside
      * the bbox, so the head doesn't micro-correct when it's already on target. Must run last.
@@ -124,7 +128,7 @@ class PointTracker(val parent: EventListener) : ValueGroup("AimPoint"), EventLis
 
     private val processors = arrayOf(
         delay, lazy, gaussian, learned, randomJump,
-        jumpLead, motionLead, sticky, stayInHitbox,
+        jumpLead, motionLead, sticky, kalmanPerlin, stayInHitbox,
     )
 
     /**
