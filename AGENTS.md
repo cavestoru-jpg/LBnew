@@ -897,6 +897,14 @@ CLAIM to be verified, not a result.
       placed even if a 9th would do (idle, not a stall - nothing is left standing). Worst case adds ~1.6k ray picks a tick (8 crystal
       aim tests + 8 spawn aim tests); the sustained case is ~600 with `ThroughBlocks` next to walls. NOT playtested.
 
+  - **Runtime access (2026-10-07):** `EnchantProtection` in both CrystalAura and AutoAnchor calls
+    vanilla's private `EnchantmentHelper.runIterationOnEquipment` through its package-private
+    `EnchantmentInSlotVisitor`. Both are opened by OUR `liquidbounce.accesswidener`: Fabric API opens
+    them for the development classpath but is only suggested in `fabric.mod.json`, so a user's
+    installation without it otherwise throws `IllegalAccessError` before either aura can search.
+    Keep BOTH entries (method and interface). `compileKotlin` alone cannot verify this resource fix;
+    build the jar and check its packaged widener against the unmodified vanilla classes.
+
   Known model limits (documented in the KDocs, not bugs to "fix"): a remote victim's Resistance
   amplifier is NEVER synced — hence `Place.AssumeResistance`. Absorption is unavailable for
   non-player mobs. `lastHurt` is the ledger's own estimate.
