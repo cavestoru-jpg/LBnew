@@ -65,6 +65,8 @@ object ModuleAirStuck : ClientModule(
      */
     private val fallCheck by boolean("FallCheck", true)
 
+    internal val bindInContainers by boolean("BindInContainers", false)
+
     private val kickTimer = Chronometer()
     private var savedVelocity: Vec3 = Vec3.ZERO
 

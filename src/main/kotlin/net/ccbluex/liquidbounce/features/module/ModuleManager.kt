@@ -335,6 +335,7 @@ import net.ccbluex.liquidbounce.utils.client.markAsError
 import net.ccbluex.liquidbounce.utils.client.mc
 import net.ccbluex.liquidbounce.utils.client.notification
 import net.ccbluex.liquidbounce.utils.input.InputBind
+import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen
 import org.lwjgl.glfw.GLFW
 
 private val modules = ObjectRBTreeSet<ClientModule>(VALUE_NAME_ORDER)
@@ -362,6 +363,10 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
      */
     private val brokenModules = ArrayList<String>()
 
+    private fun canHandleBindPress(module: ClientModule): Boolean =
+        mc.screen == null || (module === ModuleAirStuck && ModuleAirStuck.bindInContainers &&
+            mc.screen is AbstractContainerScreen<*>)
+
     /**
      * Handles keystrokes for module binds.
      * This also runs in GUIs, so that if a GUI is opened while a key is pressed,
@@ -370,11 +375,11 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
     @Suppress("unused")
     private val keyboardKeyHandler = handler<KeyboardKeyEvent> { event ->
         when (event.action) {
-            GLFW.GLFW_PRESS -> if (mc.screen == null) {
+            GLFW.GLFW_PRESS -> {
                 // Usually nobody actually wants a module to activate when they press the Minecraft debug key combo.
                 if (mc.options.keyDebugModifier.isDown) return@handler
                 for (m in modules) {
-                    if (!m.bind.matchesKeyPress(event)) {
+                    if (!m.bind.matchesKeyPress(event) || !canHandleBindPress(m)) {
                         continue
                     }
 
@@ -430,9 +435,9 @@ object ModuleManager : EventListener, Collection<ClientModule> by modules {
     @Suppress("unused")
     private val mouseButtonHandler = handler<MouseButtonEvent> { event ->
         when (event.action) {
-            GLFW.GLFW_PRESS -> if (mc.screen == null) {
+            GLFW.GLFW_PRESS -> {
                 for (m in modules) {
-                    if (!m.bind.matchesMousePress(event)) {
+                    if (!m.bind.matchesMousePress(event) || !canHandleBindPress(m)) {
                         continue
                     }
 
