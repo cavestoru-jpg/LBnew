@@ -28,6 +28,10 @@ import net.minecraft.client.renderer.ItemInHandRenderer;
 import net.minecraft.client.renderer.state.GameRenderState;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
 import org.joml.Matrix4fc;
+//? if <26.1 {
+/*import net.minecraft.client.renderer.state.LevelRenderState;
+import org.joml.Matrix4f;
+*///?}
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -80,18 +84,33 @@ public abstract class MixinGameRendererBurningHands {
     @Final
     public ItemInHandRenderer itemInHandRenderer;
 
+    //? if >=26.1 {
     @Shadow
     @Final
     private GameRenderState gameRenderState;
+    //?} else {
+    /*// 1.21.11 GameRenderer has no GameRenderState; it owns the LevelRenderState itself (GameRenderer.java:140).
+    @Shadow
+    @Final
+    private LevelRenderState levelRenderState;
+    *///?}
 
     @Unique
     private boolean liquidbounce$burningHandsGuarded;
 
     @Inject(method = "renderItemInHand", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/client/renderer/ItemInHandRenderer;renderHandsWithItems(FLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/player/LocalPlayer;I)V"))
+    //? if >=26.1 {
     private void liquidbounce$burningHandsGuardPose(CameraRenderState cameraRenderState, float tickDelta,
                                                     Matrix4fc positionMatrix, CallbackInfo ci,
                                                     @Local PoseStack poseStack) {
+    //?} else {
+    /*// 1.21.11 renderItemInHand(float, boolean, Matrix4f) (GameRenderer.java:442): the third argument is the same R,
+    // renderLevel's camera rotation matrix (:781-782, passed at :802). PoseStack is its only local of that type.
+    private void liquidbounce$burningHandsGuardPose(float tickDelta, boolean cameraSleeping,
+                                                    Matrix4f positionMatrix, CallbackInfo ci,
+                                                    @Local PoseStack poseStack) {
+    *///?}
         this.liquidbounce$burningHandsGuarded = false;
         if (!BurningHandsRenderer.canCapture()) {
             return;
@@ -105,9 +124,15 @@ public abstract class MixinGameRendererBurningHands {
     @Inject(method = "renderItemInHand", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/client/renderer/ItemInHandRenderer;renderHandsWithItems(FLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/player/LocalPlayer;I)V",
             shift = At.Shift.AFTER))
+    //? if >=26.1 {
     private void liquidbounce$burningHandsSubmitCopy(CameraRenderState cameraRenderState, float tickDelta,
                                                      Matrix4fc positionMatrix, CallbackInfo ci,
                                                      @Local PoseStack poseStack) {
+    //?} else {
+    /*private void liquidbounce$burningHandsSubmitCopy(float tickDelta, boolean cameraSleeping,
+                                                     Matrix4f positionMatrix, CallbackInfo ci,
+                                                     @Local PoseStack poseStack) {
+    *///?}
         if (!this.liquidbounce$burningHandsGuarded) {
             return;
         }
@@ -137,6 +162,12 @@ public abstract class MixinGameRendererBurningHands {
         }
         // Vanilla's hands are on screen. Flush our identical copy into HAND_MASK
         // (adjacent RenderSystem state), then blit -> glow -> trail -> composite.
+        //? if >=26.1 {
         BurningHandsRenderer.flushCapturedGeometry(this.gameRenderState);
+        //?} else {
+        /*// GameRenderState is the compat stand-in on 1.21.11 (compat/blaze3d/RenderStateCompat.kt); the compat
+        // FeatureRenderDispatcher factory it is passed to ignores it, the 1.21.11 constructor takes no render state.
+        BurningHandsRenderer.flushCapturedGeometry(new GameRenderState(this.levelRenderState));
+        *///?}
     }
 }

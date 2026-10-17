@@ -33,27 +33,47 @@ import static net.ccbluex.liquidbounce.utils.collection.GenericPools.ARRAY_LIST;
 @Mixin(GuiRenderState.Node.class)
 public abstract class MixinGuiRenderStateLayer {
 
+    //? if >=26.1 {
     @WrapOperation(method = "addItem", at = @At(value = "NEW", target = "()Ljava/util/ArrayList;"))
+    //?} else {
+    /*@WrapOperation(method = "submitItem", at = @At(value = "NEW", target = "()Ljava/util/ArrayList;"))
+    *///?}
     private ArrayList reuseList$addItem(Operation<ArrayList> original) {
         return ARRAY_LIST.borrow();
     }
 
+    //? if >=26.1 {
     @WrapOperation(method = "addText", at = @At(value = "NEW", target = "()Ljava/util/ArrayList;"))
+    //?} else {
+    /*@WrapOperation(method = "submitText", at = @At(value = "NEW", target = "()Ljava/util/ArrayList;"))
+    *///?}
     private ArrayList reuseList$addText(Operation<ArrayList> original) {
         return ARRAY_LIST.borrow();
     }
 
+    //? if >=26.1 {
     @WrapOperation(method = "addPicturesInPictureState", at = @At(value = "NEW", target = "()Ljava/util/ArrayList;"))
+    //?} else {
+    /*@WrapOperation(method = "submitPicturesInPictureState", at = @At(value = "NEW", target = "()Ljava/util/ArrayList;"))
+    *///?}
     private ArrayList reuseList$addSpecialElement(Operation<ArrayList> original) {
         return ARRAY_LIST.borrow();
     }
 
+    //? if >=26.1 {
     @WrapOperation(method = "addGuiElement", at = @At(value = "NEW", target = "()Ljava/util/ArrayList;"))
+    //?} else {
+    /*@WrapOperation(method = "submitGuiElement", at = @At(value = "NEW", target = "()Ljava/util/ArrayList;"))
+    *///?}
     private ArrayList reuseList$addSimpleElement(Operation<ArrayList> original) {
         return ARRAY_LIST.borrow();
     }
 
+    //? if >=26.1 {
     @WrapOperation(method = "addGlyph", at = @At(value = "NEW", target = "()Ljava/util/ArrayList;"))
+    //?} else {
+    /*@WrapOperation(method = "submitGlyph", at = @At(value = "NEW", target = "()Ljava/util/ArrayList;"))
+    *///?}
     private ArrayList reuseList$addPreparedText(Operation<ArrayList> original) {
         return ARRAY_LIST.borrow();
     }

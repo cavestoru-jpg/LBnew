@@ -19,6 +19,8 @@
 
 package net.ccbluex.liquidbounce.features.module.modules.combat.autoanchor
 
+import net.ccbluex.liquidbounce.compat.network.isAttackPacket
+import net.ccbluex.liquidbounce.compat.script.EnvironmentRemapper
 import net.ccbluex.liquidbounce.event.events.InputHandleEvent
 import net.ccbluex.liquidbounce.event.events.PacketEvent
 import net.ccbluex.liquidbounce.event.events.RotationUpdateEvent
@@ -59,7 +61,6 @@ import net.ccbluex.liquidbounce.utils.world.respawnAnchorWorks
 import net.minecraft.client.multiplayer.ClientLevel
 import net.minecraft.core.BlockPos
 import net.minecraft.network.protocol.Packet
-import net.minecraft.network.protocol.game.ServerboundAttackPacket
 import net.minecraft.network.protocol.game.ServerboundInteractPacket
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket
 import net.minecraft.network.protocol.game.ServerboundClientTickEndPacket
@@ -907,7 +908,7 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
      */
     private fun observeOutgoing(packet: Packet<*>) {
         if (debug.enabled && debug.packets) {
-            packetTrace += (if (ownSend) "*" else "") + packet.javaClass.simpleName
+            packetTrace += (if (ownSend) "*" else "") + EnvironmentRemapper.simpleName(packet.javaClass)
                 .removePrefix("Serverbound").removeSuffix("Packet")
         }
         if (isTickDelimiter(packet)) {
@@ -920,9 +921,10 @@ object ModuleAutoAnchor : ClientModule("AutoAnchor", ModuleCategories.COMBAT) {
 
         when (packet) {
             is ServerboundUseItemOnPacket, is ServerboundUseItemPacket -> foreignUseSeen = true
-            is ServerboundAttackPacket, is ServerboundInteractPacket -> foreignEntitySeen = true
+            is ServerboundInteractPacket -> foreignEntitySeen = true
             is ServerboundPlayerActionPacket -> if (isDigAction(packet.action)) foreignDigSeen = true
-            else -> {}
+            // An attack is its own packet on 26.1 (on 1.21.11 it is the ServerboundInteractPacket above)
+            else -> if (packet.isAttackPacket) foreignEntitySeen = true
         }
     }
 

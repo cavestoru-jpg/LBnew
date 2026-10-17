@@ -30,14 +30,19 @@ import net.minecraft.client.renderer.rendertype.RenderType;
 import net.minecraft.client.renderer.rendertype.RenderTypes;
 import net.minecraft.client.renderer.special.ShieldSpecialRenderer;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
+//? if >=26.1 {
 import net.minecraft.client.resources.model.sprite.SpriteGetter;
 import net.minecraft.client.resources.model.sprite.SpriteId;
+//?} else {
+/*import net.minecraft.client.model.geom.ModelPart;
+*///?}
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 
 @Mixin(ShieldSpecialRenderer.class)
 public abstract class MixinShieldSpecialRenderer {
 
+    //? if >=26.1 {
     @WrapOperation(method = "submit(Lnet/minecraft/core/component/DataComponentMap;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;IIZI)V", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/SubmitNodeCollector;submitModel(Lnet/minecraft/client/model/Model;Ljava/lang/Object;Lcom/mojang/blaze3d/vertex/PoseStack;IIILnet/minecraft/client/resources/model/sprite/SpriteId;Lnet/minecraft/client/resources/model/sprite/SpriteGetter;ILnet/minecraft/client/renderer/feature/ModelFeatureRenderer$CrumblingOverlay;)V"))
     private <S> void hookFirstPersonShieldBaseTint(
         SubmitNodeCollector instance, Model<S> model, S state, PoseStack poseStack, int lightCoords, int overlayCoords,
@@ -67,7 +72,31 @@ public abstract class MixinShieldSpecialRenderer {
             crumblingOverlay
         );
     }
+    //?} else {
+    /*// 1.21.11 has no SpriteId submitModel here: a plain shield is two model parts (handle, plate), and its foil is the
+    // hasFoil flag of the plate, drawn with this same tint by ModelPartFeatureRenderer, so this hook covers both 26.1
+    // hooks for a shield without patterns. The base and glint of a patterned shield go through BannerRenderer.submitPatterns.
+    @WrapOperation(method = "submit(Lnet/minecraft/core/component/DataComponentMap;Lnet/minecraft/world/item/ItemDisplayContext;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;IIZI)V", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/SubmitNodeCollector;submitModelPart(Lnet/minecraft/client/model/geom/ModelPart;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/rendertype/RenderType;IILnet/minecraft/client/renderer/texture/TextureAtlasSprite;ZZILnet/minecraft/client/renderer/feature/ModelFeatureRenderer$CrumblingOverlay;I)V"))
+    private void hookFirstPersonShieldBaseTint(
+        SubmitNodeCollector instance, ModelPart modelPart, PoseStack poseStack, RenderType renderType, int lightCoords,
+        int overlayCoords, TextureAtlasSprite sprite, boolean sheeted, boolean hasFoil, int tintedColor,
+        ModelFeatureRenderer.CrumblingOverlay crumblingOverlay, int outlineColor, Operation<Void> original
+    ) {
+        if (FirstPersonShieldTint.isRendering()) {
+            if (ModuleItemChams.Shield.INSTANCE.usesTranslucentTint(tintedColor)) {
+                renderType = RenderTypes.itemEntityTranslucentCull(sprite.atlasLocation());
+            }
+            tintedColor = ModuleItemChams.Shield.INSTANCE.applyTint(tintedColor);
+        }
 
+        original.call(
+            instance, modelPart, poseStack, renderType, lightCoords, overlayCoords, sprite, sheeted, hasFoil, tintedColor,
+            crumblingOverlay, outlineColor
+        );
+    }
+    *///?}
+
+    //? if >=26.1 {
     @WrapOperation(method = "submit(Lnet/minecraft/core/component/DataComponentMap;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;IIZI)V", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/SubmitNodeCollector;submitModel(Lnet/minecraft/client/model/Model;Ljava/lang/Object;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/rendertype/RenderType;IIILnet/minecraft/client/renderer/texture/TextureAtlasSprite;ILnet/minecraft/client/renderer/feature/ModelFeatureRenderer$CrumblingOverlay;)V"))
     private <S> void hookFirstPersonShieldGlintTint(
         SubmitNodeCollector instance, Model<? super S> model, S state, PoseStack poseStack, RenderType renderType,
@@ -82,5 +111,6 @@ public abstract class MixinShieldSpecialRenderer {
             sprite, outlineColor, crumblingOverlay
         );
     }
+    //?}
 
 }

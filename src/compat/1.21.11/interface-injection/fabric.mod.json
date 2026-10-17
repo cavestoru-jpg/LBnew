@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "liquidbounce-compat-interfaces",
+  "version": "0",
+  "custom": {
+    "loom:injected_interfaces": {
+      "net/minecraft/class_1799": ["net/ccbluex/liquidbounce/compat/core/TypedInstance<Lnet/minecraft/class_1792;>"],
+      "net/minecraft/class_4970$class_4971": ["net/ccbluex/liquidbounce/compat/core/TypedInstance<Lnet/minecraft/class_2248;>"]
+    }
+  }
+}

@@ -18,6 +18,7 @@
  */
 package net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.impl
 
+import net.ccbluex.liquidbounce.compat.network.attackTargetId
 import net.ccbluex.liquidbounce.config.types.group.ModeValueGroup
 import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
 import net.ccbluex.liquidbounce.event.events.PacketEvent
@@ -28,7 +29,6 @@ import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.aiming.features.processors.anglesmooth.AngleSmooth
 import net.ccbluex.liquidbounce.utils.aiming.utils.RotationUtil
 import net.ccbluex.liquidbounce.utils.kotlin.EventPriorityConvention
-import net.minecraft.network.protocol.game.ServerboundAttackPacket
 import net.minecraft.util.Mth
 import net.minecraft.world.entity.Entity
 import net.minecraft.world.entity.LivingEntity
@@ -179,11 +179,12 @@ class ShardAngleSmooth(parent: ModeValueGroup<*>) : AngleSmooth("Shard", parent,
     @Suppress("unused")
     private val attackHandler = handler<PacketEvent>(priority = ATTACK_COUNT_PRIORITY) { event ->
         val packet = event.packet
-        if (event.isCancelled || packet !is ServerboundAttackPacket) {
+        val targetId = packet.attackTargetId
+        if (event.isCancelled || targetId == null) {
             return@handler
         }
 
-        if (packet.entityId == tracked?.id) {
+        if (targetId == tracked?.id) {
             onAttack()
         }
     }

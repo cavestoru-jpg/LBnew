@@ -20,6 +20,7 @@
 
 package net.ccbluex.liquidbounce.utils.client.error
 
+import net.ccbluex.liquidbounce.compat.client.messageBox
 import net.ccbluex.liquidbounce.LiquidBounce
 import net.ccbluex.liquidbounce.utils.client.browseUrl
 import net.ccbluex.liquidbounce.utils.client.error.errors.ClientError
@@ -27,7 +28,6 @@ import net.ccbluex.liquidbounce.utils.client.logger
 import net.ccbluex.liquidbounce.utils.client.mc
 import net.minecraft.util.Util
 import net.minecraft.util.Util.OS.WINDOWS
-import org.lwjgl.util.tinyfd.TinyFileDialogs
 import kotlin.io.path.absolutePathString
 import kotlin.io.path.div
 import kotlin.math.min
@@ -207,21 +207,21 @@ class ErrorHandler private constructor(
             }
 
             needToReport -> {
-                TinyFileDialogs.tinyfd_messageBox(
+                messageBox(
                     title,
                     message,
                     "yesno",
                     "error",
-                    1,
+                    true,
                 ) == 1
             }
             else -> {
-                TinyFileDialogs.tinyfd_messageBox(
+                messageBox(
                     title,
                     message,
                     "ok",
                     "error",
-                    1,
+                    true,
                 )
 
                 false

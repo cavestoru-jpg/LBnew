@@ -56,24 +56,40 @@ public abstract class MixinLoadingOverlay {
         textureManager.registerAndLoad(ClientLogoTexture.CLIENT_LOGO, new ClientLogoTexture());
     }
 
+    //? if >=26.1 {
     @Inject(method = "extractRenderState", at = @At("RETURN"))
+    //?} else {
+    /*@Inject(method = "render", at = @At("RETURN"))
+    *///?}
     private void render(GuiGraphicsExtractor context, int mouseX, int mouseY, float delta, CallbackInfo ci) {
         EventManager.INSTANCE.callEvent(new ScreenRenderEvent(context, delta));
     }
 
+    //? if >=26.1 {
     @WrapWithCondition(method = "extractRenderState", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/gui/GuiGraphicsExtractor;blit(Lcom/mojang/blaze3d/pipeline/RenderPipeline;Lnet/minecraft/resources/Identifier;IIFFIIIIIII)V"))
+    //?} else {
+    /*@WrapWithCondition(method = "render", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/gui/GuiGraphics;blit(Lcom/mojang/blaze3d/pipeline/RenderPipeline;Lnet/minecraft/resources/Identifier;IIFFIIIIIII)V"))
+    *///?}
     private boolean drawMojangLogo(GuiGraphicsExtractor instance, RenderPipeline renderPipeline, Identifier sprite, int x, int y, float u, float v, int width, int height, int regionWidth, int regionHeight, int textureWidth, int textureHeight, int color) {
         return HideAppearance.INSTANCE.isHidingNow();
     }
 
+    //? if >=26.1 {
     @Inject(method = "extractRenderState", at = @At(value = "INVOKE", target = "Lnet/minecraft/server/packs/resources/ReloadInstance;getActualProgress()F"))
+    //?} else {
+    /*@Inject(method = "render", at = @At(value = "INVOKE", target = "Lnet/minecraft/server/packs/resources/ReloadInstance;getActualProgress()F"))
+    *///?}
     private void drawClientLogo(
             GuiGraphicsExtractor graphics,
             int mouseX,
             int mouseY,
             float a,
             CallbackInfo ci,
+            //? if >=26.1 {
             @Local(name = "color") int color
+            //?} else {
+            /*@Local(ordinal = 8) int color
+            *///?}
     ) {
         // Don't draw the logo if the appearance is hidden
         if (HideAppearance.INSTANCE.isHidingNow()) {
@@ -109,7 +125,11 @@ public abstract class MixinLoadingOverlay {
         );
     }
 
+    //? if >=26.1 {
     @ModifyExpressionValue(method = "extractRenderState", at = @At(value = "FIELD", target = "Lnet/minecraft/client/gui/screens/LoadingOverlay;BRAND_BACKGROUND:Ljava/util/function/IntSupplier;", opcode = Opcodes.GETSTATIC))
+    //?} else {
+    /*@ModifyExpressionValue(method = "render", at = @At(value = "FIELD", target = "Lnet/minecraft/client/gui/screens/LoadingOverlay;BRAND_BACKGROUND:Ljava/util/function/IntSupplier;", opcode = Opcodes.GETSTATIC))
+    *///?}
     private IntSupplier withClientColor(IntSupplier original) {
         return HideAppearance.INSTANCE.isHidingNow() ? original : CLIENT_ARGB;
     }

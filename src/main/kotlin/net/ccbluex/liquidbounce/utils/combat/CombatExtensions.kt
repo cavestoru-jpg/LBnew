@@ -20,6 +20,7 @@
 
 package net.ccbluex.liquidbounce.utils.combat
 
+import net.ccbluex.liquidbounce.compat.network.attackPacket
 import it.unimi.dsi.fastutil.objects.ObjectDoubleImmutablePair
 import it.unimi.dsi.fastutil.objects.ObjectDoublePair
 import net.ccbluex.fastutil.component1
@@ -43,7 +44,6 @@ import net.ccbluex.liquidbounce.utils.world.getEntitiesInCuboid
 import net.minecraft.client.CameraType
 import net.minecraft.client.multiplayer.ClientLevel
 import net.minecraft.core.component.DataComponents
-import net.minecraft.network.protocol.game.ServerboundAttackPacket
 import net.minecraft.sounds.SoundEvents
 import net.minecraft.world.InteractionHand
 import net.minecraft.world.entity.AgeableMob
@@ -264,7 +264,7 @@ fun attackEntity(entity: Entity, swing: SwingMode, keepSprint: Boolean = false) 
         }
 
         interaction.ensureHasSentCarriedItem()
-        network.send(ServerboundAttackPacket(entity.id))
+        network.send(attackPacket(entity.id))
 
         if (keepSprint) {
             var genericAttackDamage =

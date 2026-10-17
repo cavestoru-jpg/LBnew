@@ -20,18 +20,30 @@
 import dev.detekt.gradle.DetektCreateBaselineTask
 import groovy.json.JsonOutput
 import org.gradle.kotlin.dsl.support.listFilesOrdered
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
+// This script is applied to every Stonecutter node (versions/<minecraft version>); the controller is
+// stonecutter.gradle.kts. Version-specific values come from stonecutter.properties.toml via sc.properties.
 
 plugins {
-    alias(libs.plugins.fabric.loom)
+    // Applies the remapping Loom on obfuscated versions (1.21.11) and the plain one on 26.1+
+    id("dev.kikugie.loom-back-compat")
     alias(libs.plugins.kotlin.jvm)
     alias(libs.plugins.gradleGitProperties)
     alias(libs.plugins.detekt)
     alias(libs.plugins.dokka)
 }
 
+/** The Java release of the node's Minecraft version: 21 for 1.21.11, 25 for 26.1+. */
+val javaVersion = sc.properties.get<String>("java").toInt()
+
+/** The 26.1.2 jar keeps its historical name (a renamed jar next to the old one = duplicate mod id). */
+val isPrimaryNode = sc.current.version == "26.1.2"
+
 base {
     archivesName = project.property("archives_base_name") as String
-    version = project.property("mod_version") as String
+    val modVersion = project.property("mod_version") as String
+    version = if (isPrimaryNode) modVersion else "$modVersion+${sc.current.version}"
     group = project.property("maven_group") as String
 }
 
@@ -86,35 +98,62 @@ allprojects {
     }
 }
 
+// Version-only sources: the compat layer that gives each Minecraft version the API shape src/main is
+// written against (26.1). Plain Kotlin/Java, never processed by Stonecutter; see AGENTS.md.
+sourceSets.main {
+    java.srcDir(rootProject.file("src/compat/${sc.current.version}/java"))
+}
+kotlin.sourceSets.main {
+    kotlin.srcDir(rootProject.file("src/compat/${sc.current.version}/kotlin"))
+}
+
+// Vanilla types that implement a 26.1 interface src/main relies on (TypedInstance on 1.21.11) are declared to
+// implement it for the compiler (Loom interface injection) and really implement it through compat mixins.
+// Loom 1.16 reads injected interfaces only from the project's mod metadata (FabricModJsonHelpers
+// .getModsInProject; interfaceInjectionSourceSets is deprecated and unused), which it uses for nothing but
+// these Minecraft jar processors - so this node points it at a metadata file holding just the injection.
+// It is never packaged; the jar keeps src/main/resources/fabric.mod.json.
+val interfaceInjectionJson = rootProject.file("src/compat/${sc.current.version}/interface-injection/fabric.mod.json")
+if (interfaceInjectionJson.isFile) {
+    loom.fabricModJsonPath = interfaceInjectionJson
+}
+
 loom {
-    accessWidenerPath = file("src/main/resources/liquidbounce.accesswidener")
+    // The header is rewritten per node by stonecutter.gradle.kts (official on 26.1, named on 1.21.11)
+    accessWidenerPath = sc.process(
+        rootProject.file("src/main/resources/liquidbounce.accesswidener"),
+        "build/processed.accesswidener"
+    )
 }
 
 dependencies {
-    // Minecraft
-    minecraft(libs.minecraft)
+    fun dep(key: String) = sc.properties.get<String>("deps.$key")
 
-    // Fabric
-    api(libs.fabric.loader)
-    api(libs.fabric.api)
-    api(libs.fabric.kotlin)
+    // Minecraft (Mojang names on both nodes: 26.1 ships them, 1.21.11 gets the official mappings)
+    minecraft("com.mojang:minecraft:${sc.current.version}")
+    loomx.applyMojangMappings()
+
+    // Fabric. `mod*` configurations remap on 1.21.11; loom-back-compat aliases them on 26.1.
+    modApi(libs.fabric.loader)
+    modApi("net.fabricmc.fabric-api:fabric-api:${dep("fabric_api")}")
+    modApi(libs.fabric.kotlin)
 
     // Mod menu
-    api(libs.modmenu)
+    modApi("maven.modrinth:modmenu:${dep("modmenu")}")
 
     // Recommended mods (on IDE)
-    api(libs.sodium)
-    api(libs.lithium)
-    runtimeOnly(libs.immediatelyFast)
-    runtimeOnly(libs.iris)
+    modApi("maven.modrinth:sodium:${dep("sodium")}")
+    modApi("maven.modrinth:lithium:${dep("lithium")}")
+    dep("immediately_fast").takeIf { it.isNotEmpty() }?.let { modRuntimeOnly("maven.modrinth:ImmediatelyFast:$it") }
+    modRuntimeOnly("maven.modrinth:iris:${dep("iris")}")
 
     // ViaFabricPlus
-    api(libs.vfp.api)
-    runtimeOnly(libs.vfp)
+    modApi("com.viaversion:viafabricplus-api:${dep("viafabricplus")}")
+    modRuntimeOnly("com.viaversion:viafabricplus:${dep("viafabricplus")}")
 
     // Exploit Preventer
-    api(libs.exploitPreventer.api)
-    runtimeOnly(libs.exploitPreventer)
+    modApi(libs.exploitPreventer.api)
+    modRuntimeOnly("maven.modrinth:exploitpreventer:${dep("exploit_preventer_mod")}")
 
     // CometRenderer (HUD render) — temporarily disabled (artifact not available)
     // api("com.ferra13671:crm:26.1-fabric-2.8")
@@ -123,8 +162,8 @@ dependencies {
     // Minecraft Authlib
     jij(libs.mcAuthlib)
 
-    // LWJGL EGL
-    jij(libs.lwjgl.egl)
+    // LWJGL EGL (must match the LWJGL the game ships)
+    jij("org.lwjgl:lwjgl-egl:${dep("lwjgl")}")
 
     // HTTP server: the OAuth login callback and the Axochat client
     jij(libs.httpServer)
@@ -170,12 +209,14 @@ addResolvedDependencies(jij, "compileOnly", "include", "api")
 
 tasks.processResources {
     val modVersion = providers.gradleProperty("mod_version")
-    val minecraftVersion = providers.gradleProperty("mod_mc_version")
-    val fabricVersion = libs.versions.fabric.api
+    // Per node: providers.gradleProperty only sees the root gradle.properties
+    val minecraftVersion = provider { sc.properties.get<String>("mod.mc_compat") }
+    val fabricVersion = provider { sc.properties.get<String>("deps.fabric_api") }
     val loaderVersion = libs.versions.fabric.loader
     val minLoaderVersion = libs.versions.fabric.loaderMin
     val fabricKotlinVersion = libs.versions.fabric.kotlin
-    val viafabricplusVersion = libs.versions.viafabricplus
+    val viafabricplusVersion = provider { sc.properties.get<String>("deps.viafabricplus") }
+    val mixinJavaLevel = "JAVA_$javaVersion"
     val isGitHubCi = providers.environmentVariable("GITHUB_ACTIONS")
         .map { it.toBoolean() }
         .orElse(false)
@@ -200,6 +241,59 @@ tasks.processResources {
     inputs.property("fabric_kotlin_version", fabricKotlinVersion)
     inputs.property("viafabricplus_version", viafabricplusVersion)
     inputs.property("contributors", contributors)
+    inputs.property("mixin_java_level", mixinJavaLevel)
+
+    filesMatching("liquidbounce.mixins.json") {
+        expand(mapOf("java" to mixinJavaLevel))
+    }
+
+    // A mixin whose whole class sits in a Stonecutter version block compiles to nothing on the other
+    // node, so its entry is dropped there instead of keeping one list per version. An entry with no
+    // source file at all is a typo and fails the build on every node.
+    val mixinClassesDir = tasks.compileJava.flatMap { it.destinationDirectory }
+    val mixinSourceDirs = listOf(rootProject.file("src/main/java")) +
+        rootProject.file("src/compat").listFiles().orEmpty().map { it.resolve("java") }
+    dependsOn(tasks.compileJava)
+    inputs.dir(mixinClassesDir)
+    doLast {
+        val configFile = destinationDir.resolve("liquidbounce.mixins.json")
+        @Suppress("UNCHECKED_CAST")
+        val config = groovy.json.JsonSlurper().parse(configFile) as MutableMap<String, Any?>
+        val packagePath = (config["package"] as String).replace('.', '/')
+        val dropped = mutableListOf<String>()
+        for (side in listOf("mixins", "client", "server")) {
+            @Suppress("UNCHECKED_CAST")
+            val entries = config[side] as? List<String> ?: continue
+            val kept = entries.filter { entry ->
+                val path = "$packagePath/${entry.replace('.', '/')}"
+                check(mixinSourceDirs.any { it.resolve("$path.java").isFile }) {
+                    "liquidbounce.mixins.json lists $entry, but no $path.java exists in src/main or src/compat"
+                }
+                mixinClassesDir.get().file("$path.class").asFile.isFile.also { if (!it) dropped += entry }
+            }
+            config[side] = kept
+        }
+        // The other direction: a compiled mixin the config does not list is silently never applied.
+        val listed = listOf("mixins", "client", "server").flatMap {
+            @Suppress("UNCHECKED_CAST")
+            config[it] as? List<String> ?: emptyList()
+        }.toSet()
+        val mixinRoot = mixinClassesDir.get().dir(packagePath).asFile
+        val unlisted = mixinRoot.walkTopDown()
+            .filter { it.isFile && it.extension == "class" && '$' !in it.name }
+            .filter { "Lorg/spongepowered/asm/mixin/Mixin;" in it.readBytes().toString(Charsets.ISO_8859_1) }
+            .map { it.relativeTo(mixinRoot).invariantSeparatorsPath.removeSuffix(".class").replace('/', '.') }
+            .filter { it !in listed }
+            .toList()
+        check(unlisted.isEmpty()) {
+            "Mixins compiled for Minecraft ${sc.current.version} but missing from liquidbounce.mixins.json: " +
+                unlisted.joinToString()
+        }
+        if (dropped.isNotEmpty()) {
+            logger.lifecycle("Mixins not compiled for Minecraft ${sc.current.version}, left out: ${dropped.joinToString()}")
+            configFile.writeText(JsonOutput.prettyPrint(JsonOutput.toJson(config)))
+        }
+    }
 
     filesMatching("fabric.mod.json") {
         expand(
@@ -227,7 +321,7 @@ tasks.withType<JavaCompile>().configureEach {
     // If Javadoc is generated, this must be specified in that task too.
     options.encoding = "UTF-8"
 
-    options.release = libs.versions.jdk.get().toInt()
+    options.release = javaVersion
 }
 
 tasks.test {
@@ -264,7 +358,7 @@ tasks.register<CompareJsonKeysTask>("verifyI18nJsonKeys") {
     group = "verification"
     description = "Compare i18n JSON files with $baselineFileName as the baseline and report missing keys."
 
-    val languageFolder = file("src/main/resources/resources/liquidbounce/lang")
+    val languageFolder = rootProject.file("src/main/resources/resources/liquidbounce/lang")
     baselineFile.set(languageFolder.resolve(baselineFileName))
     files.from(languageFolder.listFilesOrdered { it.extension.equals("json", ignoreCase = true) })
     consoleOutputCount.set(5)
@@ -285,14 +379,15 @@ java {
     withSourcesJar()
 
     toolchain {
-        languageVersion.set(JavaLanguageVersion.of(libs.versions.jdk.get().toInt()))
+        languageVersion.set(JavaLanguageVersion.of(javaVersion))
     }
 }
 
 kotlin {
     compilerOptions {
         suppressWarnings = true
-        jvmToolchain(libs.versions.jdk.get().toInt())
+        jvmToolchain(javaVersion)
+        jvmTarget = JvmTarget.fromTarget(javaVersion.toString())
         freeCompilerArgs.add("-Xexplicit-backing-fields")
         freeCompilerArgs.add("-Xcontext-parameters")
         // Kotlin mangles internal members with the module name (Java mixins call
@@ -318,7 +413,7 @@ tasks.jar {
     }
 
     // Rename the project's license file to LICENSE_<project_name> to avoid conflicts
-    from("LICENSE") {
+    from(rootProject.file("LICENSE")) {
         rename {
             "${it}_${archivesBaseName.get()}"
         }
@@ -326,10 +421,20 @@ tasks.jar {
 }
 
 tasks.register<Copy>("copyZipInclude") {
-    from("zip_include/")
-    into("build/libs/zip")
+    from(rootProject.file("zip_include/"))
+    into(layout.buildDirectory.dir("libs/zip"))
+}
+
+// Collects the deployable jar of every node into the root build/libs, so the deploy path stays
+// build/libs/LBnew-<version>[+<mc>].jar (AGENTS.md, Deploy).
+val collectJar = tasks.register<Copy>("collectJar") {
+    group = "build"
+    description = "Copies this node's deployable jar into the root build/libs"
+    from(loomx.modJar.flatMap { it.archiveFile })
+    into(rootProject.layout.buildDirectory.dir("libs"))
 }
 
 tasks.named("build") {
     dependsOn("copyZipInclude")
+    finalizedBy(collectJar)
 }

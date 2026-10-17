@@ -19,6 +19,8 @@
 
 package net.ccbluex.liquidbounce.features.module.modules.combat.velocity.mode
 
+import net.ccbluex.liquidbounce.compat.network.isAttackPacket
+import net.ccbluex.liquidbounce.compat.network.isSpectatePacket
 import net.ccbluex.liquidbounce.event.events.BlinkPacketEvent
 import net.ccbluex.liquidbounce.event.events.PacketEvent
 import net.ccbluex.liquidbounce.event.events.PlayerTickEvent
@@ -33,10 +35,8 @@ import net.ccbluex.liquidbounce.utils.network.isLocalPlayerVelocity
 import net.ccbluex.liquidbounce.utils.raytracing.traceFromPlayer
 import net.minecraft.network.protocol.common.ServerboundPongPacket
 import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket
-import net.minecraft.network.protocol.game.ServerboundAttackPacket
 import net.minecraft.network.protocol.game.ServerboundInteractPacket
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket
-import net.minecraft.network.protocol.game.ServerboundSpectateEntityPacket
 import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket
 import net.minecraft.world.InteractionHand
 import net.minecraft.world.phys.BlockHitResult
@@ -76,8 +76,6 @@ internal object VelocityGrim2371 : VelocityMode("Grim2371") {
 
         when (packet) {
             is ServerboundInteractPacket,
-            is ServerboundAttackPacket,
-            is ServerboundSpectateEntityPacket,
             is ServerboundUseItemOnPacket ->
                 shouldSkip = true
 
@@ -89,6 +87,12 @@ internal object VelocityGrim2371 : VelocityMode("Grim2371") {
                 waitForUpdate = false
                 waitForPing = false
             }
+
+            // Attack and spectate are their own packets on 26.1 (an attack is a ServerboundInteractPacket on 1.21.11)
+            else if packet.isAttackPacket || packet.isSpectatePacket ->
+                shouldSkip = true
+
+            else -> {}
         }
 
         if (event.isCancelled) {

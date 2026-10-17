@@ -18,6 +18,8 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.player
 
+import net.ccbluex.liquidbounce.compat.network.isAttackPacket
+import net.ccbluex.liquidbounce.compat.network.isSpectatePacket
 import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
 import net.ccbluex.liquidbounce.config.types.list.Tagged
 import net.ccbluex.liquidbounce.event.events.BlinkPacketEvent
@@ -37,9 +39,7 @@ import net.ccbluex.liquidbounce.features.module.modules.player.ModuleBlink.dummy
 import net.ccbluex.liquidbounce.utils.client.notification
 import net.ccbluex.liquidbounce.utils.kotlin.EventPriorityConvention
 import net.minecraft.client.player.RemotePlayer
-import net.minecraft.network.protocol.game.ServerboundAttackPacket
 import net.minecraft.network.protocol.game.ServerboundInteractPacket
-import net.minecraft.network.protocol.game.ServerboundSpectateEntityPacket
 import net.minecraft.world.entity.Entity
 import net.minecraft.world.level.entity.EntityLookup
 import java.util.UUID
@@ -109,8 +109,8 @@ object ModuleBlink : ClientModule("Blink", ModuleCategories.PLAYER) {
 
         if (ambush &&
             (packet is ServerboundInteractPacket
-                || packet is ServerboundAttackPacket
-                || packet is ServerboundSpectateEntityPacket)) {
+                || packet.isAttackPacket
+                || packet.isSpectatePacket)) {
             enabled = false
             return@handler
         }

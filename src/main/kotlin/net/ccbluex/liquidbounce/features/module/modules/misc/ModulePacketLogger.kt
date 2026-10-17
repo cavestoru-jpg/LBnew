@@ -18,6 +18,7 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.misc
 
+import net.ccbluex.liquidbounce.compat.script.EnvironmentRemapper
 import kotlinx.atomicfu.atomic
 import net.ccbluex.fastutil.mapToArray
 import net.ccbluex.liquidbounce.config.ConfigSystem
@@ -132,7 +133,8 @@ object ModulePacketLogger : ClientModule("PacketLogger", ModuleCategories.MISC) 
             override fun handle(origin: TransferOrigin, packet: Packet<*>, canceled: Boolean, packetId: Identifier) {
                 val clazz = packet.javaClass
 
-                val packetClassName = clazz.name.substringAfterLast('.')
+                val packetClassName = classNames.computeIfAbsent(clazz, EnvironmentRemapper::remapClass)
+                    .substringAfterLast('.')
 
                 val text = "".asText()
                 if (origin == TransferOrigin.INCOMING) {
@@ -173,7 +175,8 @@ object ModulePacketLogger : ClientModule("PacketLogger", ModuleCategories.MISC) 
 
                 val clazz = packet.javaClass
 
-                val packetClassName = clazz.name.substringAfterLast('.')
+                val packetClassName = classNames.computeIfAbsent(clazz, EnvironmentRemapper::remapClass)
+                    .substringAfterLast('.')
 
                 file.appendingSink().buffer().use {
                     it.writeUtf8(System.currentTimeMillis().toString())
@@ -221,7 +224,7 @@ object ModulePacketLogger : ClientModule("PacketLogger", ModuleCategories.MISC) 
 
                 field.isAccessible = true
 
-                val name = field.name
+                val name = EnvironmentRemapper.remapField(currentClass!!.name, field.name)
 
                 val value = try {
                     field.get(packet)?.toString()

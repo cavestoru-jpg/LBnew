@@ -28,11 +28,11 @@ import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.render.systemdlc.SystemDlcItems
 import net.ccbluex.liquidbounce.features.module.modules.render.systemdlc.TrackedItem
+import net.ccbluex.liquidbounce.injection.mixins.minecraft.gui.MixinAbstractContainerScreenAccessor
 import net.ccbluex.liquidbounce.render.drawQuadXYWH
 import net.ccbluex.liquidbounce.render.engine.type.Color4b
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen
 import net.minecraft.client.gui.screens.inventory.CreativeModeInventoryScreen
-import java.lang.reflect.Field
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.floor
@@ -157,19 +157,21 @@ object ModuleItemColor : ClientModule("ItemColor", ModuleCategories.RENDER) {
     /**
      * The container's top-left origin (leftPos/topPos). The source reads the equivalent
      * `HandledScreen` fields via Unsafe with a centred fallback (ItemColor.java:157-183); those
-     * fields (`leftPos`, `topPos`, `imageWidth`, `imageHeight`) are all `protected` with no getter
-     * on 26.1, so this reflects them the same way. If reflection fails (e.g. the runtime is not
-     * Mojmap-named), it falls back to the source's centred `(width-176)/2, (height-166)/2`.
+     * fields (`leftPos`, `topPos`, `imageWidth`, `imageHeight`) are all `protected` with no getter,
+     * so they are read through [MixinAbstractContainerScreenAccessor] (reflection by name finds
+     * nothing on 1.21.11, whose production fields are intermediary-named). Before the screen's
+     * `init` has placed it, it falls back to the source's centred `(width-176)/2, (height-166)/2`.
      */
     private fun containerOrigin(screen: AbstractContainerScreen<*>): Pair<Int, Int> {
-        val left = readIntField(screen, LEFT_POS_FIELD)
-        val top = readIntField(screen, TOP_POS_FIELD)
-        if (left != null && top != null && !(left == 0 && top == 0)) {
+        val geometry = screen as MixinAbstractContainerScreenAccessor
+        val left = geometry.`liquid_bounce$getLeftPos`()
+        val top = geometry.`liquid_bounce$getTopPos`()
+        if (!(left == 0 && top == 0)) {
             return left to top
         }
 
-        var w = readIntField(screen, IMAGE_WIDTH_FIELD) ?: 0
-        var h = readIntField(screen, IMAGE_HEIGHT_FIELD) ?: 0
+        var w = geometry.`liquid_bounce$getImageWidth`()
+        var h = geometry.`liquid_bounce$getImageHeight`()
         if (w == 0) {
             w = DEFAULT_IMAGE_WIDTH
         }
@@ -248,19 +250,7 @@ object ModuleItemColor : ClientModule("ItemColor", ModuleCategories.RENDER) {
         return 2013265920 or (i shl 16) or (j shl 8) or k
     }
 
-    private fun readIntField(screen: Any, field: Field?): Int? =
-        field?.let { runCatching { it.getInt(screen) }.getOrNull() }
-
-    private fun resolveField(name: String): Field? = runCatching {
-        AbstractContainerScreen::class.java.getDeclaredField(name).apply { isAccessible = true }
-    }.getOrNull()
-
     private const val ITEM_RECT = 16.0F
     private const val DEFAULT_IMAGE_WIDTH = 176
     private const val DEFAULT_IMAGE_HEIGHT = 166
-
-    private val LEFT_POS_FIELD: Field? = resolveField("leftPos")
-    private val TOP_POS_FIELD: Field? = resolveField("topPos")
-    private val IMAGE_WIDTH_FIELD: Field? = resolveField("imageWidth")
-    private val IMAGE_HEIGHT_FIELD: Field? = resolveField("imageHeight")
 }

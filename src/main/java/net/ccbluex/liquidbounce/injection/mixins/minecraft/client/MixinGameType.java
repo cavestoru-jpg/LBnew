@@ -34,7 +34,11 @@ public abstract class MixinGameType {
      * <p>
      * With this injection though, this is no longer a problem.
      */
+    //? if >=26.1 {
     @ModifyVariable(method = "byName(Ljava/lang/String;Lnet/minecraft/world/level/GameType;)Lnet/minecraft/world/level/GameType;", at = @At("HEAD"), argsOnly = true, name = "defaultMode")
+    //?} else {
+    /*@ModifyVariable(method = "byName(Ljava/lang/String;Lnet/minecraft/world/level/GameType;)Lnet/minecraft/world/level/GameType;", at = @At("HEAD"), argsOnly = true, ordinal = 0)
+    *///?}
     private static GameType setDefaultAsNull(GameType gameMode) {
         return null;
     }

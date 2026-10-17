@@ -69,7 +69,11 @@ public abstract class MixinGuiRenderer {
         GpuBuffer gpuBuffer,
         VertexFormat.IndexType indexType,
         Operation<Void> original,
+        //? if >=26.1 {
         @Local(argsOnly = true, name = "draw") GuiRenderer.Draw draw
+        //?} else {
+        /*@Local(argsOnly = true) GuiRenderer.Draw draw
+        *///?}
     ) {
         var pipeline = draw.pipeline();
         if (pipeline.getVertexFormatMode() != VertexFormat.Mode.QUADS) {

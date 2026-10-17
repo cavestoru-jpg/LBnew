@@ -38,7 +38,11 @@ public abstract class MixinRenderType {
 
     @SuppressWarnings("rawtypes")
     @Inject(method = "draw", at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/systems/RenderPass;close()V"))
+    //? if >=26.1 {
     private void recycleHashMap(MeshData mesh, CallbackInfo ci, @Local(name = "textures") Map textures) {
+    //?} else {
+    /*private void recycleHashMap(MeshData mesh, CallbackInfo ci, @Local Map textures) {
+    *///?}
         if (textures instanceof HashMap hashMap) {
             GenericPools.HASH_MAP.recycle(hashMap);
         }

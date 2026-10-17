@@ -1,0 +1,35 @@
+# Per-Minecraft-version build properties, read through `sc.properties` in build.gradle.kts.
+# Versions shared by every node stay in gradle/libs.versions.toml.
+
+loomx.loom_version = "1.16.3"
+
+["1.21.11"]
+# fabric.mod.json "depends.minecraft"
+mod.mc_compat = "1.21.11"
+java = "21"
+deps.fabric_api = "0.141.6+1.21.11"
+deps.modmenu = "17.0.1"
+deps.sodium = "mc1.21.11-0.8.14-fabric"
+deps.lithium = "mc1.21.11-0.21.4-fabric"
+# Dev runtime only. Every 1.21.11 build of it is made with a Loom newer than ours (1.17.483), which
+# Loom 1.16.3 refuses to remap; empty = not added on this node.
+deps.immediately_fast = ""
+deps.iris = "1.10.8+1.21.11-fabric"
+# 4.4.14+ are built with Loom 1.17.x, which Loom 1.16.3 refuses to remap; 4.4.13 is the newest on 1.15.5.
+deps.viafabricplus = "4.4.13"
+deps.exploit_preventer_mod = "1.2.0+1.21.11"
+# Must match the LWJGL the game ships (Mojang version json)
+deps.lwjgl = "3.3.3"
+
+["26.1.2"]
+mod.mc_compat = ">1.21.11 <26.2"
+java = "25"
+deps.fabric_api = "0.149.1+26.1.2"
+deps.modmenu = "18.0.0-alpha.7"
+deps.sodium = "mc26.1.2-0.8.12-fabric"
+deps.lithium = "mc26.1.2-0.24.2-fabric"
+deps.immediately_fast = "1.15.2+26.1.2-fabric"
+deps.iris = "1.10.9+26.1-fabric"
+deps.viafabricplus = "4.5.3"
+deps.exploit_preventer_mod = "1.0.6+26.1"
+deps.lwjgl = "3.4.1"

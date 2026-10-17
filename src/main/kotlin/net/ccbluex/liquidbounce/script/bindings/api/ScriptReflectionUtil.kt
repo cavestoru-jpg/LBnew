@@ -18,6 +18,7 @@
  */
 package net.ccbluex.liquidbounce.script.bindings.api
 
+import net.ccbluex.liquidbounce.compat.script.EnvironmentRemapper
 import net.ccbluex.fastutil.mapToArray
 import java.lang.reflect.Field
 import java.lang.reflect.Method
@@ -44,7 +45,7 @@ class ScriptReflectionUtil {
 
     @JvmName("classByName")
     fun classByName(name: String): Class<*> = Class.forName(
-        name.replace('/', '.')
+        EnvironmentRemapper.remapClassName(name).replace('/', '.')
     )
 
     @JvmName("newInstance")
@@ -55,7 +56,7 @@ class ScriptReflectionUtil {
 
     @JvmName("newInstanceByName")
     fun newInstanceByName(name: String, vararg args: Any?): Any? =
-        Class.forName(name.replace('/', '.'))
+        Class.forName(EnvironmentRemapper.remapClassName(name).replace('/', '.'))
             .getDeclaredConstructor(*args.mapToArray { it!!::class.java }).apply {
                 isAccessible = true
             }.newInstance(*args)
@@ -79,7 +80,7 @@ class ScriptReflectionUtil {
         return fieldCache.computeIfAbsent(Pair(obj::class.java, name)) {
             obj::class.java.fields
                 .find { field ->
-                    name == field.name
+                    name == EnvironmentRemapper.remapField(obj::class.java, field.name)
                 }?.apply {
                     isAccessible = true
                 } ?: throw NoSuchFieldException("Field '$name' not found in ${obj::class.java.name}")
@@ -99,7 +100,7 @@ class ScriptReflectionUtil {
         return fieldCache.computeIfAbsent(Pair(clazz, name)) {
             clazz.declaredFields
                 .find { field ->
-                    name == field.name
+                    name == EnvironmentRemapper.remapField(clazz, field.name)
                 }?.apply {
                     isAccessible = true
                 } ?: throw NoSuchFieldException("Field '$name' not found in ${clazz.name}")
@@ -197,7 +198,7 @@ class ScriptReflectionUtil {
 
             // Find and return the matching method
             potentialMatches.find { method ->
-                method.name == name
+                EnvironmentRemapper.remapMethod(clazz, method.name) == name
             }?.apply {
                 isAccessible = true
             } ?: throw NoSuchMethodException("Could not find method $name with matching argument types")

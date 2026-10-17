@@ -80,9 +80,17 @@ public abstract class MixinRenderLayer {
         );
     }
 
+    //? if >=26.1 {
     @WrapOperation(method = "renderColoredCutoutModel", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/rendertype/RenderTypes;entityCutout(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/client/renderer/rendertype/RenderType;"))
+    //?} else {
+    /*@WrapOperation(method = "renderColoredCutoutModel", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/rendertype/RenderTypes;entityCutoutNoCull(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/client/renderer/rendertype/RenderType;"))
+    *///?}
     private static RenderType injectTrueSight(
+        //? if >=26.1 {
         Identifier texture, Operation<RenderType> original, @Local(argsOnly = true, name = "state") LivingEntityRenderState state) {
+        //?} else {
+        /*Identifier texture, Operation<RenderType> original, @Local(argsOnly = true) LivingEntityRenderState state) {
+        *///?}
         if (ModuleTrueSight.canRenderEntities(state) || ModuleLogoffSpot.INSTANCE.isLogoffEntity(state)) {
             return RenderTypes.entityTranslucentCullItemTarget(texture);
         }

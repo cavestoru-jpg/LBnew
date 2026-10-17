@@ -18,6 +18,7 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.misc.clonerecorder
 
+import net.ccbluex.liquidbounce.compat.network.isAttackPacket
 import com.mojang.authlib.GameProfile
 import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
 import net.ccbluex.liquidbounce.deeplearn.clone.CloneCombatSignals
@@ -27,7 +28,6 @@ import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.event.tickHandler
 import net.ccbluex.liquidbounce.features.command.commands.ingame.fakeplayer.FakePlayer
 import net.ccbluex.liquidbounce.utils.network.entityIdC2SInteractOrAttack
-import net.minecraft.network.protocol.game.ServerboundAttackPacket
 import net.minecraft.sounds.SoundEvents
 import net.minecraft.sounds.SoundSource
 import net.minecraft.world.entity.Entity
@@ -169,7 +169,7 @@ object CloneGym : ToggleableValueGroup(ModuleCloneRecorder, "Gym", false) {
             return@handler
         }
 
-        if (event.packet is ServerboundAttackPacket) {
+        if (event.packet.isAttackPacket) {
             CloneCombatSignals.notePracticeAttack(current.id)
 
             if (--hitsLeft <= 0) {

@@ -37,7 +37,11 @@ public abstract class MixinAbstractSelectionList {
     protected Minecraft minecraft;
 
     @WrapWithCondition(method = "extractWidgetRenderState",
+            //? if >=26.1 {
             at = @At(value = "INVOKE", target = "Lnet/minecraft/client/gui/components/AbstractSelectionList;extractListSeparators(Lnet/minecraft/client/gui/GuiGraphicsExtractor;)V"))
+            //?} else {
+            /*at = @At(value = "INVOKE", target = "Lnet/minecraft/client/gui/components/AbstractSelectionList;renderListSeparators(Lnet/minecraft/client/gui/GuiGraphics;)V"))
+            *///?}
     private boolean renderBackground(AbstractSelectionList<?> instance, GuiGraphicsExtractor graphics) {
         return this.minecraft.level != null || HideAppearance.INSTANCE.isHidingNow();
     }

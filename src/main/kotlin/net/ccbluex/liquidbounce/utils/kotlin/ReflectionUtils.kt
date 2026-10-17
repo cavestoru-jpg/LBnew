@@ -19,6 +19,7 @@
 
 package net.ccbluex.liquidbounce.utils.kotlin
 
+import net.ccbluex.liquidbounce.compat.script.EnvironmentRemapper
 import java.lang.reflect.AnnotatedType
 import java.lang.reflect.GenericArrayType
 import java.lang.reflect.ParameterizedType
@@ -66,6 +67,6 @@ fun Type.toFullString(): String =
         }
 
         is GenericArrayType -> "${genericComponentType.toFullString()}[]"
-        is Class<*> -> this.name.substringAfterLast('.')
+        is Class<*> -> EnvironmentRemapper.remapClass(this).substringAfterLast('.')
         else -> this.toString()
     }

@@ -33,7 +33,11 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public abstract class MixinRenderSystem {
 
     @Inject(method = "flipFrame", at = @At("RETURN"))
+    //? if >=26.1 {
     private static void onFlipFrame(TracyFrameCapture tracyFrameCapture, CallbackInfo ci) {
+    //?} else {
+    /*private static void onFlipFrame(com.mojang.blaze3d.platform.Window window, TracyFrameCapture tracyFrameCapture, CallbackInfo ci) {
+    *///?}
         RenderingDebug.flipFrame();
         ClientTesselator.SortScratch.clear();
         GrowableMappableRingBuffer.cleanup();

@@ -31,7 +31,11 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(ContextualBarRenderer.class)
 public interface MixinContextualBarRenderer {
 
+    //? if >=26.1 {
     @Inject(method = "extractExperienceLevel", at = @At("HEAD"), cancellable = true)
+    //?} else {
+    /*@Inject(method = "renderExperienceLevel", at = @At("HEAD"), cancellable = true)
+    *///?}
     private static void hud2$hideLevel(CallbackInfo ci) {
         if (ModuleHud2.shouldHideVanillaXp()) {
             ci.cancel();

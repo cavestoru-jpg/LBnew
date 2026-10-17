@@ -18,6 +18,7 @@
  */
 package net.ccbluex.liquidbounce.deeplearn.clone
 
+import net.ccbluex.liquidbounce.compat.network.isAttackPacket
 import net.ccbluex.liquidbounce.event.EventListener
 import net.ccbluex.liquidbounce.event.events.AttackEntityEvent
 import net.ccbluex.liquidbounce.event.events.GameTickEvent
@@ -27,7 +28,6 @@ import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.utils.kotlin.EventPriorityConvention
 import net.ccbluex.liquidbounce.utils.network.isLocalPlayerDamage
 import net.ccbluex.liquidbounce.utils.network.isLocalPlayerVelocity
-import net.minecraft.network.protocol.game.ServerboundAttackPacket
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -105,7 +105,7 @@ object CloneCombatSignals : EventListener {
         }
         // Only a real attack — the generic interact helper also matches right-clicks and spectate
         // requests, so anything looser would count saddling a pig as a swing.
-        if (event.packet is ServerboundAttackPacket) {
+        if (event.packet.isAttackPacket) {
             attack.set(true)
             // A packet a module built and sent directly — AutoCrystal breaking a crystal is the
             // constant case — has no AttackEntityEvent, so the pending slot holds NO_ENTITY.

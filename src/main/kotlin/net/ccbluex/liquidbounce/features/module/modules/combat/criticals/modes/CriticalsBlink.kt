@@ -18,6 +18,8 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.combat.criticals.modes
 
+import net.ccbluex.liquidbounce.compat.network.isAttackPacket
+import net.ccbluex.liquidbounce.compat.network.isSpectatePacket
 import net.ccbluex.liquidbounce.config.types.group.Mode
 import net.ccbluex.liquidbounce.config.types.group.ModeValueGroup
 import net.ccbluex.liquidbounce.event.events.BlinkPacketEvent
@@ -29,11 +31,9 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.ModuleC
 import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.ModuleCriticals.wouldDoCriticalHit
 import net.ccbluex.liquidbounce.utils.combat.findEnemy
 import net.minecraft.network.protocol.common.ServerboundResourcePackPacket
-import net.minecraft.network.protocol.game.ServerboundAttackPacket
 import net.minecraft.network.protocol.game.ServerboundInteractPacket
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket
 import net.minecraft.network.protocol.game.ServerboundSignUpdatePacket
-import net.minecraft.network.protocol.game.ServerboundSpectateEntityPacket
 import net.minecraft.network.protocol.game.ServerboundSwingPacket
 import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket
 
@@ -67,10 +67,9 @@ object CriticalsBlink : Mode("Blink") {
                 is ServerboundPlayerActionPacket,
                 is ServerboundSignUpdatePacket,
                 is ServerboundInteractPacket,
-                is ServerboundAttackPacket,
-                is ServerboundSpectateEntityPacket,
                 is ServerboundSwingPacket,
                 is ServerboundResourcePackPacket -> BlinkManager.Action.PASS
+                else if event.packet.isAttackPacket || event.packet.isSpectatePacket -> BlinkManager.Action.PASS
                 else -> BlinkManager.Action.QUEUE
             }
             isInState = true

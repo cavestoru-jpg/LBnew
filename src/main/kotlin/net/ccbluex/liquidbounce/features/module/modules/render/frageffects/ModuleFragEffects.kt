@@ -18,6 +18,8 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.render.frageffects
 
+import net.ccbluex.liquidbounce.compat.network.attackTargetId
+import net.ccbluex.liquidbounce.compat.network.isAttackPacket
 import it.unimi.dsi.fastutil.ints.Int2FloatOpenHashMap
 import it.unimi.dsi.fastutil.ints.Int2LongOpenHashMap
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap
@@ -56,7 +58,6 @@ import net.minecraft.client.gui.GuiGraphicsExtractor
 import net.minecraft.client.resources.sounds.SimpleSoundInstance
 import net.minecraft.network.protocol.game.ClientboundDamageEventPacket
 import net.minecraft.network.protocol.game.ClientboundEntityEventPacket
-import net.minecraft.network.protocol.game.ServerboundAttackPacket
 import net.minecraft.sounds.SoundEvent
 import net.minecraft.world.entity.Entity
 import net.minecraft.world.entity.EntityEvent
@@ -414,9 +415,9 @@ object ModuleFragEffects : ClientModule("FragEffects", ModuleCategories.RENDER) 
             // The outgoing attack itself, rather than `AttackEntityEvent`: modules that build the
             // packet by hand — this fork's AutoCrystal among them — never fire that event, so
             // listening for it would miss exactly the kills the Explosions credit exists for.
-            is ServerboundAttackPacket -> {
+            else if packet.isAttackPacket -> {
                 if (event.origin == TransferOrigin.OUTGOING) {
-                    pendingAttacks += packet.entityId
+                    pendingAttacks += packet.attackTargetId!!
                 }
             }
 

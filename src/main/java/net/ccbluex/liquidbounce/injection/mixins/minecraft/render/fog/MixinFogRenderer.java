@@ -29,11 +29,17 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+//? if <26.1 {
+/*import com.llamalad7.mixinextras.sugar.Local;
+import net.minecraft.client.DeltaTracker;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+*///?}
 
 @Mixin(FogRenderer.class)
 public abstract class MixinFogRenderer {
 
     @Inject(method = "computeFogColor", at = @At("HEAD"), cancellable = true)
+    //? if >=26.1 {
     private void editFogColor(Camera camera, float partialTicks, ClientLevel level, int renderDistance, float darkenWorldAmount, Vector4f dest, CallbackInfo ci) {
         var fogColorOverride = ModuleCustomAmbience.FogValueGroup.FogColorOverride.INSTANCE;
         if (fogColorOverride.getRunning()) {
@@ -41,12 +47,32 @@ public abstract class MixinFogRenderer {
             ci.cancel();
         }
     }
+    //?} else {
+    /*// 1.21.11 computeFogColor returns the colour instead of filling a destination (fog/FogRenderer.java:84)
+    private void editFogColor(Camera camera, float partialTicks, ClientLevel level, int renderDistance, float darkenWorldAmount, CallbackInfoReturnable<Vector4f> cir) {
+        var fogColorOverride = ModuleCustomAmbience.FogValueGroup.FogColorOverride.INSTANCE;
+        if (fogColorOverride.getRunning()) {
+            cir.setReturnValue(fogColorOverride.getColor().toVector4f());
+        }
+    }
+    *///?}
 
+    //? if >=26.1 {
     @Inject(
         method = "updateBuffer(Lnet/minecraft/client/renderer/fog/FogData;)V",
         at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/systems/CommandEncoder;mapBuffer(Lcom/mojang/blaze3d/buffers/GpuBuffer;ZZ)Lcom/mojang/blaze3d/buffers/GpuBuffer$MappedView;")
     )
     private void editFogData(FogData fog, CallbackInfo ci) {
+    //?} else {
+    /*// 1.21.11 has no updateBuffer(FogData): setupFog builds the FogData and writes the buffer itself
+    // (fog/FogRenderer.java:159-185; the single mapBuffer is bc @166, FogData its only local of that type, slot 11).
+    @Inject(
+        method = "setupFog(Lnet/minecraft/client/Camera;ILnet/minecraft/client/DeltaTracker;FLnet/minecraft/client/multiplayer/ClientLevel;)Lorg/joml/Vector4f;",
+        at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/systems/CommandEncoder;mapBuffer(Lcom/mojang/blaze3d/buffers/GpuBuffer;ZZ)Lcom/mojang/blaze3d/buffers/GpuBuffer$MappedView;")
+    )
+    private void editFogData(Camera camera, int renderDistance, DeltaTracker deltaTracker, float darkenWorldAmount,
+                             ClientLevel level, CallbackInfoReturnable<Vector4f> cir, @Local FogData fog) {
+    *///?}
         ModuleCustomAmbience.FogValueGroup.INSTANCE.modifyFogData(fog);
     }
 

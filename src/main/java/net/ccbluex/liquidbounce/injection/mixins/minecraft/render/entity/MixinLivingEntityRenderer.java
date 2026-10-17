@@ -138,8 +138,13 @@ public abstract class MixinLivingEntityRenderer<T extends LivingEntity, S extend
         int overlay, int tintedColor,
         TextureAtlasSprite sprite, int outlineColor,
         ModelFeatureRenderer.CrumblingOverlay crumblingOverlayCommand, Operation<Void> original,
+        //? if >=26.1 {
         @Local(argsOnly = true, name = "state") S state
     ) {
+        //?} else {
+        /*@Local(argsOnly = true) S state
+    ) {
+        *///?}
         if (ModuleLogoffSpot.INSTANCE.isLogoffEntity(state)) {
             tintedColor = ESP_TRUE_SIGHT_REQUIREMENT_COLOR;
         }
@@ -194,8 +199,13 @@ public abstract class MixinLivingEntityRenderer<T extends LivingEntity, S extend
     )
     private @Nullable RenderType render_Chams(
         @Nullable RenderType original,
+        //? if >=26.1 {
         @Local(argsOnly = true, name = "state") S state,
         @Local(name = "texture") Identifier texture
+        //?} else {
+        /*@Local(argsOnly = true) S state,
+        @Local Identifier texture
+        *///?}
     ) {
         if (original == null) return null;
 

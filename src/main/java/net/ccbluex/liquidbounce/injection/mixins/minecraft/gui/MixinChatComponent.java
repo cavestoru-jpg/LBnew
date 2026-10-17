@@ -110,7 +110,11 @@ public abstract class MixinChatComponent implements ChatComponentAddition {
      * forwarded and if {@link ModuleBetterChat} is enabled, older lines won't be removed.
      */
     @Inject(method = "addMessageToDisplayQueue", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/gui/components/ChatComponent;isChatFocused()Z", shift = At.Shift.BEFORE), cancellable = true)
+    //? if >=26.1 {
     public void hookAddVisibleMessage(GuiMessage message, CallbackInfo ci, @Local(name = "lines") List<FormattedCharSequence> lines) {
+    //?} else {
+    /*public void hookAddVisibleMessage(GuiMessage message, CallbackInfo ci, @Local List<FormattedCharSequence> lines) {
+    *///?}
         var focused = isChatFocused();
         var removable = ((GuiMessageLineAddition) (Object) message);
         //noinspection DataFlowIssue
@@ -125,7 +129,11 @@ public abstract class MixinChatComponent implements ChatComponentAddition {
 
             boolean last = j == lines.size() - 1;
             //noinspection DataFlowIssue
+            //? if >=26.1 {
             var visible = new GuiMessage.Line(message, orderedText, last);
+            //?} else {
+            /*var visible = new GuiMessage.Line(message.addedTime(), orderedText, message.tag(), last);
+            *///?}
             ((GuiMessageLineAddition) (Object) visible).liquid_bounce$setId(id);
             trimmedMessages.addFirst(visible);
         }
@@ -140,18 +148,32 @@ public abstract class MixinChatComponent implements ChatComponentAddition {
         ci.cancel();
     }
 
+    //? if >=26.1 {
     @Inject(method = "extractRenderState(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/client/gui/Font;IIILnet/minecraft/client/gui/components/ChatComponent$DisplayMode;Z)V", at = @At("TAIL"))
+    //?} else {
+    /*@Inject(method = "render(Lnet/minecraft/client/gui/GuiGraphics;Lnet/minecraft/client/gui/Font;IIIZZ)V", at = @At("TAIL"))
+    *///?}
     private void hookRenderCopyHighlight(
         GuiGraphicsExtractor graphics,
         Font font,
         int tickCount,
         int globalMouseX,
         int globalMouseY,
+        //? if >=26.1 {
         ChatComponent.DisplayMode displayMode,
+        //?} else {
+        /*boolean focused,
+        *///?}
         boolean changeCursorOnInsertions,
         CallbackInfo ci
     ) {
+        //? if >=26.1 {
         if (!displayMode.foreground) {
+        //?} else {
+        /*// 1.21.11 draws no lines while the chat is hidden (ChatComponent.java:113-114, isChatHidden :198-200),
+        // but this TAIL hook is on the public render that still runs - no highlight over an empty chat either.
+        if (!focused || this.minecraft.options.chatVisibility().get() == net.minecraft.world.entity.player.ChatVisiblity.HIDDEN) {
+        *///?}
             return;
         }
 

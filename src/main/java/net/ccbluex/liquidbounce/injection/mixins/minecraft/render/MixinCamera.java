@@ -39,6 +39,9 @@ import net.minecraft.client.CameraType;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
+//? if <26.1 {
+/*import net.minecraft.world.level.Level;
+*///?}
 import net.minecraft.world.phys.Vec3;
 import org.jspecify.annotations.Nullable;
 import org.spongepowered.asm.mixin.Mixin;
@@ -72,13 +75,27 @@ public abstract class MixinCamera {
     @Shadow
     private @Nullable Entity entity;
 
+    //? if >=26.1 {
     @Inject(method = "alignWithEntity", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/Camera;setPosition(DDD)V", shift = At.Shift.AFTER))
     private void hookFreeCamModifiedPosition(float partialTicks, CallbackInfo ci) {
+    //?} else {
+    /*@Inject(method = "setup", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/Camera;setPosition(DDD)V", shift = At.Shift.AFTER))
+    private void hookFreeCamModifiedPosition(Level level, Entity focusedEntity, boolean thirdPerson, boolean mirrored,
+                                             float partialTicks, CallbackInfo ci) {
+    *///?}
         ModuleFreeCam.INSTANCE.applyCameraPosition(this.entity, partialTicks);
     }
 
+    //? if >=26.1 {
     @Inject(method = "alignWithEntity", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/Camera;setPosition(DDD)V", shift = At.Shift.AFTER), cancellable = true)
     private void modifyCameraOrientation(float partialTicks, CallbackInfo ci) {
+    //?} else {
+    /*// 1.21.11 Camera.setup assigns this.detached (= its thirdPerson argument) before setPosition, so the
+    // rearView test below reads this frame's value (Camera.java:56 vs :70).
+    @Inject(method = "setup", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/Camera;setPosition(DDD)V", shift = At.Shift.AFTER), cancellable = true)
+    private void modifyCameraOrientation(Level level, Entity focusedEntity, boolean thirdPerson, boolean mirrored,
+                                         float partialTicks, CallbackInfo ci) {
+    *///?}
         var freeLook = ModuleFreeLook.INSTANCE.getRunning();
         var freeLockInvertedView = ModuleFreeLook.INSTANCE.isInvertedView();
         var qps = ModuleQuickPerspectiveSwap.INSTANCE.getRunning();
@@ -120,8 +137,14 @@ public abstract class MixinCamera {
         }
     }
 
+    //? if >=26.1 {
     @Inject(method = "alignWithEntity", at = @At("TAIL"))
     private void applyFreeCamPlayerSelfRendering(float partialTicks, CallbackInfo ci) {
+    //?} else {
+    /*@Inject(method = "setup", at = @At("TAIL"))
+    private void applyFreeCamPlayerSelfRendering(Level level, Entity focusedEntity, boolean thirdPerson, boolean mirrored,
+                                                 float partialTicks, CallbackInfo ci) {
+    *///?}
         if (ModuleFreeCam.INSTANCE.getRunning()) {
             this.detached = true;
         }
@@ -132,12 +155,20 @@ public abstract class MixinCamera {
         return ModuleCameraClip.INSTANCE.getRunning() ? 0 : constant;
     }
 
+    //? if >=26.1 {
     @ModifyExpressionValue(method = "alignWithEntity", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/Camera;getMaxZoom(F)F"))
+    //?} else {
+    /*@ModifyExpressionValue(method = "setup", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/Camera;getMaxZoom(F)F"))
+    *///?}
     private float modifyDesiredCameraDistance(float original) {
         return ModuleCameraClip.INSTANCE.getRunning() ? getMaxZoom(ModuleCameraClip.INSTANCE.getDistance()) : original;
     }
 
+    //? if >=26.1 {
     @Redirect(method = "alignWithEntity", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/phys/Vec3;add(Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/phys/Vec3;"))
+    //?} else {
+    /*@Redirect(method = "setup", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/phys/Vec3;add(Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/phys/Vec3;"))
+    *///?}
     private Vec3 modifyPositionVehicle(Vec3 instance, Vec3 vec) {
         if (ModuleFreeLook.INSTANCE.getRunning()) {
             return vec;
@@ -146,7 +177,11 @@ public abstract class MixinCamera {
         return ModuleSmoothCamera.shouldApplyChanges() ? vec.add(0, 1, 0) : vec;
     }
 
+    //? if >=26.1 {
     @ModifyArgs(method = "alignWithEntity", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/Camera;setPosition(DDD)V"))
+    //?} else {
+    /*@ModifyArgs(method = "setup", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/Camera;setPosition(DDD)V"))
+    *///?}
     private void modifyPosition(Args args) {
         if (ModuleFreeLook.INSTANCE.getRunning()) {
             return;
@@ -163,6 +198,7 @@ public abstract class MixinCamera {
     }
 
 
+    //? if >=26.1 {
     /**
      * <pre>
      *     minecraft.options.fov.get().intValue();
@@ -216,6 +252,13 @@ public abstract class MixinCamera {
     private CameraType hookPerspectiveEventOnCamera(CameraType original) {
         return EventManager.INSTANCE.callEvent(new PerspectiveEvent(original)).getPerspective();
     }
+    //?} else {
+    /*// 1.21.11: Camera has no createProjectionMatrixForCulling, calculateFov, getFov or Options.getCameraType call
+    // (FOV, projection and the camera type live in GameRenderer there), so these four hooks are MixinGameRenderer's
+    // 1.21.11 branch: hookGetFov on getFov + getProjectionMatrixForCulling, the horizon fov, the getProjectionMatrix
+    // aspect, and the camera type in updateCamera. Camera.getNearPlane()'s intValue (the getFluidInCamera site's
+    // counterpart) is deliberately not hooked: FishingHookRenderer calls it too on 1.21.11.
+    *///?}
 
 }
 

@@ -19,13 +19,14 @@
 
 package net.ccbluex.liquidbounce.utils.network
 
+import net.ccbluex.liquidbounce.compat.network.attackTargetId
+import net.ccbluex.liquidbounce.compat.network.spectateTargetId
 import net.ccbluex.liquidbounce.utils.client.isNewerThanOrEquals1_21_9
 import net.ccbluex.liquidbounce.utils.client.mc
 import net.minecraft.network.protocol.Packet
 import net.minecraft.network.protocol.game.ClientboundDamageEventPacket
 import net.minecraft.network.protocol.game.ClientboundExplodePacket
 import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket
-import net.minecraft.network.protocol.game.ServerboundAttackPacket
 import net.minecraft.network.protocol.game.ServerboundContainerButtonClickPacket
 import net.minecraft.network.protocol.game.ServerboundContainerClickPacket
 import net.minecraft.network.protocol.game.ServerboundContainerClosePacket
@@ -33,7 +34,6 @@ import net.minecraft.network.protocol.game.ServerboundContainerSlotStateChangedP
 import net.minecraft.network.protocol.game.ServerboundInteractPacket
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket
 import net.minecraft.network.protocol.game.ServerboundSetCreativeModeSlotPacket
-import net.minecraft.network.protocol.game.ServerboundSpectateEntityPacket
 import net.minecraft.world.phys.Vec3
 
 fun Packet<*>?.isC2SContainerPacket() =
@@ -73,7 +73,5 @@ fun ClientboundSetEntityMotionPacket.isMovementYFallDamage(): Boolean {
 val Packet<*>.entityIdC2SInteractOrAttack: Int?
     get() = when (this) {
         is ServerboundInteractPacket -> this.entityId
-        is ServerboundAttackPacket -> this.entityId
-        is ServerboundSpectateEntityPacket -> this.entityId
-        else -> null
+        else -> attackTargetId ?: spectateTargetId
     }

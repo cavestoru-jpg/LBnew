@@ -16,6 +16,8 @@
  * You should have received a copy of the GNU General Public License
  * along with LiquidBounce. If not, see <https://www.gnu.org/licenses/>.
  */
+// This whole file exists on Minecraft >=26.1 only (see AGENTS.md, "Two Minecraft versions").
+//? if >=26.1 {
 package net.ccbluex.liquidbounce.injection.mixins.minecraft.registry;
 
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
@@ -65,3 +67,4 @@ public abstract class MixinDataComponentInitializersInitializerEntry {
         }
     }
 }
+//?}

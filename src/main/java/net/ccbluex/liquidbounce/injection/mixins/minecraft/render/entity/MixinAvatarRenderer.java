@@ -57,5 +57,23 @@ public abstract class MixinAvatarRenderer {
             }
         }
     }
+    //? if <26.1 {
+    /*// 1.21.11: AvatarRenderer.submitNameTag replaces EntityRenderer.submitNameTag without calling it (on 26.1 it
+    // delegates to the final EntityRenderer.submitNameDisplay, which MixinEntityRenderer wraps), so the player name and
+    // score tags need this hook to be hidden.
+    @com.llamalad7.mixinextras.injector.v2.WrapWithCondition(method = "submitNameTag(Lnet/minecraft/client/renderer/entity/state/AvatarRenderState;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/renderer/state/CameraRenderState;)V", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/SubmitNodeCollector;submitNameTag(Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/world/phys/Vec3;ILnet/minecraft/network/chat/Component;ZIDLnet/minecraft/client/renderer/state/CameraRenderState;)V"))
+    private boolean disableVanillaNametag(
+        net.minecraft.client.renderer.SubmitNodeCollector instance, com.mojang.blaze3d.vertex.PoseStack poseStack,
+        net.minecraft.world.phys.Vec3 vec3, int i, net.minecraft.network.chat.Component component, boolean b, int j,
+        double v, net.minecraft.client.renderer.state.CameraRenderState cameraRenderState,
+        @com.llamalad7.mixinextras.sugar.Local(argsOnly = true) net.minecraft.client.renderer.entity.state.AvatarRenderState state
+    ) {
+        if (net.ccbluex.liquidbounce.features.module.modules.render.ModuleTotemPopESP.isPopGhost(state)) {
+            return false;
+        }
+
+        return net.ccbluex.liquidbounce.features.module.modules.render.nametags.ModuleNametags.INSTANCE.shouldRenderVanillaNametag(state);
+    }
+    *///?}
 
 }

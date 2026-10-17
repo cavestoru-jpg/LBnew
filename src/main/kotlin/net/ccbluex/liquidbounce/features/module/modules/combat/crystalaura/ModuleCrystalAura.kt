@@ -19,6 +19,8 @@
 
 package net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura
 
+import net.ccbluex.liquidbounce.compat.network.isAttackPacket
+import net.ccbluex.liquidbounce.compat.script.EnvironmentRemapper
 import net.ccbluex.liquidbounce.event.events.CancelBlockBreakingEvent
 import net.ccbluex.liquidbounce.event.events.InputHandleEvent
 import net.ccbluex.liquidbounce.event.events.OverlayRenderEvent
@@ -76,7 +78,6 @@ import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
 import net.ccbluex.liquidbounce.utils.inventory.Slots
 import net.minecraft.client.multiplayer.ClientLevel
 import net.minecraft.network.protocol.Packet
-import net.minecraft.network.protocol.game.ServerboundAttackPacket
 import net.minecraft.network.protocol.game.ServerboundInteractPacket
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket
 import net.minecraft.network.protocol.game.ServerboundClientTickEndPacket
@@ -878,13 +879,13 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
      */
     private fun observeOutgoing(packet: Packet<*>) {
         if (debug) {
-            packetTrace += (if (ownSend) "*" else "") + packet.javaClass.simpleName
+            packetTrace += (if (ownSend) "*" else "") + EnvironmentRemapper.simpleName(packet.javaClass)
                 .removePrefix("Serverbound").removeSuffix("Packet")
         }
 
         // Counted for OURS as well - [executeTick] brackets `ActionExecutor.execute` with it to tell a real attack
         // from one another module cancelled through `AttackEntityEvent`.
-        if (packet is ServerboundAttackPacket) attackPackets++
+        if (packet.isAttackPacket) attackPackets++
         if (ownSend && isActionPacket(packet)) lastActionMs = System.currentTimeMillis()
         // Our own sends are not foreign clicks. The aura never needed the filter (it reads the flags before it
         // sends anything), but the AutoMine job emits dig packets from the same EXECUTE step and would otherwise
@@ -899,9 +900,10 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
 
         when (packet) {
             is ServerboundUseItemOnPacket, is ServerboundUseItemPacket -> foreignUseSeen = true
-            is ServerboundAttackPacket, is ServerboundInteractPacket -> foreignEntitySeen = true
+            is ServerboundInteractPacket -> foreignEntitySeen = true
             is ServerboundPlayerActionPacket -> if (isDigAction(packet.action)) foreignDigSeen = true
-            else -> {}
+            // An attack is its own packet on 26.1 (on 1.21.11 it is the ServerboundInteractPacket above)
+            else -> if (packet.isAttackPacket) foreignEntitySeen = true
         }
     }
 
@@ -911,10 +913,9 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
      * side: what makes somebody else's tick unusable to us makes ours unusable to them.
      */
     private fun isActionPacket(packet: Packet<*>): Boolean = when (packet) {
-        is ServerboundUseItemOnPacket, is ServerboundUseItemPacket,
-        is ServerboundAttackPacket, is ServerboundInteractPacket -> true
+        is ServerboundUseItemOnPacket, is ServerboundUseItemPacket, is ServerboundInteractPacket -> true
         is ServerboundPlayerActionPacket -> isDigAction(packet.action)
-        else -> false
+        else -> packet.isAttackPacket
     }
 
     /**

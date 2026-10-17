@@ -115,7 +115,9 @@ accessible method net/minecraft/world/entity/LivingEntity getDamageAfterMagicAbs
 accessible method net/minecraft/world/item/BlockItem getPlacementState (Lnet/minecraft/world/item/context/BlockPlaceContext;)Lnet/minecraft/world/level/block/state/BlockState;
 
 accessible field net/minecraft/world/entity/Entity dimensions Lnet/minecraft/world/entity/EntityDimensions;
+#? if >=26.1 {
 accessible field net/minecraft/world/entity/Entity fluidInteraction Lnet/minecraft/world/entity/EntityFluidInteraction;
+#?}
 
 accessible field net/minecraft/network/protocol/game/VecDeltaCodec base Lnet/minecraft/world/phys/Vec3;
 
@@ -191,3 +193,23 @@ accessible method net/minecraft/world/item/enchantment/EnchantmentHelper getComp
 # Own both widenings: Fabric API supplies them in development but is optional at runtime.
 accessible class net/minecraft/world/item/enchantment/EnchantmentHelper$EnchantmentInSlotVisitor
 accessible method net/minecraft/world/item/enchantment/EnchantmentHelper runIterationOnEquipment (Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/item/enchantment/EnchantmentHelper$EnchantmentInSlotVisitor;)V
+
+# 1.21.11 sends attacks as a ServerboundInteractPacket with the ATTACK action (26.1 has ServerboundAttackPacket);
+# compat/network/PacketCompat builds and reads them (src/compat/1.21.11).
+#? if <26.1 {
+#accessible field net/minecraft/network/protocol/game/ServerboundInteractPacket entityId I
+#accessible method net/minecraft/network/protocol/game/ServerboundInteractPacket <init> (IZLnet/minecraft/network/protocol/game/ServerboundInteractPacket$Action;)V
+#accessible class net/minecraft/network/protocol/game/ServerboundInteractPacket$Action
+#accessible field net/minecraft/network/protocol/game/ServerboundInteractPacket ATTACK_ACTION Lnet/minecraft/network/protocol/game/ServerboundInteractPacket$Action;
+#accessible class net/minecraft/network/protocol/game/ServerboundInteractPacket$InteractionAction
+#accessible method net/minecraft/network/protocol/game/ServerboundInteractPacket$InteractionAction <init> (Lnet/minecraft/world/InteractionHand;)V
+#accessible class net/minecraft/network/protocol/game/ServerboundInteractPacket$InteractionAtLocationAction
+#accessible method net/minecraft/network/protocol/game/ServerboundInteractPacket$InteractionAtLocationAction <init> (Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/phys/Vec3;)V
+#?}
+
+# 1.21.11: a pipeline that sets no depth state is built with no depth test on 26.1 and with LEQUAL on 1.21.11;
+# compat/blaze3d/PipelineStateCompat noDepthUnlessSet reads these two to tell "unset" from "set" (src/compat/1.21.11).
+#? if <26.1 {
+#accessible field com/mojang/blaze3d/pipeline/RenderPipeline$Builder depthTestFunction Ljava/util/Optional;
+#accessible field com/mojang/blaze3d/pipeline/RenderPipeline$Builder writeDepth Ljava/util/Optional;
+#?}

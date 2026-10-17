@@ -48,6 +48,7 @@ import net.ccbluex.liquidbounce.utils.world.stronghold.PosteriorSnapshot
 import net.ccbluex.liquidbounce.utils.world.stronghold.StrongholdBayesianEstimator
 import net.ccbluex.liquidbounce.utils.world.stronghold.StrongholdHypothesis
 import net.ccbluex.liquidbounce.utils.world.stronghold.StrongholdHypothesisGenerator
+import net.minecraft.client.gui.GuiGraphicsExtractor
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket
 import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket
 import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket

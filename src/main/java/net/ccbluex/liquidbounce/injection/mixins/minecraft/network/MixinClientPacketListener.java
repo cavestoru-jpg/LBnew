@@ -247,12 +247,20 @@ public abstract class MixinClientPacketListener extends ClientCommonPacketListen
 
     @Inject(method = "handleMovePlayer", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/multiplayer/ClientPacketListener;setValuesFromPositionPacket(Lnet/minecraft/world/entity/PositionMoveRotation;Ljava/util/Set;Lnet/minecraft/world/entity/Entity;Z)Z"))
     private void injectPlayerPositionLook(
+        //? if >=26.1 {
         ClientboundPlayerPositionPacket packet, CallbackInfo ci, @Local(name = "player") Player playerEntity) {
+        //?} else {
+        /*ClientboundPlayerPositionPacket packet, CallbackInfo ci, @Local Player playerEntity) {
+        *///?}
         rotationThreadLocal.set(new Rotation(playerEntity.getYRot(), playerEntity.getXRot(), true));
     }
 
     @Inject(method = "handleMovePlayer", at = @At("RETURN"))
+    //? if >=26.1 {
     private void injectNoRotateSet(ClientboundPlayerPositionPacket packet, CallbackInfo ci, @Local(name = "player") Player playerEntity) {
+    //?} else {
+    /*private void injectNoRotateSet(ClientboundPlayerPositionPacket packet, CallbackInfo ci, @Local Player playerEntity) {
+    *///?}
         if (!ModuleNoRotateSet.INSTANCE.getRunning() || Minecraft.getInstance().screen instanceof LevelLoadingScreen) {
             return;
         }
@@ -280,7 +288,11 @@ public abstract class MixinClientPacketListener extends ClientCommonPacketListen
         playerEntity.setXRot(prevRotation.xRot() + 0.000001f);
     }
 
+    //? if >=26.1 {
     @ModifyVariable(method = "sendChat", at = @At("HEAD"), argsOnly = true, name = "content")
+    //?} else {
+    /*@ModifyVariable(method = "sendChat", at = @At("HEAD"), ordinal = 0, argsOnly = true)
+    *///?}
     private String handleSendMessage(String content) {
         var result = ModuleBetterChat.INSTANCE.modifyMessage(content);
 

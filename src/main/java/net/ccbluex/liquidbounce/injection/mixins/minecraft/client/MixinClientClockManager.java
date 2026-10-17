@@ -17,6 +17,8 @@
  * along with LiquidBounce. If not, see <https://www.gnu.org/licenses/>.
  */
 
+// This whole file exists on Minecraft >=26.1 only (see AGENTS.md, "Two Minecraft versions").
+//? if >=26.1 {
 package net.ccbluex.liquidbounce.injection.mixins.minecraft.client;
 
 import com.llamalad7.mixinextras.injector.ModifyReturnValue;
@@ -43,3 +45,4 @@ public abstract class MixinClientClockManager {
     }
 
 }
+//?}

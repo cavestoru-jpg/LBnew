@@ -17,6 +17,8 @@
  * along with LiquidBounce. If not, see <https://www.gnu.org/licenses/>.
  */
 
+// This whole file exists on Minecraft >=26.1 only (see AGENTS.md, "Two Minecraft versions").
+//? if >=26.1 {
 package net.ccbluex.liquidbounce.injection.mixins.minecraft.entity;
 
 import java.util.Map;
@@ -35,3 +37,4 @@ public interface MixinEntityFluidInteractionAccessor {
     Map<TagKey<Fluid>, Object> trackerByFluid();
 
 }
+//?}

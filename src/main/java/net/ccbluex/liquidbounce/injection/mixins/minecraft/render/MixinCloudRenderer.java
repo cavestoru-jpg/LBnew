@@ -39,8 +39,13 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public abstract class MixinCloudRenderer {
 
     @Inject(method = "render", at = @At("HEAD"), cancellable = true)
+    //? if >=26.1 {
     private void cancelClouds(int color, CloudStatus cloudStatus, float cloudHeight, int cloudRange,
                               Vec3 cameraPosition, long ticks, float partialTick, CallbackInfo ci) {
+    //?} else {
+    /*private void cancelClouds(int color, CloudStatus cloudStatus, float cloudHeight,
+                              Vec3 cameraPosition, long ticks, float partialTick, CallbackInfo ci) {
+    *///?}
         if (ModuleSkyShader.isActive()) {
             ci.cancel();
         }

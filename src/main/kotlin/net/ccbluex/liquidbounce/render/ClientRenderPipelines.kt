@@ -57,6 +57,9 @@ object ClientRenderPipelines {
         return RenderPipeline.Builder()
             .withLocation(id)
             .apply(builderAction)
+            //? if <26.1 {
+            /*.noDepthUnlessSet()
+            *///?}
             .build().also { r ->
                 renderPipelines.put(id, r)?.let { error("Duplicated render pipeline: $id") }
             }

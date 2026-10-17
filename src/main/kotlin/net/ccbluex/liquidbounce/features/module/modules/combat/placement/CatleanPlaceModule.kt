@@ -18,6 +18,7 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.combat.placement
 
+import net.ccbluex.liquidbounce.compat.network.attackPacket
 import net.ccbluex.liquidbounce.config.types.group.ValueGroup
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategory
@@ -29,7 +30,6 @@ import net.ccbluex.liquidbounce.utils.inventory.InventoryManager
 import net.ccbluex.liquidbounce.utils.inventory.Slots
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.minecraft.core.BlockPos
-import net.minecraft.network.protocol.game.ServerboundAttackPacket
 import net.minecraft.network.protocol.game.ServerboundSwingPacket
 import net.minecraft.world.InteractionHand
 import net.minecraft.world.entity.boss.enderdragon.EndCrystal
@@ -310,7 +310,7 @@ abstract class CatleanPlaceModule(
             return false
         }
 
-        network.send(ServerboundAttackPacket(crystal.id))
+        network.send(attackPacket(crystal.id))
         network.send(ServerboundSwingPacket(InteractionHand.MAIN_HAND))
         CrystalTickGuard.markAttacked()
 

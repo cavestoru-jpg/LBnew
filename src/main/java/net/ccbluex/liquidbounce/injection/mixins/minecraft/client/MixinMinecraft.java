@@ -137,7 +137,11 @@ public abstract class MixinMinecraft {
     /**
      * Entry point
      */
+    //? if >=26.1 {
     @Inject(method = "<init>", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/Minecraft;resizeGui()V"))
+    //?} else {
+    /*@Inject(method = "<init>", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/Minecraft;resizeDisplay()V"))
+    *///?}
     private void startClient(CallbackInfo callback) {
         EventManager.INSTANCE.callEvent(ClientStartEvent.INSTANCE);
     }
@@ -328,7 +332,11 @@ public abstract class MixinMinecraft {
         rightClickDelay = useCooldownEvent.getCooldown();
     }
 
+    //? if >=26.1 {
     @Inject(method = "pickBlockOrEntity", at = @At("HEAD"), cancellable = true)
+    //?} else {
+    /*@Inject(method = "pickBlock", at = @At("HEAD"), cancellable = true)
+    *///?}
     private void hookItemPick(CallbackInfo ci) {
         if (ModuleMiddleClickAction.Pearl.INSTANCE.cancelPick()) {
             ci.cancel();
@@ -393,7 +401,11 @@ public abstract class MixinMinecraft {
         EventManager.INSTANCE.callEvent(new WorldChangeEvent(world));
     }
 
+    //? if >=26.1 {
     @Inject(method = "renderFrame", at = @At(value = "FIELD", target = "Lnet/minecraft/client/Minecraft;fps:I",
+    //?} else {
+    /*@Inject(method = "runTick", at = @At(value = "FIELD", target = "Lnet/minecraft/client/Minecraft;fps:I",
+    *///?}
         ordinal = 0, shift = At.Shift.AFTER, opcode = Opcodes.PUTSTATIC))
     private void hookFpsChange(CallbackInfo ci) {
         EventManager.INSTANCE.callEvent(new FpsChangeEvent(this.getFps()));
@@ -428,7 +440,11 @@ public abstract class MixinMinecraft {
      * Alternative input handler of [handleInputEvents] while being inside a client-side screen.
      */
     @Inject(method = "tick", at = @At(value = "FIELD", target = "Lnet/minecraft/client/Minecraft;screen:Lnet/minecraft/client/gui/screens/Screen;", ordinal = 4, shift = At.Shift.BEFORE, opcode = Opcodes.GETFIELD), locals = LocalCapture.CAPTURE_FAILSOFT)
+    //? if >=26.1 {
     private void passthroughInputHandler(CallbackInfo ci, @Local(name = "profiler") ProfilerFiller profiler) {
+    //?} else {
+    /*private void passthroughInputHandler(CallbackInfo ci, @Local ProfilerFiller profiler) {
+    *///?}
         if (this.overlay == null && this.player != null && this.level
             != null && ScreenManager.isClientScreen(this.screen)) {
             profiler.popPush("Keybindings");

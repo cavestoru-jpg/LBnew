@@ -18,6 +18,7 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.movement.inventorymove
 
+import net.ccbluex.liquidbounce.compat.network.isAttackPacket
 import net.ccbluex.liquidbounce.event.EventListener
 import net.ccbluex.liquidbounce.event.events.MovementInputEvent
 import net.ccbluex.liquidbounce.event.events.PacketEvent
@@ -36,7 +37,6 @@ import net.ccbluex.liquidbounce.utils.network.sendPacketSilently
 import net.minecraft.client.gui.screens.inventory.InventoryScreen
 import net.minecraft.client.multiplayer.ClientPacketListener
 import net.minecraft.network.protocol.Packet
-import net.minecraft.network.protocol.game.ServerboundAttackPacket
 import net.minecraft.network.protocol.game.ServerboundContainerClickPacket
 import net.minecraft.network.protocol.game.ServerboundContainerClosePacket
 import net.minecraft.network.protocol.game.ServerboundInteractPacket
@@ -181,8 +181,9 @@ internal object InventoryMoveGuiBypass : EventListener, MinecraftShortcuts {
 
             // Reference suppresses HandSwing/InteractEntity/InteractItem/InteractBlock while
             // flushing. In 26.x the old InteractEntity packet is split into Interact + Attack,
-            // so both are covered here.
-            is ServerboundSwingPacket, is ServerboundInteractPacket, is ServerboundAttackPacket,
+            // so both are covered here (the attack by the `else if` below; on 1.21.11 it is still
+            // a ServerboundInteractPacket).
+            is ServerboundSwingPacket, is ServerboundInteractPacket,
             is ServerboundUseItemPacket, is ServerboundUseItemOnPacket ->
                 if (processingPackets && delayedPackets.isNotEmpty()) {
                     // GRIM-SAFETY (d): no attacks/interactions while the server-side inventory is
@@ -190,7 +191,10 @@ internal object InventoryMoveGuiBypass : EventListener, MinecraftShortcuts {
                     event.cancelEvent()
                 }
 
-            else -> {}
+            else ->
+                if (packet.isAttackPacket && processingPackets && delayedPackets.isNotEmpty()) {
+                    event.cancelEvent()
+                }
         }
     }
 

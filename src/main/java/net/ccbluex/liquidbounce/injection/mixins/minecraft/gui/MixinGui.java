@@ -62,7 +62,11 @@ public abstract class MixinGui {
     /**
      * Hook render hud event at the top layer
      */
+    //? if >=26.1 {
     @Inject(method = "extractHotbarAndDecorations", at = @At("HEAD"))
+    //?} else {
+    /*@Inject(method = "renderHotbarAndDecorations", at = @At("HEAD"))
+    *///?}
     private void hookRenderEventStart(GuiGraphicsExtractor context, DeltaTracker tickCounter, CallbackInfo ci) {
         if (HideAppearance.INSTANCE.isHidingNow()) {
             return;
@@ -71,7 +75,11 @@ public abstract class MixinGui {
         EventManager.INSTANCE.callEvent(new OverlayRenderEvent(context, tickCounter.getGameTimeDeltaPartialTick(false)));
     }
 
+    //? if >=26.1 {
     @Inject(method = "extractSpyglassOverlay", at = @At("HEAD"), cancellable = true)
+    //?} else {
+    /*@Inject(method = "renderSpyglassOverlay", at = @At("HEAD"), cancellable = true)
+    *///?}
     private void hookRenderSpyglassOverlay(GuiGraphicsExtractor context, float scale, CallbackInfo ci) {
         if (!ModuleAntiBlind.canRender(DoRender.SPYGLASS_OVERLAY)) {
             ci.cancel();
@@ -81,7 +89,11 @@ public abstract class MixinGui {
     /**
      * Hide the vanilla scoreboard sidebar while Hud2's own scoreboard renders it instead.
      */
+    //? if >=26.1 {
     @Inject(method = "extractScoreboardSidebar", at = @At("HEAD"), cancellable = true)
+    //?} else {
+    /*@Inject(method = "renderScoreboardSidebar", at = @At("HEAD"), cancellable = true)
+    *///?}
     private void hud2$hideVanillaSidebar(GuiGraphicsExtractor context, DeltaTracker tickCounter, CallbackInfo ci) {
         if (net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud2.shouldHideVanillaSidebar()) {
             ci.cancel();
@@ -91,7 +103,11 @@ public abstract class MixinGui {
     /**
      * Hide the vanilla corner effect icons while Hud2's own effects list renders them instead.
      */
+    //? if >=26.1 {
     @Inject(method = "extractEffects", at = @At("HEAD"), cancellable = true)
+    //?} else {
+    /*@Inject(method = "renderEffects", at = @At("HEAD"), cancellable = true)
+    *///?}
     private void hud2$hideVanillaEffects(GuiGraphicsExtractor context, DeltaTracker tickCounter, CallbackInfo ci) {
         if (net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud2.shouldHideVanillaEffects()
                 || net.ccbluex.liquidbounce.features.module.modules.render.ModuleHellhitHud.shouldHideVanillaEffects()
@@ -106,42 +122,66 @@ public abstract class MixinGui {
     /**
      * Hide the vanilla hotbar pieces while Hud2's own hotbar renders them instead.
      */
+    //? if >=26.1 {
     @Inject(method = "extractPlayerHealth", at = @At("HEAD"), cancellable = true)
+    //?} else {
+    /*@Inject(method = "renderPlayerHealth", at = @At("HEAD"), cancellable = true)
+    *///?}
     private void hud2$hideVanillaHearts(GuiGraphicsExtractor context, CallbackInfo ci) {
         if (net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud2.shouldHideVanillaHearts()) {
             ci.cancel();
         }
     }
 
+    //? if >=26.1 {
     @Inject(method = "extractItemHotbar", at = @At("HEAD"), cancellable = true)
+    //?} else {
+    /*@Inject(method = "renderItemHotbar", at = @At("HEAD"), cancellable = true)
+    *///?}
     private void hud2$hideVanillaHotbar(GuiGraphicsExtractor context, DeltaTracker tickCounter, CallbackInfo ci) {
         if (net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud2.shouldHideVanillaHotbar()) {
             ci.cancel();
         }
     }
 
+    //? if >=26.1 {
     @Inject(method = "extractFood", at = @At("HEAD"), cancellable = true)
+    //?} else {
+    /*@Inject(method = "renderFood", at = @At("HEAD"), cancellable = true)
+    *///?}
     private void hud2$hideVanillaFood(CallbackInfo ci) {
         if (net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud2.shouldHideVanillaFood()) {
             ci.cancel();
         }
     }
 
+    //? if >=26.1 {
     @Inject(method = "extractAirBubbles", at = @At("HEAD"), cancellable = true)
+    //?} else {
+    /*@Inject(method = "renderAirBubbles", at = @At("HEAD"), cancellable = true)
+    *///?}
     private void hud2$hideVanillaAir(CallbackInfo ci) {
         if (net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud2.shouldHideVanillaAir()) {
             ci.cancel();
         }
     }
 
+    //? if >=26.1 {
     @Inject(method = "extractSelectedItemName", at = @At("HEAD"), cancellable = true)
+    //?} else {
+    /*@Inject(method = "renderSelectedItemName", at = @At("HEAD"), cancellable = true)
+    *///?}
     private void hud2$hideVanillaItemName(CallbackInfo ci) {
         if (net.ccbluex.liquidbounce.features.module.modules.render.ModuleHud2.shouldHideVanillaItemName()) {
             ci.cancel();
         }
     }
 
+    //? if >=26.1 {
     @Inject(method = "extractTextureOverlay", at = @At("HEAD"), cancellable = true)
+    //?} else {
+    /*@Inject(method = "renderTextureOverlay", at = @At("HEAD"), cancellable = true)
+    *///?}
     private void injectPumpkinBlur(GuiGraphicsExtractor context, Identifier texture, float opacity, CallbackInfo callback) {
         if (!ModuleAntiBlind.INSTANCE.getRunning()) {
             return;
@@ -157,7 +197,11 @@ public abstract class MixinGui {
         }
     }
 
+    //? if >=26.1 {
     @Inject(method = "extractCrosshair", at = @At("HEAD"), cancellable = true)
+    //?} else {
+    /*@Inject(method = "renderCrosshair", at = @At("HEAD"), cancellable = true)
+    *///?}
     private void hookFreeCamRenderCrosshairInThirdPerson(GuiGraphicsExtractor context, DeltaTracker tickCounter, CallbackInfo ci) {
         if ((ModuleFreeCam.INSTANCE.getRunning() && ModuleFreeCam.INSTANCE.shouldDisableCameraInteract())
                 || ModuleCrosshair.INSTANCE.getEnabled()) {
@@ -165,7 +209,11 @@ public abstract class MixinGui {
         }
     }
 
+    //? if >=26.1 {
     @Inject(method = "extractPortalOverlay", at = @At("HEAD"), cancellable = true)
+    //?} else {
+    /*@Inject(method = "renderPortalOverlay", at = @At("HEAD"), cancellable = true)
+    *///?}
     private void hookRenderPortalOverlay(CallbackInfo ci) {
         if (!ModuleAntiBlind.canRender(DoRender.PORTAL_OVERLAY)) {
             ci.cancel();
@@ -177,12 +225,20 @@ public abstract class MixinGui {
         EventManager.INSTANCE.callEvent(new OverlayMessageEvent(message, tinted));
     }
 
+    //? if >=26.1 {
     @ModifyExpressionValue(method = "extractItemHotbar", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/item/ItemStack;isEmpty()Z"))
+    //?} else {
+    /*@ModifyExpressionValue(method = "renderItemHotbar", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/item/ItemStack;isEmpty()Z"))
+    *///?}
     private boolean hookOffhandItem(boolean original) {
         return original || ModuleSwordBlock.INSTANCE.shouldHideOffhand() && ModuleSwordBlock.INSTANCE.getHideShieldSlot();
     }
 
+    //? if >=26.1 {
     @ModifyExpressionValue(method = "extractCrosshair",
+    //?} else {
+    /*@ModifyExpressionValue(method = "renderCrosshair",
+    *///?}
             at = @At(
                     value = "INVOKE",
                     target = "Lnet/minecraft/client/Options;getCameraType()Lnet/minecraft/client/CameraType;"
@@ -192,7 +248,11 @@ public abstract class MixinGui {
         return EventManager.INSTANCE.callEvent(new PerspectiveEvent(original)).getPerspective();
     }
 
+    //? if >=26.1 {
     @ModifyExpressionValue(method = "extractCameraOverlays",
+    //?} else {
+    /*@ModifyExpressionValue(method = "renderCameraOverlays",
+    *///?}
             at = @At(
                     value = "INVOKE",
                     target = "Lnet/minecraft/client/Options;getCameraType()Lnet/minecraft/client/CameraType;"
@@ -202,14 +262,22 @@ public abstract class MixinGui {
         return EventManager.INSTANCE.callEvent(new PerspectiveEvent(original)).getPerspective();
     }
 
+    //? if >=26.1 {
     @Inject(method = "extractTitle", at = @At("HEAD"), cancellable = true)
+    //?} else {
+    /*@Inject(method = "renderTitle", at = @At("HEAD"), cancellable = true)
+    *///?}
     private void hookRenderTitleAndSubtitle(CallbackInfo ci) {
         if (!ModuleAntiBlind.canRender(DoRender.TITLE)) {
             ci.cancel();
         }
     }
 
+    //? if >=26.1 {
     @Inject(method = "extractConfusionOverlay", at = @At("HEAD"), cancellable = true)
+    //?} else {
+    /*@Inject(method = "renderConfusionOverlay", at = @At("HEAD"), cancellable = true)
+    *///?}
     private void hookNauseaOverlay(GuiGraphicsExtractor context, float distortionStrength, CallbackInfo ci) {
         if (!ModuleAntiBlind.canRender(DoRender.NAUSEA)) {
             ci.cancel();
@@ -217,7 +285,11 @@ public abstract class MixinGui {
     }
 
     @ModifyReceiver(
+        //? if >=26.1 {
         method = "extractCrosshair",
+        //?} else {
+        /*method = "renderCrosshair",
+        *///?}
         at = @At(
             value = "INVOKE",
             target = "Lnet/minecraft/world/item/component/AttackRange;isInRange(Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/phys/Vec3;)Z"

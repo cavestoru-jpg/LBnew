@@ -38,7 +38,11 @@ public abstract class MixinEndCrystalModel {
         return original;
     }
 
+    //? if >=26.1 {
     @ModifyVariable(method = "setupAnim(Lnet/minecraft/client/renderer/entity/state/EndCrystalRenderState;)V", at = @At(value = "STORE", ordinal = 0), name = "animationSpeed")
+    //?} else {
+    /*@ModifyVariable(method = "setupAnim(Lnet/minecraft/client/renderer/entity/state/EndCrystalRenderState;)V", at = @At(value = "STORE", ordinal = 0), ordinal = 0)
+    *///?}
     public float injectSpinSpeedMultiplier(float original) {
         var crystalView = ModuleCrystalView.INSTANCE;
         if (crystalView.getRunning()) {

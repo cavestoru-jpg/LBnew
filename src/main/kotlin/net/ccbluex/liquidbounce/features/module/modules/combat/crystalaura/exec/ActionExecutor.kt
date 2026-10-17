@@ -19,6 +19,7 @@
 
 package net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.exec
 
+import net.ccbluex.liquidbounce.compat.network.attackPacket
 import net.ccbluex.liquidbounce.features.module.MinecraftShortcuts
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.BasePlaceSettings
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.BreakSettings
@@ -44,7 +45,6 @@ import net.ccbluex.liquidbounce.utils.entity.useItem
 import net.ccbluex.liquidbounce.utils.inventory.HotbarItemSlot
 import net.minecraft.core.BlockPos
 import net.minecraft.core.component.DataComponents
-import net.minecraft.network.protocol.game.ServerboundAttackPacket
 import net.minecraft.world.InteractionHand
 import net.minecraft.world.InteractionResult
 import net.minecraft.world.entity.Entity
@@ -390,7 +390,7 @@ class ActionExecutor(
      */
     private fun sendPhantomAttack(id: Int) {
         interaction.ensureHasSentCarriedItem()
-        network.send(ServerboundAttackPacket(id))
+        network.send(attackPacket(id))
         phantomSprintReset()
         player.resetAttackStrengthTicker()
         SwingMode.DO_NOT_HIDE.swing(InteractionHand.MAIN_HAND)

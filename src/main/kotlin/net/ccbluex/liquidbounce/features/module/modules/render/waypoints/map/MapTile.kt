@@ -69,7 +69,8 @@ internal class MapTile(
     val minZ: Int get() = rz shl SHIFT
 
     private val texture = DynamicTexture({ "LiquidBounce WorldMap r.$rx.$rz" }, image)
-    private val pixels: NativeImage get() = texture.pixels
+    // checkNotNull: getPixels() is @Nullable on 1.21.11 (it is never null for a texture this class created)
+    private val pixels: NativeImage get() = checkNotNull(texture.pixels)
 
     private val nearestSetup: TextureSetup = TextureSetup.singleTexture(
         texture.textureView,

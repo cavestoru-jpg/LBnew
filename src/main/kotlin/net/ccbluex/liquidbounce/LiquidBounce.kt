@@ -18,6 +18,7 @@
  */
 package net.ccbluex.liquidbounce
 
+import net.ccbluex.liquidbounce.compat.script.EnvironmentRemapper
 import com.mojang.blaze3d.systems.RenderSystem
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineName
@@ -250,6 +251,8 @@ object LiquidBounce : EventListener {
     ) = withContext(renderThreadDispatcher) {
         // Script system
         val scriptEngineJob = launch(workerDispatcher) {
+            // 1.21.11: scripts address classes by Mojang names, the game runs with intermediary ones
+            EnvironmentRemapper.prefetch()
             runCatching(ScriptManager::initializeEngine).onFailure { error ->
                 logger.error("[ScriptAPI] Failed to initialize script engine.", error)
             }

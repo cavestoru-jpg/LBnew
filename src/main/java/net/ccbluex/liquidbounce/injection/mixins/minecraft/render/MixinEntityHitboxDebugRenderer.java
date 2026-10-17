@@ -45,7 +45,11 @@ public abstract class MixinEntityHitboxDebugRenderer {
             ),
         }
     )
+    //? if >=26.1 {
     private AABB getBoundingBox(AABB original, @Local(argsOnly = true, name = "entity") Entity entity) {
+    //?} else {
+    /*private AABB getBoundingBox(AABB original, @Local(argsOnly = true) Entity entity) {
+    *///?}
         var moduleHitBox = ModuleHitbox.INSTANCE;
         if (entity != null && moduleHitBox.getRunning()
             && moduleHitBox.getApplyToDebugHitbox() && CombatExtensionsKt.shouldBeAttacked(entity)) {

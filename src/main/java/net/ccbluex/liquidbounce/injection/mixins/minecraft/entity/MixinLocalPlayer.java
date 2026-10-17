@@ -185,7 +185,11 @@ public abstract class MixinLocalPlayer extends MixinPlayer implements LocalPlaye
     /**
      * Hook move function to modify movement
      */
+    //? if >=26.1 {
     @ModifyVariable(method = "move", at = @At("HEAD"), name = "delta", argsOnly = true)
+    //?} else {
+    /*@ModifyVariable(method = "move", at = @At("HEAD"), argsOnly = true, ordinal = 0)
+    *///?}
     private Vec3 hookMove(Vec3 movement, MoverType type) {
         return EventManager.INSTANCE.callEvent(new PlayerMoveEvent(type, movement)).getMovement();
     }
@@ -383,7 +387,11 @@ public abstract class MixinLocalPlayer extends MixinPlayer implements LocalPlaye
         return !ModuleFreeCam.INSTANCE.getRunning() && original;
     }
 
+    //? if >=26.1 {
     @ModifyVariable(method = "sendPosition", at = @At("STORE"), name = "rot")
+    //?} else {
+    /*@ModifyVariable(method = "sendPosition", at = @At("STORE"), ordinal = 1)
+    *///?}
     private boolean hookFreeCamPreventRotations(boolean bl4) {
         // Prevent rotation changes when free cam is active, unless a rotation is being set via the rotation manager
         return (!ModuleFreeCam.INSTANCE.getRunning() ||

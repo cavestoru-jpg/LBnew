@@ -50,4 +50,41 @@ public abstract class MixinBannerRenderer {
         );
     }
 
+    //? if <26.1 {
+    /*// 1.21.11: the base model and the glint of a PATTERNED shield are submitted here (submitPatterns ordinal 0 / 1), not by
+    // ShieldSpecialRenderer.submit as on 26.1, so the first-person shield tint of MixinShieldSpecialRenderer is applied here.
+    @WrapOperation(method = "submitPatterns", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/SubmitNodeCollector;submitModel(Lnet/minecraft/client/model/Model;Ljava/lang/Object;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/rendertype/RenderType;IIILnet/minecraft/client/renderer/texture/TextureAtlasSprite;ILnet/minecraft/client/renderer/feature/ModelFeatureRenderer$CrumblingOverlay;)V", ordinal = 0))
+    private static <S> void hookFirstPersonShieldPatternedBaseTint(
+        SubmitNodeCollector instance, Model<? super S> model, S state, PoseStack poseStack, RenderType renderType,
+        int lightCoords, int overlayCoords, int tintedColor, TextureAtlasSprite sprite, int outlineColor,
+        ModelFeatureRenderer.CrumblingOverlay crumblingOverlay, Operation<Void> original
+    ) {
+        if (FirstPersonShieldTint.isRendering()) {
+            if (ModuleItemChams.Shield.INSTANCE.usesTranslucentTint(tintedColor)) {
+                renderType = net.minecraft.client.renderer.rendertype.RenderTypes.itemEntityTranslucentCull(sprite.atlasLocation());
+            }
+            tintedColor = ModuleItemChams.Shield.INSTANCE.applyTint(tintedColor);
+        }
+
+        original.call(
+            instance, model, state, poseStack, renderType, lightCoords, overlayCoords, tintedColor, sprite, outlineColor,
+            crumblingOverlay
+        );
+    }
+
+    @WrapOperation(method = "submitPatterns", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/SubmitNodeCollector;submitModel(Lnet/minecraft/client/model/Model;Ljava/lang/Object;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/rendertype/RenderType;IIILnet/minecraft/client/renderer/texture/TextureAtlasSprite;ILnet/minecraft/client/renderer/feature/ModelFeatureRenderer$CrumblingOverlay;)V", ordinal = 1))
+    private static <S> void hookFirstPersonShieldPatternedGlintTint(
+        SubmitNodeCollector instance, Model<? super S> model, S state, PoseStack poseStack, RenderType renderType,
+        int lightCoords, int overlayCoords, int tintedColor, TextureAtlasSprite sprite, int outlineColor,
+        ModelFeatureRenderer.CrumblingOverlay crumblingOverlay, Operation<Void> original
+    ) {
+        original.call(
+            instance, model, state, poseStack, renderType, lightCoords, overlayCoords,
+            FirstPersonShieldTint.isRendering()
+                ? ModuleItemChams.Shield.INSTANCE.applyTint(tintedColor)
+                : tintedColor,
+            sprite, outlineColor, crumblingOverlay
+        );
+    }
+    *///?}
 }

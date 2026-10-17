@@ -56,6 +56,15 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.ModifyArg;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+//? if <26.1 {
+/*import com.mojang.blaze3d.vertex.VertexConsumer;
+import net.minecraft.client.Camera;
+import net.minecraft.client.renderer.block.BlockRenderDispatcher;
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.BlockAndTintGetter;
+import net.minecraft.world.level.block.state.BlockState;
+import org.joml.Matrix4f;
+*///?}
 
 @Mixin(LevelRenderer.class)
 public abstract class MixinLevelRenderer {
@@ -73,7 +82,14 @@ public abstract class MixinLevelRenderer {
 
     // After ModelViewMatrix setup
     @Inject(method = "renderLevel", at = @At(value = "NEW", target = "()Lcom/mojang/blaze3d/framegraph/FrameGraphBuilder;"))
+    //? if >=26.1 {
     private void onRender(GraphicsResourceAllocator resourceAllocator, DeltaTracker deltaTracker, boolean renderOutline, CameraRenderState cameraState, Matrix4fc modelViewMatrix, GpuBufferSlice terrainFog, Vector4f fogColor, boolean shouldRenderSky, ChunkSectionsToRender chunkSectionsToRender, CallbackInfo ci) {
+    //?} else {
+    /*private void onRender(GraphicsResourceAllocator resourceAllocator, DeltaTracker deltaTracker, boolean renderOutline, Camera camera, Matrix4f modelViewMatrix, Matrix4f projectionMatrix, Matrix4f cullingProjectionMatrix, GpuBufferSlice terrainFog, Vector4f fogColor, boolean shouldRenderSky, CallbackInfo ci) {
+        // 1.21.11 renderLevel takes the Camera, not a CameraRenderState (LevelRenderer.java:469-479). Its camera state
+        // is GameRenderer's level render state, filled by GameRenderer.extractCamera before this call (GameRenderer.java:754).
+        final var cameraState = this.minecraft.gameRenderer.getLevelRenderState().cameraRenderState;
+    *///?}
         OutlineShaderRenderer renderer = OutlineShaderRenderer.INSTANCE;
         if (!renderer.shouldRender()) {
             return;
@@ -95,13 +111,25 @@ public abstract class MixinLevelRenderer {
         }
     }
 
+    //? if >=26.1 {
     @ModifyExpressionValue(method = "lambda$renderLevel$0", at = @At(value = "INVOKE", target = "Lnet/minecraft/util/ARGB;colorFromFloat(FFFF)I"))
+    //?} else {
+    /*// 1.21.11: renderLevel's "clear" pass lambda, method_62218(Vector4f) in the Mojang-named jar (no Mojang name)
+    @ModifyExpressionValue(method = "method_62218", at = @At(value = "INVOKE", target = "Lnet/minecraft/util/ARGB;colorFromFloat(FFFF)I"))
+    *///?}
     private int customFogClearColor(int original) {
         return ModuleCustomAmbience.FogValueGroup.INSTANCE.modifyClearColor(original);
     }
 
+    //? if >=26.1 {
     @Inject(method = "lambda$addMainPass$0", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/OutlineBufferSource;endOutlineBatch()V"))
     private void onDrawOutlines(CallbackInfo ci) {
+    //?} else {
+    /*// 1.21.11: addMainPass's pass lambda is method_62214 in the Mojang-named jar (no Mojang name); it holds the single
+    // endOutlineBatch (bc @411) and one return (@670).
+    @Inject(method = "method_62214", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/OutlineBufferSource;endOutlineBatch()V"))
+    private void onDrawOutlines(CallbackInfo ci) {
+    *///?}
         OutlineShaderRenderer.INSTANCE.drawBlitIfDirty(this.minecraft.getMainRenderTarget());
     }
 
@@ -110,7 +138,11 @@ public abstract class MixinLevelRenderer {
      * scene but not the HUD drawn afterwards — the same place the vanilla post-effect it replaces
      * used to sit.
      */
+    //? if >=26.1 {
     @Inject(method = "lambda$addMainPass$0", at = @At("TAIL"))
+    //?} else {
+    /*@Inject(method = "method_62214", at = @At("TAIL"))
+    *///?}
     private void onFragEffectsPostProcess(CallbackInfo ci) {
         // Both of these are full-screen passes over the finished scene: the world is in the main
         // target and the depth buffer is complete, while the HUD has not been drawn yet.
@@ -149,7 +181,11 @@ public abstract class MixinLevelRenderer {
      * {@code endOutlineBatch}, so outline geometry submitted during the hand or HUD passes leaks
      * into the NEXT frame's target. Vanilla submits outline colour 0 there.
      */
+    //? if >=26.1 {
     @Inject(method = "lambda$addMainPass$0", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/OutlineBufferSource;endOutlineBatch()V", shift = At.Shift.AFTER))
+    //?} else {
+    /*@Inject(method = "method_62214", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/OutlineBufferSource;endOutlineBatch()V", shift = At.Shift.AFTER))
+    *///?}
     private void onRenderGlow(CallbackInfo ci) {
         var entityOutlineFb = entityOutlineTarget();
         if (!this.shouldShowEntityOutlines() || entityOutlineFb == null) {
@@ -158,7 +194,11 @@ public abstract class MixinLevelRenderer {
 
         var matrixStack = Pools.MatStack.borrow();
         entityOutlineFb.blitToScreen();
+        //? if >=26.1 {
         final var cameraState = this.minecraft.gameRenderer.getGameRenderState().levelRenderState.cameraRenderState;
+        //?} else {
+        /*final var cameraState = this.minecraft.gameRenderer.getLevelRenderState().cameraRenderState;
+        *///?}
         var event = new DrawOutlinesEvent(
             entityOutlineFb, matrixStack,
             cameraState,
@@ -214,7 +254,12 @@ public abstract class MixinLevelRenderer {
         }
     }
 
+    //? if >=26.1 {
     @ModifyArg(method = "update", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/LevelRenderer;cullTerrain(Lnet/minecraft/client/Camera;Lnet/minecraft/client/renderer/culling/Frustum;Z)V"), index = 2)
+    //?} else {
+    /*// 1.21.11 has no update(Camera): renderLevel culls the terrain itself (LevelRenderer.java:494, bc @148, the only call)
+    @ModifyArg(method = "renderLevel", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/LevelRenderer;cullTerrain(Lnet/minecraft/client/Camera;Lnet/minecraft/client/renderer/culling/Frustum;Z)V"), index = 2)
+    *///?}
     private boolean renderSetupTerrainModifyArg(boolean spectator) {
         return ModuleFreeCam.INSTANCE.getRunning() || spectator;
     }
@@ -226,8 +271,14 @@ public abstract class MixinLevelRenderer {
         }
     }
 
+    //? if >=26.1 {
     @WrapWithCondition(method = "submitBlockDestroyAnimation", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/SubmitNodeCollector;submitBreakingBlockModel(Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/block/dispatch/BlockStateModel;JI)V"))
     private boolean cancelRenderBreakingTexture(SubmitNodeCollector instance, PoseStack poseStack, BlockStateModel blockStateModel, long l, int i) {
+    //?} else {
+    /*// 1.21.11 draws the breaking overlay immediately in renderBlockDestroyAnimation (LevelRenderer.java:934-948, bc @162)
+    @WrapWithCondition(method = "renderBlockDestroyAnimation", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/block/BlockRenderDispatcher;renderBreakingTexture(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/BlockAndTintGetter;Lcom/mojang/blaze3d/vertex/PoseStack;Lcom/mojang/blaze3d/vertex/VertexConsumer;)V"))
+    private boolean cancelRenderBreakingTexture(BlockRenderDispatcher instance, BlockState blockState, BlockPos blockPos, BlockAndTintGetter blockAndTintGetter, PoseStack poseStack, VertexConsumer vertexConsumer) {
+    *///?}
         return ModuleAntiBlind.canRender(DoRender.BLOCK_BREAK_OVERLAY);
     }
 

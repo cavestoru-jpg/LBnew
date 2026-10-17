@@ -19,6 +19,7 @@
 
 package net.ccbluex.liquidbounce.config.gson.serializer.minecraft
 
+import net.ccbluex.liquidbounce.compat.script.EnvironmentRemapper
 import com.google.gson.JsonObject
 import com.google.gson.JsonSerializationContext
 import com.google.gson.JsonSerializer
@@ -28,7 +29,7 @@ import java.lang.reflect.Type
 object ScreenSerializer : JsonSerializer<Screen> {
     override fun serialize(src: Screen?, typeOfSrc: Type, context: JsonSerializationContext) =
         src?.let { JsonObject().apply {
-            addProperty("class", it.javaClass.name)
+            addProperty("class", EnvironmentRemapper.remapClass(it.javaClass))
             addProperty("title", it.title.string)
         }
     }

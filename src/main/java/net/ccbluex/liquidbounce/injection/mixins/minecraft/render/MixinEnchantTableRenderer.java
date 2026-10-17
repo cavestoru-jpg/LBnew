@@ -27,8 +27,13 @@ import net.minecraft.client.model.Model;
 import net.minecraft.client.renderer.SubmitNodeCollector;
 import net.minecraft.client.renderer.blockentity.EnchantTableRenderer;
 import net.minecraft.client.renderer.feature.ModelFeatureRenderer;
+//? if >=26.1 {
 import net.minecraft.client.resources.model.sprite.SpriteGetter;
 import net.minecraft.client.resources.model.sprite.SpriteId;
+//?} else {
+/*import net.minecraft.client.renderer.rendertype.RenderType;
+import net.minecraft.client.renderer.texture.TextureAtlasSprite;
+*///?}
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 
@@ -36,9 +41,17 @@ import org.spongepowered.asm.mixin.injection.At;
 public abstract class MixinEnchantTableRenderer {
     @WrapWithCondition(
             method = "submit(Lnet/minecraft/client/renderer/blockentity/state/EnchantTableRenderState;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/SubmitNodeCollector;Lnet/minecraft/client/renderer/state/level/CameraRenderState;)V",
+            //? if >=26.1 {
             at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/SubmitNodeCollector;submitModel(Lnet/minecraft/client/model/Model;Ljava/lang/Object;Lcom/mojang/blaze3d/vertex/PoseStack;IIILnet/minecraft/client/resources/model/sprite/SpriteId;Lnet/minecraft/client/resources/model/sprite/SpriteGetter;ILnet/minecraft/client/renderer/feature/ModelFeatureRenderer$CrumblingOverlay;)V")
+            //?} else {
+            /*at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/SubmitNodeCollector;submitModel(Lnet/minecraft/client/model/Model;Ljava/lang/Object;Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/rendertype/RenderType;IIILnet/minecraft/client/renderer/texture/TextureAtlasSprite;ILnet/minecraft/client/renderer/feature/ModelFeatureRenderer$CrumblingOverlay;)V")
+            *///?}
     )
+    //? if >=26.1 {
     private boolean hookRenderBook(SubmitNodeCollector instance, Model model, Object o, PoseStack poseStack, int i1, int i2, int i3, SpriteId spriteId, SpriteGetter spriteGetter, int i, ModelFeatureRenderer.CrumblingOverlay crumblingOverlay) {
+    //?} else {
+    /*private boolean hookRenderBook(SubmitNodeCollector instance, Model model, Object o, PoseStack poseStack, RenderType renderType, int i1, int i2, int i3, TextureAtlasSprite sprite, int i, ModelFeatureRenderer.CrumblingOverlay crumblingOverlay) {
+    *///?}
         return ModuleAntiBlind.canRender(DoRender.ENCHANT_TABLE_BOOK);
     }
 }

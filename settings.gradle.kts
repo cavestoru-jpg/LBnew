@@ -43,8 +43,29 @@ pluginManagement {
             name = "Fabric"
             url = uri("https://maven.fabricmc.net/")
         }
+        maven {
+            name = "KikuGie Releases"
+            url = uri("https://maven.kikugie.dev/releases")
+        }
         gradlePluginPortal()
         mavenCentral()
+    }
+}
+
+plugins {
+    // One source tree, one Gradle node per Minecraft version (https://stonecutter.kikugie.dev).
+    id("dev.kikugie.stonecutter") version "0.9.8"
+    // Applies the remapping Loom below 26.1 (obfuscated) and the plain one from 26.1 (unobfuscated),
+    // and keeps the `mod*` configurations working on both (https://codeberg.org/KikuGie/loom-back-compat).
+    id("dev.kikugie.loom-back-compat") version "0.4.2"
+}
+
+stonecutter {
+    create(rootProject) {
+        versions("1.21.11", "26.1.2")
+        // src/ is always kept in the 26.1.2 form. NEVER switch the active version: that rewrites
+        // every versioned file under src/ in place (see AGENTS.md, "Two Minecraft versions").
+        vcsVersion = "26.1.2"
     }
 }
 

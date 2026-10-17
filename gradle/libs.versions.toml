@@ -1,16 +1,10 @@
 [versions]
-# Minecraft 1.21.1 upwards uses Java 21
-# 26.1 upwards uses Java 25
-jdk = "25"
 
 # Fabric Properties
 # Check these on https://fabricmc.net/versions.html
 # https://mods.upcraft.dev/dev/versions
-minecraft = "26.1.2"
-fabric-loom = "1.16.3"
 fabric-loader = "0.19.2"
 fabric-loaderMin = "0.18.4"
-fabric-api = "0.149.1+26.1.2"
 
 # mc-authlib
 mc_authlib = "1.7.0"
@@ -28,15 +22,8 @@ ahocorasick = "0.6.3"
 fastutil4k = "0.2.8"
 
 # Recommended mods
-modmenu = "18.0.0-alpha.7"
 exploit_preventer_api = "1.0.0"
-exploit_preventer_mod = "1.0.6+26.1"
-sodium = "mc26.1.2-0.8.12-fabric"
-lithium = "mc26.1.2-0.24.2-fabric"
-viafabricplus = "4.5.3"
 # Mods for compatibility test (runtime only)
-immediatelyFast = "1.15.2+26.1.2-fabric"
-iris = "1.10.9+26.1-fabric"
 
 # Kotlin
 # https://kotlinlang.org/releases.html
@@ -52,18 +39,13 @@ fabric-kotlin = "1.13.9+kotlin.2.3.10"
 # https://mvnrepository.com/artifact/io.netty/netty-all
 netty = "4.2.7.Final"
 
-# LWJGL
-lwjgl = "3.4.1"
-
 # Other plugins
 detekt = "2.0.0-alpha.3"
 gradleGitProperties = "2.5.7"
 dokka = "2.2.0"
 
 [libraries]
-minecraft = { group = "com.mojang", name = "minecraft", version.ref = "minecraft" }
 fabric-loader = { group = "net.fabricmc", name = "fabric-loader", version.ref = "fabric-loader" }
-fabric-api = { group = "net.fabricmc.fabric-api", name = "fabric-api", version.ref = "fabric-api" }
 fabric-kotlin = { group = "net.fabricmc", name = "fabric-language-kotlin", version.ref = "fabric-kotlin" }
 kotlinx-coroutines-test = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-test", version.ref = "kotlinx-coroutines" }
 fabric-loader-junit = { group = "net.fabricmc", name = "fabric-loader-junit", version.ref = "fabric-loader" }
@@ -72,7 +54,6 @@ junit-jupiter = { group = "org.junit.jupiter", name = "junit-jupiter", version.r
 junit-platform-launcher = { group = "org.junit.platform", name = "junit-platform-launcher", version.ref = "junit" }
 
 netty-handler-proxy = { group = "io.netty", name = "netty-handler-proxy", version.ref = "netty" }
-lwjgl-egl = { group = "org.lwjgl", name = "lwjgl-egl", version.ref = "lwjgl" }
 okhttp = { group = "com.squareup.okhttp3", name = "okhttp", version.ref = "okhttp" }
 okhttp-coroutines = { group = "com.squareup.okhttp3", name = "okhttp-coroutines", version.ref = "okhttp" }
 mcAuthlib = { group = "net.ccbluex", name = "mc-authlib", version.ref = "mc_authlib" }
@@ -93,18 +74,9 @@ djl-pytorch = { group = "ai.djl.pytorch", name = "pytorch-engine", version.ref =
 #djl-tensorflow = { group = "ai.djl.tensorflow", name = "tensorflow-engine", version.ref = "djl" }
 
 # mods
-modmenu = { group = "maven.modrinth", name = "modmenu", version.ref = "modmenu" }
-sodium = { group = "maven.modrinth", name = "sodium", version.ref = "sodium" }
-lithium = { group = "maven.modrinth", name = "lithium", version.ref = "lithium" }
-vfp-api = { group = "com.viaversion", name = "viafabricplus-api", version.ref = "viafabricplus" }
-vfp = { group = "com.viaversion", name = "viafabricplus", version.ref = "viafabricplus" }
 exploitPreventer-api = { group = "com.nikoverflow", name = "exploit-preventer-api", version.ref = "exploit_preventer_api" }
-exploitPreventer = { group = "maven.modrinth", name = "exploitpreventer", version.ref = "exploit_preventer_mod" }
-immediatelyFast = { group = "maven.modrinth", name = "ImmediatelyFast", version.ref = "immediatelyFast" }
-iris = { group = "maven.modrinth", name = "iris", version.ref = "iris" }
 
 [plugins]
-fabric-loom = { id = "net.fabricmc.fabric-loom", version.ref = "fabric-loom" }
 kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
 gradleGitProperties = { id = "com.gorylenko.gradle-git-properties", version.ref = "gradleGitProperties" }
 detekt = { id = "dev.detekt", version.ref = "detekt" }

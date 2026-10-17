@@ -99,7 +99,11 @@ public abstract class MixinEntity {
     }
 
     @WrapOperation(method = "setXRot", at = @At(value = "FIELD", target = "Lnet/minecraft/world/entity/Entity;xRot:F", opcode = Opcodes.PUTFIELD))
+    //? if >=26.1 {
     public void hookNoPitchLimit2(Entity instance, float clamped, Operation<Void> original, @Local(argsOnly = true, name = "xRot") float xRot) {
+    //?} else {
+    /*public void hookNoPitchLimit2(Entity instance, float clamped, Operation<Void> original, @Local(argsOnly = true) float xRot) {
+    *///?}
         boolean noLimit = ModuleNoPitchLimit.INSTANCE.getRunning();
         original.call(instance, noLimit ? xRot : clamped);
     }
@@ -120,7 +124,11 @@ public abstract class MixinEntity {
     }
 
     @ModifyExpressionValue(method = "moveRelative", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/Entity;getInputVector(Lnet/minecraft/world/phys/Vec3;FF)Lnet/minecraft/world/phys/Vec3;"))
+    //? if >=26.1 {
     public Vec3 hookVelocity(Vec3 original, @Local(argsOnly = true, name = "input") Vec3 input, @Local(argsOnly = true, name = "speed") float speed) {
+    //?} else {
+    /*public Vec3 hookVelocity(Vec3 original, @Local(argsOnly = true) Vec3 input, @Local(argsOnly = true) float speed) {
+    *///?}
         if ((Object) this != Minecraft.getInstance().player) {
             return original;
         }

@@ -65,7 +65,11 @@ public abstract class MixinClientLevel {
     }
 
     @Inject(method = "removeEntity", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/Entity;onClientRemoval()V"))
+    //? if >=26.1 {
     private void injectRemoveEntity(int id, Entity.RemovalReason reason, CallbackInfo ci, @Local(name = "entity") Entity entity) {
+    //?} else {
+    /*private void injectRemoveEntity(int id, Entity.RemovalReason reason, CallbackInfo ci, @Local Entity entity) {
+    *///?}
         EventManager.INSTANCE.callEvent(new WorldEntityRemoveEvent(entity, reason));
     }
 

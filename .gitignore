@@ -11,6 +11,7 @@
 /run/
 /mcef/
 /logs/
+/versions/*/logs/
 /.kotlin/
 .DS_Store
 *.log

@@ -18,6 +18,7 @@
  */
 package net.ccbluex.liquidbounce.utils.combat
 
+import net.ccbluex.liquidbounce.compat.network.entityInteractPackets
 import net.ccbluex.liquidbounce.config.types.group.ToggleableValueGroup
 import net.ccbluex.liquidbounce.event.EventListener
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
@@ -91,7 +92,10 @@ open class WallHitBypass(
 
         sendLook(spoofedYaw, spoofedPitch)
         if (interact) {
-            network.send(ServerboundInteractPacket(target.id, InteractionHand.MAIN_HAND, Vec3.ZERO, false))
+            // The sneak bit is the player's, as vanilla sends it (MultiPlayerGameMode.interactAt): on 1.21.11 the attack
+            // that follows carries isShiftKeyDown too, and Grim's MultiInteractA flags an interact/attack pair that differ.
+            entityInteractPackets(target, InteractionHand.MAIN_HAND, Vec3.ZERO, player.isShiftKeyDown)
+                .forEach(network::send)
         }
 
         send()

@@ -31,7 +31,11 @@ import org.spongepowered.asm.mixin.injection.At;
 @Mixin(ModelBlockRenderer.class)
 public abstract class MixinModelBlockRenderer {
 
+    //? if >=26.1 {
     @ModifyExpressionValue(method = "tesselateBlock", at = @At(value = "FIELD", target = "Lnet/minecraft/client/renderer/block/ModelBlockRenderer;ambientOcclusion:Z", opcode = Opcodes.GETFIELD))
+    //?} else {
+    /*@ModifyExpressionValue(method = "tesselateBlock", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/Minecraft;useAmbientOcclusion()Z"))
+    *///?}
     private static boolean injectXRayFullBright(boolean original) {
         ModuleXRay module = ModuleXRay.INSTANCE;
         if (!module.getRunning() || !module.getFullBright()) {

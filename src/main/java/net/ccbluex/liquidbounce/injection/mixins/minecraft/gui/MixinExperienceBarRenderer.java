@@ -38,7 +38,11 @@ public abstract class MixinExperienceBarRenderer {
         }
     }
 
+    //? if >=26.1 {
     @Inject(method = "extractRenderState", at = @At("HEAD"), cancellable = true)
+    //?} else {
+    /*@Inject(method = "render", at = @At("HEAD"), cancellable = true)
+    *///?}
     private void hud2$hideBar(CallbackInfo ci) {
         if (ModuleHud2.shouldHideVanillaXp()) {
             ci.cancel();

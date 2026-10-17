@@ -54,6 +54,7 @@ public abstract class MixinMultiPlayerGameMode {
         }
     }
 
+    //? if >=26.1 {
     /**
      * Hook right-click entity interaction so a module can cancel it before the client sends the
      * interaction packet. Returning PASS both skips the packet and lets vanilla's hand loop move on,
@@ -70,6 +71,38 @@ public abstract class MixinMultiPlayerGameMode {
             cir.setReturnValue(InteractionResult.PASS);
         }
     }
+    //?} else {
+    /*/^**
+     * Hook right-click entity interaction so a module can cancel it before the client sends the
+     * interaction packet. Returning PASS both skips the packet and lets vanilla's hand loop move on,
+     * so cancelling both hands emits nothing.
+     *
+     * <p>1.21.11 sends one entity interaction as two packets from two methods: {@code interactAt}
+     * (INTERACT_AT, with the hit vector), then {@code interact} (INTERACT) when the first did not
+     * consume (1.21.11 Minecraft.java:1711-1713). Both are hooked with the same body, so the event
+     * fires up to twice per hand here, once per packet. A listener that decides from the player,
+     * entity and hand alone (ModuleCrystalOptimizer) cancels both, which drops both packets: Grim's
+     * PacketOrderC (live for pre-26.1 clients) flags an INTERACT without its INTERACT_AT and an
+     * INTERACT_AT left without its INTERACT.
+     ^/
+    @Inject(method = "interactAt", at = @At("HEAD"), cancellable = true)
+    private void hookInteractEntity(Player player, Entity target, EntityHitResult ray, InteractionHand hand,
+                                    CallbackInfoReturnable<InteractionResult> cir) {
+        var event = EventManager.INSTANCE.callEvent(new PlayerInteractEntityEvent(player, target, hand));
+        if (event.isCancelled()) {
+            cir.setReturnValue(InteractionResult.PASS);
+        }
+    }
+
+    @Inject(method = "interact", at = @At("HEAD"), cancellable = true)
+    private void hookInteractEntityWithoutHitVector(Player player, Entity target, InteractionHand hand,
+                                                    CallbackInfoReturnable<InteractionResult> cir) {
+        var event = EventManager.INSTANCE.callEvent(new PlayerInteractEntityEvent(player, target, hand));
+        if (event.isCancelled()) {
+            cir.setReturnValue(InteractionResult.PASS);
+        }
+    }
+    *///?}
 
     /**
      * Hook into updateBlockBreakingProgress method at HEAD and call BlockBreakingProgress event.

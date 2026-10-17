@@ -18,6 +18,8 @@
  */
 package net.ccbluex.liquidbounce.features.module.modules.movement
 
+import net.ccbluex.liquidbounce.compat.network.isAttackPacket
+import net.ccbluex.liquidbounce.compat.network.isSpectatePacket
 import com.mojang.blaze3d.vertex.PoseStack
 import net.ccbluex.liquidbounce.event.EventManager
 import net.ccbluex.liquidbounce.event.events.AttackEntityEvent
@@ -40,7 +42,6 @@ import net.minecraft.client.CameraType
 import net.minecraft.client.renderer.entity.state.LivingEntityRenderState
 import net.minecraft.network.protocol.Packet
 import net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket
-import net.minecraft.network.protocol.game.ServerboundAttackPacket
 import net.minecraft.network.protocol.game.ServerboundChatCommandPacket
 import net.minecraft.network.protocol.game.ServerboundChatPacket
 import net.minecraft.network.protocol.game.ServerboundClientCommandPacket
@@ -58,7 +59,6 @@ import net.minecraft.network.protocol.game.ServerboundRenameItemPacket
 import net.minecraft.network.protocol.game.ServerboundSelectTradePacket
 import net.minecraft.network.protocol.game.ServerboundSetCreativeModeSlotPacket
 import net.minecraft.network.protocol.game.ServerboundSignUpdatePacket
-import net.minecraft.network.protocol.game.ServerboundSpectateEntityPacket
 import net.minecraft.network.protocol.game.ServerboundSwingPacket
 import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket
 import net.minecraft.network.protocol.game.ServerboundUseItemPacket
@@ -194,7 +194,6 @@ object ModuleLagRange : ClientModule("LagRange", ModuleCategories.MOVEMENT) {
     private fun isInstantFlushPacket(packet: Packet<*>): Boolean = when (packet) {
         // interact / action / swing (isPacket lines 116-120)
         is ServerboundInteractPacket,            // PlayerInteractEntityC2SPacket (interact half)
-        is ServerboundAttackPacket,              // PlayerInteractEntityC2SPacket (attack half)
         is ServerboundPlayerActionPacket,        // PlayerActionC2SPacket
         is ServerboundUseItemOnPacket,           // PlayerInteractBlockC2SPacket
         is ServerboundUseItemPacket,             // PlayerInteractItemC2SPacket
@@ -216,7 +215,6 @@ object ModuleLagRange : ClientModule("LagRange", ModuleCategories.MOVEMENT) {
         is ServerboundClientCommandPacket,       // ClientStatusC2SPacket
         is ServerboundPlayerAbilitiesPacket,     // UpdatePlayerAbilitiesC2SPacket
         // spectate / teleport confirm (isPacket line 140)
-        is ServerboundSpectateEntityPacket,      // SpectatorTeleportC2SPacket
         is ServerboundAcceptTeleportationPacket, // TeleportConfirmC2SPacket
         // recipe / craft (isPacket line 143)
         is ServerboundPlaceRecipePacket,         // CraftRequestC2SPacket
@@ -224,7 +222,8 @@ object ModuleLagRange : ClientModule("LagRange", ModuleCategories.MOVEMENT) {
         is ServerboundRecipeBookChangeSettingsPacket // RecipeCategoryOptionsC2SPacket
             -> true
 
-        else -> false
+        // PlayerInteractEntityC2SPacket (attack half) and SpectatorTeleportC2SPacket: their own packets on 26.1
+        else -> packet.isAttackPacket || packet.isSpectatePacket
     }
 
     /**

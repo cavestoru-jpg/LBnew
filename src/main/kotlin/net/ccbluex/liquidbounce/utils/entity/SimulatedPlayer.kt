@@ -20,11 +20,10 @@
 
 package net.ccbluex.liquidbounce.utils.entity
 
+import net.ccbluex.liquidbounce.compat.world.deepCopy
 import net.ccbluex.liquidbounce.event.EventManager.callEvent
 import net.ccbluex.liquidbounce.event.events.PlayerMoveEvent
 import net.ccbluex.liquidbounce.event.events.PlayerSafeWalkEvent
-import net.ccbluex.liquidbounce.injection.mixins.minecraft.entity.MixinEntityFluidInteractionAccessor
-import net.ccbluex.liquidbounce.injection.mixins.minecraft.entity.MixinEntityFluidInteractionTrackerAccessor
 import net.ccbluex.liquidbounce.utils.block.getBlock
 import net.ccbluex.liquidbounce.utils.block.getState
 import net.ccbluex.liquidbounce.utils.math.fastCos
@@ -95,27 +94,6 @@ class SimulatedPlayer(
     private val level: Level get() = player.level()
 
     companion object {
-        private fun EntityFluidInteraction.deepCopy(): EntityFluidInteraction {
-            val sourceTrackers = (this as MixinEntityFluidInteractionAccessor).trackerByFluid()
-            val copy = EntityFluidInteraction(sourceTrackers.keys)
-            @Suppress("CAST_NEVER_SUCCEEDS")
-            val targetTrackers = (copy as MixinEntityFluidInteractionAccessor).trackerByFluid()
-
-            for ((fluid, sourceTracker) in sourceTrackers) {
-                val targetTracker = targetTrackers[fluid] ?: continue
-
-                val sourceAccessor = sourceTracker as MixinEntityFluidInteractionTrackerAccessor
-                val targetAccessor = targetTracker as MixinEntityFluidInteractionTrackerAccessor
-
-                targetAccessor.height(sourceAccessor.height())
-                targetAccessor.eyesInside(sourceAccessor.eyesInside())
-                targetAccessor.accumulatedCurrent(sourceAccessor.accumulatedCurrent())
-                targetAccessor.currentCount(sourceAccessor.currentCount())
-            }
-
-            return copy
-        }
-
         @JvmStatic
         fun fromClientPlayer(input: SimulatedPlayerInput): SimulatedPlayer {
             return SimulatedPlayer(
@@ -484,7 +462,11 @@ class SimulatedPlayer(
         onGround = verticalCollision && backedOffMovement.y < 0.0
 
         if (!isInWater()) {
+            //? if >=26.1 {
             updateFluidInteraction()
+            //?} else {
+            /*updateWaterInteraction()
+            *///?}
         }
 
         if (onGround) {
@@ -865,6 +847,27 @@ class SimulatedPlayer(
         return inWater || inLava
     }
 
+    //? if <26.1 {
+    /*/**
+     * Mirrors 1.21.11 `Entity#updateInWaterStateAndDoWaterCurrentPushing()` (Entity.java:1524-1537), which is all
+     * 1.21.11 `LivingEntity#checkFallDamage` re-measures after a move (LivingEntity.java:359-362). 26.1 re-measures
+     * every fluid there, hence [updateFluidInteraction] on that version.
+     */
+    private fun updateWaterInteraction() {
+        this.fluidInteraction.updateWater(this.player, !this.player.isAffectedByFluids)
+        val inWater = this.fluidInteraction.isInFluid(FluidTags.WATER)
+
+        if (inWater) {
+            onLanding()
+        }
+
+        this.wasTouchingWater = inWater
+        if (inWater && this.player.isAffectedByFluids) {
+            this.fluidInteraction.applyCurrentTo(FluidTags.WATER, this.player, 0.014)
+        }
+    }
+
+    *///?}
     /**
      * Mirrors 26.1 `Player#updateIsUnderwater()`.
      * @see net.minecraft.world.entity.player.Player.updateIsUnderwater
