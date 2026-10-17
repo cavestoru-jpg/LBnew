@@ -111,6 +111,12 @@ newer Loom than 1.16.3 accepts).
   `player.isShiftKeyDown` (as vanilla), and every interact packet of ours must carry the same sneak bit
   (`MultiInteractA`, experimental). Fluids: Grim's 1.21.11 movement model differs only there
   (`GrimPlayer.java:1111-1119`), and `SimulatedPlayer` follows the 1.21.11 vanilla fluid rules on that node.
+- **`SimulatedPlayer` fluids are measured at the SIMULATED position and push the SIMULATED velocity**
+  (`compat.world.SimulatedFluids`, one per version, each the line-for-line rules of that version's vanilla:
+  26.1.2 `EntityFluidInteraction`, 1.21.11 `Entity.updateFluidHeightAndDoFluidPushing` + `updateFluidOnEyes`, with
+  the NoPush Liquids / NoSlow Fluid hooks for the local player). Until 2026-10-18 it handed vanilla's interaction the
+  REAL player: every simulated tick in moving fluid measured where the player stood and pushed the live player's
+  velocity (both versions), which the client then sent. Never pass the real entity to anything that writes it.
 - **Known behavioural differences on 1.21.11** (accepted, from the port):
   - a spear stab while another item is IN USE reaches only that item's (default) range - 1.21.11 takes the stab's
     range from the item in use (`PiercingWeapon.java:69-70` -> `LivingEntity.entityAttackRange`), 26.1 from the
@@ -1687,7 +1693,15 @@ CLAIM to be verified, not a result.
   2026-09-07 because `ModuleAutoWeb` extends `CatleanPlaceModule`. Generic placement machinery,
   no crystal coupling.
 - `misc/ModuleCrystalOptimizer.kt` — use-key crystal spammer (wyvern port),
-  Raytrace/Rotate explode modes.
+  Raytrace/Rotate explode modes. Grim invariants (2026-10-18), do NOT regress:
+  - The detonation swings the MAIN hand whatever hand holds the crystal (`attackEntity(.., DO_NOT_HIDE)`, vanilla
+    `Minecraft.startAttack`). PacketOrderB (LIVE) counts only a MAIN_HAND animation after an attack and cancels the
+    next attack without one (`PacketOrderB.java:36-41`, `:69-73`, `:83-88`); the old offhand swing tripped it.
+  - WallBypass clicks the face its ray ENTERS (`VoxelShape.clip` on the outline shape, vanilla's per-block pick step),
+    never a fixed face - PositionPlace (LIVE) flags a face the eye is behind (`PositionPlace.java:50-62`) - and looks
+    no farther than `player.blockInteractionRange()`: RotationPlace (LIVE) casts exactly that long
+    (`RotationPlace.java:120-129`) and FarPlace (LIVE) caps there. Known, not fixed: the WallBypass ray is the camera
+    look, not a silent rotation; the placement swing is unconditional. NOT playtested.
 - `misc/ModuleUnhook.kt` + `command/commands/client/CommandUnhook.kt` — "Unhook"
   panic button, port of the SystemDLC PanicModule (studied 2026-08-26). One
   keypress (or `.unhook`) closes the current screen and disables EVERY running
@@ -2676,6 +2690,20 @@ $z.Dispose()
       announces that slot, so the server sees no tool on those ticks and finishes the block on the first one it does.
     - NOT playtested; NOT Grim-safe (DoubleMine never was, see the setting note).
   - NOT playtested.
+  - **Grim gaps closed 2026-10-18** (audit of the 1.21.11 port; the same on both versions):
+    - No START and no STOP leaves with a piercing weapon (spear) in the hand Grim sees: AirLiquidBreak (LIVE) cancels
+      both on a 1.21.11+ client (`AirLiquidBreak.java:37-38`, `:68-75`; ABORT is not checked). The hand is
+      `carriedIndex` (the slot last sent) or `mainHandItem` (announced at the next `gameMode.tick()`), read AFTER any
+      tool swap (`piercingWeaponHeld`); a START is foreseen before the claim / eviction (`startCarriesPiercingWeapon`).
+      A refused packet is named in `Debug` ("spear") like every other refusal. Changed behaviour: a dig with no tool
+      to switch in WAITS while a spear is held.
+    - Container clicks (`switchTo` / `switchBack`) are refused on exactly MultiActionsC's predicates
+      (`containerClickCancelled`): sprinting (`wasSprinting` / `isSprinting`), sneaking, and forward / backward /
+      left / right / jump in the last sent input or the current keys (`MultiActionsC.java:23-35`,
+      `KnownInput.java:10-12`). It used to test sprint and the horizontal keys only.
+    - `digSpeed` is vanilla `Player.getDestroySpeed` for the given stack, term by term (`Player.java:584-614`): Haste
+      OR Conduit Power through `MobEffectUtil`, the `BLOCK_BREAK_SPEED` attribute, eyes in water NOW. The Mining
+      Fatigue table above is unchanged. NOT playtested.
 - `ModuleAnchorOptimizer.kt` (+ shared `utils/combat/autoanchor/` helpers) — fully automatic
   respawn-anchor charge/detonate cycle, Grim-audited 2026-08-26 against the clone (swarm audit,
   checks quoted from source). Invariants, do NOT regress: everything (swap, place, swing, restore)
