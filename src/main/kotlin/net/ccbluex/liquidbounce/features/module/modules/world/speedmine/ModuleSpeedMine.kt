@@ -65,12 +65,15 @@ import net.ccbluex.liquidbounce.utils.raytracing.raytraceBlock
 import net.minecraft.client.multiplayer.ClientLevel
 import net.minecraft.core.BlockPos
 import net.minecraft.core.Direction
+import net.minecraft.core.component.DataComponents
 import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket
 import net.minecraft.network.protocol.game.ClientboundRespawnPacket
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket
 import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket
 import net.minecraft.network.protocol.game.ServerboundSwingPacket
+import net.minecraft.tags.FluidTags
 import net.minecraft.world.InteractionHand
+import net.minecraft.world.effect.MobEffectUtil
 import net.minecraft.world.effect.MobEffects
 import net.minecraft.world.entity.ai.attributes.Attributes
 import net.minecraft.world.item.BlockItem
@@ -861,6 +864,12 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         if (!canBreak(pos) || player.abilities.instabuild || mode == Mode.DAMAGE) return
 
         if (!alreadyActing(pos)) {
+            // Grim AirLiquidBreak (LIVE): no START with a piercing weapon in the hand ([startCarriesPiercingWeapon]).
+            // Refused before the claim, the FastBreak decay and the eviction below, so it costs nothing.
+            if (startCarriesPiercingWeapon(pos)) {
+                debugSpear("no start at", pos)
+                return
+            }
             // Grim FastBreak (STABLE) measures FINISH->START spacing (275 ms threshold): a new
             // MineAction may not START within 300 ms of the last STOP of EITHER module
             // (vanilla's 5-tick destroy delay ≈ 250 ms). There is no intra-burst exemption
@@ -902,13 +911,16 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                 makeRoomForDoubleMine(pos)
             }
 
-            lastClickedBlock = pos
-
             // Never throw from the event handler: evict the oldest conflicting action instead.
             if (actions.size >= 2) {
                 actions.removeFirst().cancel()
             }
-            actions.add(MineAction(pos, direction))
+            val action = MineAction(pos, direction)
+            // Its START was refused - a piercing weapon [startCarriesPiercingWeapon] could not foresee
+            // ([MineAction.start]): nothing of it went out, so it is neither kept nor the last clicked block.
+            if (action.finished) return
+            lastClickedBlock = pos
+            actions.add(action)
             player.swing(InteractionHand.MAIN_HAND)
         }
     }
@@ -1127,27 +1139,114 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         else -> 8.1E-4f
     }
 
+    /**
+     * Vanilla `Player.getDestroySpeed` for [tool] instead of the selected item, term by term and in vanilla's order
+     * (`Player.java:584-614`; 1.21.11 has the same formula at `:595-625`). Grim's own mirror has the same terms
+     * (`utils/nmsutil/BlockBreakSpeed.java:129-186`), so [MineAction.breakBlock]'s FastBreak budget reads it too.
+     */
     private fun digSpeed(state: BlockState, tool: ItemStack?, onGround: Boolean, applyFactor: Boolean = true): Float {
+        // `:585`: the stack's own speed; an empty stack digs at 1.
         var speedValue = 1f
         if (tool != null && !tool.isEmpty) {
             speedValue *= tool.getDestroySpeed(state)
         }
+        // `:586-588`: + `MINING_EFFICIENCY`, whose one vanilla source is Efficiency on the main hand, `level^2 + 1`
+        // (`Enchantments.java:675-676`, `LevelBasedValue.java:137`). Read off [tool] and not off the attribute, which
+        // describes the item in the hand now, not the one this dig is timed for.
         if (speedValue > 1f && tool != null && !tool.isEmpty) {
             val efficiency = tool.getEnchantment(Enchantments.EFFICIENCY)
             if (efficiency > 0) {
                 speedValue += (efficiency.toDouble().pow(2.0) + 1).toFloat()
             }
         }
-        player.getEffect(MobEffects.HASTE)?.let { speedValue *= 1f + (it.amplifier + 1) * 0.2f }
+        // `:590-592`: Haste OR Conduit Power, the higher amplifier of the two (`MobEffectUtil.java:25-41`). Reading
+        // Haste alone missed Conduit Power.
+        if (MobEffectUtil.hasDigSpeed(player)) {
+            speedValue *= 1f + (MobEffectUtil.getDigSpeedAmplification(player) + 1) * 0.2f
+        }
+        // `:594-602`
         player.getEffect(MobEffects.MINING_FATIGUE)?.let { speedValue *= miningFatigueScale(it.amplifier) }
-        if (player.isUnderWater) {
+        // `:604`: the `BLOCK_BREAK_SPEED` attribute (default 1, synced to the client, `Attributes.java:19-21`). Left
+        // out, a server-side modifier below 1 made the STOP gate in [MineAction.breakBlock] pass STOPs the server
+        // refuses - and a refused STOP arms its `hasDelayedDestroy` (see there).
+        speedValue *= player.getAttributeValue(Attributes.BLOCK_BREAK_SPEED).toFloat()
+        // `:605-607`: the eyes in water NOW. `isUnderWater` is `wasEyeInWater && isInWater()`
+        // (`Entity.java:1529-1531`), i.e. the eye state of the previous tick (`:535`).
+        if (player.isEyeInFluid(FluidTags.WATER)) {
             speedValue *= player.getAttribute(Attributes.SUBMERGED_MINING_SPEED)?.value?.toFloat() ?: 0.2f
         }
+        // `:609-611`
         if (!onGround && !ModuleFreeCam.running) {
             speedValue /= 5f
         }
         val clamped = if (speedValue < 0f) 0f else speedValue
         return if (applyFactor) clamped * factor else clamped
+    }
+
+    /**
+     * Whether a dig packet sent NOW leaves with a piercing weapon (a spear) in the hand Grim sees.
+     *
+     * Grim `AirLiquidBreak` (LIVE) treats every START and FINISH (our STOP) as invalid while the held item has
+     * `PIERCING_WEAPON` on a client of 1.21.11 or newer - both of ours are - and cancels it
+     * (`checks/impl/breaking/AirLiquidBreak.java:37-38`, `:68-69`, `:71-75`). An ABORT is not checked (`:37-38`). The
+     * check runs when the packet is RECEIVED (`events/packets/CheckManagerListener.java:775-783`), against Grim's
+     * selected slot, which only our own `SetCarriedItem` moves (`utils/latency/CompensatedInventory.java:240-248`):
+     * the tracker's `carriedIndex`, the last slot `ensureHasSentCarriedItem` sent (`MultiPlayerGameMode.java:311-317`;
+     * `startPrediction` does not sync it, `:289-295`). So that slot is read, AFTER any swap that precedes the packet.
+     * `mainHandItem` is read too, the crystal aura engine's test (`PacketMineJob.canDig`): it is the slot the tracker
+     * announces at the next `gameMode.tick()` (`MixinInventory` -> `SilentHotbar.serversideSlot`), so the extra
+     * refusal lasts at most until then. It also covers a server-forced slot, which moves only `Inventory.selected`,
+     * while Grim reads the server's own hand (a menu it does not model, `CompensatedInventory.java:121-124`).
+     *
+     * Vanilla never digs with one: `continueAttack` skips a piercing weapon and `startAttack` stabs instead
+     * (`Minecraft.java:1655`, `:1699-1703`). Our START can still meet one - AutoCity and the crystal aura feed
+     * [startMine] whatever is held - and a STOP does whenever no tool is switched in.
+     */
+    private fun piercingWeaponHeld(): Boolean =
+        player.inventory.getItem(interaction.carriedIndex).has(DataComponents.PIERCING_WEAPON) ||
+            player.mainHandItem.has(DataComponents.PIERCING_WEAPON)
+
+    /**
+     * [piercingWeaponHeld] for the START [MineAction.start] would send for [pos] now, asked BEFORE anything is
+     * changed for it: the hand as it is, or the tool a `SwapTiming = Always` pre-swap puts in it when [switchTo] can
+     * (not the offhand, not an inventory swap [containerClickCancelled] refuses). What this cannot foresee - the
+     * held item insta-breaking the block (no swap then), the wire still on another slot after the swap (another
+     * module's silent slot, a hotbar switch not yet announced) - [MineAction.start] still refuses after its swap.
+     */
+    private fun startCarriesPiercingWeapon(pos: BlockPos): Boolean {
+        val tool = if (swapTiming == SwapTiming.ALWAYS) toolSlot(pos) else null
+        val swapsIn = when (tool) {
+            is HotbarItemSlot -> tool.hotbarIndex != null
+            is InventoryItemSlot -> !containerClickCancelled()
+            else -> false
+        }
+        return if (swapsIn) {
+            tool?.itemStack?.has(DataComponents.PIERCING_WEAPON) == true
+        } else {
+            piercingWeaponHeld()
+        }
+    }
+
+    /**
+     * Whether Grim `MultiActionsC` (LIVE) would cancel a container click sent now
+     * (`checks/impl/multiactions/MultiActionsC.java:37-50`). For a 1.21.11 or 26.1 client all three of its predicates
+     * are armed: sprinting (`:23-25`), sneaking (`:28-30`, `>= V_1_21_9`) and input (`:33-35`, `supportsEndTick`), the
+     * input being `forward || backward || left || right || jump` (`utils/data/KnownInput.java:10-12`). This used to
+     * test sprint and the horizontal keys only, so a click went out while jumping or sneaking and was cancelled.
+     *
+     * Grim reads them off OUR packets: sprinting from START/STOP_SPRINTING
+     * (`events/packets/PacketEntityAction.java:39-46`), sneaking and the input from the last PLAYER_INPUT
+     * (`events/packets/PacketPlayerSteer.java:78-82`, 1.21.6+). So the last-sent state is read - `wasSprinting`
+     * (`LocalPlayer.java:305-313`) and `lastSentInput` (`:234-236`) - and the current one too, which this tick's
+     * `LocalPlayer.tick` sends. Not modelled, so refused wider: Grim exempts a swimming sprint on the ground
+     * (`MultiActionsC.java:24`).
+     */
+    private fun containerClickCancelled(): Boolean {
+        val sent = player.lastSentInput
+        val keys = player.input.keyPresses
+        return player.wasSprinting || player.isSprinting ||
+            sent.anyHorizontal || sent.jump || sent.shift ||
+            keys.anyHorizontal || keys.jump || keys.shift
     }
 
     /**
@@ -1173,10 +1272,9 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             }
 
             is InventoryItemSlot -> {
-                // Grim MultiActionsC (STABLE): a container click while moving/sprinting is
-                // flagged (1.21.2+: knownInput.moving() suffices) — skip the swap while
-                // the player moves and dig with the held item.
-                if (player.isSprinting || player.input.keyPresses.anyHorizontal) {
+                // Grim MultiActionsC (LIVE): a container click while sprinting, sneaking, moving or
+                // jumping is cancelled ([containerClickCancelled]) — skip the swap and report it.
+                if (containerClickCancelled()) {
                     return false
                 }
                 swappedTool = tool
@@ -1203,9 +1301,9 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         if (prevSlot == pendingSwitchBack) pendingSwitchBack = -1
         val swapped = swappedTool
         if (swapped != null) {
-            // Grim MultiActionsC (STABLE, see switchTo): defer the swap-back while the
-            // player is moving/sprinting; retried on the next tick.
-            if (player.isSprinting || player.input.keyPresses.anyHorizontal) {
+            // Grim MultiActionsC (LIVE, see [containerClickCancelled]): defer the swap-back while
+            // the click would be cancelled; retried on the next tick.
+            if (containerClickCancelled()) {
                 schedule(1) { switchBack(prevSlot) }
                 return
             }
@@ -1366,6 +1464,10 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             chat(message(), this)
         }
     }
+
+    /** The [debugLog] line of every dig packet refused for [piercingWeaponHeld]. */
+    private fun debugSpear(what: String, pos: BlockPos) =
+        debugLog("spear") { "$what ${pos.toShortString()}: a piercing weapon is in the hand" }
 
     private fun describeSlot(slot: ItemSlot?): String = when (slot) {
         null -> "none (dig with the held item)"
@@ -1562,10 +1664,17 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
         private val mine = ModuleSpeedMine
 
         init {
-            start(direction)
+            // A refused START leaves nothing on the wire: dropped, and [startMine] does not keep it.
+            if (!start(direction)) abandon()
         }
 
-        private fun start(direction: Direction?) {
+        /**
+         * Sends the START (or the insta-break START). False when it was refused because a piercing weapon would go
+         * with it ([piercingWeaponHeld], Grim `AirLiquidBreak`): then nothing was sent and nothing of this action
+         * changed, and a `SwapTiming = Always` swap made for it is undone.
+         */
+        @Suppress("ReturnCount")
+        private fun start(direction: Direction?): Boolean {
             val startDirection = direction ?: mine.player.direction
             val prevSlot = mine.restingSlot()
             val pickSlot = mine.toolSlot(pos)
@@ -1589,6 +1698,12 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                 // and never sends a STOP, so the block would never break. Fall through to the
                 // normal dig instead.
                 if ((heldInsta || swapForInsta) && (!swapForInsta || mine.switchTo(pickSlot, -1))) {
+                    // Grim AirLiquidBreak (LIVE): read after the swap, which may have replaced the weapon.
+                    if (mine.piercingWeaponHeld()) {
+                        if (swapForInsta) mine.switchBack(prevSlot)
+                        mine.debugSpear("no start at", pos)
+                        return false
+                    }
                     // Grim NoSwingBreak: ANIMATION immediately before the START (the packet
                     // path bypasses the client swing cooldown).
                     SwingMode.HIDE_CLIENT.swing(InteractionHand.MAIN_HAND)
@@ -1619,7 +1734,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                     rebreakable = false
                     // The START completed the dig (Grim AirLiquidBreak): no live dig pos.
                     digActive = false
-                    return
+                    return true
                 }
             }
 
@@ -1629,6 +1744,14 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             // No tool found: still send the START without the pre-swap — the break-time
             // switchTo in breakBlock will find the tool later, or the dig proceeds with
             // the held item. Only the pre-swap is skipped, the action never aborts here.
+
+            // Grim AirLiquidBreak (LIVE): read after the pre-swap; covers the DoubleMine START + ABORT + STOP burst
+            // too ([sendDoubleMineStart]), which leaves with the same hand.
+            if (mine.piercingWeaponHeld()) {
+                if (mine.swapTiming == SwapTiming.ALWAYS && mine.switchTool) mine.switchBack(prevSlot)
+                mine.debugSpear("no start at", pos)
+                return false
+            }
 
             sendStartSequence(startDirection)
             // The START is on the wire; the dig stays active until breakBlock/cancel.
@@ -1650,6 +1773,7 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             progress = 0f
             prevProgress = 0f
             lastStartAt = System.currentTimeMillis()
+            return true
         }
 
         /**
@@ -1712,6 +1836,13 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             // shares this tick-window — retry next tick instead of dropping the STOP.
             if (mine.auraBusy()) {
                 mine.schedule(1) { sendScheduledStop(startDirection) }
+                return
+            }
+            // Grim AirLiquidBreak (LIVE, [piercingWeaponHeld]). Dropped, not retried: the regular STOP still finishes
+            // the dig, and a retry, held for as long as the weapon is in the hand, could land after that STOP - in
+            // the air Grim predicts from our FINISH on.
+            if (mine.piercingWeaponHeld()) {
+                mine.debugSpear("no early STOP at", pos)
                 return
             }
             // Grim NoSwingBreak (experimental): this window's dig packet needs
@@ -1783,6 +1914,12 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             if (ended || abandoned || !digActive || !mine.inReach(pos)) return
             val state = mine.world.getBlockState(pos)
             if (state.isAir) return
+            // Grim AirLiquidBreak (LIVE, [piercingWeaponHeld]): the slot is not handed over; this dig is then left
+            // without a finisher and dropped as [orphaned] once the new START moves `destroyPos`.
+            if (mine.piercingWeaponHeld()) {
+                mine.debugSpear("DoubleMine: no STOP for", pos)
+                return
+            }
             val elapsedTicks = ((System.currentTimeMillis() - lastStartAt) / MS_PER_TICK).toInt()
             val atOnce = mine.vanillaProgress(pos, state, mine.player.mainHandItem) * (elapsedTicks + 1) >=
                 SERVER_BREAK_THRESHOLD
@@ -1940,6 +2077,13 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             val now = System.currentTimeMillis()
             if (shouldResend(now)) {
                 if (groundStates.isEmpty() || mine.rebreak != Rebreak.NCP_AIR) {
+                    // Grim AirLiquidBreak (LIVE, [startCarriesPiercingWeapon]): no swing and no START; retried next
+                    // tick. A START [start] refuses after its own swap leaves the action as it is, retried after
+                    // `RetryDelay`.
+                    if (mine.startCarriesPiercingWeapon(pos)) {
+                        mine.debugSpear("no restart at", pos)
+                        return false
+                    }
                     mine.player.swing(InteractionHand.MAIN_HAND)
                     start(dir)
                     lastResendAt = now
@@ -2068,6 +2212,8 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             val state = mine.world.getBlockState(pos)
             if (state.isAir || state.liquid()) return "the block is gone"
             if (!mine.doubleMine && !mine.serverDigsAt(pos)) return "another dig moved the server off it"
+            // [breakBlock]'s AirLiquidBreak gate, asked of the stack the aura is about to hold.
+            if (stack.has(DataComponents.PIERCING_WEAPON)) return "piercing weapon in hand"
 
             return timingBlocker(state, stack)
         }
@@ -2195,6 +2341,12 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             val tool = if (state.isAir) dugState?.let { mine.toolFor(it) } else mine.toolSlot(pos)
             val prevSlot = mine.restingSlot()
             if (!mine.switchTo(tool, -1)) {
+                return
+            }
+            // Grim AirLiquidBreak (LIVE, [piercingWeaponHeld]), read after the swap: retried next tick, not counted.
+            if (mine.piercingWeaponHeld()) {
+                mine.switchBack(prevSlot)
+                mine.debugSpear("no follow-up STOP at", pos)
                 return
             }
 
@@ -2339,6 +2491,15 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
                 return "tool swap refused (moving)"
             }
 
+            // Grim AirLiquidBreak (LIVE, [piercingWeaponHeld]), read after the swap above: a STOP with a piercing
+            // weapon in the hand is cancelled. The hand goes back to where it was; [step] retries next tick. Ahead of
+            // the budget charge below, like every other gate.
+            if (mine.piercingWeaponHeld()) {
+                mine.switchBack(prevSlot)
+                mine.debugSpear("hold", pos)
+                return "piercing weapon in hand"
+            }
+
             // The server's own acceptance test, run before the packet instead of after it
             // (`ServerPlayerGameMode.handleBlockBreakAction`, STOP branch):
             //
@@ -2476,6 +2637,12 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             val dir = mine.faceOf(pos)
 
             if (reason == ResetReason.SWITCH && mine.rebreak == Rebreak.NCP_AIR && mine.world.isEmptyBlock(pos)) {
+                // Grim AirLiquidBreak (LIVE, [piercingWeaponHeld]): no START; the action is not restarted and
+                // [step] handles the empty cell as it would without this reset.
+                if (mine.piercingWeaponHeld()) {
+                    mine.debugSpear("no restart at", pos)
+                    return
+                }
                 progress = 0f
                 prevProgress = progress
                 // Grim NoSwingBreak: ANIMATION immediately before the START (packet path,
@@ -2497,7 +2664,9 @@ object ModuleSpeedMine : ClientModule("SpeedMine", ModuleCategories.WORLD) {
             progress = 0f
             prevProgress = progress
             sendAbort()
-            start(dir)
+            // AirLiquidBreak does not check the ABORT. A START that [start] refuses means the dig cannot be restarted
+            // with this hand: the action is dropped without another packet, and the next click starts it again.
+            if (!start(dir)) abandon()
         }
 
         fun cancel() {
