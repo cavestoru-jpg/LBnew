@@ -5,12 +5,17 @@ build/deploy workflow changes.
 
 ## Start here (new chat)
 
-- Build: `.\gradlew.bat build -x detekt -x test` (detekt fails on a
-  pre-existing issue — ALWAYS skip it). Fast check:
-  `.\gradlew.bat compileKotlin --console=plain`.
-- Deploy: copy `build\libs\LBnew-0.38.1.jar` into the Prism mods folder
-  (path in Deploy) and tell the user to relaunch. Runtime logs:
-  `C:/Users/caves/AppData/Roaming/PrismLauncher/instances/LB/minecraft/logs/latest.log`.
+- **The client builds for TWO Minecraft versions, 26.1.2 and 1.21.11, from this one tree.** Read "Two Minecraft
+  versions" below before editing anything. `src/` is always written in the 26.1 form; NEVER switch the
+  Stonecutter active version.
+- Build: `.\gradlew.bat build -x detekt -x test` builds BOTH jars (detekt fails on a
+  pre-existing issue — ALWAYS skip it). Fast check, both versions:
+  `.\gradlew.bat compileKotlin --console=plain` (one version: `:26.1.2:compileKotlin`,
+  `:1.21.11:compileKotlin`; Java mixins: `compileJava`).
+- Deploy: copy `build\libs\LBnew-0.38.1.jar` (26.1.2) into the Prism instance `LB` mods folder and
+  `build\libs\LBnew-0.38.1+1.21.11.jar` into the instance `1.21.11` (paths in Deploy), and tell the user to
+  relaunch. Runtime logs:
+  `C:/Users/caves/AppData/Roaming/PrismLauncher/instances/LB/minecraft/logs/latest.log` (1.21.11: `instances/1.21.11/...`).
 - Git: conventional scoped commits; ask before committing, then push to
   `origin main` AUTOMATICALLY — no second confirmation (see the Git section).
 - Custom ("ours") modules: see the map below. Ports come from source trees
@@ -31,6 +36,104 @@ build/deploy workflow changes.
   protocol" below. Subagent reports are claims to re-verify — see "Agent
   usage protocol". Both apply to every model and every subagent.
 
+## Two Minecraft versions (1.21.11 and 26.1.2)
+
+Since 2026-10-17 one source tree builds two jars (the user's decision: one tree, everything 1:1, new features land
+in both). Tooling: Stonecutter 0.9.8 + loom-back-compat 0.4.2 on Loom 1.16.3 (`settings.gradle.kts`,
+`stonecutter.gradle.kts`, `stonecutter.properties.toml`; `build.gradle.kts` is the per-version script).
+
+| Node | Java | Loom flavour | Runtime names | Jar |
+|---|---|---|---|---|
+| `26.1.2` (ACTIVE, vcs) | 25 | `fabric-loom` (no remap) | Mojang | `build\libs\LBnew-0.38.1.jar` |
+| `1.21.11` | 21 | `fabric-loom-remap` + Mojang mappings | intermediary (`class_NNNN`) | `build\libs\LBnew-0.38.1+1.21.11.jar` |
+
+Per-version dependency versions live in `stonecutter.properties.toml` (an empty string = not available for that
+version, e.g. ImmediatelyFast on 1.21.11; ViaFabricPlus is pinned to 4.4.13 there because 4.4.14+ is built with a
+newer Loom than 1.16.3 accepts).
+
+**Hard rules**
+- **Never switch the active version** (`stonecutter active "26.1.2"` in `stonecutter.gradle.kts`; never run
+  Stonecutter's "Set active project" / version-switch tasks for 1.21.11). Switching rewrites `src/` in place. The
+  1.21.11 node is built from a processed copy in `versions/1.21.11/build/generated/stonecutter/`; `src/` is never
+  touched by a 1.21.11 build (verified: `git status` clean after `:1.21.11:compileKotlin`).
+- `src/main` is ALWAYS written against the 26.1.2 API. Definition of done (protocol rule 7) is BOTH nodes compiling:
+  `.\gradlew.bat compileKotlin compileJava --console=plain` (unqualified tasks run on both nodes).
+- A 1.21.11 difference is handled in this order of preference:
+  1. **Compat layer** - `src/compat/<version>/{kotlin,java}`, the same API on both nodes, identity on 26.1.2.
+     Packages: `compat.gui`, `compat.blaze3d`, `compat.world` (star-imported into EVERY 1.21.11 Kotlin file by a
+     rewrite of its `package` line - do not import them by hand), `compat.network` (attack / spectate /
+     entity-interaction packets), `compat.client`, `compat.script` (`EnvironmentRemapper`), `compat.core`
+     (`TypedInstance`). On 1.21.11 a 26.1-only class is either moved onto its 1.21.11 home or onto a compat
+     stand-in with the 26.1 API (`movedClasses`).
+  2. **Rewrite tables** in `stonecutter.gradle.kts`: `movedClasses` (FQN, dotted and slashed incl. descriptors),
+     `renamedTokens` (whole identifiers: `GuiGraphicsExtractor`->`GuiGraphics`, `ContainerInput`->`ClickType`,
+     `extract*`->`render*` for GUI, ...), `legacyRewrites` (regex, Kotlin-shaped). ALL of them are one-way
+     (`legacyOnly`): Stonecutter also applies a replacement's forward direction to `sc.process`ed files on the
+     ACTIVE node, which once broke the 26.1.2 access widener. Do not add a two-way replacement.
+  3. **`//? if` blocks** - mostly Java mixins. Write them ONLY with `tools/stonecutter/sc_if.py` (replace /
+     `--modern-only` / `--legacy-add`) or `tools/stonecutter/wrap_version_only.py ">=26.1" <file>` (a whole file
+     that exists on 26.1 only); run them with `python -I`. Inactive Java code is escaped (`/*` -> `/^*`, `*/` ->
+     `^/`, even inside strings), Kotlin is not; hand-written blocks get this wrong. Keep the 26.1 lines
+     byte-identical inside the block.
+  4. **1.21.11-only mixins** (a 26.1 mixin whose target does not exist there, rebuilt on the 1.21.11 hook) - plain
+     1.21.11 Java in `src/compat/1.21.11/java/net/ccbluex/liquidbounce/injection/mixins/compat/`.
+- **`liquidbounce.mixins.json` is ONE list.** `processResources` drops the entries whose class did not compile on
+  that node (logged as "Mixins not compiled for Minecraft X, left out: ..."), and FAILS the build on an entry with no
+  source file and on a compiled `@Mixin` class the list does not name.
+- **Access widener is ONE file**: 26.1-only entries inside `#? if >=26.1 {` ... `#?}`, 1.21.11-only entries written
+  commented inside `#? if <26.1 {`. Loom validates it per node and writes it as `intermediary` into the 1.21.11 jar.
+- **Mixins on vanilla 1.21.11 targets: no `@Local(name = ...)`, no `@ModifyVariable(name = ...)`.** Production
+  local variable names are `$$N` and the game crashes at launch ("Unable to find matching local!", seen in a
+  production run of a probe mod); capture by type, or `ordinal` (per type, slot order). Third-party targets
+  (sodium, lithium) keep their names. Lambdas have no Mojang name on 1.21.11: `method_NNNN` (javap the
+  Mojang-named dev jar under `.gradle/loom-cache/minecraftMaven/`).
+- **No reflection by Minecraft member or class names.** On 1.21.11 production every name is intermediary, so
+  `getDeclaredField("leftPos")` finds nothing and fails silently. Use an `@Accessor`/AW instead
+  (`MixinAbstractContainerScreenAccessor` replaced exactly that). Names shown to the user or to scripts go through
+  `compat.script.EnvironmentRemapper` (`remapClass`, `simpleName`, `remapField`, `remapMethod`, `remapClassName`):
+  on 1.21.11 it downloads Mojang's official 1.21.11 client mappings once (SHA-1 checked) into
+  `<LiquidBounce>/mappings/` and composes them with Fabric's resolver; scripts wait for it, logs do not.
+- **Render pipelines:** on 1.21.11 a pipeline that sets no depth state is built with no depth test and no writes, as
+  on 26.1 (`noDepthUnlessSet` in `newPipeline`). But 26.1's `RenderPipelines.ENTITY_SNIPPET` / `LINES_SNIPPET` carry
+  LEQUAL + writes and 1.21.11's carry nothing, so a pipeline on those snippets MUST set its depth explicitly or it
+  loses depth on 1.21.11. `CompareOp` values 1.21.11 lacks, ALWAYS_PASS with writes, and a colour mask that splits
+  R/G/B fail at pipeline build there.
+- **An interface injected into a vanilla class may not declare a method the class already has.**
+  `compat.core.TypedInstance` is injected into `ItemStack` and `BlockStateBase` on 1.21.11; its 26.1 `is(...)`
+  defaults would be overridden by both classes' own `is(...)`, which have different intermediary names, and the
+  remapper refuses the jar ("Unfixable conflicts"). They are Kotlin extensions in `compat/world/TypedInstanceCompat.kt`.
+- **Grim for a 1.21.11 client** (clone `8eb5f28`; audit 2026-10-17, reports in no repo file): the only LIVE check
+  that branches on the client being older than 26.1 is `PacketOrderC` (`PacketOrderC.java:18`, `:41-45`, `:68-73`,
+  `:105-109`): an entity interaction is INTERACT_AT followed by INTERACT (same entity, hand and sneak bit) before
+  the next flying, never one alone.
+  `compat.network.entityInteractPackets` and the compat `MultiPlayerGameMode.interact(player, entity, hit, hand)`
+  send exactly vanilla's pair; never send one half. An attack is `ServerboundInteractPacket` ATTACK carrying
+  `player.isShiftKeyDown` (as vanilla), and every interact packet of ours must carry the same sneak bit
+  (`MultiInteractA`, experimental). Fluids: Grim's 1.21.11 movement model differs only there
+  (`GrimPlayer.java:1111-1119`), and `SimulatedPlayer` follows the 1.21.11 vanilla fluid rules on that node.
+- **Known behavioural differences on 1.21.11** (accepted, from the port):
+  - a spear stab while another item is IN USE reaches only that item's (default) range - 1.21.11 takes the stab's
+    range from the item in use (`PiercingWeapon.java:69-70` -> `LivingEntity.entityAttackRange`), 26.1 from the
+    weapon;
+  - CustomAmbience `Time` overrides `Level.getDayTime` of every client level (1.21.11 has no world clocks);
+  - `PlayerFluidCollisionCheckEvent` fires only when a fluid push is about to be applied, and
+    `PlayerInteractEntityEvent` fires once for INTERACT_AT and once for INTERACT (listeners must give the same verdict
+    to both, or `PacketOrderC` sees half a pair);
+  - the Camera near-plane fov is not hooked (Zoom does not change lava / powder-snow fog detection), QuickPerspectiveSwap
+    rear view reads this frame's `detached` (26.1: last frame's), and in non-Fabulous graphics particles are drawn after
+    FragEffects / KillEffect scan / Saturation OnlyWorld (1.21.11 draws them in a separate pass after the main one);
+  - FrameSync's skipped frame also skips `updateCamera` (1.21.11 runs it inside `GameRenderer.render`).
+- **Ported on purpose, 1.21.11 only** (each a compat mixin with its reasons in the Javadoc): FrameSync decides the
+  frame at `Minecraft.runTick`'s clear (`MixinMinecraftFrameSync`; 1.21.11 clears before `render`, so cancelling
+  only `render` presented black frames); `GameRenderEvent` fires after `updateCamera` with the camera render state
+  extracted (`MixinGameRendererRenderEvent`); a SingleColor lightmap is cleared back to white for the GUI after the
+  level pass (`UiLightmapReset`, 26.1 has a separate white `UiLightmap`); screen effects get the `PerspectiveEvent`
+  (`MixinScreenEffectRendererPerspective`).
+- Tests: `.\gradlew.bat test` runs both suites; the vanilla-oracle tests then check 1.21.11 vanilla on that node.
+- Sources: 1.21.11 Mojang-named `C:\Users\caves\Music\mc-sources\minecraft-1.21.11-mojmap-sources.jar`, 26.1.2
+  `minecraft-26.1.2-sources.jar` next to it; upstream LiquidBounce's last 1.21.11 commit (`0a3d2a25b`, a hint, not
+  truth) in `C:\Users\caves\Music\LiquidBounce-upstream`.
+
 ## Which Grim checks are actually live (read from the clone, 2026-09-20)
 
 `@CheckData(..., experimental = true)` makes a check a NO-OP unless the server opted in:
@@ -42,7 +145,10 @@ it/ja/nl), with the code default also false (`ExperimentalChecksFeature.java:30`
 Classified from the clone at `8eb5f28`:
 
 - **LIVE by default:** `MultiActionsC`, `AirLiquidPlace`, `AirLiquidBreak`, `RotationPlace`, `BadPacketsA`,
-  `FarPlace`, `PositionBreakB`, `WrongBreak`, `FastBreak`.
+  `FarPlace`, `PositionBreakB`, `WrongBreak`, `FastBreak`, `PositionPlace` (`PositionPlace.java:11`, added to this
+  list 2026-10-17 - it was always live), and for a **1.21.11 client only** `PacketOrderC` (`isApplicable` is
+  `< V_26_1`, `PacketOrderC.java:41-45`; see "Two Minecraft versions"). No other check in the list branches between
+  a 1.21.11 and a 26.1 client (port audit 2026-10-17).
 - **EXPERIMENTAL, off by default:** `PacketOrderI`, `PacketOrderJ`, `PacketOrderO`, `MultiActionsB`,
   `MultiActionsE`, `MultiActionsF`, `MultiActionsG`, `DuplicateRotPlace`, `MultiPlace`, `NoSwingBreak`.
 
@@ -81,7 +187,7 @@ when they conflict with being fast or agreeable, be slow and correct.
    writing code.
 4. **Mechanic before code.** Anything that depends on game or anticheat
    behavior starts by reading the actual source (Grim clone:
-   `C:\Users\caves\Music\lb+b\New folder\Grim`; MC via the mappings in this repo).
+   `C:\Users\caves\Music\Grim`; MC: the source jars named in "Two Minecraft versions").
    Implementing a guessed mechanic is the most expensive failure mode
    in this repo.
 5. **A checkable claim must be checked.** If one grep / read / compile
@@ -92,7 +198,8 @@ when they conflict with being fast or agreeable, be slow and correct.
 
 ### Definition of done
 7. "Done" = code written AND `.\gradlew.bat compileKotlin --console=plain`
-   passed AND the invariants of every module you touched (Porting
+   passed on BOTH nodes (the unqualified task runs both; add `compileJava`
+   when a mixin changed) AND the invariants of every module you touched (Porting
    section) re-checked. Anything less is reported as its actual state:
    "written, NOT compiled".
 8. **Never report an outcome you did not observe.** A failed command is
@@ -1298,7 +1405,9 @@ CLAIM to be verified, not a result.
     only the real branch can be.
   - `Liquids` is NOT "zero the current". It is vanilla `FlowingFluid.getFlow` minus the horizontal term, with the
     `FALLING` column term kept (`ModuleNoPush.liquidFlow`): a waterfall still pulls down. Applied only to the local
-    player's own pass (`MixinEntityFluidInteraction`, `@WrapOperation` on `getFlow` in `update`). catlean hooks the
+    player's own pass (`MixinEntityFluidInteraction`, `@WrapOperation` on `getFlow` in `update`; on 1.21.11, which
+    has no `EntityFluidInteraction`, the compat `MixinEntityFluidPushing` wraps the same call and the push inside
+    `Entity.updateFluidHeightAndDoFluidPushing`). catlean hooks the
     shared `FlowingFluid.getFlow`, which `FluidRenderer` also calls (`FluidRenderer.java:132`) - that would mesh all
     water as still water. Do not "restore" the global hook.
   - `Entities` is catlean's hook, in `MixinEntity`: both `push(DDD)` calls of `Entity.push(Entity)` run with zeros
@@ -2059,13 +2168,17 @@ support `&&`; chain with `;` or `if ($?) { ... }`.
 - **No Node any more.** The web theme (`src-theme`, built by node-gradle) was removed with the browser
   integration on 2026-09-24; the build needs only the JDK. Old notes about `-x bundleTheme` and
   prepending Node to PATH are obsolete.
+- **Two nodes** (see "Two Minecraft versions"): Gradle itself runs on JDK 25; the `1.21.11` node compiles with a
+  Java 21 toolchain (`java` in `stonecutter.properties.toml`; PATH java 21 satisfies it). Unqualified tasks run on
+  both nodes; prefix `:26.1.2:` or `:1.21.11:` for one.
 - **Fast compile check (no resources, no jar):**
   `.\gradlew.bat compileKotlin --console=plain`
-- **Produce the deployable jar:**
+- **Produce the deployable jars:**
   `.\gradlew.bat build -x detekt -x test --console=plain`
-  - Output: `build\libs\LBnew-0.38.1.jar` (~52 MB fat jar;
-    `archives_base_name=LBnew` in `gradle.properties`).
-  - There is **no** `remapJar` task; the `jar` task produces the final jar.
+  - Output (each node's `collectJar` copies it to the root): `build\libs\LBnew-0.38.1.jar` (26.1.2, ~62 MB fat
+    jar; `archives_base_name=LBnew` in `gradle.properties`) and `build\libs\LBnew-0.38.1+1.21.11.jar`.
+  - 26.1.2 has **no** `remapJar` task (the `jar` task produces the final jar); 1.21.11 does (`remapJar`, to
+    intermediary).
 
 ### IMPORTANT caveats
 
@@ -2085,7 +2198,7 @@ support `&&`; chain with `;` or `if ($?) { ... }`.
   aiming/math utils, ...). When you touch code that has a matching test
   class, run it targeted:
   `.\gradlew.bat test --tests "net.ccbluex.liquidbounce.<pkg>.*" --console=plain`.
-  (Full-suite baseline health has not been verified — run targeted.)
+  Full suite health (2026-10-17): 845 tests, all passing, on BOTH nodes.
 - CometRenderer (`com.ferra13671:crm`) is commented out in
   `build.gradle.kts` (~line 122, artifact not available). Do not
   un-comment it as a side effect of an unrelated build fix.
@@ -2108,6 +2221,14 @@ Copy-Item "build\libs\LBnew-0.38.1.jar" `
   "C:/Users/caves/AppData/Roaming/PrismLauncher/instances/LB/minecraft/mods/LBnew-0.38.1.jar" -Force
 ```
 
+The 1.21.11 jar goes into the Prism instance `1.21.11` (Java 21, fabric-api 0.141.6+1.21.11, fabric-language-kotlin
+1.13.13 already there):
+
+```powershell
+Copy-Item "build\libs\LBnew-0.38.1+1.21.11.jar" `
+  "C:/Users/caves/AppData/Roaming/PrismLauncher/instances/1.21.11/minecraft/mods/LBnew-0.38.1+1.21.11.jar" -Force
+```
+
 Then relaunch the Minecraft instance in Prism. If nothing changed in game,
 first suspect: the mods-folder jar is stale — verify its `LastWriteTime` is
 newer than your build.
@@ -2119,7 +2240,7 @@ overwriting it corrupts every class not yet loaded. It surfaces later as
 is just whatever loaded next — it points nowhere near the real cause (bitten
 twice: 2026-07-31, 2026-08-01). Do NOT test this by process name — Gradle's own
 daemon is a `java` process and gives a false positive right after a build. Ask
-the file system whether the jar is held instead:
+the file system whether the jar is held instead (same check for the 1.21.11 instance's jar):
 
 ```powershell
 $dst = "C:/Users/caves/AppData/Roaming/PrismLauncher/instances/LB/minecraft/mods/LBnew-0.38.1.jar"
