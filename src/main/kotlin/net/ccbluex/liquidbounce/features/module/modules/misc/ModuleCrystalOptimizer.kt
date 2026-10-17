@@ -37,7 +37,6 @@ import net.ccbluex.liquidbounce.utils.combat.attackEntity
 import net.ccbluex.liquidbounce.utils.kotlin.Priority
 import net.ccbluex.liquidbounce.utils.raytracing.isLookingAtEntity
 import net.minecraft.core.BlockPos
-import net.minecraft.core.Direction
 import net.minecraft.world.InteractionHand
 import net.minecraft.world.entity.boss.enderdragon.EndCrystal
 import net.minecraft.world.item.Items
@@ -46,6 +45,7 @@ import net.minecraft.world.phys.AABB
 import net.minecraft.world.phys.BlockHitResult
 import net.minecraft.world.phys.HitResult
 import net.minecraft.world.phys.Vec3
+import net.minecraft.world.phys.shapes.CollisionContext
 
 /**
  * CrystalOptimizer module
@@ -76,7 +76,8 @@ object ModuleCrystalOptimizer : ClientModule("CrystalOptimizer", ModuleCategorie
      * the crystal hitbox within vanilla entity interaction range - consistent with Grim's
      * hitbox/reach analysis. Rotations go through [RotationManager] (wrap/modulo and
      * movement correction handled centrally); the attack itself uses the sanctioned
-     * [attackEntity] util, so the packet order stays the vanilla interact -> swing. No
+     * [attackEntity] util, so the packet order stays the vanilla attack -> MAIN_HAND swing
+     * (also with the crystal in the offhand - PacketOrderB, see the break loop). No
      * extra packets are sent and the placement path is untouched.
      */
     private val explodeMode by enumChoice("ExplodeMode", ExplodeMode.RAYTRACE)
@@ -120,7 +121,10 @@ object ModuleCrystalOptimizer : ClientModule("CrystalOptimizer", ModuleCategorie
         var hitResult: BlockHitResult? = null
 
         if (wallBypass) {
-            hitResult = customRayTrace(5.0)
+            // No farther than the block interaction range: Grim's RotationPlace (LIVE) casts its rays exactly that long
+            // (`RotationPlace.java:120-129`, `BLOCK_INTERACTION_RANGE`) and FarPlace (LIVE) caps there too; the fixed
+            // 5.0 this used to pass clicked obsidian up to half a block beyond both.
+            hitResult = customRayTrace(player.blockInteractionRange())
         }
 
         if (hitResult == null) {
@@ -149,7 +153,6 @@ object ModuleCrystalOptimizer : ClientModule("CrystalOptimizer", ModuleCategorie
             val crystals = world.getEntitiesOfClass(EndCrystal::class.java, crystalBox) { it.isAlive }
             crystals.sortBy { it.distanceToSqr(player) }
 
-            val breakHand = if (isOffHand) InteractionHand.OFF_HAND else InteractionHand.MAIN_HAND
             var broken = 0
 
             for (crystal in crystals) {
@@ -157,8 +160,15 @@ object ModuleCrystalOptimizer : ClientModule("CrystalOptimizer", ModuleCategorie
                     continue
                 }
 
-                attackEntity(crystal, SwingMode.HIDE_BOTH)
-                player.swing(breakHand)
+                // The attack swing is the MAIN hand whatever hand holds the crystal, as in vanilla
+                // (`Minecraft.startAttack`, `Minecraft.java:1730` on 26.1.2, `:1677-1679` on 1.21.11), and
+                // [attackEntity] sends it after the attack packet (before it on a 1.8 protocol). It used to be
+                // `HIDE_BOTH` plus a swing of the crystal's hand: with the crystal in the OFFHAND that left the
+                // attack with no main-hand ANIMATION, which Grim's PacketOrderB (LIVE) flags on the next non-async
+                // packet - the offhand ANIMATION itself (`PacketOrderB.java:69-73`; only a MAIN_HAND animation
+                // counts, `:36-41`) - and every later attack with no main-hand swing since the previous one is
+                // flagged AND cancelled (`:83-88`), e.g. the second crystal of the tick at MaxBreakPerTick 2.
+                attackEntity(crystal, SwingMode.DO_NOT_HIDE)
                 broken++
                 if (broken >= maxBreaks) {
                     break
@@ -288,18 +298,46 @@ object ModuleCrystalOptimizer : ClientModule("CrystalOptimizer", ModuleCategorie
         )
     }
 
+    /**
+     * WallBypass: the first obsidian/bedrock block the look ray passes through within [range], skipping
+     * whatever else is in the way, as the hit vanilla's pick would report for THAT block.
+     *
+     * The hit is the block's own clip of the ray, `VoxelShape.clip(from, to, pos)` on its OUTLINE shape - the
+     * per-block step of vanilla's pick (`BlockGetter.clip` -> `clipWithInteractionOverride`,
+     * `BlockGetter.java:65-97`; `ClipContext.Block.OUTLINE` -> `getShape(level, pos, context)`,
+     * `ClipContext.java:48-50, 58`; the interaction-shape override is empty for a plain `Block`,
+     * `BlockBehaviour.java:301-303`). So the face is the one the ray ENTERS through: `AABB.clip` reports a face
+     * only for a crossing at `s > 0` moving inwards (`AABB.java:350-365, 388-391`), i.e. a face whose plane
+     * the eye is outside of; an eye already inside the block gets the `inside` hit (`VoxelShape.java:168-175`).
+     * Grim's PositionPlace (LIVE) flags exactly a face the eye is behind - UP while the eye is below the
+     * block's top, and so on (`PositionPlace.java:50-62`), with the eye-inside-the-block case exempt
+     * (`:43-46`). The previous code clicked UP whatever the ray entered, which flagged and resynced every
+     * WallBypass placement on obsidian whose top is above the eye.
+     *
+     * A sampled block the ray does not actually clip yields no hit and the march goes on; nothing found means
+     * null (the caller then falls back to vanilla's own pick). The block clicked is the one the old code picked
+     * (barring a sample on a cell edge the ray only grazes) - the face and the hit location (now on that face,
+     * where the old one was a point inside the block) are what differ;
+     * the crystal goes on top of the clicked block whatever face is clicked (`EndCrystalItem.useOn`,
+     * `EndCrystalItem.java:25-42`).
+     */
     private fun customRayTrace(range: Double): BlockHitResult? {
         val start = player.eyePosition
         val dir = player.lookAngle
+        val end = start.add(dir.scale(range))
 
         var d = 0.0
         while (d < range) {
             val posVec = start.add(dir.scale(d))
             val pos = BlockPos.containing(posVec)
-            val block = world.getBlockState(pos).block
+            val state = world.getBlockState(pos)
+            val block = state.block
 
             if (block == Blocks.OBSIDIAN || block == Blocks.BEDROCK) {
-                return BlockHitResult(posVec, Direction.UP, pos, false)
+                val hit = state.getShape(world, pos, CollisionContext.of(player)).clip(start, end, pos)
+                if (hit != null) {
+                    return hit
+                }
             }
             d += 0.08
         }
