@@ -74,7 +74,6 @@ val movedClasses = listOf(
     "net/minecraft/client/renderer/state/GameRenderState" to "net/ccbluex/liquidbounce/compat/blaze3d/GameRenderState",
     "net/minecraft/client/renderer/Projection" to "net/ccbluex/liquidbounce/compat/blaze3d/Projection",
     "net/minecraft/client/renderer/ProjectionMatrixBuffer" to "net/ccbluex/liquidbounce/compat/blaze3d/ProjectionMatrixBuffer",
-    "net/minecraft/world/entity/EntityFluidInteraction" to "net/ccbluex/liquidbounce/compat/world/EntityFluidInteraction",
     "net/minecraft/client/renderer/state/LightmapRenderState" to "net/ccbluex/liquidbounce/compat/blaze3d/LightmapRenderState",
 )
 

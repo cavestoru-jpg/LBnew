@@ -20,7 +20,7 @@
 
 package net.ccbluex.liquidbounce.utils.entity
 
-import net.ccbluex.liquidbounce.compat.world.deepCopy
+import net.ccbluex.liquidbounce.compat.world.SimulatedFluids
 import net.ccbluex.liquidbounce.event.EventManager.callEvent
 import net.ccbluex.liquidbounce.event.events.PlayerMoveEvent
 import net.ccbluex.liquidbounce.event.events.PlayerSafeWalkEvent
@@ -47,7 +47,6 @@ import net.minecraft.world.effect.MobEffect
 import net.minecraft.world.effect.MobEffectInstance
 import net.minecraft.world.effect.MobEffects
 import net.minecraft.world.entity.Entity
-import net.minecraft.world.entity.EntityFluidInteraction
 import net.minecraft.world.entity.MoverType
 import net.minecraft.world.entity.ai.attributes.Attribute
 import net.minecraft.world.entity.ai.attributes.Attributes
@@ -89,7 +88,7 @@ class SimulatedPlayer(
     private var wasTouchingWater: Boolean,
     private var isSwimming: Boolean,
     private var wasUnderwater: Boolean,
-    private val fluidInteraction: EntityFluidInteraction,
+    private val fluidInteraction: SimulatedFluids,
 ) : PlayerSimulation {
     private val level: Level get() = player.level()
 
@@ -118,7 +117,7 @@ class SimulatedPlayer(
                 player.isInWater,
                 player.isSwimming,
                 player.isUnderWater,
-                player.fluidInteraction.deepCopy(),
+                SimulatedFluids.of(player),
             )
         }
 
@@ -161,7 +160,7 @@ class SimulatedPlayer(
                 player.isInWater,
                 player.isSwimming,
                 player.isUnderWater,
-                player.fluidInteraction.deepCopy(),
+                SimulatedFluids.of(player),
             )
         }
     }
@@ -813,11 +812,13 @@ class SimulatedPlayer(
     }
 
     /**
-     * Mirrors 26.1 `Entity#updateFluidInteraction()`.
+     * Mirrors 26.1 `Entity#updateFluidInteraction()`, measured at the SIMULATED position and pushing the SIMULATED
+     * velocity ([SimulatedFluids]). It used to hand vanilla's interaction the real player, which measured the fluid
+     * where the player stands and pushed the live player's velocity on every simulated tick in moving fluid.
      * @see net.minecraft.world.entity.Entity.updateFluidInteraction
      */
     private fun updateFluidInteraction(): Boolean {
-        this.fluidInteraction.update(this.player, !this.player.isAffectedByFluids)
+        this.fluidInteraction.update(this.player, this.pos, this.boundingBox, eyeY(), !this.player.isAffectedByFluids)
 
         val inWater = this.fluidInteraction.isInFluid(FluidTags.WATER)
         val inLava = this.fluidInteraction.isInFluid(FluidTags.LAVA)
@@ -829,7 +830,8 @@ class SimulatedPlayer(
         this.wasTouchingWater = inWater
         if (this.player.isAffectedByFluids) {
             if (inWater) {
-                this.fluidInteraction.applyCurrentTo(FluidTags.WATER, this.player, 0.014)
+                this.deltaMovement =
+                    this.fluidInteraction.applyCurrent(FluidTags.WATER, this.player, this.deltaMovement, 0.014)
             }
 
             if (inLava) {
@@ -840,7 +842,8 @@ class SimulatedPlayer(
                 } else {
                     0.0023333333333333335
                 }
-                this.fluidInteraction.applyCurrentTo(FluidTags.LAVA, this.player, lavaFlowScale)
+                this.deltaMovement =
+                    this.fluidInteraction.applyCurrent(FluidTags.LAVA, this.player, this.deltaMovement, lavaFlowScale)
             }
         }
 
@@ -854,7 +857,9 @@ class SimulatedPlayer(
      * every fluid there, hence [updateFluidInteraction] on that version.
      */
     private fun updateWaterInteraction() {
-        this.fluidInteraction.updateWater(this.player, !this.player.isAffectedByFluids)
+        this.fluidInteraction.updateAfterMove(
+            this.player, this.pos, this.boundingBox, eyeY(), !this.player.isAffectedByFluids
+        )
         val inWater = this.fluidInteraction.isInFluid(FluidTags.WATER)
 
         if (inWater) {
@@ -863,7 +868,8 @@ class SimulatedPlayer(
 
         this.wasTouchingWater = inWater
         if (inWater && this.player.isAffectedByFluids) {
-            this.fluidInteraction.applyCurrentTo(FluidTags.WATER, this.player, 0.014)
+            this.deltaMovement =
+                this.fluidInteraction.applyCurrent(FluidTags.WATER, this.player, this.deltaMovement, 0.014)
         }
     }
 
@@ -883,6 +889,9 @@ class SimulatedPlayer(
 
     private fun getFluidHeight(tags: TagKey<Fluid>): Double =
         this.fluidInteraction.getFluidHeight(tags)
+
+    /** `Entity#getEyeY()` at the simulated position: position Y plus the player's current eye height. */
+    private fun eyeY(): Double = this.pos.y + this.player.eyeHeight
 
     /**
      * Mirrors 26.1 `Entity#getViewVector()`.
@@ -944,7 +953,7 @@ class SimulatedPlayer(
             wasTouchingWater,
             isSwimming,
             wasUnderwater,
-            fluidInteraction.deepCopy(),
+            fluidInteraction.copy(),
         )
     }
 

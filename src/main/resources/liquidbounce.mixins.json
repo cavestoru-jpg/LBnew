@@ -65,8 +65,6 @@
     "minecraft.entity.MixinCustomHeadLayer",
     "minecraft.entity.MixinEntity",
     "minecraft.entity.MixinEntityFluidInteraction",
-    "minecraft.entity.MixinEntityFluidInteractionAccessor",
-    "minecraft.entity.MixinEntityFluidInteractionTrackerAccessor",
     "minecraft.entity.MixinExperienceOrbAccessor",
     "minecraft.entity.MixinFoodData",
     "minecraft.entity.MixinHumanoidArmorLayer",
