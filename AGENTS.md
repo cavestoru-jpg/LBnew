@@ -829,6 +829,23 @@ CLAIM to be verified, not a result.
     the ranking (never for the MinGain floor, which stays raw damage). `refine`'s cutoff is the best RANK (>= the
     floor): rank <= damage <= bound, so a bound below it still ends the drain exactly. Ties: rank, then "needs no
     obsidian", then self damage, cells, distance. NOT playtested.
+  - **A pocket that digs a block `ModuleSurround` placed within the last second is taken only when no other pocket
+    deals the same damage within 0.5 HP** (`MineSearch.pick` -> `pickAvoiding`, 2026-10-17, the user's ask; a margin
+    in HP was the user's choice over exact equality, which two different cells practically never reach). Measured on
+    target DAMAGE, not on the rank - the user's words; a first cut also accepted "rank within 0.5", which let a pocket
+    up to `D/6 + 0.5` HP weaker win at the default `BasePlace.MinGain` and was dropped after the refutation audit.
+    Among the equal pockets `BY_RANK` decides. A Surround pocket more than 0.5 HP above every other is still dug; only
+    the cells a plan BREAKS count. While the head is such a pocket `refine`'s cutoff is
+    `max(floor, min(head.rank, head.damage - 0.5))`, so every alternative is drained (bound >= damage). One search
+    judges all cells against ONE instant (`surroundSince`). The record is `BlockPlacer.placedSince`: stamped when the
+    placer's observer saw our `UseItemOn` UNCANCELLED (InventoryMove's `FIRST_PRIORITY` flush cancels some), kept
+    10 s, cleared on a world change, NOT on disable - a Surround switched off a moment ago still counts, by the user's
+    "within the last second". Known hole shared with `ownSend`: per-placer, not per-thread brackets, so an `Instant`
+    (netty) placement overlapping a main-thread one can miss or misattribute a record. Running jobs are not re-judged,
+    and a cell already dug keeps SpeedMine's rebreak (`PacketMineJob` hands non-base cells back), so Surround
+    re-placing it can still be rebroken - NOT addressed. `Debug`: the mine note ends in `surround=avoided x, y, z` or
+    `surround=kept x, y, z` (`kept` can also mean `MAX_REFINED` ended the drain first). Pure rule tested in
+    `MineSearchTest`. NOT playtested.
   - **Every dug pocket fills with its own drop.** `EndCrystalItem.useOn` refuses ANY entity in the crystal column
     (`EndCrystalItem.java:37-39`), item entities included; the broken block's drop lands in the pocket and pushes
     itself out of the obsidian upwards (`ItemEntity.java:137-139`), i.e. into that column. A real opponent next to
@@ -1149,6 +1166,9 @@ CLAIM to be verified, not a result.
     `IMPORTANT_FOR_USAGE_3` (only Surround's is): at 35 it TIED CrystalAura, and a tie has no defined
     winner. Placer and destroyer share one rotation provider, so between themselves the later request
     still wins, as before.
+  - `ModuleSurround.placedSince(pos, sinceMs)` (2026-10-17) exposes the placer's own placement record to CrystalAura's
+    AutoMine, which avoids digging a block Surround placed within the last second when an equal pocket exists - see
+    the `combat/crystalaura/` entry.
   - COST: a placement costs the auras the clicks of its own tick window; while Surround turns onto a cell they
     lose the AIM (priority), not the click. An AutoAnchor cycle that loses its aim long enough ends on its budget
     and re-enters later, and re-aims after the interruption (the once-per-cycle aim is broken for that cycle -

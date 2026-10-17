@@ -236,6 +236,9 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
     private var mineReference = Float.NaN
     private var mineFloor = Float.NaN
 
+    /** `MineSearch.surroundNote` of the last [mineTick]'s search, for the `Debug` line; null when it said nothing. */
+    private var mineSurroundNote: String? = null
+
     /** Client ticks since the last reset (the ledger's clock). */
     private var tick = 0
 
@@ -587,6 +590,7 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
         val reference = withoutMining(searches)
         mineReference = reference
         mineFloor = mineGainFloor(reference, basePlace.mine.minGain)
+        mineSurroundNote = null
         val target = if (job.active || decided.attempting) null else mineTarget(view, searches, reference)
         return job.plan(view, target, decided.attempting, AuraRotation.slackDegrees(rotation), ignore, reference)
     }
@@ -626,16 +630,19 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
         return if (require) null else miner
     }
 
-    private fun mineTarget(view: WorldView, searches: Searches, reference: Float): MineTarget? = MineSearch(
-        view = view,
-        placeSearch = searches.placeSearch,
-        settings = basePlace.mine,
-        baseSettings = basePlace,
-        wire = searches.wire,
-        rayIgnore = rayIgnore,
-        slackDeg = AuraRotation.slackDegrees(rotation),
-        throughBlocks = place.throughBlocks,
-    ).best(reference)
+    private fun mineTarget(view: WorldView, searches: Searches, reference: Float): MineTarget? {
+        val search = MineSearch(
+            view = view,
+            placeSearch = searches.placeSearch,
+            settings = basePlace.mine,
+            baseSettings = basePlace,
+            wire = searches.wire,
+            rayIgnore = rayIgnore,
+            slackDeg = AuraRotation.slackDegrees(rotation),
+            throughBlocks = place.throughBlocks,
+        )
+        return search.best(reference).also { mineSurroundNote = search.surroundNote }
+    }
 
     /**
      * What the aura can do this tick WITHOUT breaking anything, as target damage: the most of
@@ -1254,12 +1261,15 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
 
     /**
      * AutoMine's MinGain on this tick: `ref` what the aura can do without digging ([withoutMining]), `need` the damage
-     * a NEW dig must reach, `has` what the running job digs for. A running dig gives up once `has < ref`.
+     * a NEW dig must reach, `has` what the running job digs for. A running dig gives up once `has < ref`. `surround`
+     * appears on a tick whose search found its best pocket behind a block Surround has just placed: `avoided` - an
+     * equal pocket elsewhere was taken - or `kept` - none was found (`MineSearch.pick`, `surroundNote`).
      */
     private fun mineNote(): String {
         if (mineReference.isNaN()) return ""
         val has = mineJob?.plannedDamage?.let { String.format(Locale.ROOT, " has=%.1f", it) } ?: ""
-        return String.format(Locale.ROOT, " | mine ref=%.1f need=%.1f", mineReference, mineFloor) + has
+        val surround = mineSurroundNote?.let { " surround=$it" } ?: ""
+        return String.format(Locale.ROOT, " | mine ref=%.1f need=%.1f", mineReference, mineFloor) + has + surround
     }
 
     /**
@@ -1496,6 +1506,7 @@ object ModuleCrystalAura : ClientModule("CrystalAura", ModuleCategories.COMBAT) 
         openedPocket = null
         mineReference = Float.NaN
         mineFloor = Float.NaN
+        mineSurroundNote = null
         // A new world is a new tick window; without this the modules reading it keep yielding to a burst that
         // happened before the disconnect for the rest of `ACTING_MS`.
         lastActionMs = 0L

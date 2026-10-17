@@ -73,6 +73,7 @@ import net.minecraft.world.item.BlockItem
 import net.minecraft.world.item.ItemStack
 import net.minecraft.world.phys.BlockHitResult
 import net.minecraft.world.phys.HitResult
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.max
 
 @Suppress("TooManyFunctions")
@@ -181,6 +182,27 @@ class BlockPlacer(
     @Volatile
     private var movedBeforeTickEnd = false
 
+    /** Whether [placementObserver] saw our packet inside the current [ownSend] bracket; read by [doPlacement]. */
+    @Volatile
+    private var ownPlacementSent = false
+
+    /**
+     * When this placer last sent a placement, `System.currentTimeMillis()` by packed TARGET cell. Written only when
+     * [placementObserver] saw our `UseItemOn` / `UseItem` uncancelled ([ownPlacementSent]): a vanilla call that
+     * declined (world border) sends nothing, and a cancel by a handler ahead of the observer - InventoryMove's flush at
+     * `FIRST_PRIORITY` - is seen. One behind it is not, and need not be: `BlinkManager` cancels at `FINAL_DECISION`
+     * to queue the packet, which still goes out later.
+     *
+     * Concurrent because the `Instant` path places from an incoming packet handler, i.e. possibly the netty thread.
+     * KNOWN HOLE, shared with [ownSend]: the brackets are per placer, not per thread, so an `Instant` placement on the
+     * netty thread overlapping a main-thread one can miss a record or credit another module's packet to us.
+     *
+     * Deliberately NOT cleared by [reset], which also runs on disable: a reader asks "placed since T" ([placedSince])
+     * whether or not the module is still on. Cleared on a world change the module sees running (the cells name another
+     * world's blocks), and entries older than [PLACED_RETENTION_MS] are dropped at the next placement.
+     */
+    private val placedAtMs = ConcurrentHashMap<Long, Long>()
+
     /**
      * Whether this placer has a placement on the wire in the current tick window - and nothing else. Only
      * `ModuleSurround` reads it (the top of the aura chain, see `ModuleSurround.isActing`), and the user's rule
@@ -214,7 +236,26 @@ class BlockPlacer(
             placedThisWindow = false
         } else if (ownSend && (packet is ServerboundUseItemOnPacket || packet is ServerboundUseItemPacket)) {
             placedThisWindow = true
+            if (!event.isCancelled) {
+                ownPlacementSent = true
+            }
         }
+    }
+
+    /**
+     * Whether this placer sent a placement into [pos] at or after [sinceMs] (`System.currentTimeMillis()`), looking
+     * back no further than [PLACED_RETENTION_MS]. The cell is the one the placer TARGETED; the server may still have
+     * refused the block. Taking the instant rather than a window lets a caller judge many cells against ONE moment.
+     */
+    fun placedSince(pos: BlockPos, sinceMs: Long): Boolean {
+        val placedAt = placedAtMs[pos.asLong()] ?: return false
+        return placedAt >= sinceMs && placedAt >= System.currentTimeMillis() - PLACED_RETENTION_MS
+    }
+
+    private fun recordPlacement(pos: BlockPos) {
+        val now = System.currentTimeMillis()
+        placedAtMs.values.removeIf { now - it > PLACED_RETENTION_MS }
+        placedAtMs[pos.asLong()] = now
     }
 
     /**
@@ -465,11 +506,15 @@ class BlockPlacer(
             blocks.remove(pos.asLong())
 
             // place the block; bracketed so [placementObserver] can tell our packet from anybody else's
+            ownPlacementSent = false
             ownSend = true
             try {
                 doPlacement(blockHitResult, hand = slot.useHand, swingMode = swingMode)
             } finally {
                 ownSend = false
+            }
+            if (ownPlacementSent) {
+                recordPlacement(pos)
             }
             placedRenderer.addBlock(pos)
             targetRenderer.removeBlock(pos)
@@ -577,6 +622,7 @@ class BlockPlacer(
     @Suppress("unused")
     val worldChangeHandler = handler<WorldChangeEvent> {
         reset()
+        placedAtMs.clear()
     }
 
     private fun reset() {
@@ -592,5 +638,10 @@ class BlockPlacer(
     private enum class Ignore(override val tag: String) : Tagged {
         OPEN_INVENTORY("OpenInventory"),
         USING_ITEM("UsingItem")
+    }
+
+    private companion object {
+        /** The furthest back [placedSince] looks; [recordPlacement] prunes entries older than this. */
+        const val PLACED_RETENTION_MS = 10_000L
     }
 }

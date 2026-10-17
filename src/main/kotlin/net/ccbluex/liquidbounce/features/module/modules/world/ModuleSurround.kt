@@ -237,6 +237,13 @@ object ModuleSurround : ClientModule("Surround", ModuleCategories.WORLD, disable
     val isActing: Boolean
         get() = running && placer.isPlacing
 
+    /**
+     * Whether Surround sent a placement into [pos] at or after [sinceMs] ([BlockPlacer.placedSince]), whether or not
+     * it is still switched on. CrystalAura's AutoMine reads it (`MineSearch.pick`, 2026-10-17, the user's ask): a block
+     * Surround has put down within the last second is dug only when no pocket elsewhere is worth the same.
+     */
+    fun placedSince(pos: BlockPos, sinceMs: Long): Boolean = placer.placedSince(pos, sinceMs)
+
     private var addExtraLayerBlocks = false
     private var startY = 0.0
     private val centerPos = Vector2d()

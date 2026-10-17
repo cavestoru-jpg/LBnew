@@ -29,6 +29,7 @@ import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.scan.
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.scan.PlaceSearch
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.scan.blockDistanceSq
 import net.ccbluex.liquidbounce.features.module.modules.combat.crystalaura.world.WorldView
+import net.ccbluex.liquidbounce.features.module.modules.world.ModuleSurround
 import net.ccbluex.liquidbounce.utils.aiming.data.Rotation
 import net.ccbluex.liquidbounce.utils.block.canBeReplacedWith
 import net.ccbluex.liquidbounce.utils.block.isInteractable
@@ -125,6 +126,16 @@ internal const val CLEAR_IMPOSSIBLE = -1
  * `PlaceSearch.evaluate` also enforces `BreakSettings.Range` on the crystal it would create, so a mined base whose
  * crystal we could never detonate is rejected for free; nothing here duplicates or bypasses that.
  *
+ * ### Blocks Surround has just placed
+ * A plan whose cells include one `ModuleSurround` sent a placement into within the last [SURROUND_WINDOW_MS] is taken
+ * only when no other plan is worth the same ([pick], 2026-10-17, the user's ask: "do not pick blocks Surround places
+ * when there are equal ones by damage that it did not place, within the last second"). "The same" is target damage
+ * ([PlaceCandidate.damage], NOT [rankOf]) at most [SURROUND_MARGIN] HP below - the user's choice over exact equality,
+ * which two different cells practically never reach. A Surround plan more than that above every other plan is
+ * still dug. Only the cells the plan BREAKS count: a crystal standing on Surround's obsidian takes nothing from it.
+ * All cells of one search are judged against ONE instant ([surroundSince]), so two plans digging the same block
+ * cannot be classified differently because the second ran out mid-search.
+ *
  * ### Cost order
  * Cells of the cube of radius [cellReach] around the eye go through [collect], cheapest first, and nothing is
  * allocated for a cell that fails one of these:
@@ -138,7 +149,8 @@ internal const val CLEAR_IMPOSSIBLE = -1
  *
  * Survivors are queued by bound and drained in descending bound by [refine], which stops as soon as the next bound
  * is below the BEST RANK found so far ([rankOf]: the damage, discounted when the plan still needs obsidian) — rank
- * <= damage <= bound, so no later cell can reach or tie it. The test is non-strict, keeping exact ties alive for the
+ * <= damage <= bound, so no later cell can reach or tie it. (While that best plan digs a block Surround has just
+ * placed the stop is lower still, see [refine].) The test is non-strict, keeping exact ties alive for the
  * [BY_RANK] tie-breaks; with no plan that needs obsidian it is the cutoff of `ExplosionRanker.refine`
  * (PlaceSearch.kt:360-375) and of `BasePlaceSearch.refine`. Since the rank can sit below the damage, the cutoff is
  * lower than it used to be and [MAX_REFINED] binds a little more often. Only a drained cell
@@ -237,8 +249,42 @@ class MineSearch(
      */
     fun best(existingDamage: Float): MineTarget? {
         val floor = mineGainFloor(existingDamage, settings.minGain)
-        return refine(collect(floor), floor).firstOrNull()?.target
+        return pick(refine(collect(floor), floor))?.target
     }
+
+    /**
+     * For the `Debug` line: what [pick] did about a Surround cell on this search - `avoided` (the head digs a block
+     * Surround has just placed and another plan was worth the same) or `kept` (no such plan among the ones [refine]
+     * drained - [MAX_REFINED] can end the drain before one is reached), with that cell; null when the head digs no
+     * such block or nothing was found.
+     */
+    var surroundNote: String? = null
+        private set
+
+    /** `now - SURROUND_WINDOW_MS`, read ONCE: every cell of this search is judged against the same instant. */
+    private val surroundSince: Long = System.currentTimeMillis() - SURROUND_WINDOW_MS
+
+    /**
+     * The head of [scored] (already in [BY_RANK] order), unless it digs a block Surround has just placed and a plan
+     * that does not deals the same damage within [SURROUND_MARGIN] - see the class KDoc and [pickAvoiding]. Among such
+     * plans the best in [BY_RANK] order wins.
+     */
+    private fun pick(scored: List<Scored>): Scored? {
+        val picked = pickAvoiding(
+            ranked = scored,
+            damage = { it.target.candidate.damage.effective },
+            avoided = { it.surroundCell != null },
+            margin = SURROUND_MARGIN,
+        ) ?: return null
+        scored.first().surroundCell?.let { cell ->
+            surroundNote = (if (picked.surroundCell == null) "avoided " else "kept ") + cell.toShortString()
+        }
+        return picked
+    }
+
+    /** The first of [cells] `ModuleSurround` sent a placement into since [surroundSince], or null. */
+    private fun surroundCellOf(cells: List<BlockPos>): BlockPos? =
+        cells.firstOrNull { ModuleSurround.placedSince(it, surroundSince) }
 
     /** The cheap stage: geometry, then the block states, then the bound. Everything expensive waits for [refine]. */
     private fun collect(floor: Float): PriorityQueue<Cell> {
@@ -333,22 +379,36 @@ class MineSearch(
      * [MAX_REFINED] then caps what is left: cells whose bound clears the floor but which are refused by `admit`
      * or score below it after the rays. Found by audit 2026-09-20; `scan/PlaceSearch.refine` had the cap already
      * and this copy did not, and the class KDoc of `mine/MineSearch` had described the defect for both.
+     *
+     * While the head (the best plan so far) digs a block Surround has just placed, the cutoff is
+     * `min(head.rank, head.damage - SURROUND_MARGIN)` (never below the floor), so the plans [pick] may take instead
+     * are drained too: such a plan's damage is at least `head.damage - SURROUND_MARGIN` and its bound at least its
+     * damage, while a cell below `head.rank` can still not become the head. The cutoff can therefore go DOWN when such
+     * a head appears; that drops nothing, because cells are only ever dropped at the loop's exit.
      */
     private fun refine(heap: PriorityQueue<Cell>, floor: Float): List<Scored> {
         val scored = ArrayList<Scored>()
         // The cutoff is the best RANK so far (and never below the floor every plan has to reach). A later cell can only
         // win with a higher rank, its rank is at most its damage and its damage at most its bound - so a bound below
         // the cutoff still ends the drain exactly, and with no plan that needs obsidian it is the old damage cutoff.
+        // A head that digs a fresh Surround block lowers it to keep the plans `pick` may prefer (see above).
         var cutoff = floor
+        var head: Scored? = null
         var drained = 0
         var next = heap.poll()
         while (next != null && next.bound >= cutoff && drained < MAX_REFINED) {
             drained++
             val target = admit(next)
             if (target != null && target.candidate.damage.effective >= floor) {
-                val entry = Scored(next, target, rankOf(target))
+                val entry = Scored(next, target, rankOf(target), surroundCellOf(target.cells))
                 scored += entry
-                cutoff = maxOf(cutoff, entry.rank)
+                if (head == null || BY_RANK.compare(entry, head) < 0) head = entry
+                val headCutoff = if (head.surroundCell == null) {
+                    head.rank
+                } else {
+                    minOf(head.rank, head.target.candidate.damage.effective - SURROUND_MARGIN)
+                }
+                cutoff = maxOf(floor, headCutoff)
             }
             next = heap.poll()
         }
@@ -468,8 +528,11 @@ class MineSearch(
     /** A cell that passed the geometry, state and bound checks of [collect]; the heap is ordered by [bound]. */
     private class Cell(val pos: BlockPos, val distSq: Double, val bound: Float, val mask: Int)
 
-    /** A [Cell] that passed [admit], with the plan it produced and its [rankOf]. */
-    private class Scored(val cell: Cell, val target: MineTarget, val rank: Float)
+    /**
+     * A [Cell] that passed [admit], with the plan it produced, its [rankOf] and the first of its cells Surround has
+     * just placed ([surroundCellOf], null for none).
+     */
+    private class Scored(val cell: Cell, val target: MineTarget, val rank: Float, val surroundCell: BlockPos?)
 
     private companion object {
 
@@ -502,6 +565,12 @@ class MineSearch(
 
         /** `MinGain` settings are percentages. */
         const val PERCENT_OF_ONE = 100f
+
+        /** How recent a Surround placement must be for [pick] to avoid digging it - "the last second", the user's. */
+        const val SURROUND_WINDOW_MS = 1_000L
+
+        /** HP within which [pick] calls two plans equal; the user chose a margin in HP (2026-10-17). */
+        const val SURROUND_MARGIN = 0.5f
     }
 }
 
@@ -637,6 +706,25 @@ internal fun isDiggable(level: BlockGetter, pos: BlockPos, state: BlockState): B
  * (`BrushableBlock.java:28`: `extends BaseEntityBlock implements Fallable`) and do NOT fall.
  */
 internal fun fallsWhenUnsupported(state: BlockState): Boolean = state.block is FallingBlock
+
+/**
+ * The head of [ranked] (already in ranking order, best first), unless it is [avoided] and some plan that is not has
+ * [damage] at most [margin] below the head's - then the first such plan in [ranked]'s order. The rule of
+ * `MineSearch.pick` (blocks Surround has just placed), pure so it can be tested. The head is kept when no plan
+ * qualifies, i.e. when it beats every plan that is not avoided by more than [margin].
+ */
+internal fun <T> pickAvoiding(
+    ranked: List<T>,
+    damage: (T) -> Float,
+    avoided: (T) -> Boolean,
+    margin: Float,
+): T? {
+    val head = ranked.firstOrNull() ?: return null
+    if (!avoided(head)) return head
+
+    val minDamage = damage(head) - margin
+    return ranked.firstOrNull { !avoided(it) && damage(it) >= minDamage } ?: head
+}
 
 /**
  * The damage a dug placement must reach: [existingDamage] raised by [minGainPercent] (`Mine.MinGain`), 0 when nothing

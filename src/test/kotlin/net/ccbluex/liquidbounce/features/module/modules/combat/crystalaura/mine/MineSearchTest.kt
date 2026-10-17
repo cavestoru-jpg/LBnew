@@ -367,4 +367,44 @@ class MineSearchTest {
         val count = BuiltInRegistries.BLOCK.count { fallsWhenUnsupported(it.defaultBlockState()) }
         assertEquals(23, count)
     }
+
+    /** One plan for [pickAvoiding], listed in ranking order: its target damage and whether it digs a Surround block. */
+    private data class Plan(val name: String, val damage: Float, val surround: Boolean)
+
+    private fun pickOf(vararg ranked: Plan): String? = pickAvoiding(
+        ranked = ranked.toList(),
+        damage = Plan::damage,
+        avoided = Plan::surround,
+        margin = 0.5f,
+    )?.name
+
+    @Test
+    fun `a head that digs no Surround block is taken as is`() {
+        assertEquals("head", pickOf(Plan("head", 10f, false), Plan("next", 10f, true)))
+        assertEquals(null, pickOf())
+    }
+
+    @Test
+    fun `a Surround head gives way to a plan equal within the margin`() {
+        assertEquals("clean", pickOf(Plan("head", 10f, true), Plan("clean", 9.5f, false)))
+    }
+
+    @Test
+    fun `a Surround head more than the margin above every other plan is kept`() {
+        assertEquals("head", pickOf(Plan("head", 10f, true), Plan("clean", 9.4f, false)))
+        assertEquals("head", pickOf(Plan("head", 10f, true), Plan("other", 10f, true)))
+    }
+
+    /** "second" needs obsidian and ranks below "first" despite more damage: among equals the ranking still decides. */
+    @Test
+    fun `the first qualifying plan in ranking order wins`() {
+        val picked = pickOf(
+            Plan("head", 10f, true),
+            Plan("alsoSurround", 9.9f, true),
+            Plan("tooLow", 9.3f, false),
+            Plan("first", 9.6f, false),
+            Plan("second", 10f, false),
+        )
+        assertEquals("first", picked)
+    }
 }
