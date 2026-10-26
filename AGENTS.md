@@ -1577,6 +1577,79 @@ CLAIM to be verified, not a result.
   `PlaceModes`) plus `CrystalTickGuard`, relocated out of the deleted `combat/crystal/` on
   2026-09-07 because `ModuleAutoWeb` extends `CatleanPlaceModule`. Generic placement machinery,
   no crystal coupling.
+- `combat/criticals/modes/CriticalsCustom.kt` — **Criticals `Mode = Custom`** (2026-10-26, the user's
+  ask), a port of catlean's `Criticals` CUSTOM mode. Five `Packet1..5` toggleable groups, each with
+  `Ground` / `Full` / `Offset` (0.0..1.5), sent in order on every attack. Source: the readable
+  decompile `catlean-src-clean/su/catlean/Criticals.java` (`:342-368` the CUSTOM branch, `:398-424`
+  the sender, `:672-845` the defaults) - NOT the partially-deobfuscated
+  `catlean/catlean/src/su/catlean/Criticals.java` the user pointed at, which is opaque (encrypted
+  int keys, opaque predicates); the hand-written Kotlin rebuild `catlean/src/main/kotlin/su/catlean/
+  Criticals.kt` is readable but has at least one WRONG default (offset-2 is 0.0625, not 0.0), so the
+  decompile is the authority. Invariants, do NOT regress:
+  - `Full` builds `PosRot` with `player.lastRotation` (`yRotLast/xRotLast`, the rotation already on
+    the wire), like catlean's own `LocalPlayerAccessor` read. NEVER `player.yRot`: the silent
+    rotation only rewrites `getYRot()` INSIDE `sendPosition`/`tick`
+    (`MixinLocalPlayer.hookSilentRotationYaw`), so a hand-built packet carrying the camera yaw hands
+    the server the camera rotation and undoes the silent aim. This is also why the mode does not go
+    through `MovePacketType.FULL`, which does exactly that.
+  - The trigger stays this client's: `AttackEntityEvent` + `canDoCriticalHit(ignoreOnGround = true,
+    ignoreSprinting)`, not catlean's outgoing-`ServerboundAttackPacket` hook. catlean's own gate (on
+    ground or flying, not in lava, not underwater) is a subset of `allowsCriticalHit`, except that
+    ours also refuses while `abilities.flying` - keep ours.
+  - NOT Grim-audited and NOT playtested: the offsets are the user's to choose, so there is nothing
+    fixed to audit; the audited presets are `CriticalsPacket`'s.
+- `utils/item/CreativeSlotGuard.kt` — **the creative-slot kick** (2026-10-26, the user's report: in
+  singleplayer, taking a head out of creative kicks you from the world). The `minecraft:profile`
+  component's codec validates the profile's player name on DECODE (`StringUtil.isValidPlayerName`), so a
+  decorative head named `Candy Bowl` / `Packed Ice Block` encodes here and throws there:
+  `DecoderException: Failed to decode packet 'serverbound/minecraft:set_creative_mode_slot'` ->
+  `Player name contained disallowed characters` (`ItemStack$3.decode`), and the server drops the
+  connection. Seen twice in one session's log. Invariants:
+  - The guard sits on the OUTGOING packet, not on a caller: vanilla's own creative screen sends it, and
+    so do `InventoryAction.Creative` and `setInventoryItemCreative`.
+  - It REPAIRS rather than drops: the profile is rebuilt with the same id and the same properties (the
+    `textures` property draws the head) under a sanitized name, and the repaired packet goes out through
+    `sendPacketSilently`, which fires no `PacketEvent` - that is what keeps the guard from re-entering
+    itself. Dropping the update instead would desync the slot.
+  - KNOWN LIMITS: `ResolvableProfile`'s only public factories are `createResolved` / `createUnresolved`,
+    so a profile's skin PATCH is lost (a head textured through the patch comes back plain), and a
+    profile with no id is rebuilt unresolved under the sanitized name. Both beat the kick.
+  - NOT the cause of the user's "AutoSwap on -> kick" correlation: `InventoryAction.Click.performSwap`
+    sends a container click, not a creative slot update, and no path was found by which AutoSwap itself
+    sends one. The guard covers the packet whoever sends it. NOT playtested.
+- `combat/ModuleAutoSwap.kt` — off-hand cycler + radial wheel (tap = cycle, hold/toggle = wheel).
+  **`SeparateSpheres` (default ON, 2026-10-26, the user's ask: "чтобы в свапе колесом можно было
+  переключаться между сферами, чтобы сразу все высвечивались")** expands `SwapItem.SPHERE` - whose
+  predicate is any `Items.PLAYER_HEAD`, i.e. a server's "сфера" - into ONE CELL PER DISTINCT HEAD
+  (item + components), named after the head, so every sphere is on the wheel at once instead of one
+  cell that always picked the first head found. Invariants, do NOT regress:
+  - The cycle is anchored by ENTRY IDENTITY (`cycleKey`), not by an index: the entry list is rebuilt
+    from the inventory on every call, so a stored index silently points at a different item once a
+    head is used up or picked up. Same for the wheel's pick (`selectedKey`): the index is computed
+    in a render frame and consumed on the bind's RELEASE, with the list rebuilt in between.
+  - A `SwapItem` with nothing in the inventory still gets its dimmed placeholder cell, so the ring
+    keeps its shape; spheres are the exception - with no head anywhere the single plain "Sphere"
+    cell is drawn instead.
+  - The ring radius grows with the cell count (`max(46, n * cellSize * 1.35 / 2pi)`) - at the fixed
+    46 a dozen cells overlapped. `MAX_SPHERE_CELLS` (12) bounds the expansion, head labels are cut
+    at `MAX_LABEL_CHARS` (24) because the names come from the server.
+  - The wheel's "3+ items" threshold counts ENTRIES now, so three spheres alone open it.
+  - **The wheel is clickable** (2026-10-26, the user: "нужно чтобы при свапе колесом анлочился курсор и
+    можно было мышкой выбрать и нажать на айтем"). `openWheel` always released the cursor, but with no
+    screen open the FIRST press vanilla sees goes to `grabMouse()` (`MouseHandler.onButton`, read from
+    `minecraft-merged-deobf-26.1.2.jar`), which locked it straight back - so the wheel could be aimed
+    at and never clicked. Now LEFT picks the sector under the cursor, RIGHT cancels, and:
+    - `closeWheel` grabs the cursor itself, so vanilla's grab right after is a no-op;
+    - the click vanilla queues is taken back at the next tick HEAD (`KeyMapping.clickCount`, the
+      `ModuleSpearLunge` idiom) - our handler runs from INSIDE `onButton`, before the count is raised,
+      so it cannot be prevented, only undone - otherwise picking a totem also swings;
+    - the press clears `holding`, or a HOLD-mode release afterwards would `cycleNext()` on top of the
+      pick;
+    - the trigger key itself never counts as a wheel click - `onTrigger` owns it;
+    - while the wheel is up a foreign grab is undone every frame (`isMouseGrabbed` -> `releaseMouse`),
+      which also re-centres the cursor into the dead zone.
+  - Sends no packet of its own (every swap still goes through `ScheduleInventoryActionEvent` +
+    `InventoryAction.Click.performSwap`), so there is no new Grim surface. NOT playtested.
 - `misc/ModuleCrystalOptimizer.kt` — use-key crystal spammer (wyvern port),
   Raytrace/Rotate explode modes.
 - `misc/ModuleUnhook.kt` + `command/commands/client/CommandUnhook.kt` — "Unhook"
@@ -2813,6 +2886,20 @@ widgets, animation system, input model, measure/draw contract, checklist).
   of the native GUI itself as a `List<GuiSettingEntry>` (a new setting = one
   list entry). The sentinel is never registered in `ModuleCategories` — do NOT
   register it.
+- **A SECOND sentinel, `ModuleCategory("Settings")`, sits right above it (2026-10-26,
+  the user's ask for "вкладку сеттингс как в hellhit с таргетами").** Its pane is the
+  whole `GlobalManager` tree (Targets, Language, Commands, BlinkManager, SwapGate,
+  AutoTranslate, ClientChat, RichPresence) drawn by the ordinary `layoutSettings`
+  walker — the same thing Hellhit does at `HellhitClickGuiScreen.kt:1043`/`:1062`.
+  Until then the native GUI referenced `GlobalManager` nowhere, so those settings
+  were unreachable in it (this is the gap the Settings-style rule #4 warns about).
+  Notes: its tag is capitalised so the header name and the `CATEGORY_DESC` key need
+  no special case (unlike `"gui"`); its icon is the FLAT `mursultan/client-settings`
+  because the styled sets hold exactly one gear and the GUI cell already uses it;
+  adding a sentinel also means the strip height (`entries.size + 2`) and a
+  `categoryIconProgress.putIfAbsent` line — the loop above only seeds registered
+  categories. Unlike the GUI pane these are real `Value`s, so every identity-keyed
+  animation/open-state map works with no string-key machinery.
 - Pane persistence lives in `LeetClickGuiSettings.kt` (same package), stored
   as `clickgui-native.json` in the config root via `fileGson`, lazy-loaded,
   saved on change. Native-only: no ConfigSystem values. First setting: per-category Solar icon style (bold, linear,
