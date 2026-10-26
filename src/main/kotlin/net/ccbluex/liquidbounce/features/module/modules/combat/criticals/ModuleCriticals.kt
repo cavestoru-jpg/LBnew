@@ -27,6 +27,7 @@ import net.ccbluex.liquidbounce.event.handler
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.modes.CriticalsBlink
+import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.modes.CriticalsCustom
 import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.modes.CriticalsJump
 import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.modes.CriticalsNoGround
 import net.ccbluex.liquidbounce.features.module.modules.combat.criticals.modes.CriticalsPacket
@@ -60,7 +61,8 @@ object ModuleCriticals : ClientModule("Criticals", ModuleCategories.COMBAT) {
             CriticalsNoGround,
             CriticalsJump,
             CriticalsBlink,
-            CriticalsTimer
+            CriticalsTimer,
+            CriticalsCustom
         )
     }.apply(::tagBy)
 
