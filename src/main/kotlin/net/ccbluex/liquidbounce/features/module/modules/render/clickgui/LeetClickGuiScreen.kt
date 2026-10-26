@@ -39,6 +39,7 @@ import net.ccbluex.liquidbounce.config.types.list.MultiChoiceListValue
 import net.ccbluex.liquidbounce.config.types.list.MutableListValue
 import net.ccbluex.liquidbounce.config.types.list.RegistryListValue
 import net.ccbluex.liquidbounce.config.types.list.Tagged
+import net.ccbluex.liquidbounce.features.global.GlobalManager
 import net.ccbluex.liquidbounce.features.module.ClientModule
 import net.ccbluex.liquidbounce.features.module.ModuleCategories
 import net.ccbluex.liquidbounce.features.module.ModuleCategory
@@ -242,6 +243,7 @@ class LeetClickGuiScreen :
             "Exploit" to "Abuse server-side quirks and bugs.",
             "Fun" to "Just for fun.",
             "gui" to "Native GUI settings.",
+            "Settings" to "Client-wide settings: targets, language, commands.",
         )
 
         /**
@@ -251,6 +253,18 @@ class LeetClickGuiScreen :
          * appear there.
          */
         val GUI_CATEGORY = ModuleCategory("gui")
+
+        /**
+         * Second virtual category: the CLIENT's own settings, i.e. the whole [GlobalManager]
+         * tree (Targets, Language, Commands, BlinkManager, SwapGate, ...). The Hellhit GUI
+         * has had this panel all along (`HellhitClickGuiScreen.kt:1043`/`:1062`,
+         * `layoutSettings(..., GlobalManager, ...)`) while the native GUI rendered
+         * `GlobalManager` nowhere, so those settings were unreachable here.
+         *
+         * Unregistered for the same reason as [GUI_CATEGORY]. Distinct from it: that tab is
+         * the look of THIS GUI, this one is the client.
+         */
+        val SETTINGS_CATEGORY = ModuleCategory("Settings")
 
         // UI state persisted between openings (in-memory)
         var selectedCategory: ModuleCategory = ModuleCategories.COMBAT
@@ -703,6 +717,7 @@ class LeetClickGuiScreen :
             categoryIconProgress.putIfAbsent(category, catIconTarget(category))
         }
         categoryIconProgress.putIfAbsent(GUI_CATEGORY, catIconTarget(GUI_CATEGORY))
+        categoryIconProgress.putIfAbsent(SETTINGS_CATEGORY, catIconTarget(SETTINGS_CATEGORY))
         for (entry in categoryIconProgress) {
             val next = moveToward(entry.value, catIconTarget(entry.key), dtSec / CAT_ICON_SEC)
             if (next != entry.value) entry.setValue(next)
@@ -735,8 +750,6 @@ class LeetClickGuiScreen :
 
         // computed once per frame, shared by the header ("N modules found") and the cards
         val modules = visibleModules()
-        // virtual GUI category: the content pane shows native GUI settings, not module cards
-        val guiPane = selectedCategory === GUI_CATEGORY && searchQuery.isBlank()
 
         // Visuals preview: a detached window beside the GUI. Drawn BEFORE the backdrop so the
         // main plate overlaps its tucked inner edge (it sits behind the GUI, not inside it).
@@ -787,12 +800,9 @@ class LeetClickGuiScreen :
                 rightY += heights[i] + COL_GAP
             }
         }
-        contentHeight = if (guiPane) {
-            // measured at y=0; the draw pass re-lays the pane at its scrolled position
-            layoutGuiPane(null, mainX, 0f, mainW, mouseX, mouseY)
-        } else {
-            maxOf(leftY, rightY)
-        }
+        // measured at y=0; the draw pass re-lays the pane at its scrolled position
+        contentHeight = layoutVirtualPane(null, mainX, 0f, mainW, mouseX, mouseY)
+            ?: maxOf(leftY, rightY)
         val maxScroll = (contentHeight - viewH).coerceAtLeast(0f)
         scrollTarget = scrollTarget.coerceIn(0f, maxScroll)
         // Smooth scroll: exponential approach (~150 ms settle). Within one device pixel of
@@ -819,9 +829,7 @@ class LeetClickGuiScreen :
         ctx.scissorStack.push(viewRect)
         try {
             val introOff = (1f - introE) * 6f
-            if (guiPane) {
-                layoutGuiPane(ctx, mainX, viewTop - scrollY + introOff, mainW, mouseX, mouseY)
-            } else {
+            if (layoutVirtualPane(ctx, mainX, viewTop - scrollY + introOff, mainW, mouseX, mouseY) == null) {
                 for (i in 0 until count) {
                     val y = viewTop + placeY[i] - scrollY
                     val h = heights[i]
@@ -861,8 +869,9 @@ class LeetClickGuiScreen :
     /** All category icons merged into ONE vertical strip; the icon (not the cell) carries the accent. */
     private fun drawCategoryStrip(ctx: GuiGraphicsExtractor, x: Float, y: Float, mx: Float, my: Float) {
         val entries = ModuleCategories.entries
-        // +1: the virtual GUI category pinned to the bottom of the strip
-        val stripH = (entries.size + 1) * RAIL_CELL
+        // +2: the two virtual categories pinned to the bottom of the strip (client settings,
+        // then this GUI's own settings)
+        val stripH = (entries.size + 2) * RAIL_CELL
         ctx.drawRoundedRect(x, y, x + RAIL, y + stripH, RAIL_RADIUS, Theme.card, null)
 
         hoveredCategory = null
@@ -871,6 +880,11 @@ class LeetClickGuiScreen :
             drawRailCell(ctx, category, styledIconName(category.tag.lowercase(), category.tag), x, cy, mx, my)
             cy += RAIL_CELL
         }
+        // Client settings. A FLAT icon on purpose: the styled sets hold exactly one gear
+        // ("settings"), which the GUI cell below already uses, and two identical glyphs
+        // would read as one tab drawn twice.
+        drawRailCell(ctx, SETTINGS_CATEGORY, "mursultan/client-settings", x, cy, mx, my)
+        cy += RAIL_CELL
         // the gear follows the "gui" entry of the icon-style map (asset tag "settings")
         drawRailCell(ctx, GUI_CATEGORY, styledIconName("settings", GUI_CATEGORY.tag), x, cy, mx, my)
     }
@@ -1494,6 +1508,25 @@ class LeetClickGuiScreen :
             // drawLabel leaves 3 under the text; top the gap up to the uniform SET_GAP rhythm
             return body(ctx, x, headEnd + SET_GAP - 3f, w, mx, my)
         }
+    }
+
+    /**
+     * The content pane of a virtual rail category, or null when the module cards are what
+     * belongs in the viewport (a search query always wins - its results ARE module cards).
+     *
+     * Measures when [ctx] == null, exactly like the two panes it dispatches to, so the
+     * caller can use it for the content height and then again for the draw.
+     */
+    private fun layoutVirtualPane(
+        ctx: GuiGraphicsExtractor?, x: Float, y: Float, w: Float, mx: Float, my: Float,
+    ): Float? = when {
+        searchQuery.isNotBlank() -> null
+        // this GUI's own look
+        selectedCategory === GUI_CATEGORY -> layoutGuiPane(ctx, x, y, w, mx, my)
+        // the client's own settings: the whole GlobalManager tree through the ordinary
+        // walker (those ARE real Values, so every identity-keyed animation map just works)
+        selectedCategory === SETTINGS_CATEGORY -> layoutSettings(ctx, GlobalManager, x, y, w, mx, my)
+        else -> null
     }
 
     /**
